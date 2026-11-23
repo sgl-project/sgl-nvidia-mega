@@ -126,13 +126,11 @@ TP8_DEFAULT_SLOTS = frozenset(
         "draft_stage0_first",
         "draft_embed",
         "draft_final_collapse",
+        "hop_a_start_trigger",
+        "target_lm_head_ll",
     }
 )
 TP8_LOCAL_HEADS = 8
-# Default-on slots a default start takes on Rubin at attention TP8 (8 local heads) only:
-# Rubin attention-TP8 paths, slower at 16 local heads (cause not located). Listed, they
-# run at TP4 too
-RUBIN_ATTN_TP8_SLOTS = frozenset({"hop_a_start_trigger"})
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
 # attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a
 # it recovers exactly (bitwise either way: the fused wo_a widens it in shared memory
@@ -150,8 +148,9 @@ SM107_DEFAULT_OFF_SLOTS = frozenset(
 # slot that needs sm107-only code goes here.
 SM107_ONLY_SLOTS = frozenset(
     {
-        # the Rubin attention TP8 path of a shared module: the target LM head on
-        # FlashInfer's low-latency MXFP8 GEMM
+        # the Rubin attention TP8 paths of the shared modules: the target LM head on
+        # FlashInfer's low-latency MXFP8 GEMM, and the Engram prefetch's column quarters
+        # and one-launch tail
         "target_lm_head_ll",
         # sm107 mxfp8_ll.linear_wide (chain.wide_tactic)
         "attn_wo_b_wide",
@@ -540,31 +539,23 @@ def requested_unbuilt_error(missing: list, reasons: str) -> str:
     return "NVIDIA megakernel: " + "; ".join(why)
 
 
-def default_takes(slot: str, local_heads: int | None) -> bool:
+def default_takes(slot: str, local_heads: int) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
     heads: never where its code is not (SLOT_DIRECTORY); listed, always; on a default
-    start a TP8_DEFAULT_SLOTS or RUBIN_ATTN_TP8_SLOTS slot at attention TP8 only, a
-    SM107_DEFAULT_OFF_SLOTS slot not on Rubin, and attn_core_lean only on SGLang's
-    CORE_LEAN_KV_LAYOUT (it builds nothing a step could take on another layout)."""
+    start a TP8_DEFAULT_SLOTS slot at attention TP8 only, a SM107_DEFAULT_OFF_SLOTS slot
+    not on Rubin, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds
+    nothing a step could take on another layout)."""
     if slot not in SLOTS:
         return False
-    if default_start() and not _default_start_takes(slot, local_heads):
-        return False
+    if default_start():
+        if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
+            return False
+        if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
+            return False
+        if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
+            return False
     # last, so the decline is logged only where the start would otherwise take it
     return arch_takes(slot)
-
-
-def _default_start_takes(slot: str, local_heads: int | None) -> bool:
-    if (
-        slot in TP8_DEFAULT_SLOTS | RUBIN_ATTN_TP8_SLOTS
-        and local_heads != TP8_LOCAL_HEADS
-    ):
-        return False
-    if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
-        return False
-    if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
-        return False
-    return True
 
 
 def slots_here(local_heads: int | None) -> frozenset:
@@ -597,6 +588,16 @@ def row_tile_layers(attention: dict, slots: frozenset) -> frozenset:
         lid
         for lid, step in attention.items()
         if step.chain is not None and step.chain[0].qkv_a_ll
+    )
+
+
+def _engram_built(prefetch) -> str:
+    """The summary's note on a built Engram prefetch."""
+    whole = getattr(prefetch, "whole_reason", "")
+    return (
+        f"built on all WKV columns ({whole}), checked bit for bit"
+        if whole
+        else ("built, checked bit for bit")
     )
 
 
@@ -1183,7 +1184,7 @@ def build(model, ctx):
         + f"hop A at {[w for w, x in slots.items() if x.hop_a]} rows, fast gate at "
         f"{[w for w, x in slots.items() if x.fast_gate]} rows, Engram prefetch at "
         f"{[w for w, x in slots.items() if x.engram_prefetch]} rows "
-        f"({engram.reason or 'built, checked bit for bit'}); boundary: "
+        f"({engram.reason or _engram_built(engram.prefetch)}); boundary: "
         f"{bound['boundary'].summary()}; weight copies "
         + str(
             {
