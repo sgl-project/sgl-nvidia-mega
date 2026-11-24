@@ -180,7 +180,9 @@ vLLM project): the persistent CuTe DSL routed-expert GEMMs in
 sgl_nvidia_mega/deepseek_v41/sm107/moe/persistent_pair_src.py (vllm-project/vllm#61868,
 #63921, copied with the Baseten changes above; it keeps the BSD-3-Clause notice of the
 FlashInfer kernel it modifies), whose compile, launch and tile-by-tile ready handoff
-sm107/moe/persistent_pair.py follows; and the router top-k and route record of 9-16 rows in one
+sm107/moe/persistent_pair.py follows; the sparse-MLA decode kernel SparseMlaDecodeCute and
+the CuTe DSL helpers it imports, vendored unchanged but for their import lines in
+sm107/attention/vllm_sparse_mla/; and the router top-k and route record of 9-16 rows in one
 cluster launch in sm107/moe/src/gate_route_wide.cu and gate_route_wide.cuh, which follow
 vLLM's RoutedExpertFront and its build_record.
 Each file names its origin in its header.
