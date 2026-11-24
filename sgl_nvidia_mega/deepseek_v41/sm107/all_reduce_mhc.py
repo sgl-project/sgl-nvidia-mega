@@ -1205,7 +1205,9 @@ class AllReduceMHC:
     post-mixed streams, for a consumer that collapses them itself. With
     ``early_trigger``, the consumer lets the next kernel launch right after its
     poll instead of after its epilogue. With ``hop_b_start_trigger``, the quantized
-    and residual-only consumers (the MoE post's) let it launch at their start.
+    and residual-only consumers (the MoE post's) let it launch at their start; with
+    ``hop_a_start_trigger``, the BF16 consumer (the attention post's: the router GEMM
+    follows it) does.
     With ``mbarrier_exchange``, the consumers' RMSNorm sums cross the cluster by
     st.async onto mbarriers instead of a cluster barrier (bitwise). With
     ``final_collapse``, ``finalize(..., collapse=True)`` also writes the streams'
@@ -1229,6 +1231,7 @@ class AllReduceMHC:
         publish_trigger_max_rows: int = 0,
         mbarrier_exchange: bool = False,
         final_collapse: bool = False,
+        hop_a_start_trigger: bool = False,
     ) -> None:
         self.hidden_size = hidden = hidden_size
         self.hc_mult = hc = hc_mult
@@ -1354,7 +1357,11 @@ class AllReduceMHC:
                         deadline_ns=WAIT_DEADLINE_NS,
                         early_trigger=(
                             "start"
-                            if hop_b_start_trigger and (quantize or residual_only)
+                            if (hop_b_start_trigger and (quantize or residual_only))
+                            or (
+                                hop_a_start_trigger
+                                and not (quantize or residual_only or collapse_only)
+                            )
                             else early_trigger
                         ),
                         row_tile_scales=row_tiles,

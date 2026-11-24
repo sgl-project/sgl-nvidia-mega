@@ -63,6 +63,7 @@ class Runner:
         publish_trigger_max_rows: int = 0,
         mbarrier_exchange: bool = False,
         final_collapse: bool = False,
+        hop_a_start_trigger: bool = False,
     ) -> None:
         """The Lamport mailbox (collective over ``group``) and the publishing GEMM;
         with ``hop_b`` also the MoE finalize's quantized and streams-only consumers."""
@@ -83,6 +84,7 @@ class Runner:
             publish_trigger_max_rows=publish_trigger_max_rows,
             mbarrier_exchange=mbarrier_exchange,
             final_collapse=final_collapse,
+            hop_a_start_trigger=hop_a_start_trigger,
         )
         self.publisher = PublishingMxfp8Linear(self.hop)
         # slot hop_b_wide: hop B past hop A's widths on a mailbox of its own, so hop A's

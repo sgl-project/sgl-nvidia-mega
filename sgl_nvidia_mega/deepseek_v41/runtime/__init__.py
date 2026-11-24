@@ -377,6 +377,9 @@ OPT_IN_SLOTS = (
     # vLLM's persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft,
     # bitwise with the NVRTC pair
     "moe_persistent",
+    # hop_a_start_trigger: hop A's Lamport consumer lets the router GEMM launch at its
+    # start, so the router's weight loads overlap the poll (sm107; bitwise)
+    "hop_a_start_trigger",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -531,6 +534,7 @@ def slot_reasons() -> list[str]:
         ("hop_b", "hop_a"),
         ("early_trigger", "hop_a"),
         ("hop_b_start_trigger", "hop_b"),
+        ("hop_a_start_trigger", "hop_a"),
         ("hop_b_wide", "hop_b"),
         ("hop_b_wide", "attn_qkv_a"),
         ("hop_b_cap16", "hop_b_wide"),
@@ -838,6 +842,7 @@ def build(model, ctx):
         "hc_prenorm": bound["boundary"].prenorm,
         "hc_coeff_fused": bound["boundary"].prenorm and bool(prenorm.fused()),
         "early_trigger": "early_trigger" in SLOTS and facts.hop_a,
+        "hop_a_start_trigger": "hop_a_start_trigger" in SLOTS and facts.hop_a,
         "hop_a_batch2": any(
             s.hop_a and w > slot_plan.HOP_A_BATCH1_ROWS for w, s in slots.items()
         ),
