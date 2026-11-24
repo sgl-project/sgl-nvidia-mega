@@ -215,6 +215,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "moe_balanced",
         "attn_compressor_fast",
         "engram_gate_fuse",
+        "engram_split_wkv",
         "attn_qnorm_defer",
         "attn_wo_b_wide",
         "attn_e",
@@ -461,6 +462,11 @@ DRAFT_SLOTS = frozenset(
 # by the inverse RMS: no norm launch; a numerics change (the RMS scale moves past the
 # quantization; wqkv_a's output stays bitwise)
 OPT_IN_SLOTS = (
+    # engram_split_wkv: with the Engram prefetch, each rank multiplies only its WKV column
+    # quarter even where FlashInfer's low-M GEMM sums that N's K in another order than
+    # SGLang's whole GEMM (split-K at TP8, where the prefetch otherwise runs every column
+    # on every rank); not bitwise
+    "engram_split_wkv",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -702,6 +708,7 @@ def slot_reasons() -> list[str]:
         ("engram_publish", "engram"),
         ("engram_wkv_ll", "engram"),
         ("engram_gate_fuse", "engram_publish"),
+        ("engram_split_wkv", "engram"),
         ("moe_balanced", "moe"),
         ("moe_persistent", "moe"),
         ("moe_seam", "moe_persistent"),
@@ -817,6 +824,9 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         "engram": bound["engram"].prefetch is not None,
+        # slot engram_split_wkv: the prefetch built on the column quarters
+        "engram_split_wkv": bound["engram"].prefetch is not None
+        and not bound["engram"].prefetch.whole,
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
         is not None,

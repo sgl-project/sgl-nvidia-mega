@@ -66,6 +66,7 @@ def build(model, ctx, group):
         bound = Bound(None, "stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     else:
         publish = "engram_publish" in runtime.SLOTS
+        split_wkv = "engram_split_wkv" in runtime.SLOTS
         wkv_ll = "engram_wkv_ll" in runtime.SLOTS
         fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS
         bound = Bound(
@@ -74,6 +75,7 @@ def build(model, ctx, group):
                 ctx,
                 group,
                 publish=publish,
+                split_wkv=split_wkv,
                 wkv_ll=wkv_ll,
                 fused_gate=fused_gate,
             )
