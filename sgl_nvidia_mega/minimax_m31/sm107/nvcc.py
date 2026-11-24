@@ -20,9 +20,9 @@ import torch
 
 from sgl_nvidia_mega.common.jit import cache_dir, check, driver
 
-# MegaAttention dequantizes NVFP4 with the QMUL4 instruction, which needs nvcc 13.4 or
-# newer (the toolkit SGLang's own MiniMax-M3.1 path on Blackwell requires too)
-QMUL4_VERSION = (13, 4)
+# nvcc accepts sm_107a (Rubin) from CUDA 13.5 (MSA's SM107 JITs ask for the same toolkit);
+# the kernels do not use QMUL4 here (ring_math.cuh's qmul4 is an FP16 sequence)
+TOOLKIT_VERSION = (13, 5)
 
 
 def find_nvcc() -> Optional[Path]:
@@ -68,7 +68,7 @@ def why_not(min_version: Optional[tuple[int, int]] = None) -> str:
         return f"{nvcc}: {e}"
     if min_version is not None and found < min_version:
         return (
-            f"{nvcc} is CUDA {found[0]}.{found[1]}; the QMUL4 NVFP4 conversion needs "
+            f"{nvcc} is CUDA {found[0]}.{found[1]}; sm_107a (Rubin) needs "
             f"{min_version[0]}.{min_version[1]} or newer"
         )
     return ""

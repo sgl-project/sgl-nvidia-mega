@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from sgl_nvidia_mega.minimax_m31.sm103 import host, nvcc
+from sgl_nvidia_mega.minimax_m31.sm107 import host, nvcc
 
 KERNEL_ROOT = Path(__file__).resolve().parent / "kernel"
 
