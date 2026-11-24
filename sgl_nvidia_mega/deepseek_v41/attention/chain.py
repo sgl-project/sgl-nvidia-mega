@@ -37,7 +37,7 @@ qkv_norm_store_kernel = arch.kernels("attention.qkv_norm_store")  # sm107 only
 logger = logging.getLogger(__name__)
 
 NORM_QUANT_MAX_ROWS = 48
-SWAPAB_MAX_ROWS = 24  # swap-AB served slower than FlashMLA at 48 rows
+SWAPAB_MAX_ROWS = 24  # swap-AB served slower than FlashMLA at 48 rows (GB300)
 WO_A_MAX_ROWS = wo_a_kernel.MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -168,11 +168,21 @@ def fused_wo_a_applies(attn, one_group: bool = False) -> bool:
 _swapab_layout_declines: set[int] = set()
 
 
-def swapab_takes(rows: int, fb, view) -> bool:
+def swapab_takes(rows: int, fb, view, max_rows: int = SWAPAB_MAX_ROWS) -> bool:
     """This step's swap-AB conditions, from host state every rank shares: a decode or
-    verify step of 1-24 rows on the paged V4-layout window cache. Another layout
+    verify step of 1-``max_rows`` rows on the paged V4-layout window cache. Another layout
     (``SGLANG_DSV4_KV_LAYOUT=v41_new``) declines, logged once: SGLang's attention runs."""
-    return 0 < rows <= SWAPAB_MAX_ROWS and _v4_step(fb, view)
+    return 0 < rows <= max_rows and _v4_step(fb, view)
+
+
+def swapab_max_rows(attn) -> int:
+    """The target step's swap-AB row cap: the arch's value for 16 local heads (attention
+    TP4) where its swap-AB module sets one, else SWAPAB_MAX_ROWS."""
+    if attn.n_local_heads != 16:
+        return SWAPAB_MAX_ROWS
+    return min(
+        NORM_QUANT_MAX_ROWS, getattr(swapab, "TARGET_MAX_ROWS_16H", SWAPAB_MAX_ROWS)
+    )
 
 
 def _v4_step(fb, view) -> bool:

@@ -208,6 +208,7 @@ class AttentionStep:
         self.swapab = chain_ops and chain.swapab_applies(attn, heads8=swapab_h8)
         # slot attn_cluster_merge: swap-AB merges its tiles in the kernel where it applies
         self.cluster_merge = self.swapab and cluster_merge
+        self.swapab_max_rows = chain.swapab_max_rows(attn)
         # slot wo_a_g1: the fused wo_a on attention TP8's 1 local group
         self.fused_wo_a = chain_ops and chain.fused_wo_a_applies(attn, wo_a_g1)
         # slot attn_wo_a_fp8: the fused wo_a streams wo_a as E4M3 (bitwise where exact)
@@ -293,7 +294,7 @@ class AttentionStep:
             self.chain is not None
             and rows <= chain.NORM_QUANT_MAX_ROWS
             and self.swapab
-            and chain.swapab_takes(rows, fb, view)
+            and chain.swapab_takes(rows, fb, view, self.swapab_max_rows)
         )
 
     def lean_caches(self, rows: int, fb, view):

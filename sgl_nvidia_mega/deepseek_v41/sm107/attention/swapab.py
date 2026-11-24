@@ -22,6 +22,10 @@ HEAD_DIM = 512
 # after the wait, not after the loads: faster in most micro-bench cases at 6-24 rows.
 COMBINE_EARLY_TRIGGER = True
 SOFTMAX_SCALE = HEAD_DIM**-0.5
+# Rubin (VR200), 16 local heads: swap-AB beats FlashMLA's legacy sparse decode at 25-48 rows
+# (bench, PDL latency form, per call: -51/-49/-47/-20% at 30/36/42/48 rows, both ~1e-3 rel vs
+# FP32), so the target step takes it to 48 rows (the draft keeps chain.SWAPAB_MAX_ROWS)
+TARGET_MAX_ROWS_16H = 48
 # per-CTA %globaltimer stamps (bench only): [rows * tiles, STAMP_SLOTS] int64
 STAMP_SLOTS = 16
 
