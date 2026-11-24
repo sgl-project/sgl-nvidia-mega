@@ -398,6 +398,23 @@ def wide_tactic(linear, rows: int):
     return mxfp8_ll.wide_tactic(linear.weight, rows)
 
 
+# the attention TP whose wqkv_a takes the wide tile past one wave (TP8 shares its shape)
+QKV_A_WIDE_TP = 4
+
+
+def qkv_a_wide(attn, rows: int, *, any_tp: bool = False) -> bool:
+    """wqkv_a runs on the wide tile, on plain 128x4 MXFP8 rows, where its row tiles
+    would take a second wave of this GPU's SMs and the wide tile fits in one
+    (``mxfp8_ll.one_wave_wide``); attention TP4 only, unless ``any_tp`` (precompile).
+    The same K split as the row-tile pin: within 1 ulp of it."""
+    return (
+        rows > mxfp8_ll.MAX_ROWS
+        and (any_tp or attn.attn_tp_size == QKV_A_WIDE_TP)
+        and wide_tactic(attn.wqkv_a, rows) is not None
+        and mxfp8_ll.one_wave_wide(attn.wqkv_a.weight, rows)
+    )
+
+
 def wq_b_wide(attn, rows: int) -> bool:
     """wq_b runs on the wide tile past 8 rows (bitwise with the row-tile path), its
     norm writing plain 128x4 scales: where the shape has a wide tactic and no indexer
@@ -480,8 +497,9 @@ class ChainOps:
 
     def qkv_a(self, attn, x):
         """wqkv_a on the low-latency GEMM for the boundary's MXFP8 rows (1-8 rows, the
-        plain 128x4 scales it reads) or, with ``qkv_a_bf16``, for BF16 rows quantized
-        here; SGLang's call otherwise."""
+        plain 128x4 scales it reads; past 8, row tiles, or plain rows on the wide tile
+        with ``qkv_a_wide``) or, with ``qkv_a_bf16``, for BF16 rows quantized here;
+        SGLang's call otherwise."""
         from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 
         # hop B's row-tile rows past 8 rows: the wide low-latency GEMM (only for a chain
@@ -491,6 +509,17 @@ class ChainOps:
             w = attn.wqkv_a
             return mxfp8_ll.linear(
                 x.quant, x.scale, w.weight, w.weight_scale_inv_swizzled
+            )
+        # plain 128x4 rows where the row tiles would take a second wave: the wide tile
+        if (
+            self.qkv_a_ll
+            and isinstance(x, Mxfp8SwizzledInput)
+            and qkv_a_wide(attn, x.data.shape[0])
+        ):
+            QKV_A_ENGAGEMENT.note(attn.layer_id, x.data.shape[0], True)
+            w = attn.wqkv_a
+            return mxfp8_ll.linear_wide(
+                x.data, x.scales.reshape(-1), w.weight, w.weight_scale_inv_swizzled
             )
         # SGLang's forward may hand a plain (codes, scales) tuple: still SGLang's call
         rows = x[0].shape[0] if isinstance(x, tuple) else x.shape[0]
@@ -848,6 +877,10 @@ def precompile(
             ]
         if ll_rows:
             mxfp8_ll.precompile(attn.wqkv_a.weight, ll_rows)
+        # any 9-48-row MXFP8 input past one wave (hop B's, or SGLang's post's)
+        wide = [w for w in widths if qkv_a_wide(attn, w, any_tp=True)]
+        if wide:
+            mxfp8_ll.precompile_wide(attn.wqkv_a.weight, wide)
     rows = [w for w in widths if w <= NORM_QUANT_MAX_ROWS]
     if not rows:
         return

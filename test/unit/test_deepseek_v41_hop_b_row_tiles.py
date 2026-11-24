@@ -74,6 +74,8 @@ def test_row_tile_layers_only_with_hop_b_wide():
 def test_row_tiles_only_past_8_rows_for_a_reading_chain():
     b = boundaries.Boundaries.__new__(boundaries.Boundaries)
     b._next_layer, b.row_tile_layers = {3: 4, 4: 5}, frozenset({4})
+    # wqkv_a None: no wide tile on this GPU (chain.qkv_a_wide)
+    b._attn = {i: SimpleNamespace(attn_tp_size=4, wqkv_a=None) for i in (4, 5)}
     assert b._row_tiles(3, 12) and b._row_tiles(3, 48)
     assert not b._row_tiles(3, 8)
     assert not b._row_tiles(4, 12)  # layer 5's chain does not read them

@@ -356,6 +356,9 @@ WIDE_TILE_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (107, 5120, 2048, 32): (128, 12, 1, 1),
     (107, 5120, 2048, 40): (128, 12, 1, 1),
     (107, 5120, 2048, 48): (128, 12, 1, 1),
+    # TP4's wqkv_a where its row tiles take more than one wave (chain.qkv_a_wide): the
+    # bucket-32 pin's K split
+    (107, 1792, 5120, 32): (128, 8, 1, 4),
 }
 
 
@@ -378,6 +381,32 @@ def wide_tactic(weight: torch.Tensor, rows: int) -> Optional[Tactic]:
     n, k = weight.shape
     sm = _sm_version(weight.device.index)
     return WIDE_TILE_TACTICS.get((sm, n, k, wide_tile(rows)))
+
+
+@lru_cache(maxsize=None)
+def sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def row_tile_ctas(weight: torch.Tensor, rows: int, consumer=None) -> int:
+    """CTAs of :func:`linear`'s grid at ``rows``: one per 8-row tile, 128 weight
+    columns and K split of the row bucket's tactic."""
+    n, k = weight.shape
+    sm = _sm_version(weight.device.index)
+    split_k = select_tactic(sm, n, k, row_bucket(rows), consumer)[3]
+    return -(-rows // 8) * -(-n // 128) * split_k
+
+
+def one_wave_wide(weight: torch.Tensor, rows: int) -> bool:
+    """Whether :func:`linear`'s row tiles at ``rows`` take more CTAs than this GPU has
+    SMs (a second wave) while the wide tile's grid (128 weight columns and K split per
+    CTA) fits in one."""
+    tactic = wide_tactic(weight, rows)
+    if tactic is None:
+        return False
+    sms = sm_count(weight.device.index)
+    wide = -(-weight.shape[0] // 128) * tactic[3]
+    return row_tile_ctas(weight, rows) > sms >= wide
 
 
 def precompile_wide(weight: torch.Tensor, rows: list[int]) -> None:

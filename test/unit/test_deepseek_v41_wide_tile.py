@@ -3,7 +3,8 @@
 """The low-latency MXFP8 GEMM's wide tile on CPU: which (shape, rows) have a tactic
 (Rubin TP4's wq_b and wo_b at 9-48 rows, none at TP8's shapes), and where the chain
 takes it: wq_b's norm writes plain 128x4 scales for it on layers without an indexer,
-and wo_b's TP-partial runs on it where hop A does not publish."""
+wo_b's TP-partial runs on it where hop A does not publish, and attention TP4's wqkv_a
+reads hop B's plain rows on it where its row tiles would take a second wave."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -50,9 +51,8 @@ def test_tp8_shapes_keep_their_kernels(rubin, shape):
 def test_the_wide_tactics_keep_the_row_tile_pins_k_split():
     # the K split sets each output's K order: the same split is bitwise
     for (sm, n, k, tile), tactic in ll107.WIDE_TILE_TACTICS.items():
-        if (n, k) in (WQ_B, WO_B):
-            pin = ll107.BUCKET_TACTICS[(sm, n, k, ll107.row_bucket(tile))]
-            assert tactic[3] == pin[3], (n, k, tile)
+        pin = ll107.BUCKET_TACTICS[(sm, n, k, ll107.row_bucket(tile))]
+        assert tactic[3] == pin[3], (n, k, tile)
 
 
 def _attn(indexer=None):
@@ -134,3 +134,67 @@ def test_wo_b_takes_the_wide_tile_where_hop_a_does_not_publish(
     if wide:
         assert isinstance(out, mhc.AttnOutput)
         assert lw.call_args.args[2:] == ("w", "w_sf")
+
+
+WQKV_A = (1792, 5120)
+
+
+@pytest.mark.parametrize(
+    "sms, wide_rows",
+    [(212, range(25, 33)), (216, range(25, 33)), (224, ()), (148, range(25, 33))],
+)
+def test_wqkv_a_takes_the_wide_tile_only_past_one_wave(
+    monkeypatch, rubin, sms, wide_rows
+):
+    # its row tiles at 25-32 rows: 4 tiles x 14 column tiles x split K 4 = 224 CTAs
+    monkeypatch.setattr(ll107, "sm_count", lambda index: sms)
+    monkeypatch.setattr(
+        ll107,
+        "select_tactic",
+        lambda sm, n, k, bucket, consumer=None: ll107.BUCKET_TACTICS[
+            (sm, n, k, bucket)
+        ],
+    )
+    w = _weight(WQKV_A)
+    assert [r for r in range(9, 49) if ll107.one_wave_wide(w, r)] == list(wide_rows)
+
+
+@pytest.mark.parametrize("tp, wide", [(4, True), (8, False)])
+def test_only_attention_tp4_s_wqkv_a_takes_it(monkeypatch, tp, wide):
+    monkeypatch.setattr(chain, "wide_tactic", lambda linear, r: (128, 8, 1, 4))
+    monkeypatch.setattr(
+        chain.mxfp8_ll, "one_wave_wide", lambda w, r: True, raising=False
+    )
+    attn = SimpleNamespace(attn_tp_size=tp, wqkv_a=SimpleNamespace(weight="w"))
+    assert chain.qkv_a_wide(attn, 30) is wide
+    assert chain.qkv_a_wide(attn, 30, any_tp=True)
+    assert not chain.qkv_a_wide(attn, 8)
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_the_chain_runs_plain_rows_past_one_wave_on_the_wide_tile(monkeypatch, wide):
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+    monkeypatch.setattr(chain, "qkv_a_wide", lambda attn, rows: wide)
+    attn = SimpleNamespace(wqkv_a=mock.Mock(return_value=("sglang", None)), layer_id=0)
+    attn.wqkv_a.weight, attn.wqkv_a.weight_scale_inv_swizzled = "w", "w_sf"
+    cops = chain.ChainOps.__new__(chain.ChainOps)
+    cops.qkv_a_ll, cops.qkv_a_bf16 = True, False
+    x = Mxfp8SwizzledInput(
+        torch.zeros(30, 5120, dtype=torch.uint8), torch.zeros(128, 160)
+    )
+    with mock.patch.object(chain.mxfp8_ll, "linear_wide", create=True) as lw:
+        lw.return_value = "wide"
+        assert cops.qkv_a(attn, x) == ("wide" if wide else "sglang")
+    assert lw.called is wide
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_hop_b_writes_plain_rows_where_the_wide_wqkv_a_reads_them(monkeypatch, wide):
+    from sgl_nvidia_mega.deepseek_v41.boundary import boundaries
+
+    monkeypatch.setattr(chain, "qkv_a_wide", lambda attn, rows: wide)
+    b = boundaries.Boundaries.__new__(boundaries.Boundaries)
+    b._next_layer, b.row_tile_layers = {3: 4}, frozenset({4})
+    b._attn = {4: SimpleNamespace(attn_tp_size=4)}
+    assert b._row_tiles(3, 30) is not wide

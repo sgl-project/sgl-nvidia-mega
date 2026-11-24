@@ -204,6 +204,7 @@ class Boundaries:
         self._ffn_next = {}  # the attention post's next: the FFN norm
         self._attn_next = {}  # the next layer's attention boundary (None: closed)
         self._next_layer = {}  # layer id -> the next layer's id
+        self._attn = {layer.layer_id: layer.self_attn for layer in layers}
         # layers whose attention reads row-tile MXFP8 rows past 8 rows (wqkv_a on the
         # wide low-latency GEMM): set by the runtime from the built attention steps
         self.row_tile_layers: frozenset = frozenset()
@@ -714,10 +715,15 @@ class Boundaries:
 
     def _row_tiles(self, layer_id: int, rows: int) -> bool:
         """Whether hop B writes the next input's scales per 8-row tile: past 8 rows, when
-        the next layer's chain reads them (wqkv_a on the wide low-latency GEMM)."""
+        the next layer's chain reads them (wqkv_a on the wide low-latency GEMM), but
+        for the plain rows its wide tile reads past one wave (``chain.qkv_a_wide``)."""
+        from sgl_nvidia_mega.deepseek_v41.attention import chain
+
+        nxt = self._next_layer.get(layer_id)
         return (
             rows > mxfp8_ll.MAX_ROWS
-            and self._next_layer.get(layer_id) in self.row_tile_layers
+            and nxt in self.row_tile_layers
+            and not chain.qkv_a_wide(self._attn[nxt], rows)
         )
 
     @staticmethod
