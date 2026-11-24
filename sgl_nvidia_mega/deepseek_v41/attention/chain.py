@@ -31,6 +31,7 @@ q_norm_gemm = arch.kernels("attention.q_norm_gemm")
 swapab = arch.kernels("attention.swapab")
 wo_a_kernel = arch.kernels("attention.wo_a")
 q_norm_quant = arch.kernels("attention.q_norm_quant")
+qnorm_defer_kernel = arch.kernels("attention.qnorm_defer")  # sm107 only
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +318,57 @@ class DeferredNorm(NamedTuple):
     q_lora: torch.Tensor
 
 
+class QnormDeferred(NamedTuple):
+    """QNORM_DEFER: wqkv_a's epilogue left MXFP8(q gamma) and the rows' partial sums of
+    squares in the layer's workspace (``qnorm_defer_workspace``); wq_b scales its rows
+    by their inverse RMS. ``tactic``: wq_b's low-latency tactic at ``rows``."""
+
+    rows: int
+    tactic: tuple
+
+
+def qnorm_defer_applies(attn) -> bool:
+    """QNORM_DEFER's layer conditions (sm107 holds the kernels): no indexer reads the
+    BF16 normed q_lora, wqkv_a fused, q_lora in whole 128-feature tiles."""
+    return (
+        arch.directory() == "sm107"
+        and getattr(attn, "indexer", None) is None
+        and attn.fuse_wqa_wkv
+        and attn.q_lora_rank % 128 == 0
+        and attn.q_norm.weight.dtype == torch.bfloat16
+    )
+
+
+def qnorm_defer_tactics(attn, rows: int):
+    """(wqkv_a's, wq_b's) low-latency tactics at ``rows`` (1-8), the ones
+    ``mxfp8_ll.linear`` takes, when wqkv_a's splits K 4 or 8 (the row-sharded
+    reduction's); else None."""
+    if not 0 < rows <= mxfp8_ll.MAX_ROWS:
+        return None
+    major, minor = torch.cuda.get_device_capability(attn.wqkv_a.weight.device)
+    bucket = mxfp8_ll.row_bucket(rows)
+    n, k = attn.wqkv_a.weight.shape
+    tactic_a = mxfp8_ll.select_tactic(major * 10 + minor, n, k, bucket)
+    if tactic_a[3] not in qnorm_defer_kernel.SPLIT_KS:
+        return None
+    n, k = attn.wq_b.weight.shape
+    consumer = wq_b_consumer(attn)
+    tactic_b = mxfp8_ll.select_tactic(major * 10 + minor, n, k, bucket, consumer)
+    return tuple(tactic_a), tuple(tactic_b)
+
+
+def qnorm_defer_workspace(attn):
+    """The layer's QNORM_DEFER workspace, gamma copied in; its chains share it."""
+    ws = getattr(attn, "_mega_qnorm_defer_ws", None)
+    if ws is None:
+        ws = qnorm_defer_kernel.QnormDeferWorkspace(
+            attn.q_lora_rank, attn.wqkv_a.weight.device
+        )
+        ws.set_gamma(attn.q_norm.weight)
+        attn._mega_qnorm_defer_ws = ws
+    return ws
+
+
 def qkv_a_ll_applies(attn) -> bool:
     """wqkv_a runs on the low-latency GEMM at 1-8 rows, on the boundary's MXFP8 input."""
     return (
@@ -442,6 +494,7 @@ class ChainOps:
         index_q_first: bool = False,
         index_weights_bf16: bool = False,
         q_cluster: bool = False,
+        qnorm_defer: bool = False,
     ):
         self.rope_in_attention = rope_in_attention
         self.wq_b_ll = wq_b_ll_applies(attn)
@@ -467,6 +520,25 @@ class ChainOps:
             else None
         )
         self.q_cluster = self.q_cluster_wq_b is not None
+        # QNORM_DEFER: at 1-8 rows in layers without an indexer, wqkv_a's epilogue writes
+        # MXFP8(q gamma) and the row sums of squares, wq_b's scales its rows by the
+        # inverse RMS: no norm launch (a numerics change: the scale moves past the
+        # quantization). Ahead of attn_q_cluster and attn_q_norm_gemm where it engages.
+        self.qnorm_defer = (
+            qnorm_defer and self.qkv_a_ll and self.wq_b_ll and qnorm_defer_applies(attn)
+        )
+        if self.qnorm_defer:
+            # built here (the attention build's precompile predates it): every 1-8-row
+            # bucket's pair, before graph capture
+            ws = qnorm_defer_workspace(attn)
+            for bucket in (1, 2, 4, 8):
+                tactics = qnorm_defer_tactics(attn, bucket)
+                if tactics is not None:
+                    qnorm_defer_kernel.precompile(
+                        ws, *tactics, attn.q_norm.variance_epsilon, attn.wq_b.weight
+                    )
+        # the step whose wqkv_a filled the workspace (set by qkv_a, taken by the norm)
+        self._deferred = None
         # slot attn_index_q_first: with the plugin indexer, the index query's wq_b runs on
         # the main stream with its RoPE + pack, wq_b on the second stream (bitwise)
         self.index_q_first = index_q_first and self.wq_b_ll
@@ -502,6 +574,7 @@ class ChainOps:
         SGLang's call otherwise."""
         from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 
+        self._deferred = None  # QNORM_DEFER: set again below where this call engages it
         # hop B's row-tile rows past 8 rows: the wide low-latency GEMM (only for a chain
         # with qkv_a_ll, which the boundary checks before writing them)
         if self.qkv_a_ll and isinstance(x, mxfp8_ll.RowTileMxfp8):
@@ -542,13 +615,29 @@ class ChainOps:
         if codes is None:
             return ops.qkv_a(attn, x)
         w = attn.wqkv_a
+        tactics = qnorm_defer_tactics(attn, rows) if self.qnorm_defer else None
+        if tactics is not None:
+            # the same GEMM (C bitwise), its epilogue also filling the workspace
+            out = qnorm_defer_kernel.qnorm_defer_wqkv_a(
+                w.weight,
+                w.weight_scale_inv_swizzled,
+                codes,
+                scales.reshape(-1),
+                qnorm_defer_workspace(attn),
+                tactics[0],
+            )
+            self._deferred = QnormDeferred(rows, tactics[1])
+            return out
         return mxfp8_ll.linear(
             codes, scales.reshape(-1), w.weight, w.weight_scale_inv_swizzled
         )
 
     def defers_norm(self, attn, rows: int) -> bool:
-        """Whether slot attn_q_cluster or attn_q_norm_gemm takes this step's norm into
-        the query's launch."""
+        """Whether QNORM_DEFER (this step's wqkv_a filled the workspace), slot
+        attn_q_cluster or attn_q_norm_gemm takes this step's norm into the query's
+        launch."""
+        if self._deferred is not None and self._deferred.rows == rows:
+            return True
         if self.q_cluster and 0 < rows <= q_cluster_kernel.MAX_ROWS:
             return True
         return self.q_norm_gemm and not q_norm_gemm.reason(
@@ -558,6 +647,9 @@ class ChainOps:
     def normalize_q_lora(self, attn, q, defer: bool = False):
         """``defer`` (from ``defers_norm``): no launch; the first query GEMM norms."""
         if defer:
+            deferred, self._deferred = self._deferred, None
+            if deferred is not None and deferred.rows == q.shape[0]:
+                return None, deferred
             return None, DeferredNorm(q)
         if not self.wq_b_ll:
             return ops.normalize_q_lora(attn, q)
@@ -584,7 +676,16 @@ class ChainOps:
     def compute_q_b(self, attn, q, positions, q_out):
         from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope
 
-        if (
+        if isinstance(q, QnormDeferred):
+            out = qnorm_defer_kernel.qnorm_defer_wq_b(
+                attn.wq_b.weight,
+                attn.wq_b.weight_scale_inv_swizzled,
+                qnorm_defer_workspace(attn),
+                q.rows,
+                attn.q_norm.variance_epsilon,
+                q.tactic,
+            )
+        elif (
             isinstance(q, DeferredNorm)
             and self.q_cluster
             and q.q_lora.shape[0] <= q_cluster_kernel.MAX_ROWS

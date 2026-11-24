@@ -35,13 +35,9 @@ def multi_stream(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     if attn.fuse_wqa_wkv:
         qkv_a = q_ops.qkv_a(attn, x_linear)
         qkv_a_ready = current.record_event()
-    # slots attn_q_norm_gemm / attn_q_cluster: no indexer reads q_lora, so the query's
-    # launch may norm it itself
-    if (
-        attn.indexer is None
-        and (getattr(q_ops, "q_norm_gemm", False) or getattr(q_ops, "q_cluster", False))
-        and q_ops.defers_norm(attn, x.shape[0])
-    ):
+    # QNORM_DEFER / slots attn_q_norm_gemm / attn_q_cluster: no indexer reads q_lora,
+    # so the query's launches may norm it themselves
+    if attn.indexer is None and _defers_norm(q_ops, attn, x.shape[0]):
         q_lora, q_for_wqb = q_ops.compute_q_a(attn, x_linear, qkv_a, defer=True)
     else:
         q_lora, q_for_wqb = q_ops.compute_q_a(attn, x_linear, qkv_a)
@@ -122,11 +118,7 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     index_wq_b = attn.indexer.wq_b if first else None
     # slot attn_q_norm_gemm: only where no indexer reads q_lora (fused into the index
     # query's wq_b instead, the norm delays the index chain: slower per step)
-    defer = (
-        attn.indexer is None
-        and (getattr(q_ops, "q_norm_gemm", False) or getattr(q_ops, "q_cluster", False))
-        and q_ops.defers_norm(attn, x.shape[0])
-    )
+    defer = attn.indexer is None and _defers_norm(q_ops, attn, x.shape[0])
     q_lora, q_for_wqb = (
         q_ops.compute_q_a(attn, x_linear, qkv_a, defer=True)
         if defer
@@ -212,6 +204,15 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     if plugin_index is not None:
         current.wait_stream(stream_query)
     return q
+
+
+def _defers_norm(q_ops, attn, rows: int) -> bool:
+    """The chain's query launches norm q_lora themselves this step (QNORM_DEFER, slot
+    attn_q_cluster or attn_q_norm_gemm); never SGLang's ``ops``."""
+    return any(
+        getattr(q_ops, name, False)
+        for name in ("qnorm_defer", "q_norm_gemm", "q_cluster")
+    ) and q_ops.defers_norm(attn, rows)
 
 
 def _plugin_index(attn, q_ops, x, fb, view):

@@ -194,6 +194,10 @@ class AttentionStep:
                     index_q_first=index_q_first,
                     index_weights_bf16=index_weights_bf16,
                     q_cluster=q_cluster,
+                    # QNORM_DEFER rides on the chain's own wqkv_a (slot attn_qkv_a)
+                    # and replaces the deferred norms of attn_q_norm_gemm /
+                    # attn_q_cluster where it engages
+                    qnorm_defer=qkv_a_ll and (q_norm_gemm or q_cluster),
                 )
                 for rope in (False, True)
             )
