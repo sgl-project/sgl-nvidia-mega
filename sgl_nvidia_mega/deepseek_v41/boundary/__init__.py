@@ -94,6 +94,7 @@ def build(model, ctx, group) -> Boundaries:
             early_trigger="early_trigger" in runtime.SLOTS,
             hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS,
             hop_a_start_trigger="hop_a_start_trigger" in runtime.SLOTS,
+            seam="moe_seam" in runtime.SLOTS,
             batch2="hop_a_batch2" in runtime.SLOTS,
             hop_b_wide="hop_b_wide" in runtime.SLOTS,
             hop_b_cap16="hop_b_cap16" in runtime.SLOTS,
@@ -119,6 +120,7 @@ def build(model, ctx, group) -> Boundaries:
         two_shot_reason=two_shot_reason,
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
+        seam="moe_seam" in runtime.SLOTS,
         final_collapse=final_collapse,
         head_norm=m.norm,
     )

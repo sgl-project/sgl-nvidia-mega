@@ -377,6 +377,11 @@ OPT_IN_SLOTS = (
     # vLLM's persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft,
     # bitwise with the NVRTC pair
     "moe_persistent",
+    # moe_seam: with moe_persistent and hop_b, a
+    # target layer's GEMM2 of hop B's widths writes into a sentinel-armed buffer and
+    # triggers at its start, so hop B's finalize polls the rows as they land and publishes
+    # before GEMM2's grid completes (sm107/moe/persistent_pair.py; bitwise)
+    "moe_seam",
     # hop_a_start_trigger: hop A's Lamport consumer lets the router GEMM launch at its
     # start, so the router's weight loads overlap the poll (sm107; bitwise)
     "hop_a_start_trigger",
@@ -591,6 +596,8 @@ def slot_reasons() -> list[str]:
         ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
         ("moe_persistent", "moe"),
+        ("moe_seam", "moe_persistent"),
+        ("moe_seam", "hop_b"),
         ("attn_indexer_logits_q6", "attn_indexer"),
         ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
@@ -740,6 +747,12 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             getattr(slot.gemm, "persistent", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
+        # slot moe_seam: a target layer's GEMM2 into the seam buffer
+        "moe_seam": any(
+            getattr(getattr(slot.gemm, "persistent", None), "gemm2_seam", None)
+            is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build
         "gemm2_pipe": any(
             getattr(slot.gemm, "gemm2_pipe", None) is not None
@@ -769,6 +782,43 @@ def attn_qkv_a_built(attention: dict, widths) -> bool:
 
     return any(w <= mxfp8_ll.MAX_ROWS for w in widths) and any(
         step.chain is not None and step.chain[0].qkv_a_ll for step in attention.values()
+    )
+
+
+def _bind_seam(bound: dict, group) -> None:
+    """Slot moe_seam: each target MoE layer's pair writes GEMM2 of the widths hop B
+    serves into the armed seam buffer (sm107/moe/persistent_pair.py); the ranks must agree
+    on the layers, else it raises on every rank."""
+    boundary = bound["boundary"]
+    hop = getattr(boundary, "hop_a", None)
+    taken, error = [], ""
+    if hop is not None and boundary.hop_b and boundary._seam is not None:
+        try:
+            for i, slot in getattr(bound["moe"], "slots", {}).items():
+                enable = getattr(slot.gemm, "enable_seam", None)
+                if enable is not None and enable(hop.hop_b_rows):
+                    taken.append(i)
+        except Exception as e:  # gathered, then raised on every rank
+            error = f"{type(e).__name__}: {e}"
+    import logging
+
+    import torch
+
+    gathered = [None] * group.world_size
+    torch.distributed.all_gather_object(
+        gathered, (error, sorted(taken)), group=group.cpu_group
+    )
+    failed = [f"rank {r}: {e}" for r, (e, _) in enumerate(gathered) if e]
+    if failed or any(t != sorted(taken) for _, t in gathered):
+        raise RuntimeError(
+            "NVIDIA megakernel: slot moe_seam: "
+            + ("; ".join(failed) or f"the ranks disagree on the layers: {gathered}")
+        )
+    logging.getLogger(__name__).info(
+        "NVIDIA megakernel: slot moe_seam: %d target MoE layers write GEMM2 of %s rows "
+        "into the seam",
+        len(taken),
+        sorted(hop.hop_b_rows) if hop is not None else [],
     )
 
 
@@ -814,6 +864,8 @@ def build(model, ctx):
     engram = bound["engram"]
     # the boundary's hop A (its compiled widths) and the MoE step's GEMM pair, as built
     hop = getattr(bound["boundary"], "hop_a", None)
+    if "moe_seam" in SLOTS:
+        _bind_seam(bound, group)
     facts = slot_plan.Facts(
         hop_a=hop is not None,
         hop_a_reason=getattr(bound["boundary"], "hop_a_reason", ""),

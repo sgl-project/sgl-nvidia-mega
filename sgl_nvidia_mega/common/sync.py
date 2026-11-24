@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Baseten, Inc.
 # This file has been modified from its original version (cross-GPU wait deadlines).
 # Adapted from FlashInfer's flashinfer/comm/mnnvl_cutedsl/cute_dsl_primitives.py
 # and runtime.py (flashinfer-ai/flashinfer@139af6f6).
+# Slot moe_seam's seam helpers (the relaxed gpu-scope row loads, the
+# sentinel re-arm and check, the control warp's CTA flag) are adapted from
+# Baseten's DeepSeek-V4.1 patches for Vera Rubin (all_reduce_fusion.cuh's kVrLamport
+# lp_* helpers; see NOTICE).
 
 """PTX building blocks and launch helpers for the DSV4.1 LL all-reduce."""
 
@@ -137,6 +142,110 @@ def store_lamport_sentinel_u32x4(address: Int64, *, loc=None, ip=None) -> None:
         [address.ir_value(loc=loc, ip=ip), sentinel, sentinel, sentinel, sentinel],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r",
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+# slot moe_seam: the seam's row loads, re-arm
+# and the control warp's CTA flag (lp_ld_vec at 8 bytes, lp_ld_acquire_shared,
+# lp_st_release_shared)
+@dsl_user_op
+def load_relaxed_gpu_u32x2(address: Int64, *, loc=None, ip=None):
+    """A gpu-scope relaxed 8-byte load (L1 bypassed): a row another grid may still be
+    writing (the hop B seam)."""
+    loaded = _asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [address.ir_value(loc=loc, ip=ip)],
+        "ld.relaxed.gpu.global.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l,~{memory}",
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    packed = vector.from_elements(
+        ir.VectorType.get([2], T.i32(), loc=loc),
+        [
+            llvm.extractvalue(T.i32(), loaded, [index], loc=loc, ip=ip)
+            for index in range(2)
+        ],
+        loc=loc,
+        ip=ip,
+    )
+    return cute.TensorSSA(packed, 2, Uint32)
+
+
+@dsl_user_op
+def load_relaxed_gpu_s32(address: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            T.i32(),
+            [address.ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.s32 $0, [$1];",
+            "=r,l,~{memory}",
+            side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def load_relaxed_gpu_f32(address: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [address.ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.f32 $0, [$1];",
+            "=f,l,~{memory}",
+            side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def store_lamport_sentinel_u32x2(address: Int64, *, loc=None, ip=None) -> None:
+    sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR).ir_value(loc=loc, ip=ip)
+    _asm(
+        None,
+        [address.ir_value(loc=loc, ip=ip), sentinel, sentinel],
+        "st.global.v2.u32 [$0], {$1, $2};",
+        "l,r,r,~{memory}",
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def load_acquire_shared_u32(smem_pointer: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    address = smem_pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    return Uint32(
+        _asm(
+            T.i32(),
+            [address],
+            "ld.acquire.cta.shared::cta.u32 $0, [$1];",
+            "=r,r,~{memory}",
+            side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def store_release_shared_u32(
+    smem_pointer: cute.Pointer, value: Uint32, *, loc=None, ip=None
+) -> None:
+    address = smem_pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    _asm(
+        None,
+        [address, value.ir_value(loc=loc, ip=ip)],
+        "st.release.cta.shared::cta.u32 [$0], $1;",
+        "r,r,~{memory}",
         side_effects=True,
         loc=loc,
         ip=ip,
@@ -291,6 +400,20 @@ def fragment_has_negative_zero(packed):
     return (fragment_neg_zero_mask(packed) & Uint32(NEGATIVE_ZERO_BF16_PAIR)) != Uint32(
         0
     )
+
+
+# the seam's sentinel check (lp_missing at 8 bytes)
+@cute.jit
+def fragment_has_negative_zero_u32x2(packed):
+    dirty = False
+    for index in cutlass.range_constexpr(2):
+        word = packed[index]
+        dirty = (
+            dirty
+            | (Uint16(word & Uint32(0xFFFF)) == Uint16(NEGATIVE_ZERO_BF16_BITS))
+            | (Uint16(word >> Uint32(16)) == Uint16(NEGATIVE_ZERO_BF16_BITS))
+        )
+    return dirty
 
 
 @dsl_user_op

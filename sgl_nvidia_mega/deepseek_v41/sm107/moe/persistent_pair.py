@@ -26,12 +26,34 @@ route kernels zero them) and GEMM2's B load warp waits for its tile's count, so 
 works on the first waves' tiles while GEMM1's last wave runs; without it GEMM2 waits for
 the GEMM1 grid (the #61868 order: only GEMM2's B load warp waits; its weights stream
 before GEMM1 ends). Either way GEMM2's rows of every routed slot are bitwise the NVRTC
-pair's: the handoff moves no MMA."""
+pair's: the handoff moves no MMA.
+
+Slot moe_seam: a target layer's GEMM2 of the rows hop B serves writes into a
+persistent per-device buffer armed with the BF16 sentinel 0x8000 (-0.0) and triggers its
+dependents at its start, so hop B's finalize (all_reduce_mhc.py, the seam build) is
+resident while GEMM2 runs, polls the rows as they land and publishes before GEMM2's grid
+completes. The contract, every piece needed:
+
+* GEMM2 has no split-K and no zero-init and stores each element of the rows below its
+  tile's limit once, with its final value: exactly the rows the finalize's
+  ``expanded_idx_to_permuted_idx`` names. The finalize re-arms every fragment it read, and
+  any other consumer of a seam output re-arms it (``rearm``, boundaries.post).
+* GEMM2 leaves SEAM_RESERVE SMs to the finalize's CTAs (one GEMM2 CTA fills an SM's
+  shared memory).
+* The routing metadata and the hop stage word are complete before GEMM2 launches (GEMM1
+  triggers only after its wait for the route kernel), so the finalize reads them first.
+* The shared expert's side stream ends with ``seam_join`` (a one-warp grid that waits
+  for its primary and exits without triggering), so the programmatic edge stream capture
+  gives that join releases the finalize only after the shared expert's grid completed:
+  the finalize reads the shared row before its own wait."""
 
 from __future__ import annotations
 
 from functools import cache
+from typing import Optional
 
+import cuda.bindings.driver as _cuda
+import cutlass.cute as _cute
 import torch
 
 HIDDEN = 5120
@@ -46,6 +68,15 @@ SHAPES = {384: (320, 384), 640: (576, 640)}
 # weights packed, so the same ~220 KB of stages holds twice the weight bytes
 TILING = (256, 6, 128, 10)
 PACKED_TILING = (256, 11, 128, 22)
+# slot moe_seam: the seam serves top-k 6 (the target
+# MoE); GEMM2 leaves SEAM_RESERVE SMs to the polling finalize (40, as in Baseten's patch)
+SEAM_TOP_K = 6
+SEAM_RESERVE = 40
+# up to 8 rows: GEMM2 on 40 fewer SMs pays off while its tiles are few (Rubin L0, MoE + hop B
+# per layer: TP8 shape 1-8 rows -7..-8%, TP4 shape 6 rows -2.6% but 16-32 rows +1%)
+SEAM_MAX_ROWS = 8
+SEAM_SENTINEL_I16 = -32768  # int16 view of BF16 0x8000
+_seam_buffers: dict[int, torch.Tensor] = {}
 
 
 def w13_rows_read(w13: torch.Tensor, slice_: int) -> int:
@@ -116,7 +147,14 @@ def _gemm1(device_index: int, slice_: int, padded: int, packed: bool, ready: boo
 
 
 @cache
-def _gemm2(device_index: int, slice_: int, padded: int, packed: bool, ready: bool):
+def _gemm2(
+    device_index: int,
+    slice_: int,
+    padded: int,
+    packed: bool,
+    ready: bool,
+    trigger_at_start: bool = False,
+):
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
@@ -130,6 +168,8 @@ def _gemm2(device_index: int, slice_: int, padded: int, packed: bool, ready: boo
     _, _, k2, s2 = PACKED_TILING if packed else TILING
     target = m_tiles(slice_) if ready else 0
     gemm = RoutedExpertGemm2(HIDDEN, padded, target, k2, s2, packed_fp4=packed)
+    # slot moe_seam: dependents launch at GEMM2's start
+    gemm.trigger_at_start = trigger_at_start
     with torch.cuda.device(device_index):
         return cute.compile(
             gemm,
@@ -145,6 +185,72 @@ def _gemm2(device_index: int, slice_: int, padded: int, packed: bool, ready: boo
             Int32(1),
             make_fake_stream(),
         )
+
+
+def seam_buffer(device: torch.device, rows: int = 0) -> torch.Tensor:
+    """The device's armed seam buffer, covering at least ``rows`` token rows at
+    top-k SEAM_TOP_K; grown (re-armed) only outside a capture, at bind time."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _seam_buffers.get(index)
+    need = rows * SEAM_TOP_K * TILE
+    if buf is None or buf.shape[0] < need:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "the hop B seam buffer is allocated before graph capture"
+            )
+        buf = torch.empty((need, HIDDEN), dtype=torch.bfloat16, device=device)
+        buf.view(torch.int16).fill_(SEAM_SENTINEL_I16)
+        _seam_buffers[index] = buf
+    return buf
+
+
+def is_seam(t: Optional[torch.Tensor]) -> bool:
+    """``t`` lies in its device's seam buffer (a seam GEMM2's output)."""
+    if t is None or not t.is_cuda:
+        return False
+    buf = _seam_buffers.get(t.device.index)
+    if buf is None:
+        return False
+    start = buf.data_ptr()
+    return start <= t.data_ptr() < start + buf.numel() * buf.element_size()
+
+
+def rearm(t: torch.Tensor) -> None:
+    """Re-arm a seam GEMM2 output that a consumer other than the seam finalize read."""
+    t.view(torch.int16).fill_(SEAM_SENTINEL_I16)
+
+
+class _SeamJoinKernel:
+    """The end of the shared
+    expert's side stream: one warp that waits for its primary grids and exits without
+    triggering, so the seam finalize launches only after the shared expert completed."""
+
+    @_cute.jit
+    def __call__(self, stream: _cuda.CUstream):
+        self.kernel().launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream, use_pdl=True
+        )
+
+    @_cute.kernel
+    def kernel(self):
+        _cute.arch.griddepcontrol_wait()
+
+
+@cache
+def _seam_join(device_index: int):
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_stream
+
+    with torch.cuda.device(device_index):
+        return cute.compile(_SeamJoinKernel(), make_fake_stream())
+
+
+def seam_join(device: torch.device) -> None:
+    """Launch the join on the current (shared expert's) stream."""
+    import cuda.bindings.driver as cuda
+
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    _seam_join(index)(cuda.CUstream(torch.cuda.current_stream(device).cuda_stream))
 
 
 def applies(padded: int, experts: int) -> bool:
@@ -179,6 +285,35 @@ class PersistentPair:
         self.ready = bool(ready)
         self.gemm1 = _gemm1(device, self.slice, self.padded, self.packed, self.ready)
         self.gemm2 = _gemm2(device, self.slice, self.padded, self.packed, self.ready)
+        self._sms = sms
+        # slot moe_seam: the row counts whose GEMM2 writes into the seam
+        self.seam_rows: frozenset = frozenset()
+        self.gemm2_seam = None
+        self.grid2_seam = self.grid2
+
+    def enable_seam(self, rows, top_k: int) -> bool:
+        """Slot moe_seam: GEMM2 of the ``rows``-row calls into the armed seam
+        buffer, triggering at its start on all but SEAM_RESERVE SMs; False (unchanged)
+        unless top-k is SEAM_TOP_K. Outside a capture: allocates and compiles."""
+        rows = frozenset(r for r in rows if self.takes(r) and r <= SEAM_MAX_ROWS)
+        if top_k != SEAM_TOP_K or not rows:
+            return False
+        device = self.w2.device
+        seam_buffer(device, max(rows))
+        self.gemm2_seam = _gemm2(
+            device.index, self.slice, self.padded, self.packed, self.ready, True
+        )
+        _seam_join(device.index)
+        self.grid2_seam = min(self.grid2, self._sms - SEAM_RESERVE)
+        self.seam_rows = rows
+        return True
+
+    def seam_out(self, rows: int) -> Optional[torch.Tensor]:
+        """GEMM2's output for a ``rows``-row call: a prefix of the armed seam buffer, or
+        None when the seam does not serve ``rows``."""
+        if rows not in self.seam_rows:
+            return None
+        return seam_buffer(self.w2.device)[: rows * SEAM_TOP_K * TILE]
 
     def takes(self, rows: int) -> bool:
         """Whether a call of ``rows`` rows runs on the pair (else the NVRTC pair)."""
@@ -222,7 +357,9 @@ class PersistentPair:
             Int32(self.a_rows),
             stream,
         )
-        self.gemm2(
+        seam = self.gemm2_seam is not None and is_seam(gemm2_rows)
+        gemm2 = self.gemm2_seam if seam else self.gemm2
+        gemm2(
             _ptr(cutlass.Float4E2M1FN, self.w2, 32),
             _ptr(cutlass.Float8E8M0FNU, self.w2_scale, 16),
             _ptr(cutlass.Float8E4M3FN, h_values, 16),
@@ -232,7 +369,7 @@ class PersistentPair:
             Int32(padded_rows),
             Int32(self.experts),
             words,
-            Int32(self.grid2),
+            Int32(self.grid2_seam if seam else self.grid2),
             stream,
         )
         return gemm2_rows

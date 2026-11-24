@@ -159,6 +159,10 @@ class RoutedExpertGemm:
     # m tiles) instead of for the GEMM1 grid (module docstring).
     signal_ready = False
     ready_target = 0
+    # GEMM2 into the hop B seam buffer: trigger the
+    # dependent grid when the A load warp starts instead of after its last load, so the
+    # MoE finalize that polls the rows as they land is resident before the last ones do.
+    trigger_at_start = False
     # Operand types, which a subclass's ``__call__`` sets.
     a_dtype: type[cutlass.Numeric]
     b_dtype: type[cutlass.Numeric]
@@ -532,6 +536,8 @@ class RoutedExpertGemm:
                 # with the record (and its zeroed ready words) GEMM1 waited for.
                 cute.arch.fence_acq_rel_gpu()
                 cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.trigger_at_start and not self.signal_ready):
+                cute.arch.griddepcontrol_launch_dependents()  # seam
             policy = Int64(EVICT_FIRST)
             state = make_pipeline_state(PipelineUserType.Producer, AB_Stage)
             for i in cutlass.range(count, unroll=1):
@@ -562,7 +568,7 @@ class RoutedExpertGemm:
                         cache_policy=policy,
                     )
                     state.advance()
-            if cutlass.const_expr(not self.signal_ready):
+            if cutlass.const_expr(not self.signal_ready and not self.trigger_at_start):
                 cute.arch.griddepcontrol_launch_dependents()
             # Keep shared memory alive until the MMA warp releases every stage.
             for _ in cutlass.range(AB_Stage, unroll=1):

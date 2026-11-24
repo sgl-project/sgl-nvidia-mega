@@ -64,9 +64,11 @@ class Runner:
         mbarrier_exchange: bool = False,
         final_collapse: bool = False,
         hop_a_start_trigger: bool = False,
+        seam: bool = False,
     ) -> None:
         """The Lamport mailbox (collective over ``group``) and the publishing GEMM;
-        with ``hop_b`` also the MoE finalize's quantized and streams-only consumers."""
+        with ``hop_b`` also the MoE finalize's quantized and streams-only consumers;
+        with ``seam`` (slot moe_seam) also the seam finalize on each mailbox."""
         # before the consumer compiles: the deadline is a constant of its kernel
         all_reduce_mhc.set_wait_deadline(deadline_s)
         self.hop = all_reduce_mhc.AllReduceMHC(
@@ -85,6 +87,7 @@ class Runner:
             mbarrier_exchange=mbarrier_exchange,
             final_collapse=final_collapse,
             hop_a_start_trigger=hop_a_start_trigger,
+            seam=hop_b and seam,
         )
         self.publisher = PublishingMxfp8Linear(self.hop)
         # slot hop_b_wide: hop B past hop A's widths on a mailbox of its own, so hop A's
@@ -105,6 +108,7 @@ class Runner:
                 publish_trigger_max_rows=publish_trigger_max_rows,
                 mbarrier_exchange=mbarrier_exchange,
                 final_collapse=final_collapse,
+                seam=seam,
             )
             if hop_b and hop_b_wide_rows > hop_a_rows
             else None

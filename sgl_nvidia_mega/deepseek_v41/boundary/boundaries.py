@@ -157,6 +157,7 @@ class Boundaries:
         final_collapse: bool = False,
         head_norm=None,
         draft_hop=None,
+        seam: bool = False,
     ):
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
@@ -185,6 +186,13 @@ class Boundaries:
             if head_norm is not None and head_norm.weight.dtype == torch.bfloat16
             else None
         )
+        # slot moe_seam: a seam GEMM2 output a post other than hop B reads is
+        # re-armed after it (sm107/moe/persistent_pair.py); None without the slot
+        self._seam = None
+        if seam:
+            from sgl_nvidia_mega.deepseek_v41.sm107.moe import persistent_pair
+
+            self._seam = persistent_pair
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
@@ -326,20 +334,26 @@ class Boundaries:
         from sglang.srt.models.deepseek_v2 import MoEOutput
 
         nxt = self._attn_next[layer.layer_id] if self.cross_layer else None
+        seam_out = None
         if isinstance(partial, MoEOutput) and mhc.is_deferred_finalize(partial.routed):
             rows = partial.routed.expert_weights.shape[0]
+            if self._seam is not None and self._seam.is_seam(partial.routed.gemm2_out):
+                seam_out = partial.routed.gemm2_out
             # the two-shot adds a TP-partial shared expert before the sum
             if (
                 self._two_shot_fits(rows, layer, kind)
                 and not partial.shared_is_replicated
             ):
                 st.hc = self._two_shot_moe(layer, partial, opened, nxt)
+                self._rearm_seam(seam_out, rows)
                 return
             if self._hop_b_takes(rows, partial):
+                # the seam finalize re-arms what it reads
                 st.hc = self._hop_b_moe(layer, partial, opened, nxt, st, self.hop_a)
                 return
             if self._draft_hop_fits(rows, layer, kind) and _finalize_takes(partial):
                 st.hc = self._hop_b_moe(layer, partial, opened, nxt, st, self.draft_hop)
+                self._rearm_seam(seam_out, rows)
                 return
         if not self._sglang_fuses_moe(partial, layer):
             self._log_unfused(layer, kind, opened.streams.shape[0])
@@ -352,6 +366,21 @@ class Boundaries:
             world_size=layer.mlp.tp_size,
             precomputed=self._precomputed(layer.ffn_hc, opened),
         )
+        self._rearm_seam(seam_out, opened.streams.shape[0])
+
+    def _rearm_seam(self, seam_out, rows: int) -> None:
+        """Slot moe_seam: re-arm a seam GEMM2 output a post other than the seam
+        finalize read (the routed slot's widths and this post's disagree)."""
+        if seam_out is None:
+            return
+        if ("seam re-arm", rows) not in self._served:
+            self._served.add(("seam re-arm", rows))
+            logger.warning(
+                "NVIDIA megakernel: slot moe_seam: a %d-row seam GEMM2 output went to a "
+                "post other than hop B; re-armed after it",
+                rows,
+            )
+        self._seam.rearm(seam_out)
 
     def _precomputed(self, hc, opened):
         """The triplet SGLang's post takes as precomputed: the one carried in, else

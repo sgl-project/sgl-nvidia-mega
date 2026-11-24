@@ -376,6 +376,10 @@ def _dual_stream(
             shared = mlp._forward_shared_experts(
                 x, None, pre_quant_input=pre_quant_input
             )
+        if slot is not None:
+            # slot moe_seam: the seam finalize reads the shared row before its
+            # wait, so the side stream ends with the join (persistent_pair.py)
+            slot.join_seam(routed)
     current.wait_stream(mlp.alt_stream)
 
     if deferred and fwd.defer_moe_finalize:

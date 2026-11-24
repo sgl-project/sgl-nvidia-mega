@@ -285,6 +285,12 @@ class MoeSlot:
             top_k=self.gemm.top_k,
         )
 
+    def join_seam(self, routed) -> bool:
+        """Slot moe_seam: end the shared expert's stream with the seam join when
+        ``routed``'s GEMM2 wrote into the seam buffer (sm107/moe/persistent_pair.py)."""
+        join = getattr(self.gemm, "join_seam", None)
+        return join is not None and join(routed.gemm2_out)
+
 
 class Bound(msgspec.Struct):
     """``moe.build``'s result: the slot of each layer whose pair built, by layer id,

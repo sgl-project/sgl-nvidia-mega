@@ -779,6 +779,24 @@ class RoutedExpertGemm:
             w13, w13_scale, w2, w2_scale, clamp, self.shape.padded, ready=ready
         )
 
+    def enable_seam(self, rows) -> bool:
+        """Slot moe_seam (persistent_pair.py): GEMM2 of the ``rows``-row calls
+        (the widths hop B serves) into the armed seam buffer; False when this layer's pair
+        cannot (no persistent pair, or top-k other than the seam's)."""
+        if self.persistent is None:
+            return False
+        return self.persistent.enable_seam(rows, self.top_k)
+
+    def join_seam(self, gemm2_out: torch.Tensor) -> bool:
+        """On the shared expert's stream, after its last kernel: the join a seam
+        GEMM2 output's finalize needs (it reads the shared row before its wait)."""
+        from sgl_nvidia_mega.deepseek_v41.sm107.moe import persistent_pair
+
+        if not persistent_pair.is_seam(gemm2_out):
+            return False
+        persistent_pair.seam_join(gemm2_out.device)
+        return True
+
     def _gemm_launches(self, ctas: int):
         """(GEMM1 kernel, grid), (GEMM2 kernel, grid) for ``ctas`` token tiles; fixed
         by the call's shape, never by its routes, so one graph keeps one kernel."""
@@ -1095,6 +1113,9 @@ class RoutedExpertGemm:
         stream = torch.cuda.current_stream(device).cuda_stream
         rows = x_quant.size(0)
         if self.persistent is not None and self.persistent.takes(rows):
+            if gemm2_rows is None:
+                # slot moe_seam: hop B's rows land in the armed seam buffer
+                gemm2_rows = self.persistent.seam_out(rows)
             if gemm2_rows is None:
                 gemm2_rows = torch.empty(
                     (rows * self.top_k * TILE, HIDDEN),

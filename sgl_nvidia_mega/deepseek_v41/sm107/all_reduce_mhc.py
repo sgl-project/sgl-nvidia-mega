@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Baseten, Inc.
 # This file has been modified from its original version (mHC fusion, cross-GPU wait deadlines).
 # Adapted from FlashInfer's low-latency MNNVL CuTe DSL all-reduce
 # (flashinfer/comm/mnnvl_cutedsl/kernel_ll, flashinfer-ai/flashinfer@139af6f6).
+# Slot moe_seam's finalize-publish and seam poll are adapted from
+# Baseten's DeepSeek-V4.1 patches for Vera Rubin (see NOTICE).
 
 """Lamport all-reduce fused with DSV4.1's mHC post, collapse and RMSNorm.
 
@@ -58,10 +61,15 @@ from sgl_nvidia_mega.common.sync import (
     f32_to_bf16_bits,
     fault_at_null,
     fragment_has_negative_zero,
+    fragment_has_negative_zero_u32x2,
     global_timer_ns,
+    load_acquire_shared_u32,
     load_global_bf16_as_f32,
     load_global_u32x2,
     load_global_u32x4,
+    load_relaxed_gpu_f32,
+    load_relaxed_gpu_s32,
+    load_relaxed_gpu_u32x2,
     load_volatile_u32,
     make_fake_dynamic_compact_tensor,
     map_shared_to_peer,
@@ -75,7 +83,9 @@ from sgl_nvidia_mega.common.sync import (
     stmc_bf16x8,
     store_global_u32,
     store_global_u32x4,
+    store_lamport_sentinel_u32x2,
     store_lamport_sentinel_u32x4,
+    store_release_shared_u32,
     store_shared_cluster_f32,
     to_cute,
     to_cute_dynamic,
@@ -662,6 +672,217 @@ class _QuadFinalizePublishDeviceKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+class _SeamFinalizePublishDeviceKernel(_QuadFinalizePublishDeviceKernel):
+    """Slot moe_seam:
+    the finalize-publish of a GEMM2 that writes into the armed seam buffer and triggers
+    its dependents at its start (sm107/moe/persistent_pair.py has the contract), so this
+    grid runs while GEMM2 does. Its data threads read the routing metadata, the stage
+    word and the shared row before any wait (complete before GEMM2 launched, and the
+    shared expert's stream ends with the seam join), poll each of their top-k fragments
+    with gpu-scope relaxed loads until no BF16 lane holds the sentinel 0x8000, then
+    finalize and publish exactly as the base kernel does (the same loads in the same k
+    order, the same arithmetic: bitwise) and re-arm the fragments they read. A control
+    warp (the CTA's last) runs griddepcontrol.wait and sets ``waited``: GEMM2 has
+    completed, so a fragment a data thread reloads after seeing it holds GEMM2's final
+    value, and a sentinel still read is a real -0.0."""
+
+    def smem_size_in_bytes(self) -> int:
+        return self.top_k * 8 + 4
+
+    @cute.jit
+    def __call__(
+        self,
+        routed_output: cute.Tensor,
+        expert_weights: cute.Tensor,
+        permuted_indices: cute.Tensor,
+        shared_output: cute.Tensor,
+        stage_state: cute.Tensor,
+        contribution_mailbox_multicast_address: Int64,
+        m: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            routed_output,
+            expert_weights,
+            permuted_indices,
+            shared_output,
+            stage_state,
+            contribution_mailbox_multicast_address,
+        ).launch(
+            grid=(m * self.ctas_per_token, 1, 1),
+            block=(self.threads + WARP_SIZE, 1, 1),
+            smem=self.smem_size_in_bytes(),
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        routed_output: cute.Tensor,
+        expert_weights: cute.Tensor,
+        permuted_indices: cute.Tensor,
+        shared_output: cute.Tensor,
+        stage_state: cute.Tensor,
+        contribution_mailbox_multicast_address: Int64,
+    ) -> None:
+        block, _, _ = cute.arch.block_idx()
+        tidx, _, _ = cute.arch.thread_idx()
+        token = block // self.ctas_per_token
+        cta_in_token = block % self.ctas_per_token
+        fragment = cta_in_token * self.threads + tidx
+
+        smem = cutlass.utils.SmemAllocator()
+        staged_indices = smem.allocate_array(Int32, self.top_k)
+        staged_weights = smem.allocate_array(Float32, self.top_k)
+        waited = smem.allocate_array(Uint32, 1)
+        if tidx == 0:
+            store_release_shared_u32(waited, Uint32(0))
+        cute.arch.barrier()
+        # the stage word comes from the previous hop's consumer, complete before GEMM1
+        stage = load_volatile_u32(stage_state.iterator + NEXT_STAGE)
+
+        if tidx >= self.threads:
+            # the control warp
+            cute.arch.griddepcontrol_wait()
+            if tidx == self.threads:
+                store_release_shared_u32(waited, Uint32(1))
+            if cutlass.const_expr(self.trigger_after_wait):
+                cute.arch.griddepcontrol_launch_dependents()
+        else:
+            metadata_index = Int32(tidx)
+            while metadata_index < Int32(self.top_k):
+                element = Int64(token) * self.top_k + Int64(metadata_index)
+                row = load_relaxed_gpu_s32(
+                    Int64((permuted_indices.iterator + element).toint())
+                )
+                weight = load_relaxed_gpu_f32(
+                    Int64((expert_weights.iterator + element).toint())
+                )
+                if cutlass.const_expr(self.routed_scaling_factor != 1.0):
+                    weight = weight * Float32(self.routed_scaling_factor)
+                if row == Int32(-1):
+                    weight = Float32(0.0)
+                cute.arch.store((staged_indices + metadata_index).llvm_ptr, row)
+                cute.arch.store((staged_weights + metadata_index).llvm_ptr, weight)
+                metadata_index = metadata_index + self.threads
+            cute.arch.barrier(barrier_id=1, number_of_threads=self.threads)
+
+            shared_values = cute.make_rmem_tensor(
+                cute.make_layout((QUAD_BF16,)), BFloat16
+            )
+            shared_values.fill(BFloat16(0.0))
+            if fragment < self.fragments:
+                shared_element = (
+                    Int64(token) * self.hidden + Int64(fragment) * QUAD_BF16
+                )
+                shared_values.store(
+                    packed_u32x2_to_bf16x4(
+                        load_relaxed_gpu_u32x2(
+                            Int64((shared_output.iterator + shared_element).toint())
+                        )
+                    )
+                )
+            if fragment < self.fragments:
+                inputs = cute.make_rmem_tensor(
+                    cute.make_layout((self.top_k, 2)), Uint32
+                )
+                inputs.fill(Uint32(0))
+                missing = Uint32(0)
+                for k in cutlass.range_constexpr(self.top_k):
+                    row = cute.arch.load((staged_indices + k).llvm_ptr, Int32)
+                    if row != Int32(-1):
+                        address = Int64(
+                            (
+                                routed_output.iterator
+                                + (
+                                    Int64(row) * self.hidden
+                                    + Int64(fragment) * QUAD_BF16
+                                )
+                            ).toint()
+                        )
+                        source = load_relaxed_gpu_u32x2(address)
+                        for word in cutlass.range_constexpr(2):
+                            inputs[k, word] = source[word]
+                        if fragment_has_negative_zero_u32x2(source):
+                            missing = missing | Uint32(1 << k)
+                while missing != Uint32(0):
+                    # GEMM2 completed once the flag reads set: reload once more and
+                    # take what is there (a sentinel then is a real -0.0)
+                    done = load_acquire_shared_u32(waited)
+                    still = Uint32(0)
+                    for k in cutlass.range_constexpr(self.top_k):
+                        if (missing >> Uint32(k)) & Uint32(1) != Uint32(0):
+                            row = cute.arch.load((staged_indices + k).llvm_ptr, Int32)
+                            address = Int64(
+                                (
+                                    routed_output.iterator
+                                    + (
+                                        Int64(row) * self.hidden
+                                        + Int64(fragment) * QUAD_BF16
+                                    )
+                                ).toint()
+                            )
+                            source = load_relaxed_gpu_u32x2(address)
+                            for word in cutlass.range_constexpr(2):
+                                inputs[k, word] = source[word]
+                            if fragment_has_negative_zero_u32x2(source):
+                                still = still | Uint32(1 << k)
+                    missing = still
+                    if done != Uint32(0):
+                        missing = Uint32(0)
+
+                # the base kernel's prefetch-group arithmetic, in its k order
+                accumulator = cute.make_rmem_tensor(
+                    cute.make_layout((QUAD_BF16,)), Float32
+                )
+                accumulator.fill(Float32(0.0))
+                for k in cutlass.range_constexpr(self.top_k):
+                    source = cute.make_rmem_tensor(cute.make_layout((2,)), Uint32)
+                    for word in cutlass.range_constexpr(2):
+                        source[word] = inputs[k, word]
+                    accumulator.store(
+                        accumulator.load()
+                        + packed_u32x2_to_bf16x4(source.load()).to(Float32)
+                        * cute.arch.load((staged_weights + k).llvm_ptr, Float32)
+                    )
+                result = accumulator.load()
+                if cutlass.const_expr(self.round_routed):
+                    result = result.to(BFloat16).to(Float32)
+                result = result + shared_values.load().to(Float32)
+                result_packed = bf16x4_to_packed_u32x2(result.to(BFloat16))
+                packed = sanitize_negative_zero_u32x2(result_packed)
+                mailbox_element = (
+                    (Int64(stage) * self.tp + self.rank) * self.capacity_m
+                    + Int64(token)
+                ) * self.hidden + Int64(fragment) * QUAD_BF16
+                stmc_bf16x4(
+                    contribution_mailbox_multicast_address + mailbox_element * 2,
+                    packed,
+                )
+                # re-arm what this thread read, for the next seam GEMM2
+                for k in cutlass.range_constexpr(self.top_k):
+                    row = cute.arch.load((staged_indices + k).llvm_ptr, Int32)
+                    if row != Int32(-1):
+                        store_lamport_sentinel_u32x2(
+                            Int64(
+                                (
+                                    routed_output.iterator
+                                    + (
+                                        Int64(row) * self.hidden
+                                        + Int64(fragment) * QUAD_BF16
+                                    )
+                                ).toint()
+                            )
+                        )
+
+        if block == 0 and tidx == 0:
+            store_global_u32(stage_state.iterator + ACTIVE_STAGE, stage)
+        cute.arch.barrier()
+        if cutlass.const_expr(not self.trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
 class _LamportMHCDeviceKernel:
     """FlashInfer's ``_LamportResidualRMSNormDeviceKernel`` with mHC.
 
@@ -1232,6 +1453,7 @@ class AllReduceMHC:
         mbarrier_exchange: bool = False,
         final_collapse: bool = False,
         hop_a_start_trigger: bool = False,
+        seam: bool = False,
     ) -> None:
         self.hidden_size = hidden = hidden_size
         self.hc_mult = hc = hc_mult
@@ -1271,9 +1493,14 @@ class AllReduceMHC:
                 current_cu_stream(),
             )
 
-            def compile_finalize_publish(trigger_after_wait: bool):
+            def compile_finalize_publish(trigger_after_wait: bool, seam: bool = False):
+                kernel_class = (
+                    _SeamFinalizePublishDeviceKernel
+                    if seam
+                    else _QuadFinalizePublishDeviceKernel
+                )
                 return cute.compile(
-                    _QuadFinalizePublishDeviceKernel(
+                    kernel_class(
                         hidden=hidden,
                         top_k=top_k,
                         tp=tp,
@@ -1316,6 +1543,16 @@ class AllReduceMHC:
             self._publish_trigger_max_rows = publish_trigger_max_rows
             self._finalize_publish_early = (
                 compile_finalize_publish(True) if publish_trigger_max_rows > 0 else None
+            )
+            # slot moe_seam: the finalize of a GEMM2 output in the armed seam
+            # buffer (sm107/moe/persistent_pair.py), picked by the output's address
+            self._finalize_publish_seam = (
+                compile_finalize_publish(False, seam=True) if seam else None
+            )
+            self._finalize_publish_seam_early = (
+                compile_finalize_publish(True, seam=True)
+                if seam and publish_trigger_max_rows > 0
+                else None
             )
             # Stand-ins for the MXFP8 outputs of the unquantized variant,
             # which never touches them.
@@ -1542,11 +1779,22 @@ class AllReduceMHC:
             or expanded_idx_to_permuted_idx.numel() != m * top_k
         ):
             raise ValueError("expanded_idx_to_permuted_idx must be int32 [M, top_k]")
+        early = m <= self._publish_trigger_max_rows
         finalize_publish = (
-            self._finalize_publish_early
-            if m <= self._publish_trigger_max_rows
-            else self._finalize_publish
+            self._finalize_publish_early if early else self._finalize_publish
         )
+        from sgl_nvidia_mega.deepseek_v41.sm107.moe import persistent_pair
+
+        if persistent_pair.is_seam(gemm2_permuted):
+            finalize_publish = (
+                self._finalize_publish_seam_early
+                if early
+                else self._finalize_publish_seam
+            )
+            if finalize_publish is None:
+                raise RuntimeError(
+                    "a seam GEMM2 output reached a finalize built without slot moe_seam"
+                )
         finalize_publish(
             to_cute_dynamic(gemm2_permuted.flatten(), 16, divisibility=hidden),
             to_cute_dynamic(expert_weights.flatten(), 4, divisibility=top_k),
