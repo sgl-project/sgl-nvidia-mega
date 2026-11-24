@@ -32,6 +32,20 @@ MAX_ROWS = 8
 MAX_EXPERTS = 384
 # the MoE TP8 shape: (GEMM1 slice, padded H) for the NVRTC pair's padded 384
 SHAPES = {384: (320, 384)}
+# (GEMM1 K tile, GEMM1 stages, GEMM2 K tile, GEMM2 stages): vLLM's, and the
+# SM107 packed-E2M1 tiling: the K64 MMA reads the
+# weights packed, so the same ~220 KB of stages holds twice the weight bytes
+TILING = (256, 6, 128, 10)
+PACKED_TILING = (256, 11, 128, 22)
+
+
+def w13_rows_read(w13: torch.Tensor, slice_: int) -> int:
+    """Rows of each expert's w13
+    GEMM1 loads: one past the last row any expert holds a nonzero byte in (TMA fills the
+    rest with zeros)."""
+    rows = 2 * slice_
+    nonzero = torch.nonzero(w13.view(torch.uint8)[:, :rows].amax(dim=(0, 2))).flatten()
+    return int(nonzero[-1].item()) + 1 if nonzero.numel() else 1
 
 
 def _ptr(dtype, tensor: torch.Tensor, align: int):
@@ -51,7 +65,7 @@ def _fake(dtype, align: int):
 
 
 @cache
-def _gemm1(device_index: int, slice_: int, padded: int):
+def _gemm1(device_index: int, slice_: int, padded: int, packed: bool):
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
@@ -61,7 +75,8 @@ def _gemm1(device_index: int, slice_: int, padded: int):
         RoutedExpertGemm1,
     )
 
-    gemm = RoutedExpertGemm1(HIDDEN, slice_, padded)
+    k1, s1, _, _ = PACKED_TILING if packed else TILING
+    gemm = RoutedExpertGemm1(HIDDEN, slice_, padded, k1, s1, packed_fp4=packed)
     gemm.signal_ready = False  # no ready words in the record: trigger after the loads
     with torch.cuda.device(device_index):
         return cute.compile(
@@ -79,12 +94,13 @@ def _gemm1(device_index: int, slice_: int, padded: int):
             Int32(4),
             Int32(TILE),
             Int32(1),
+            Int32(1),
             make_fake_stream(),
         )
 
 
 @cache
-def _gemm2(device_index: int, padded: int):
+def _gemm2(device_index: int, padded: int, packed: bool):
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
@@ -95,7 +111,8 @@ def _gemm2(device_index: int, padded: int):
     )
 
     # gemm1_m_tiles 0: no ready target, the B load warp waits for the GEMM1 grid
-    gemm = RoutedExpertGemm2(HIDDEN, padded, 0)
+    _, _, k2, s2 = PACKED_TILING if packed else TILING
+    gemm = RoutedExpertGemm2(HIDDEN, padded, 0, k2, s2, packed_fp4=packed)
     with torch.cuda.device(device_index):
         return cute.compile(
             gemm,
@@ -134,9 +151,12 @@ class PersistentPair:
         device = w13.device.index
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.grid1 = self.grid2 = sms
+        self.a_rows = w13_rows_read(w13, self.slice)
+        # the K64 packed-E2M1 MMA: SM107 only (no other GPU has the encoding)
+        self.packed = torch.cuda.get_device_capability(device) == (10, 7)
         # compiled here, never inside a capture
-        self.gemm1 = _gemm1(device, self.slice, self.padded)
-        self.gemm2 = _gemm2(device, self.padded)
+        self.gemm1 = _gemm1(device, self.slice, self.padded, self.packed)
+        self.gemm2 = _gemm2(device, self.padded, self.packed)
 
     def __call__(self, x_quant, x_scale, record, ctas: int, gemm2_rows):
         """GEMM1 + GEMM2 of a 1-8-row call over ``record`` (``ctas`` token tiles) into
@@ -173,6 +193,7 @@ class PersistentPair:
             words,
             Int32(padded_rows),
             Int32(self.grid1),
+            Int32(self.a_rows),
             stream,
         )
         self.gemm2(

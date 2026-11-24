@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copied unchanged from vllm-project/vllm main ce72586f8a (vllm/models/deepseek_v41/nvidia/
 # specialized_decode/moe/routed_expert_gemm_cute.py: #61868, #63921); persistent_pair.py drives it.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Baseten, Inc.
+# Modified with two of Baseten's DeepSeek-V4.1 low-batch MoE patches for Vera Rubin (see
+# NOTICE): SM107's K64 block-scaled MMA on packed E2M1 weights, and GEMM1 reading only the
+# first a_rows rows of each expert's w13.
 
 # RoutedExpertGemm is modified from LowLatencyBlockscaledGemmKernel in
 # FlashInfer (flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py,
@@ -161,9 +165,18 @@ class RoutedExpertGemm:
     sf_dtype: type[cutlass.Numeric]
 
     def __init__(
-        self, m: int, m_tiles: int, k: int, cta_k: int, num_ab_stage: int
+        self,
+        m: int,
+        m_tiles: int,
+        k: int,
+        cta_k: int,
+        num_ab_stage: int,
+        packed_fp4: bool = False,
     ) -> None:
         self.m, self.m_tiles, self.k = m, m_tiles, k
+        # SM107 only: the MMAs take the K64 block-scaled form, which reads the
+        # E2M1 weights packed (two per byte) from shared memory (see ``_tiled_mma``).
+        self.packed_fp4 = packed_fp4
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = 128, TILE, cta_k
         self.k_tiles = k // cta_k
@@ -209,7 +222,26 @@ class RoutedExpertGemm:
         )
 
     def _tiled_mma(self, mn: tuple) -> cute.TiledMma:
-        """The block-scaled MMA of an (M, N) tile."""
+        """The block-scaled MMA of an (M, N) tile.
+
+        ``packed_fp4`` (SM107): ``kind::mxf8f6f4`` at K 64. With an E2M1
+        operand it reads packed FP4 from shared memory, where the K32 form needs each
+        E2M1 value unpacked to a byte (TMA's 16U4_ALIGN16B). One K64 MMA consumes two
+        32-column block scales, so the scale layouts, their tensor-memory copies and
+        the global layouts are unchanged."""
+        if cutlass.const_expr(self.packed_fp4):
+            import cutlass.utils.rubin_helpers as sm107_utils
+
+            return sm107_utils.make_blockscaled_trivial_tiled_mma(
+                self.a_dtype,
+                self.b_dtype,
+                self.a_major_mode,
+                self.b_major_mode,
+                self.sf_dtype,
+                self.sf_vec_size,
+                self.cta_group,
+                (*mn, 64),
+            )
         return sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
             self.b_dtype,
@@ -240,12 +272,12 @@ class RoutedExpertGemm:
         None: the B load warp writes B's scales itself (`b_side`).
         `ready`: the record's first ready word."""
         self.mxf8f6f4 = self.a_dtype.width != self.b_dtype.width
-        self.smem_alloc_a_dtype = (
-            cutlass.Int8 if self.mxf8f6f4 and self.a_dtype.width < 8 else self.a_dtype
-        )
-        self.smem_alloc_b_dtype = (
-            cutlass.Int8 if self.mxf8f6f4 and self.b_dtype.width < 8 else self.b_dtype
-        )
+        # the K32 mixed-width MMA reads sub-byte operands unpacked to a byte
+        # each; the SM107 K64 form (packed_fp4) reads them packed.
+        self.unpack_a = self.mxf8f6f4 and self.a_dtype.width < 8 and not self.packed_fp4
+        self.unpack_b = self.mxf8f6f4 and self.b_dtype.width < 8 and not self.packed_fp4
+        self.smem_alloc_a_dtype = cutlass.Int8 if self.unpack_a else self.a_dtype
+        self.smem_alloc_b_dtype = cutlass.Int8 if self.unpack_b else self.b_dtype
         self.a_major_mode = cutlass.utils.LayoutEnum.from_tensor(a).mma_major_mode()
         self.b_major_mode = cutlass.utils.LayoutEnum.from_tensor(b).mma_major_mode()
         self._setup_attributes()
@@ -265,9 +297,7 @@ class RoutedExpertGemm:
             tile_mnk,
             tiled_mma,
             self.cluster_layout_vmnk.shape,
-            internal_type=self.smem_alloc_a_dtype
-            if self.mxf8f6f4 and self.a_dtype.width < 8
-            else None,
+            internal_type=self.smem_alloc_a_dtype if self.unpack_a else None,
         )
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
@@ -277,9 +307,7 @@ class RoutedExpertGemm:
             tile_mnk,
             tiled_mma,
             self.cluster_layout_vmnk.shape,
-            internal_type=self.smem_alloc_b_dtype
-            if self.mxf8f6f4 and self.b_dtype.width < 8
-            else None,
+            internal_type=self.smem_alloc_b_dtype if self.unpack_b else None,
         )
         sfa_smem_layout = cute.slice_(
             self.sfa_smem_layout_staged, (None, None, None, 0)
@@ -906,10 +934,13 @@ class RoutedExpertGemm2(RoutedExpertGemm):
         gemm1_m_tiles: int,
         cta_k: int = 128,
         num_ab_stage: int = 10,
+        packed_fp4: bool = False,
     ) -> None:
         """`gemm1_m_tiles`: GEMM1's items per token tile, the ready count
         at which a tile's H is complete."""
-        super().__init__(hidden, hidden // 128, intermediate, cta_k, num_ab_stage)
+        super().__init__(
+            hidden, hidden // 128, intermediate, cta_k, num_ab_stage, packed_fp4
+        )
         self.ready_target = gemm1_m_tiles
 
     @cute.jit
@@ -1316,8 +1347,11 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         padded: int,
         cta_k: int = 256,
         num_ab_stage: int = 6,
+        packed_fp4: bool = False,
     ) -> None:
-        super().__init__(2 * padded, 2 * slice_ // 128, hidden, cta_k, num_ab_stage)
+        super().__init__(
+            2 * padded, 2 * slice_ // 128, hidden, cta_k, num_ab_stage, packed_fp4
+        )
         self.slice, self.padded = slice_, padded
 
     @cute.jit
@@ -1336,6 +1370,7 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         cta_words: Int32,
         h_rows: Int32,
         ctas: Int32,
+        a_rows: Int32,
         stream: cuda.CUstream,
     ):
         """A: w13 (2 x padded, hidden, experts), K-major; B: x (rows,
@@ -1345,11 +1380,18 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         self.a_dtype = a_ptr.value_type
         self.b_dtype = b_ptr.value_type
         self.sf_dtype = sfa_ptr.value_type
+        # of each expert's w13 only the first ``a_rows`` rows are read: the
+        # rest are zero, which TMA fills out of bounds (the scales keep the full shape)
+        a_full = cute.make_ordered_layout((self.m, self.k, experts), order=(1, 0, 2))
         a = cute.make_tensor(
-            a_ptr, cute.make_ordered_layout((self.m, self.k, experts), order=(1, 0, 2))
+            a_ptr,
+            cute.make_layout(
+                (a_rows, self.k, experts), stride=(self.k, 1, self.m * self.k)
+            ),
         )
         sfa = cute.make_tensor(
-            sfa_ptr, blockscaled_utils.tile_atom_to_shape_SF(a.shape, self.sf_vec_size)
+            sfa_ptr,
+            blockscaled_utils.tile_atom_to_shape_SF(a_full.shape, self.sf_vec_size),
         )
         b = cute.make_tensor(
             b_ptr, cute.make_ordered_layout((rows, self.k, 1), order=(1, 0, 2))
