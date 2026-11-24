@@ -436,6 +436,7 @@ def build_layers(
     gate_route_early = "gate_route_early" in SLOTS
     router_2stage_quant = "router_2stage_quant" in SLOTS
     deal = "moe_balanced" in SLOTS
+    persistent = "moe_persistent" in SLOTS
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,
     )
@@ -482,6 +483,8 @@ def build_layers(
                 gemm2_registers=gemm2_registers,
                 **({"gemm2_k128": True} if use_k128 else {}),
             )
+            if persistent and hasattr(gemm, "bind_persistent"):
+                gemm.bind_persistent()  # slot moe_persistent (sm107, MoE TP8)
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
     except Exception as e:  # gathered, then the slot is off on every rank

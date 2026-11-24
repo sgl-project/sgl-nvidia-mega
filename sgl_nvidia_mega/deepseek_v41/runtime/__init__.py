@@ -106,7 +106,10 @@ SM107_DEFAULT_OFF_SLOTS = frozenset(
 # (default_takes / takes, one log each), and a listed one fails the start
 # (slot_reasons: a listed slot must build), so a GB300 start never reaches them. A new
 # slot that needs sm107-only code goes here.
-SM107_ONLY_SLOTS = frozenset()
+SM107_ONLY_SLOTS = frozenset(
+    {
+    }
+)
 # Slots whose implementation is in the sm103 kernel directory alone, declined on Rubin
 # as SM107_ONLY_SLOTS are off it. A new slot that needs sm103-only code goes here.
 SM103_ONLY_SLOTS = frozenset(
@@ -370,6 +373,10 @@ DRAFT_SLOTS = frozenset(
 # of x in as 16-byte loads all issued before their shared stores, so the first MMAs wait one
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
 OPT_IN_SLOTS = (
+    # moe_persistent: at MoE TP8 the routed pair's GEMM1 + GEMM2 of 1-8-row calls on
+    # vLLM's persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft,
+    # bitwise with the NVRTC pair
+    "moe_persistent",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -579,6 +586,7 @@ def slot_reasons() -> list[str]:
         ("engram_wkv_ll", "engram"),
         ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
+        ("moe_persistent", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
         ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
@@ -721,6 +729,11 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic routed GEMM2
         "gemm2_k128_3cta": any(
             getattr(slot.gemm, "gemm2_k128", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot moe_persistent: a layer's pair on the persistent GEMMs
+        "moe_persistent": any(
+            getattr(slot.gemm, "persistent", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build
@@ -961,7 +974,8 @@ def build(model, ctx):
                 f"hop A: {facts.hop_a_reason or 'built'}; MoE: "
                 f"{getattr(bound['moe'], 'reason', '') or 'built'}; shared_ll: "
                 f"{getattr(bound['moe'], 'shared_reason', '') or 'built'}; early router: "
-                f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; embedding: "
+                f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; moe_front: "
+                f"{getattr(bound['moe'], 'front_reason', '') or 'built'}; embedding: "
                 f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'}",
             )
         )

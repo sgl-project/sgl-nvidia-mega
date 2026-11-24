@@ -756,6 +756,21 @@ class RoutedExpertGemm:
             if gemm2_pipe
             else None
         )
+        # slot moe_persistent: the pair at 1-8 rows on the persistent CuTe DSL GEMMs
+        # (persistent_pair.py; MoE TP8 only); None until bind_persistent
+        self.persistent = None
+
+    def bind_persistent(self) -> None:
+        """Slot moe_persistent: GEMM1 + GEMM2 of 1-8-row calls on the persistent pair
+        (persistent_pair.py), at the MoE TP8 shape; raises elsewhere."""
+        from sgl_nvidia_mega.deepseek_v41.sm107.moe.persistent_pair import (
+            PersistentPair,
+        )
+
+        w13, w13_scale, w2, w2_scale, clamp = self._tensors
+        self.persistent = PersistentPair(
+            w13, w13_scale, w2, w2_scale, clamp, self.shape.padded
+        )
 
     def _gemm_launches(self, ctas: int):
         """(GEMM1 kernel, grid), (GEMM2 kernel, grid) for ``ctas`` token tiles; fixed
@@ -842,6 +857,9 @@ class RoutedExpertGemm:
                 ],
                 stream,
             )
+        if self.persistent is not None and rows <= MAX_ROWS:
+            gemm2_rows = self._gemms(x_quant, x_scale, record, ctas)
+            return gemm2_rows, topk_weights.contiguous().view(rows, top_k), permuted
         padded_rows = TILE * ctas
         h_values = torch.empty(
             (padded_rows, self.shape.padded), dtype=torch.uint8, device=device
@@ -1069,6 +1087,14 @@ class RoutedExpertGemm:
         device = x_quant.device
         stream = torch.cuda.current_stream(device).cuda_stream
         rows = x_quant.size(0)
+        if self.persistent is not None and rows <= MAX_ROWS:
+            if gemm2_rows is None:
+                gemm2_rows = torch.empty(
+                    (rows * self.top_k * TILE, HIDDEN),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+            return self.persistent(x_quant, x_scale, record, ctas, gemm2_rows)
         padded_rows = TILE * ctas
         h_values = torch.empty(
             (padded_rows, self.shape.padded), dtype=torch.uint8, device=device
