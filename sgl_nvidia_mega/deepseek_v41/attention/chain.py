@@ -172,13 +172,18 @@ def swapab_takes(rows: int, fb, view) -> bool:
     """This step's swap-AB conditions, from host state every rank shares: a decode or
     verify step of 1-24 rows on the paged V4-layout window cache. Another layout
     (``SGLANG_DSV4_KV_LAYOUT=v41_new``) declines, logged once: SGLang's attention runs."""
+    return 0 < rows <= SWAPAB_MAX_ROWS and _v4_step(fb, view)
+
+
+def _v4_step(fb, view) -> bool:
+    """A decode or verify step on the paged V4-layout window cache (swap-AB's step
+    conditions but the row count)."""
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
 
     mode = fb.forward_mode
     pool = view.kv_pool
     takes = (
-        0 < rows <= SWAPAB_MAX_ROWS
-        and (mode.is_decode() or mode.is_target_verify())
+        (mode.is_decode() or mode.is_target_verify())
         and isinstance(view.metadata.core_attn_metadata, DSV4AttnMetadata)
         and pool.request_window is None
     )
