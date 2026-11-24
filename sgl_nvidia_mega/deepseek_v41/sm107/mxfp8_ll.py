@@ -28,6 +28,16 @@ PINNED_TACTICS: dict[tuple[int, int, int], tuple[int, int, int, int]] = {
     # the indexer wq_b (on the low-latency GEMM with slot index_q_mxfp8_in): best of 80
     # at 6 and 8 rows, 2.3 us
     (103, 4096, 1280): (128, 4, 1, 4),
+    # Rubin (VR200): best offered tactic at 6 rows in a cold 40-layer CUDA-graph chain
+    # (FlashInfer 0.7.2): TP4 wqkv_a, wq_b, wo_b, shared gate_up; the indexer wq_b (and
+    # attention TP8's wq_b, the same shape); TP8's wo_b and shared gate_up
+    (107, 1792, 5120): (128, 12, 1, 4),
+    (107, 8192, 1280): (128, 10, 1, 1),
+    (107, 5120, 2048): (128, 12, 1, 2),
+    (107, 1152, 5120): (128, 8, 1, 8),
+    (107, 4096, 1280): (128, 8, 1, 2),
+    (107, 5120, 1024): (128, 12, 1, 2),
+    (107, 576, 5120): (128, 8, 1, 8),
 }
 _GEMM_MODULE = "flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm"
 
@@ -112,6 +122,29 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (103, 1152, 5120, 16): (128, 12, 1, 4),
     (103, 1152, 5120, 32): (128, 8, 1, 4),
     (103, 1152, 5120, 64): (128, 9, 1, 2),
+    # Rubin (VR200): the same shapes as the SM107 pins above at 12 / 24 / 48 rows (cold
+    # 40-layer chain; 1 / 2 / 4 take FlashInfer's default)
+    (107, 1792, 5120, 16): (640, 2, 1, 4),
+    (107, 1792, 5120, 32): (128, 11, 1, 4),
+    (107, 1792, 5120, 64): (128, 10, 1, 2),
+    (107, 8192, 1280, 16): (640, 2, 1, 1),
+    (107, 8192, 1280, 32): (128, 9, 1, 1),
+    (107, 8192, 1280, 64): (128, 6, 1, 1),
+    (107, 5120, 2048, 16): (128, 8, 1, 2),
+    (107, 5120, 2048, 32): (128, 10, 1, 1),
+    (107, 5120, 2048, 64): (128, 6, 1, 1),
+    (107, 1152, 5120, 16): (128, 12, 1, 4),
+    (107, 1152, 5120, 32): (128, 9, 1, 4),
+    (107, 1152, 5120, 64): (128, 10, 1, 2),
+    (107, 4096, 1280, 16): (128, 8, 1, 2),
+    (107, 4096, 1280, 32): (640, 2, 1, 1),
+    (107, 4096, 1280, 64): (128, 9, 1, 1),
+    (107, 5120, 1024, 16): (256, 6, 1, 1),
+    (107, 5120, 1024, 32): (512, 3, 1, 1),
+    (107, 5120, 1024, 64): (512, 2, 1, 1),
+    (107, 576, 5120, 16): (128, 8, 1, 8),
+    (107, 576, 5120, 32): (128, 5, 1, 8),
+    (107, 576, 5120, 64): (128, 9, 1, 4),
 }
 # Attention TP8's wq_b (N 4096, K 1280): the indexer wq_b's shape, whose bucket-8 pin
 # above it keeps (TP4 serves it); the chain asks for these by consumer instead. Best of
@@ -124,6 +157,11 @@ CONSUMER_TACTICS: dict[tuple[str, int, int, int, int], Tactic] = {
     (WQ_B_TP8, 103, 4096, 1280, 4): (128, 10, 1, 2),
     (WQ_B_TP8, 103, 4096, 1280, 8): (128, 10, 1, 2),
     (WQ_B_TP8, 103, 4096, 1280, 16): (256, 6, 1, 1),
+    # Rubin: the indexer wq_b's pins (the same shape)
+    (WQ_B_TP8, 107, 4096, 1280, 8): (128, 8, 1, 2),
+    (WQ_B_TP8, 107, 4096, 1280, 16): (128, 8, 1, 2),
+    (WQ_B_TP8, 107, 4096, 1280, 32): (640, 2, 1, 1),
+    (WQ_B_TP8, 107, 4096, 1280, 64): (128, 9, 1, 1),
 }
 _COMPILED: dict[tuple[int, Tactic], object] = {}
 
