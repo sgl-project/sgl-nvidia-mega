@@ -601,8 +601,8 @@ class StepIndexer:
             **({"query_after_wait": True} if data.early else {}),
             # TOPK_SMALL_EARLY_TRIGGER (sm107): the dependents launch at this kernel's
             # PDL wait; each reads the selection after its own (the attention: swap-AB
-            # reads a layer's own sparse range after its wait, SGLang's attention at
-            # its own)
+            # reads a layer's own sparse range after its wait, attnE's table pack and
+            # SGLang's attention at theirs)
             **({"trigger_after_wait": True} if arch.directory() == "sm107" else {}),
         )
 

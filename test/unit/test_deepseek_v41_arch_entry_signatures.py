@@ -61,6 +61,7 @@ _WIDE_HEAD = "LowMLmHeadMethod.wide: logits.WIDE_DIRECTORIES (sm103)"
 _K128 = "moe.gemm2_options: arch_takes('gemm2_k128_3cta') (SM103_ONLY_SLOTS)"
 _DOWN_LL = "SharedLL: takes('shared_down_ll') (SM103_ONLY_SLOTS)"
 GATED = {
+    ("attention/chain.py", "attnE_decode", "module attention.vllm_sparse_mla.sparse_mla_cute"): "AttentionStep.attnE: attnE_applies (sm107)",
     ("attention/chain.py", "qnorm_defer_tactics", "module attention.qnorm_defer"): _QNORM_DEFER,
     ("attention/chain.py", "qnorm_defer_workspace", "module attention.qnorm_defer"): _QNORM_DEFER,
     ("attention/chain.py", "ChainOps.__init__", "module attention.qnorm_defer"): _QNORM_DEFER,
@@ -362,6 +363,8 @@ def _bf16():
 
 def _attn(indexer=None):
     """A layer meeting every condition of the sm107 gates but the architecture."""
+    from sgl_nvidia_mega.deepseek_v41.attention import chain
+
     return SimpleNamespace(
         layer_id=3,
         indexer=indexer,
@@ -370,7 +373,7 @@ def _attn(indexer=None):
         q_norm=_bf16(),
         kv_norm=_bf16(),
         compress_ratio=1,
-        n_local_heads=8,
+        n_local_heads=chain.ATTNE_HEADS,
         _local_attn_sink=lambda heads: torch.zeros(heads),
     )
 
@@ -382,6 +385,8 @@ def test_the_sm107_gates_close_where_the_directory_lacks_the_kernel(monkeypatch)
     store = _has_module("attention.qkv_norm_store")
     assert chain.qkv_norm_store_applies(_attn(indexer=object())) is store
     assert chain.kv_store_applies(_attn()) is store
+    attne = _has_module("attention.vllm_sparse_mla.sparse_mla_cute")
+    assert chain.attnE_applies(_attn()) is attne
     # the wide tile: a linear the low-latency GEMM takes (a layer condition)
     monkeypatch.setattr(chain, "_ll_linear_applies", lambda linear: True)
     linear = SimpleNamespace(weight=torch.zeros(1))

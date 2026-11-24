@@ -16,7 +16,7 @@ start. This step's window rows may then still be landing when swap-AB, which gat
 window KV before its PDL wait (slot kv_before_wait), launches: it gathers the window's
 newest tile, which holds all of them, after its wait (``swa_head_after_wait``, routed by
 ``chain.stores_window_early``). The window's other tiles and every other reader of this
-step's rows see them through the PDL waits.
+step's rows (the attnE mirror waits at its entry) see them through the PDL waits.
 
 ``kv_store_fp8`` launches the KV programs alone (KV_STORE_EARLY_TRIGGER;
 chain.ChainOps ``kv_store``, 6-8 rows): the window KV store where the q norm runs

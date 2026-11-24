@@ -100,6 +100,9 @@ SGLANG_READS = {
         "kv_pool",
         "swa_out_cache_loc",
         "uniform_fp8",
+        # attnE's span and inputs (PROBED in test_contract.py)
+        "attnE_rows",
+        "attnE_inputs",
     ),
     "srt/mem_cache/deepseek_v4_memory_pool.py": (
         "request_window",
@@ -115,6 +118,19 @@ SGLANG_READS = {
     "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
     # SGLANG_DSV41_FUSED_WO_A is read only where SGLang still defines it
     "srt/environ.py": ("envs", "SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE"),
+}
+# attnE's inputs (ForwardView.attnE_inputs): only an SGLang with the attnE path has them
+SGLANG_OPTIONAL_READS = {
+    "kernels/ops/attention/dsv4/attnE_uniform.py": (
+        "AttnEInputs",
+        "table",
+        "lens",
+        "swa_shadow",
+        "comp_shadow",
+        "cos_sin",
+        "q_scale_inv",
+        "softmax_scale",
+    ),
 }
 
 
@@ -186,8 +202,8 @@ def swapab_max_rows(attn) -> int:
 
 
 def _v4_step(fb, view) -> bool:
-    """A decode or verify step on the paged V4-layout window cache (swap-AB's step
-    conditions but the row count)."""
+    """A decode or verify step on the paged V4-layout window cache (swap-AB's and
+    attnE's step conditions but the row count)."""
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
 
     mode = fb.forward_mode
@@ -229,6 +245,89 @@ def core_lean_takes(rows: int, fb, view) -> bool:
         and not pool.uniform_fp8
         and pool.get_swa_key_bytes_per_token() == core_lean_kernel.WINDOW_ROW_BYTES
     )
+
+
+# attnE: vLLM's SparseMlaDecodeCute (sm107/attention/vllm_sparse_mla) on
+# SGLang's uniform-E4M3 shadow of the V4 KV pools, on attention TP4's 16 heads of a
+# ratio-1/2 layer, at the rows SGLang's backend reports (ForwardView.attnE_rows); its
+# declines by reason (logged once each) and engaged calls by rows (the first logged)
+ATTNE_HEADS = 16
+_attnE_declines: set[str] = set()
+attnE_captures: dict[int, int] = {}
+
+
+def attnE_applies(attn) -> bool:
+    """attnE's layer conditions (sm107 holds the kernel)."""
+    return (
+        arch.directory() == "sm107"
+        and attn.compress_ratio in (1, 2)
+        and attn.n_local_heads == ATTNE_HEADS
+    )
+
+
+def attnE_takes(rows: int, fb, view) -> bool:
+    """attnE's step conditions: swap-AB's but the row count, at a row count inside the
+    span SGLang's backend reports (None: attnE off, or a SGLang without it)."""
+    span = getattr(view, "attnE_rows", None)
+    return span is not None and span[0] <= rows <= span[1] and _v4_step(fb, view)
+
+
+def _attnE_decline(why: str, layer_id: int) -> None:
+    if why not in _attnE_declines:
+        _attnE_declines.add(why)
+        logger.info(
+            "NVIDIA megakernel: attnE declines %s (layer %d); swap-AB runs",
+            why,
+            layer_id,
+        )
+
+
+def attnE_decode(attn, view, q, positions, fb):
+    """attnE on ``q`` (wq_b's unroped BF16 query, [rows, 16, 512]): vLLM's kernel ropes
+    and quantizes it as it loads it and attends on the shadow rows of SGLang's index
+    table. None where SGLang's backend or the kernel declines this call (the caller
+    then runs swap-AB on the same query)."""
+    rows = q.shape[0]
+    inputs = view.attnE_inputs(attn, rows, fb)
+    if inputs is None:
+        _attnE_decline(f"at {rows} rows (the backend gives no inputs)", attn.layer_id)
+        return None
+    kernel = arch.kernel_module("attention.vllm_sparse_mla.sparse_mla_cute")
+    if positions.dtype != torch.int64 or not positions.is_contiguous():
+        positions = positions.to(torch.int64).contiguous()
+    sink = attn._local_attn_sink(attn.n_local_heads)
+    if sink.dtype != torch.float32 or not sink.is_contiguous():
+        sink = sink.float().contiguous()
+    out = torch.empty(
+        (rows, ATTNE_HEADS, q.shape[-1]), dtype=torch.bfloat16, device=q.device
+    )
+    q_rope = kernel.QRope(positions, inputs.cos_sin, inputs.q_scale_inv)
+    args = (
+        q,
+        inputs.swa_shadow,
+        inputs.comp_shadow,
+        inputs.table,
+        inputs.lens,
+        out,
+        inputs.softmax_scale,
+        1.0,
+        sink,
+        q_rope,
+    )
+    if not kernel.supports_sparse_mla_cute(*args):
+        _attnE_decline(f"at {rows} rows (the kernel refuses the call)", attn.layer_id)
+        return None
+    kernel.sparse_mla_decode(*args, None)
+    if torch.cuda.is_current_stream_capturing():
+        attnE_captures[rows] = attnE_captures.get(rows, 0) + 1
+        if attnE_captures[rows] == 1:
+            logger.info(
+                "NVIDIA megakernel: attnE (vLLM's SparseMlaDecodeCute on the "
+                "uniform-E4M3 shadow) at %d rows (first layer %d)",
+                rows,
+                attn.layer_id,
+            )
+    return out
 
 
 # slot attn_core_lean: declines by reason (logged once each), and engaged calls by
@@ -1000,6 +1099,7 @@ def sparse_decode(
     swa_head_after_wait=False,
     cluster_merge=False,
     model="target",
+    max_rows=SWAPAB_MAX_ROWS,
 ):
     """Swap-AB on the 16 (or 8) local heads in place of the backend's swap-AB /
     FlashMLA choice; ropes ``q`` (unroped, [rows, heads, 512]) as it loads it. ``kv_before_wait``:
@@ -1009,7 +1109,8 @@ def sparse_decode(
     ``swa_head_after_wait`` (``stores_window_early``): the window's head after it,
     passed only where set (sm103's swap-AB has no such parameter).
     ``cluster_merge`` (slot attn_cluster_merge): merge the tiles in the kernel where
-    ``swapab`` measured it faster.
+    ``swapab`` measured it faster. ``max_rows``: past SWAPAB_MAX_ROWS only where attnE
+    declined a call it took.
     """
     swa, swa_indices, swa_lengths, extra, extra_indices, extra_lengths = resolve_caches(
         attn, view, q.shape[0]
@@ -1025,7 +1126,7 @@ def sparse_decode(
         extra,
         extra_indices,
         extra_lengths,
-        max_rows=SWAPAB_MAX_ROWS,
+        max_rows=max_rows,
         pdl=True,
         narrow_combine=True,
         q_rope=(freqs, positions),

@@ -3,8 +3,9 @@
 """QKV_NORM_STORE on CPU: where the chain engages it (1-8 rows of the fused wqkv_a output
 on a layer with an indexer, the radix V4 window cache, SGLang's FP8 KV path), what the
 launch gets (the layer's cache and page size, this step's out_loc and positions), and the
-low-ratio prepare's order with it: no KV-store launch on the side stream. The kernel
-is tested on GPU by the L0 through these call sites."""
+low-ratio prepare's order with it: no KV-store launch on the side stream, the attnE
+mirror still after the store. The kernel is tested on GPU by the L0 through these call
+sites."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -191,6 +192,9 @@ def _low_ratio(stored, log):
     )
     view = SimpleNamespace(
         low_ratio_sources=lambda **kw: log.append("sources"),
+        attnE_after_kv_store=lambda attn, rows, fb: log.append(
+            ("mirror", stream_of["cur"].name)
+        ),
     )
     stream_of = {"cur": current}
 
@@ -221,17 +225,19 @@ def test_the_prepare_skips_the_side_stream_store():
     assert _low_ratio(True, log) == "q"
     assert "q_a" not in log and not [e for e in log if e[0] == "kv"]
     assert ("q_b", True) in log
-    # the KV stream forked after the merged launch, joined at the end
+    # the mirror on the KV stream, forked after the merged launch, joined at the end
     store = log.index("norm_and_store")
     fork = log.index(("wait", "kv", "main"), store)
-    assert store < fork < log.index(("wait", "main", "kv"))
+    assert (
+        store < fork < log.index(("mirror", "kv")) < log.index(("wait", "main", "kv"))
+    )
 
 
 def test_a_declined_step_keeps_both_kernels():
     log = []
     _low_ratio(False, log)
     assert log.index("norm_and_store") < log.index("q_a")
-    assert ("kv", "kv") in log
+    assert log.index(("kv", "kv")) < log.index(("mirror", "kv"))
 
 
 def test_the_step_asks_every_chain_for_it():

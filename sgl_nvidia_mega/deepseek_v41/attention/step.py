@@ -211,6 +211,9 @@ class AttentionStep:
         self.swapab = chain_ops and chain.swapab_applies(attn, heads8=swapab_h8)
         # slot attn_cluster_merge: swap-AB merges its tiles in the kernel where it applies
         self.cluster_merge = self.swapab and cluster_merge
+        # attnE: vLLM's kernel on SGLang's uniform-E4M3 shadow, on the swap-AB query, at
+        # the rows SGLang's backend reports (attention TP4's ratio-1/2 layers, sm107)
+        self.attnE = self.swapab and chain.attnE_applies(attn)
         self.swapab_max_rows = chain.swapab_max_rows(attn)
         # slot wo_a_g1: the fused wo_a on attention TP8's 1 local group
         self.fused_wo_a = chain_ops and chain.fused_wo_a_applies(attn, wo_a_g1)
@@ -300,6 +303,16 @@ class AttentionStep:
             and chain.swapab_takes(rows, fb, view, self.swapab_max_rows)
         )
 
+    def takes_attnE(self, rows: int, fb, view) -> bool:
+        """Whether this step's attention runs attnE at ``rows`` rows (else swap-AB or
+        SGLang's attention, as without it)."""
+        return (
+            self.attnE
+            and self.chain is not None
+            and rows <= chain.NORM_QUANT_MAX_ROWS
+            and chain.attnE_takes(rows, fb, view)
+        )
+
     def lean_caches(self, rows: int, fb, view):
         """Slot attn_core_lean: this step's caches where the core takes it, else None."""
         if not (
@@ -319,7 +332,9 @@ class AttentionStep:
         rows = x.shape[0]
         use_chain = self.chain is not None and rows <= chain.NORM_QUANT_MAX_ROWS
         lean = self.lean_caches(rows, fb, view)
-        swapab = lean is None and self.takes_swapab(rows, fb, view)
+        attnE = lean is None and self.takes_attnE(rows, fb, view)
+        # attnE runs on the swap-AB query (and falls back to swap-AB on it)
+        swapab = lean is None and (attnE or self.takes_swapab(rows, fb, view))
         with attn.maybe_use_decode_attn_tp(fb):
             path = self._prepare_path(rows, fb)
             if lean is not None:
@@ -357,17 +372,20 @@ class AttentionStep:
                 # they store this step's window rows: the window's newest tile is
                 # gathered after the wait
                 head_after = early and chain.stores_window_early(self.chain[1], rows)
-                o = chain.sparse_decode(
-                    attn,
-                    view,
-                    q,
-                    positions,
-                    self.freqs,
-                    kv_before_wait=early,
-                    extra_after_wait=after_wait,
-                    cluster_merge=self.cluster_merge,
-                    swa_head_after_wait=head_after,
-                )
+                o = chain.attnE_decode(attn, view, q, positions, fb) if attnE else None
+                if o is None:
+                    o = chain.sparse_decode(
+                        attn,
+                        view,
+                        q,
+                        positions,
+                        self.freqs,
+                        kv_before_wait=early,
+                        extra_after_wait=after_wait,
+                        cluster_merge=self.cluster_merge,
+                        max_rows=max(rows, chain.SWAPAB_MAX_ROWS),
+                        swa_head_after_wait=head_after,
+                    )
                 tiles = _publish_row_tiles(rows, publish)
                 return chain.wo_b(
                     attn,
