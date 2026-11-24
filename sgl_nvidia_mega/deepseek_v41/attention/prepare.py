@@ -119,11 +119,18 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     # slot attn_q_norm_gemm: only where no indexer reads q_lora (fused into the index
     # query's wq_b instead, the norm delays the index chain: slower per step)
     defer = attn.indexer is None and _defers_norm(q_ops, attn, x.shape[0])
-    q_lora, q_for_wqb = (
-        q_ops.compute_q_a(attn, x_linear, qkv_a, defer=True)
-        if defer
-        else q_ops.compute_q_a(attn, x_linear, qkv_a)
-    )
+    # QKV_NORM_STORE: the norm's launch also stores this step's window KV rows; its
+    # KV programs release the launch's dependents only once stored, so swap-AB's
+    # gather before its PDL wait (slot kv_before_wait) still finds them
+    stored = None if defer else _norm_and_store(q_ops, attn, qkv_a, positions, fb, view)
+    if stored is not None:
+        q_lora, q_for_wqb = stored
+        # the KV stream's work follows the store
+        stream_kv.wait_stream(current)
+    elif defer:
+        q_lora, q_for_wqb = q_ops.compute_q_a(attn, x_linear, qkv_a, defer=True)
+    else:
+        q_lora, q_for_wqb = q_ops.compute_q_a(attn, x_linear, qkv_a)
     # When index_q runs first on current:
     # - with a compressor: keep topk on stream_compressor (high priority, same stream as
     #   the index-K store, no compressor->sources event bubble);
@@ -179,7 +186,8 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
         )
 
     with torch.cuda.stream(stream_kv):
-        q_ops.kv_to_cache(attn, x_linear, positions, fb, view, qkv_a)
+        if stored is None:
+            q_ops.kv_to_cache(attn, x_linear, positions, fb, view, qkv_a)
     if attn.indexer is not None:
         if stream_indexer is current:
             plugin_index.topk(attn, index_q, req, view)
@@ -213,6 +221,15 @@ def _defers_norm(q_ops, attn, rows: int) -> bool:
         getattr(q_ops, name, False)
         for name in ("qnorm_defer", "q_norm_gemm", "q_cluster")
     ) and q_ops.defers_norm(attn, rows)
+
+
+def _norm_and_store(q_ops, attn, qkv_a, positions, fb, view):
+    """QKV_NORM_STORE (``ChainOps.norm_and_store``): (q_lora, wq_b's input) with this
+    step's window KV rows stored, or None (never SGLang's ``ops``)."""
+    norm_and_store = getattr(q_ops, "norm_and_store", None)
+    if norm_and_store is None:
+        return None
+    return norm_and_store(attn, qkv_a, positions, fb, view)
 
 
 def _plugin_index(attn, q_ops, x, fb, view):

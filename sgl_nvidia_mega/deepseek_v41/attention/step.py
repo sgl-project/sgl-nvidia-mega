@@ -199,6 +199,8 @@ class AttentionStep:
                     # attn_qkv_a), ahead of attn_q_cluster / attn_q_norm_gemm's
                     # deferred norms where it engages
                     qnorm_defer=qkv_a_ll and qnorm_defer,
+                    # QKV_NORM_STORE (bitwise) on the layers with an indexer
+                    qkv_norm_store=True,
                 )
                 for rope in (False, True)
             )

@@ -32,6 +32,7 @@ swapab = arch.kernels("attention.swapab")
 wo_a_kernel = arch.kernels("attention.wo_a")
 q_norm_quant = arch.kernels("attention.q_norm_quant")
 qnorm_defer_kernel = arch.kernels("attention.qnorm_defer")  # sm107 only
+qkv_norm_store_kernel = arch.kernels("attention.qkv_norm_store")  # sm107 only
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,8 @@ SGLANG_READS = {
         "ForwardView",
         "metadata",
         "kv_pool",
+        "swa_out_cache_loc",
+        "uniform_fp8",
     ),
     "srt/mem_cache/deepseek_v4_memory_pool.py": (
         "request_window",
@@ -111,7 +114,7 @@ SGLANG_READS = {
     "srt/models/deepseek_v4_mhc.py": ("AttnOutput",),
     "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
     # SGLANG_DSV41_FUSED_WO_A is read only where SGLang still defines it
-    "srt/environ.py": ("envs",),
+    "srt/environ.py": ("envs", "SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE"),
 }
 
 
@@ -369,6 +372,52 @@ def qnorm_defer_workspace(attn):
     return ws
 
 
+def qkv_norm_store_applies(attn) -> bool:
+    """QKV_NORM_STORE's layer conditions (sm107 holds the kernel): an indexer reads the
+    BF16 normed q_lora (elsewhere the chain defers the norm into wq_b's launch),
+    wqkv_a fused with its 512 KV features after q_lora, BF16 norm weights."""
+    return (
+        arch.directory() == "sm107"
+        and getattr(attn, "indexer", None) is not None
+        and attn.fuse_wqa_wkv
+        and attn.q_lora_rank % 32 == 0
+        and attn.q_norm.weight.dtype == torch.bfloat16
+        and attn.kv_norm.weight.dtype == torch.bfloat16
+    )
+
+
+def qkv_norm_store_cache(attn, qkv_a, positions, view):
+    """The layer's V4-layout window cache (uint8 [pages, page bytes]) and its page size
+    when this step's KV store can run inside the q norm launch, else None: 1-8 rows of
+    the fused wqkv_a output, SGLang's FP8 KV path, the radix (not request-window) cache
+    in the V4 layout swap-AB reads."""
+    from sglang.srt.environ import envs
+
+    rows = qkv_a.shape[0]
+    pool = view.kv_pool
+    if not (
+        qkv_a.ndim == 2
+        and 0 < rows <= qkv_norm_store_kernel.MAX_ROWS
+        and qkv_a.shape[1] == attn.q_lora_rank + qkv_norm_store_kernel.KV_DIM
+        and qkv_a.stride(1) == 1
+        and positions.shape == (rows,)
+        and pool.request_window is None
+        and not pool.uniform_fp8
+        and pool.get_swa_key_bytes_per_token() == swapab.LAYOUT.bytes_per_token
+        and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+    ):
+        return None
+    cache = pool.get_swa_key_buffer_radix(attn.layer_id)
+    if cache.element_size() != 1 or cache.ndim != 2:
+        return None
+    page = pool.get_swa_key_page_size()
+    cache = cache.view(torch.uint8)
+    stride = qkv_norm_store_kernel.page_stride(page)
+    if cache.stride(1) != 1 or cache.stride(0) != stride:
+        return None
+    return cache, page
+
+
 def qkv_a_ll_applies(attn) -> bool:
     """wqkv_a runs on the low-latency GEMM at 1-8 rows, on the boundary's MXFP8 input."""
     return (
@@ -495,6 +544,7 @@ class ChainOps:
         index_weights_bf16: bool = False,
         q_cluster: bool = False,
         qnorm_defer: bool = False,
+        qkv_norm_store: bool = False,
     ):
         self.rope_in_attention = rope_in_attention
         self.wq_b_ll = wq_b_ll_applies(attn)
@@ -539,6 +589,12 @@ class ChainOps:
                     )
         # the step whose wqkv_a filled the workspace (set by qkv_a, taken by the norm)
         self._deferred = None
+        # QKV_NORM_STORE: at 1-8 rows in layers with an indexer, the q_lora norm + MXFP8
+        # and this step's window KV store in one launch, no KV-store side stream
+        # (bitwise both; ``norm_and_store``)
+        self.qkv_norm_store = (
+            qkv_norm_store and self.wq_b_ll and qkv_norm_store_applies(attn)
+        )
         # slot attn_index_q_first: with the plugin indexer, the index query's wq_b runs on
         # the main stream with its RoPE + pack, wq_b on the second stream (bitwise)
         self.index_q_first = index_q_first and self.wq_b_ll
@@ -667,6 +723,31 @@ class ChainOps:
     def compute_q_a(self, attn, x, qkv_a, defer: bool = False):
         q = qkv_a[..., : attn.q_lora_rank] if qkv_a is not None else attn.wq_a(x)[0]
         return self.normalize_q_lora(attn, q, defer)
+
+    def norm_and_store(self, attn, qkv_a, positions, fb, view):
+        """QKV_NORM_STORE: ``compute_q_a``'s (q_lora, ``Mxfp8Rows``) for 1-8 rows with
+        ``kv_to_cache``'s store of this step's window KV rows done in the same launch
+        (``sm107/attention/qkv_norm_store``); None where the two kernels run."""
+        if not self.qkv_norm_store or qkv_a is None:
+            return None
+        found = qkv_norm_store_cache(attn, qkv_a, positions, view)
+        if found is None:
+            return None
+        cache, page = found
+        y, quant, scale = qkv_norm_store_kernel.qkv_norm_store_mxfp8(
+            qkv_a,
+            attn.q_lora_rank,
+            attn.q_norm.weight,
+            attn.q_norm.variance_epsilon,
+            attn.kv_norm.weight.data,
+            attn.eps,
+            torch.view_as_real(attn.freqs_cis).flatten(-2),
+            positions,
+            view.swa_out_cache_loc(fb),
+            cache,
+            page,
+        )
+        return y, Mxfp8Rows(quant, scale)
 
     def index_q_b(self, attn, q, weight, weight_scale):
         """The index query's wq_b on the chain's q_lora quant (slot
