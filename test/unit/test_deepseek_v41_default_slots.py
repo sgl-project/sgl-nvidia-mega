@@ -17,6 +17,7 @@ NUMERICS_DEFAULT_ON = {
     "wo_a_g1",
     "target_lm_head",
     "target_lm_head_mxfp8",
+    "target_lm_head_ll",
     "attn_q_cluster",
     "draft_shared_ll",
     "wo_b_publish_split",
@@ -27,6 +28,8 @@ NUMERICS_DEFAULT_ON = {
     "attn_compressor_fast",
     "engram_gate_fuse",
     "draft_lm_head_bf16",
+    "attn_qnorm_defer",
+    "attn_wo_b_wide",
 }
 
 
@@ -34,8 +37,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 53
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 93
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 56
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 96
     assert runtime.TP8_DEFAULT_SLOTS <= on
     assert runtime.RUBIN_ATTN_TP8_SLOTS <= on & runtime.SM107_ONLY_SLOTS
     assert MOE_FOUR <= on & runtime.SM107_ONLY_SLOTS
@@ -115,6 +118,7 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
         "target_lm_head": {
             "target_lm_head_mxfp8",
             "target_lm_head_xload",
+            "target_lm_head_ll",
         },
         "target_lm_head_mxfp8": {"target_lm_head_xload", "target_lm_head_ll"},
         "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},
@@ -225,17 +229,17 @@ MEASURED_TP4_DECODE = frozenset(
     markov_shard_logits markov_tail draft draft_attn draft_gate draft_moe draft_post
     draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
     draft_stage0_table draft_swapab draft_tail draft_wo_a draft_wo_b_ll moe_persistent
-    moe_seam moe_front draft_moe_front
+    moe_seam attn_qnorm_defer moe_front draft_moe_front
     attn_q_cluster wo_b_publish_split swapab_h8 wo_a_g1 draft_hop moe_balanced
     engram_publish
     """.split()
-)
+) | {"attn_wo_b_wide"}  # the wide wo_b the chain took before it was a slot (B5)
 MEASURED_TP8_C1 = frozenset(
     """
     attn attn_cluster_merge attn_compressor_priority attn_index_q_first
     attn_index_weights_bf16 attn_indexer attn_indexer_fused attn_indexer_logits_q6
     attn_indexer_narrow attn_q_cluster attn_q_norm_gemm attn_qkv_a attn_qkv_a_bf16
-    aux_mean_stats draft draft_attn draft_embed draft_final_collapse
+    attn_qnorm_defer aux_mean_stats draft draft_attn draft_embed draft_final_collapse
     draft_gate draft_hop draft_lm_head draft_moe draft_moe_front draft_post
     draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
     draft_stage0_first draft_stage0_table draft_swapab draft_tail draft_wo_a
@@ -246,10 +250,12 @@ MEASURED_TP8_C1 = frozenset(
     markov markov_lowlat markov_shard_logits markov_tail moe moe_balanced moe_front
     moe_persistent moe_seam prologue_fork req_pos_once sched_ahead shared_fold
     shared_fold_early_release shared_fold_quant shared_ll swapab_h8 target_lm_head
-    target_lm_head_mxfp8 target_lm_head_xload two_shot wo_a_g1
+    target_lm_head_ll target_lm_head_mxfp8 target_lm_head_xload two_shot wo_a_g1
     wo_b_publish_split
     """.split()
-)
+) | {"attn_wo_b_wide"}  # the wide wo_b the chain took before it was a slot (B5)
+# DeepSeek-V4.1-Flash: vocabulary, hidden width and attention heads
+VOCAB, HIDDEN, HEADS = 129280, 5120, 64
 
 
 def _default_list(monkeypatch, directory, heads):
@@ -264,8 +270,15 @@ def _default_list(monkeypatch, directory, heads):
 
 
 def _served_on_rubin(monkeypatch, heads):
-    """A default start's slots on Rubin at ``heads`` local heads."""
-    return _default_list(monkeypatch, "sm107", heads)
+    """A default start's slots on Rubin at ``heads`` local heads, less
+    target_lm_head_ll where its build declines at DeepSeek-V4.1-Flash's LM-head shard
+    (no pinned tactics for it)."""
+    from sgl_nvidia_mega.deepseek_v41.sm107 import mxfp8_ll
+
+    here = _default_list(monkeypatch, "sm107", heads)
+    if not mxfp8_ll.lm_head_tuned(VOCAB // (HEADS // heads), HIDDEN):
+        here -= {"target_lm_head_ll"}
+    return here
 
 
 def test_the_submitted_rubin_layouts_serve_the_measured_slot_lists(monkeypatch):
@@ -276,6 +289,15 @@ def test_the_submitted_rubin_layouts_serve_the_measured_slot_lists(monkeypatch):
     assert _served_on_rubin(monkeypatch, 8) == MEASURED_TP8_C1
     for heads in (16, 8):
         assert not _default_list(monkeypatch, "sm103", heads) & runtime.SM107_ONLY_SLOTS
+
+
+def test_the_target_lm_head_ll_builds_for_the_tp8_shard_only():
+    """target_lm_head_ll's build condition: pinned tactics for the rank's LM-head
+    shard at every row bucket, which the table has for attention TP8's shard only."""
+    from sgl_nvidia_mega.deepseek_v41.sm107 import mxfp8_ll
+
+    assert mxfp8_ll.lm_head_tuned(VOCAB // 8, HIDDEN)
+    assert not mxfp8_ll.lm_head_tuned(VOCAB // 4, HIDDEN)
 
 
 @pytest.mark.parametrize("slot", sorted(runtime.SM107_DEFAULT_OFF_SLOTS))

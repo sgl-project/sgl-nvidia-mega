@@ -96,6 +96,7 @@ DEFAULT_ON_SLOTS = (
     "attn_compressor_fast",
     "engram_gate_fuse",
     "draft_lm_head_bf16",
+    "attn_qnorm_defer",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -190,6 +191,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "moe_balanced",
         "attn_compressor_fast",
         "engram_gate_fuse",
+        "attn_qnorm_defer",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -426,6 +428,12 @@ DRAFT_SLOTS = frozenset(
 # target_lm_head_xload: with target_lm_head_mxfp8, the stream's build that brings the rows
 # of x in as 16-byte loads all issued before their shared stores, so the first MMAs wait one
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
+# attn_qnorm_defer (QNORM_DEFER, from internal DSV4.1 Rubin work): with attn_qkv_a, at 1-8
+# rows in the target's layers without an indexer, where wqkv_a's tactic splits K 4 or 8
+# (sm107/attention/qnorm_defer.py, ahead of attn_q_cluster / attn_q_norm_gemm), wqkv_a's
+# epilogue writes MXFP8(q gamma) and the rows' sums of squares and wq_b's scales its rows
+# by the inverse RMS: no norm launch; a numerics change (the RMS scale moves past the
+# quantization; wqkv_a's output stays bitwise)
 OPT_IN_SLOTS = (
     "hop_b_cap16",
     "lm_head_pinned_tactic",
@@ -652,6 +660,7 @@ def slot_reasons() -> list[str]:
         ("attn_index_weights_bf16", "attn_indexer"),
         ("attn_cluster_merge", "attn"),
         ("attn_q_cluster", "attn"),
+        ("attn_qnorm_defer", "attn_qkv_a"),
         ("attn_wo_a_fp8", "attn"),
         ("attn_compressor_priority", "attn"),
         ("attn_compressor_fast", "attn"),
@@ -1057,6 +1066,12 @@ def build(model, ctx):
             a.chain is not None
             and a.chain[0].indexer is not None
             and a.chain[0].index_q_first
+            for a in bound["attention"].values()
+        ),
+        # QNORM_DEFER: a chain whose wqkv_a epilogue takes the q norm, 1-8 rows
+        "attn_qnorm_defer": any(w <= 8 for w in pctx.widths)
+        and any(
+            a.chain is not None and a.chain[1].qnorm_defer
             for a in bound["attention"].values()
         ),
         # a compressor layer's chain runs its compressor on the high-priority stream

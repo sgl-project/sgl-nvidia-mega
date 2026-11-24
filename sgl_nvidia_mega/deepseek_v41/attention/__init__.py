@@ -131,6 +131,7 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
             index_weights_bf16="attn_index_weights_bf16" in SLOTS,
             cluster_merge="attn_cluster_merge" in SLOTS,
             q_cluster=q_cluster_on,
+            qnorm_defer="attn_qnorm_defer" in SLOTS,
             wo_a_fp8="attn_wo_a_fp8" in SLOTS,
             core_lean="attn_core_lean" in SLOTS,
         )
@@ -194,6 +195,8 @@ def _chain_kind(attn, step_: AttentionStep) -> str:
         parts.append("index query first on the main stream")
     if step_.chain[0].indexer is not None and step_.chain[0].index_weights_bf16:
         parts.append("BF16 index head weights beside the head weights")
+    if step_.chain[0].qnorm_defer:
+        parts.append("q norm in the wqkv_a / wq_b epilogues 1-8 where split K 4 or 8")
     if step_.chain[0].q_norm_gemm and attn.indexer is None:
         parts.append("q_norm + quant inside wq_b's GEMM 1-8")
     if step_.chain[0].compressor_stream is not None:

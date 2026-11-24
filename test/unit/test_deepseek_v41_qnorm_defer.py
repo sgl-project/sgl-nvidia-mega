@@ -147,17 +147,14 @@ def test_without_the_flag_the_chain_is_unchanged(monkeypatch, kernel):
 
 
 @pytest.mark.parametrize(
-    "qkv_a_ll, q_norm_gemm, q_cluster, want",
+    "qkv_a_ll, slot, want",
     [
-        (True, True, False, True),  # attention TP4's default
-        (True, False, True, True),  # attention TP8's default (attn_q_cluster)
-        (True, False, False, False),
-        (False, True, True, False),
+        (True, True, True),  # the default: attn_qkv_a + attn_qnorm_defer
+        (True, False, False),  # attn_qnorm_defer off: the parent's norm paths
+        (False, True, False),  # no low-latency wqkv_a: nothing to defer from
     ],
 )
-def test_the_step_derives_it_from_the_chain_slots(
-    qkv_a_ll, q_norm_gemm, q_cluster, want
-):
+def test_the_step_gates_it_on_slot_attn_qnorm_defer(qkv_a_ll, slot, want):
     import importlib
 
     # the package's ``step`` is the layer function; the module by its full name
@@ -182,7 +179,17 @@ def test_the_step_derives_it_from_the_chain_slots(
             attn,
             chain_ops=True,
             qkv_a_ll=qkv_a_ll,
-            q_norm_gemm=q_norm_gemm,
-            q_cluster=q_cluster,
+            q_norm_gemm=True,
+            q_cluster=True,
+            qnorm_defer=slot,
         )
     assert [k["qnorm_defer"] for k in seen] == [want, want]
+
+
+def test_the_slot_is_a_default_on_numerics_change_on_attn_qkv_a(monkeypatch):
+    from sgl_nvidia_mega.deepseek_v41 import runtime
+
+    assert "attn_qnorm_defer" in runtime.DEFAULT_ON_SLOTS
+    assert "attn_qnorm_defer" in runtime.NUMERICS_CHANGE_SLOTS
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"attn", "attn_qnorm_defer"}))
+    assert any("needs slot 'attn_qkv_a'" in r for r in runtime.slot_reasons())
