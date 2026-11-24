@@ -4,7 +4,7 @@
 rank: a port of ``deepseek_v41/sm103/markov.py`` to M3.1's vocabulary of 200,064 (an
 18-bit index field in the exchanged keys, a 14-bit launch tag) whose anchors are read in
 place from the draft's int64 input ids (no copy launch). Built with this package's nvcc
-helper (``sm103/nvcc.py``), loaded and launched through ``sm103/host.py``.
+helper (``sm107/nvcc.py``), loaded and launched through ``sm107/host.py``.
 
 Problem. The M3.1 DSpark draft samples ``num_steps`` (7) tokens per request row, one
 after the other: step i adds the bias ``markov_w2 . markov_w1[previous token]`` to the
@@ -46,7 +46,7 @@ from triton.language.extra import libdevice
 from sgl_nvidia_mega.common.jit import check as _check
 from sgl_nvidia_mega.common.jit import driver as _driver
 from sgl_nvidia_mega.common.jit import pointer as _pointer
-from sgl_nvidia_mega.minimax_m31.sm103 import host, nvcc
+from sgl_nvidia_mega.minimax_m31.sm107 import host, nvcc
 
 SOURCE = Path(__file__).resolve().parent / "markov.cu"
 NARROW_SYMBOL = "m31_markov_narrow"
@@ -84,7 +84,7 @@ WIDE_CONTROL_WORDS = 1280 + MAX_CTAS
 WIDE_RECORD_BYTES = 2 * MAX_STEPS * WIDE_ROWS * MAX_RANKS * 8
 NOISE_BLOCK = 1024
 
-SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
+SUPPORTED_CAPABILITIES = ((10, 7),)
 SUPPORTED_WORLDS = (1, 2, 4, MAX_RANKS)
 # Measured on GB300 TP4: the direct exchange wins at 1 row, the rank-local fold at 2-8.
 DIRECT_MAX_ROWS = 1
@@ -144,7 +144,7 @@ def unsupported_reason(
     if world not in SUPPORTED_WORLDS:
         return f"a tensor-parallel size of {world}"
     if tuple(capability) not in SUPPORTED_CAPABILITIES:
-        return f"compute capability {capability} (needs SM100 or SM103)"
+        return f"compute capability {capability} (needs SM107)"
     if not 1 <= num_steps <= MAX_STEPS:
         return f"{num_steps} draft positions"
     if vocab_size > MAX_VOCAB or vocab_size % (16 * world) != 0:
@@ -541,7 +541,7 @@ class ShardedMarkov:
                 "the Markov chain's peer buffer must be created before CUDA-graph "
                 "capture"
             )
-        # as sm103/host.py's Arena: every rank allocates or every rank raises, the
+        # as sm107/host.py's Arena: every rank allocates or every rank raises, the
         # ranks meet, and none leaves before all have mapped and zeroed theirs
         with torch.cuda.device(self.device):
             buffer = host.agree(

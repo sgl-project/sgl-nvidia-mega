@@ -112,13 +112,31 @@ __device__ __forceinline__ uint16_t f32x4_to_e2m1x4(float a, float b, float c, f
                : "f"(a), "f"(b), "f"(c), "f"(d));
   return r;
 }
-// QMUL4: four E2M1 codes times a broadcast E4M3 scale -> four E4M3 bytes (RN, satfinite).
+// QMUL4's result without the QMUL4 instruction (PTX mul.rn.satfinite with e4m3x4/e2m1x4 operands), which
+// ptxas rejects for sm_107a: four E2M1 codes times a broadcast E4M3 scale -> four E4M3 bytes (RN, satfinite),
+// nibble i of `packed` times scale byte i giving result byte i, as QMUL4. Each E2M1 x E4M3 product
+// (at most 2 and 4 significant bits, |x| <= 6 * 448, >= 2^-10) is exact in FP16, so the one rounding
+// is the final RN satfinite to E4M3, as in QMUL4: the same bytes as QMUL4 gives on SM103.
 __device__ __forceinline__ uint32_t qmul4(uint16_t packed, uint32_t broadcast_scale) {
   uint32_t out;
-  asm volatile("{ .reg .b16 value;\n  mov.b16 value, %1;\n"
-               "  mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4 %0, value, %2; }\n"
+  asm volatile("{\n"
+               ".reg .b8 e2m1_01, e2m1_23, unused_0, unused_1;\n"
+               ".reg .b16 scale_01, scale_23, e4m3_01, e4m3_23;\n"
+               ".reg .b32 scale_f16_01, scale_f16_23, f16_01, f16_23;\n"
+               "mov.b32 {e2m1_01, e2m1_23, unused_0, unused_1}, %1;\n"
+               "mov.b32 {scale_01, scale_23}, %2;\n"
+               "cvt.rn.f16x2.e4m3x2 scale_f16_01, scale_01;\n"
+               "cvt.rn.f16x2.e4m3x2 scale_f16_23, scale_23;\n"
+               "cvt.rn.f16x2.e2m1x2 f16_01, e2m1_01;\n"
+               "cvt.rn.f16x2.e2m1x2 f16_23, e2m1_23;\n"
+               "mul.rn.f16x2 f16_01, f16_01, scale_f16_01;\n"
+               "mul.rn.f16x2 f16_23, f16_23, scale_f16_23;\n"
+               "cvt.rn.satfinite.e4m3x2.f16x2 e4m3_01, f16_01;\n"
+               "cvt.rn.satfinite.e4m3x2.f16x2 e4m3_23, f16_23;\n"
+               "mov.b32 %0, {e4m3_01, e4m3_23};\n"
+               "}\n"
                : "=r"(out)
-               : "h"(packed), "r"(broadcast_scale));
+               : "r"(uint32_t(packed)), "r"(broadcast_scale));
   return out;
 }
 __device__ __forceinline__ uint32_t broadcast_scale_byte(uint2 scales, int index) {

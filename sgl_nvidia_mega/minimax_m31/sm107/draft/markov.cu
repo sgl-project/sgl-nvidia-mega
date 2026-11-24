@@ -12,7 +12,7 @@
 //
 // DSpark's sequential Markov sampling for up to 64 request rows, with the Markov
 // head sharded by vocabulary across the tensor-parallel ranks. Compiled with
-// nvcc (sm103/nvcc.py; every function is __device__ or __global__); the host defines
+// nvcc (sm107/nvcc.py; every function is __device__ or __global__); the host defines
 //   STEPS            number of draft positions (1..8)
 //   BASE_T           element type of the base logits (__nv_bfloat16 or float)
 //   CACHE_T          element type of the draft-logits cache (__nv_bfloat16 or float)

@@ -24,7 +24,7 @@ from pathlib import Path
 
 import torch
 
-from sgl_nvidia_mega.minimax_m31.sm103 import host, nvcc
+from sgl_nvidia_mega.minimax_m31.sm107 import host, nvcc
 
 KERNEL_ROOT = Path(__file__).resolve().parent / "kernel"
 ROOTS = (KERNEL_ROOT / "mega_attention", KERNEL_ROOT)
@@ -177,7 +177,7 @@ class Kernel:
             ROOTS,
             nvcc.device_arch(device),
             options,
-            nvcc.QMUL4_VERSION,
+            nvcc.TOOLKIT_VERSION,
         )
         (symbol,) = [n for n in nvcc.kernel_names(cubin) if "attn_ring_kernel" in n]
         self.module = module = host.Module(cubin, symbol)
