@@ -3,7 +3,8 @@
 """FlashInfer's ``cutedsl_low_latency`` MXFP8 GEMM as the publishing wo_b uses it:
 whether this GPU has it, and the GB300 tactics pinned for DeepSeek-V4.1-Flash's TP4
 attention projections. :func:`linear` launches the compiled kernel directly for wqkv_a
-and wq_b at 1-64 rows, past the 8 rows FlashInfer's runner takes."""
+and wq_b at 1-64 rows, past the 8 rows FlashInfer's runner takes; :func:`linear_wide`
+launches it on one wide activation tile for Rubin TP4's wq_b and wo_b at 9-48 rows."""
 
 from __future__ import annotations
 
@@ -188,7 +189,7 @@ CONSUMER_TACTICS: dict[tuple[str, int, int, int, int], Tactic] = {
     (WQ_B_TP8, 107, 4096, 1280, 32): (640, 2, 1, 1),
     (WQ_B_TP8, 107, 4096, 1280, 64): (128, 9, 1, 1),
 }
-_COMPILED: dict[tuple[int, Tactic], object] = {}
+_COMPILED: dict[tuple, object] = {}
 
 
 def row_bucket(rows: int) -> int:
@@ -236,8 +237,10 @@ def select_tactic(
     return offered[0]
 
 
-def _compiled(tactic: Tactic, device: torch.device):
-    key = (device.index, tactic)
+def _compiled(tactic: Tactic, device: torch.device, tile: int = MAX_ROWS):
+    """The kernel of ``tactic`` with ``tile`` activation rows per CTA (8: the row-tile
+    path; :func:`wide_tile`: the wide tile)."""
+    key = (device.index, tactic) if tile == MAX_ROWS else (device.index, tactic, tile)
     if key not in _COMPILED:
         import cutlass
         import cutlass.cute as cute
@@ -247,7 +250,7 @@ def _compiled(tactic: Tactic, device: torch.device):
         cta_k, ab_stages, sfb_tmem_stages, split_k = tactic
         gemm = ll_gemm.LowLatencyBlockscaledGemmKernel(
             acc_dtype=cutlass.Float32,
-            mma_tiler_mnk=(128, 8, cta_k),
+            mma_tiler_mnk=(128, tile, cta_k),
             num_ab_stage=ab_stages,
             num_sfb_tmem_stage=sfb_tmem_stages,
             sf_vec_size=32,
@@ -265,7 +268,7 @@ def _compiled(tactic: Tactic, device: torch.device):
                 _ptr(cutlass.BFloat16, 16, 16),
                 None,
                 None,
-                tuple(cutlass.Int32(v) for v in (128, 8, cta_k, 1)),
+                tuple(cutlass.Int32(v) for v in (128, tile, cta_k, 1)),
                 make_fake_stream(),
             )
     return _COMPILED[key]
@@ -319,6 +322,99 @@ def linear(
         out = torch.empty((rows, n), dtype=torch.bfloat16, device=a.device)
     assert out.shape == (rows, n) and out.is_contiguous()
     _compiled(tuple(tactic), a.device)(
+        _ptr(Float8E4M3FN, weight.data_ptr(), 16),
+        _ptr(Float8E8M0FNU, weight_scale.data_ptr(), 32),
+        _ptr(Float8E4M3FN, a.data_ptr(), 16),
+        _ptr(Float8E8M0FNU, a_scale.data_ptr(), 16),
+        _ptr(BFloat16, out.data_ptr(), 16),
+        None,
+        None,
+        (Int32(n), Int32(rows), Int32(k), Int32(1)),
+        current_cu_stream(),
+    )
+    return out
+
+
+# --- wq_b / wo_b on one wide activation tile, 9-48 rows ------------------------
+# linear() past 8 rows streams each 128-column weight tile once per 8-row tile. The
+# wide tile (mma_tiler (128, tile, cta_k), tile = wide_tile(rows)) reads every row
+# as one activation tile, on FlashInfer's plain 128x4 scales (one 128-row atom), so
+# each weight tile streams once. With the row-tile pin's K split, each output keeps
+# the row-tile path's K order (bitwise with it).
+WIDE_TILE_MAX_ROWS = 48
+# (cta_k, ab_stages, sfb_tmem_stages, split_k) per (SM, N, K, tile): Rubin TP4's wq_b
+# and wo_b, best bitwise-with-row-tile tactic at 9-48 rows in a 48-call CUDA-graph chain
+# streaming 24 weight copies.
+WIDE_TILE_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
+    (107, 8192, 1280, 16): (128, 10, 1, 1),
+    (107, 8192, 1280, 24): (128, 10, 1, 1),
+    (107, 8192, 1280, 32): (128, 10, 1, 1),
+    (107, 8192, 1280, 40): (128, 10, 1, 1),
+    (107, 8192, 1280, 48): (128, 10, 1, 1),
+    (107, 5120, 2048, 16): (128, 8, 1, 2),
+    (107, 5120, 2048, 24): (128, 12, 1, 1),
+    (107, 5120, 2048, 32): (128, 12, 1, 1),
+    (107, 5120, 2048, 40): (128, 12, 1, 1),
+    (107, 5120, 2048, 48): (128, 12, 1, 1),
+}
+
+
+def wide_tile(rows: int) -> int:
+    """The wide tile's activation rows for ``rows``: rounded up to 8, at least 16."""
+    return max(16, -(-rows // 8) * 8)
+
+
+@lru_cache(maxsize=None)
+def _sm_version(device_index: int) -> int:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return major * 10 + minor
+
+
+def wide_tactic(weight: torch.Tensor, rows: int) -> Optional[Tactic]:
+    """The wide tile's tactic for ``weight`` [N, K] at ``rows``; None outside 9-48 rows
+    or for a shape and GPU without one (``WIDE_TILE_TACTICS``)."""
+    if not MAX_ROWS < rows <= WIDE_TILE_MAX_ROWS or not supported():
+        return None
+    n, k = weight.shape
+    sm = _sm_version(weight.device.index)
+    return WIDE_TILE_TACTICS.get((sm, n, k, wide_tile(rows)))
+
+
+def precompile_wide(weight: torch.Tensor, rows: list[int]) -> None:
+    """Compile the wide-tile kernels these row counts select; before graph capture."""
+    for r in rows:
+        tactic = wide_tactic(weight, r)
+        if tactic is not None:
+            _compiled(tactic, weight.device, wide_tile(r))
+
+
+def linear_wide(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """:func:`linear` at 9-48 rows on the wide tile: ``a_scale`` in FlashInfer's plain
+    128x4 swizzle (one 128-row atom, as ``quantize`` and SGLang's MXFP8 linears write
+    it), the tactic :func:`wide_tactic`'s (which must exist)."""
+    from cutlass import BFloat16, Float8E4M3FN, Float8E8M0FNU, Int32
+
+    from sgl_nvidia_mega.common.sync import current_cu_stream
+
+    rows, k = a.shape
+    n = weight.shape[0]
+    tactic = wide_tactic(weight, rows)
+    if tactic is None:
+        raise ValueError(f"no wide-tile tactic for N={n} K={k} at {rows} rows")
+    assert k % 128 == 0 and weight.shape[1] == k
+    assert a.is_contiguous() and weight.is_contiguous()
+    assert a_scale.numel() >= 128 * (k // 32)
+    if out is None:
+        out = torch.empty((rows, n), dtype=torch.bfloat16, device=a.device)
+    assert out.shape == (rows, n) and out.is_contiguous()
+    _compiled(tactic, a.device, wide_tile(rows))(
         _ptr(Float8E4M3FN, weight.data_ptr(), 16),
         _ptr(Float8E8M0FNU, weight_scale.data_ptr(), 32),
         _ptr(Float8E4M3FN, a.data_ptr(), 16),

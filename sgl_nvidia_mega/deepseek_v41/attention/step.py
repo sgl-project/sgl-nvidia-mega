@@ -318,7 +318,7 @@ class AttentionStep:
                 early = self.kv_before_wait and path is prepare.low_ratio
                 o = chain.lean_decode(attn, lean, q, positions, self.freqs, early=early)
                 tiles = _publish_row_tiles(rows, publish)
-                return ops.wo_b(
+                return chain.wo_b(
                     attn,
                     chain.wo_a(
                         attn,
@@ -353,7 +353,7 @@ class AttentionStep:
                     cluster_merge=self.cluster_merge,
                 )
                 tiles = _publish_row_tiles(rows, publish)
-                return ops.wo_b(
+                return chain.wo_b(
                     attn,
                     chain.wo_a(
                         attn,
@@ -383,7 +383,7 @@ class AttentionStep:
             o = o[:, tp_slice, :]
             if use_chain:
                 tiles = _publish_row_tiles(rows, publish)
-                return ops.wo_b(
+                return chain.wo_b(
                     attn,
                     chain.wo_a(
                         attn,

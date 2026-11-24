@@ -267,7 +267,17 @@ def precompile(stages, kernels: dict[int, Kernels], widths) -> None:
         if k.wo_b_ll and ll_rows:
             mxfp8_ll.precompile(attn.wo_b.weight, ll_rows)
         if k.qfront:
-            mxfp8_ll.precompile(attn.wq_b.weight, rows, chain.wq_b_consumer(attn))
+            # past 8 rows wq_b takes the wide tile where it has one (chain.wq_b_wide)
+            wide = [
+                r for r in rows if r > mxfp8_ll.MAX_ROWS and chain.wq_b_wide(attn, r)
+            ]
+            mxfp8_ll.precompile(
+                attn.wq_b.weight,
+                [r for r in rows if r not in wide],
+                chain.wq_b_consumer(attn),
+            )
+            if wide:
+                mxfp8_ll.precompile_wide(attn.wq_b.weight, wide)
             q = attn.q_lora_rank
             # the norm compiles its input's row stride: a view of the fused output
             width = q + (attn.head_dim if k.qkv_a is not None else 0)
@@ -280,7 +290,7 @@ def precompile(stages, kernels: dict[int, Kernels], widths) -> None:
                     attn.q_norm.weight,
                     attn.q_norm.variance_epsilon,
                     pdl=True,
-                    row_tiles=r > mxfp8_ll.MAX_ROWS,
+                    row_tiles=r > mxfp8_ll.MAX_ROWS and r not in wide,
                 )
             if k.q_norm_gemm:
                 q_norm_gemm.precompile(

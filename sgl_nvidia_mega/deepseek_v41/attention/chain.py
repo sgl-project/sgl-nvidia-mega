@@ -3,12 +3,14 @@
 """The attention chain at 1-48 rows: the stock step with the megakernel's kernels in
 place of single ops, each launched as a programmatic dependent (PDL) of the last.
 
-- q-LoRA RMSNorm + MXFP8 quant (1-48 rows), then wq_b on the low-latency MXFP8 GEMM;
+- q-LoRA RMSNorm + MXFP8 quant (1-48 rows), then wq_b on the low-latency MXFP8 GEMM
+  (past 8 rows on Rubin TP4, on its wide tile: ``wq_b_wide``);
 - at 1-24 rows the query keeps the 16 local heads (8 at attention TP8, slot
   swapab_h8), unroped, and the swap-AB sparse attention ropes it as it loads it; its
   narrow combine triggers wo_a at entry;
 - the fused inverse RoPE + wo_a + MXFP8, which triggers wo_b at entry (1-48 rows; on
-  TP8's one local group with slot wo_a_g1).
+  TP8's one local group with slot wo_a_g1); past 8 rows where hop A does not publish,
+  wo_b on the low-latency GEMM's wide tile on Rubin TP4 (``wo_b``).
 At 25-48 rows the attention itself is SGLang's, on the 64-head query."""
 
 from __future__ import annotations
@@ -50,6 +52,10 @@ SGLANG_READS = {
         "wq_b",
         "q_norm",
         "wo_a",
+        "wo_b",
+        "attn_tp_size",
+        # the module alias SGLang's DSV4 model imports too
+        "mhc",
         "freqs_cis",
         "n_local_heads",
         "n_local_groups",
@@ -101,6 +107,8 @@ SGLANG_READS = {
         "get_extra_key_bytes_per_token",
     ),
     "srt/runtime_context.py": ("get_forward", '"sp_active"'),
+    "srt/models/deepseek_v4_mhc.py": ("AttnOutput",),
+    "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
     # SGLANG_DSV41_FUSED_WO_A is read only where SGLang still defines it
     "srt/environ.py": ("envs",),
 }
@@ -292,10 +300,13 @@ QKV_A_ENGAGEMENT = _Engagement()
 class Mxfp8Rows(NamedTuple):
     """wq_b's input from the chain's norm: e4m3 codes [rows, K] and UE8M0 scales, in
     FlashInfer's 128x4 swizzle up to 8 rows and per-8-row tiles beyond, the two
-    layouts the low-latency GEMM reads. Only ``ChainOps.compute_q_b`` consumes it."""
+    layouts the low-latency GEMM reads; with ``wide`` (``wq_b_wide``), the 128x4
+    swizzle past 8 rows too, for the wide tile. ``ChainOps.compute_q_b`` consumes it
+    (and, on indexer layers, the plugin indexer, never wide)."""
 
     quant: torch.Tensor
     scale: torch.Tensor
+    wide: bool = False
 
 
 class DeferredNorm(NamedTuple):
@@ -377,6 +388,25 @@ def q_cluster_weight(attn):
 def wq_b_ll_applies(attn) -> bool:
     """wq_b runs on the low-latency GEMM, fed by the chain's PDL norm + quant."""
     return _ll_linear_applies(attn.wq_b) and attn.q_norm.weight.dtype == torch.bfloat16
+
+
+def wide_tactic(linear, rows: int):
+    """The low-latency GEMM's wide-tile tactic for ``linear`` at ``rows`` (Rubin only:
+    ``mxfp8_ll.WIDE_TILE_TACTICS``), else None."""
+    if arch.directory() != "sm107" or not _ll_linear_applies(linear):
+        return None
+    return mxfp8_ll.wide_tactic(linear.weight, rows)
+
+
+def wq_b_wide(attn, rows: int) -> bool:
+    """wq_b runs on the wide tile past 8 rows (bitwise with the row-tile path), its
+    norm writing plain 128x4 scales: where the shape has a wide tactic and no indexer
+    reads the chain's quant (the plugin indexer's wq_b takes row tiles)."""
+    return (
+        getattr(attn, "indexer", None) is None
+        and wq_b_ll_applies(attn)
+        and wide_tactic(attn.wq_b, rows) is not None
+    )
 
 
 class ChainOps:
@@ -502,14 +532,16 @@ class ChainOps:
             return None, DeferredNorm(q)
         if not self.wq_b_ll:
             return ops.normalize_q_lora(attn, q)
+        rows = q.shape[0]
+        wide = rows > mxfp8_ll.MAX_ROWS and wq_b_wide(attn, rows)
         y, quant, scale = q_norm_quant.rmsnorm_mxfp8(
             q,
             attn.q_norm.weight,
             attn.q_norm.variance_epsilon,
             pdl=True,
-            row_tiles=q.shape[0] > mxfp8_ll.MAX_ROWS,
+            row_tiles=rows > mxfp8_ll.MAX_ROWS and not wide,
         )
-        return y, Mxfp8Rows(quant, scale)
+        return y, Mxfp8Rows(quant, scale, wide)
 
     def compute_q_a(self, attn, x, qkv_a, defer: bool = False):
         q = qkv_a[..., : attn.q_lora_rank] if qkv_a is not None else attn.wq_a(x)[0]
@@ -542,6 +574,10 @@ class ChainOps:
                 attn.wq_b.weight,
                 attn.wq_b.weight_scale_inv_swizzled,
                 consumer=wq_b_consumer(attn),
+            )
+        elif self.wq_b_ll and q.wide:
+            out = mxfp8_ll.linear_wide(
+                q.quant, q.scale, attn.wq_b.weight, attn.wq_b.weight_scale_inv_swizzled
             )
         elif self.wq_b_ll:
             out = mxfp8_ll.linear(
@@ -750,6 +786,40 @@ def wo_a(
     return Mxfp8SwizzledInput(codes, scales)
 
 
+def wo_b_wide(attn, rows: int) -> bool:
+    """wo_b's TP-partial runs on the low-latency GEMM's wide tile at these rows (9-48,
+    where the shape has a wide tactic) in place of SGLang's MXFP8 GEMM: a numerics
+    change (the low-latency kernel's K order; bitwise with its row-tile path)."""
+    return getattr(attn.wo_b, "bias", None) is None and (
+        wide_tactic(attn.wo_b, rows) is not None
+    )
+
+
+def wo_b(attn, o, publish=None):
+    """``ops.wo_b`` on the fused wo_a's output; past 8 rows where hop A does not
+    publish (``o``: plain 128x4 MXFP8 rows), the TP-partial the attention post sums on
+    the wide tile (``wo_b_wide``)."""
+    from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+
+    if (
+        publish is None
+        and isinstance(o, Mxfp8SwizzledInput)
+        and o.data.shape[0] > mxfp8_ll.MAX_ROWS
+        and attn.attn_tp_size > 1
+        and not should_skip_mlp_all_reduce()
+        and wo_b_wide(attn, o.data.shape[0])
+    ):
+        w = attn.wo_b
+        return mhc.AttnOutput(
+            mxfp8_ll.linear_wide(
+                o.data, o.scales.reshape(-1), w.weight, w.weight_scale_inv_swizzled
+            )
+        )
+    return ops.wo_b(attn, o, publish)
+
+
 def precompile(
     attn,
     widths,
@@ -782,7 +852,12 @@ def precompile(
     if not rows:
         return
     if wq_b_ll_applies(attn):
-        mxfp8_ll.precompile(attn.wq_b.weight, rows, wq_b_consumer(attn))
+        wide = [r for r in rows if r > mxfp8_ll.MAX_ROWS and wq_b_wide(attn, r)]
+        mxfp8_ll.precompile(
+            attn.wq_b.weight, [r for r in rows if r not in wide], wq_b_consumer(attn)
+        )
+        if wide:
+            mxfp8_ll.precompile_wide(attn.wq_b.weight, wide)
         k = attn.q_lora_rank
         # q_lora as the prepare paths slice it: a view of wqkv_a's output when fused
         width = attn.wqkv_a.weight.shape[0] if attn.fuse_wqa_wkv else k
@@ -795,7 +870,7 @@ def precompile(
                 attn.q_norm.weight,
                 attn.q_norm.variance_epsilon,
                 pdl=True,
-                row_tiles=r > mxfp8_ll.MAX_ROWS,
+                row_tiles=r > mxfp8_ll.MAX_ROWS and r not in wide,
             )
         if q_cluster_on and any(r <= q_cluster_kernel.MAX_ROWS for r in rows):
             q_cluster_kernel.precompile(attn.wq_b.weight.shape[0])
@@ -805,6 +880,9 @@ def precompile(
                 attn.wq_b.weight, rows, eps, consumer=wq_b_consumer(attn)
             )
     if fused_wo_a_applies(attn, wo_a_one_group):
+        wide = [r for r in rows if r > mxfp8_ll.MAX_ROWS and wo_b_wide(attn, r)]
+        if wide:
+            mxfp8_ll.precompile_wide(attn.wo_b.weight, wide)
         groups = attn.n_local_groups
         lean_rows = [w for w in rows if w <= core_lean_kernel.MAX_ROWS]
         for fp8 in (False, True) if wo_a_fp8_on else (False,):
