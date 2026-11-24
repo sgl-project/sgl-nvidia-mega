@@ -762,20 +762,21 @@ class RoutedExpertGemm:
             if gemm2_pipe
             else None
         )
-        # slot moe_persistent: the pair at 1-8 rows on the persistent CuTe DSL GEMMs
-        # (persistent_pair.py; MoE TP8 only); None until bind_persistent
+        # slot moe_persistent: the pair on the persistent CuTe DSL GEMMs
+        # (persistent_pair.py; MoE TP8 and TP4 shapes); None until bind_persistent
         self.persistent = None
 
-    def bind_persistent(self) -> None:
-        """Slot moe_persistent: GEMM1 + GEMM2 of 1-8-row calls on the persistent pair
-        (persistent_pair.py), at the MoE TP8 shape; raises elsewhere."""
+    def bind_persistent(self, ready: bool = False) -> None:
+        """Slot moe_persistent: GEMM1 + GEMM2 of the calls ``PersistentPair.takes``
+        (1-48 rows) on the persistent pair (persistent_pair.py), at the MoE TP8 or TP4
+        shape; raises elsewhere. ``ready``: GEMM2 waits per token tile (PersistentPair)."""
         from sgl_nvidia_mega.deepseek_v41.sm107.moe.persistent_pair import (
             PersistentPair,
         )
 
         w13, w13_scale, w2, w2_scale, clamp = self._tensors
         self.persistent = PersistentPair(
-            w13, w13_scale, w2, w2_scale, clamp, self.shape.padded
+            w13, w13_scale, w2, w2_scale, clamp, self.shape.padded, ready=ready
         )
 
     def _gemm_launches(self, ctas: int):
@@ -863,7 +864,7 @@ class RoutedExpertGemm:
                 ],
                 stream,
             )
-        if self.persistent is not None and rows <= MAX_ROWS:
+        if self.persistent is not None and self.persistent.takes(rows):
             gemm2_rows = self._gemms(x_quant, x_scale, record, ctas)
             return gemm2_rows, topk_weights.contiguous().view(rows, top_k), permuted
         padded_rows = TILE * ctas
@@ -1093,7 +1094,7 @@ class RoutedExpertGemm:
         device = x_quant.device
         stream = torch.cuda.current_stream(device).cuda_stream
         rows = x_quant.size(0)
-        if self.persistent is not None and rows <= MAX_ROWS:
+        if self.persistent is not None and self.persistent.takes(rows):
             if gemm2_rows is None:
                 gemm2_rows = torch.empty(
                     (rows * self.top_k * TILE, HIDDEN),

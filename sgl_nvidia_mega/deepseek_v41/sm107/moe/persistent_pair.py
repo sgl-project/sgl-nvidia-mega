@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot moe_persistent: the routed GEMM pair of a 1-8-row call at MoE TP8 on vLLM's
-persistent CuTe DSL GEMMs (persistent_pair_src.py, vllm-project/vllm#61868 / #63921;
-the compile and launch follow vLLM's routed_expert_gemm.py) in place of gemm1.cu +
-gemm2.cu.
+"""Slot moe_persistent: the routed GEMM pair of a 1-48-row call at MoE TP8 or MoE TP4
+on vLLM's persistent CuTe DSL GEMMs (persistent_pair_src.py, vllm-project/vllm#61868 /
+#63921; the compile and launch follow vLLM's routed_expert_gemm.py) in place of
+gemm1.cu + gemm2.cu.
+
+At MoE TP4 a rank holds each expert's intermediate 576 padded to 640: GEMM1 runs the
+slice of 576 (9 m tiles of 64 H columns, the NVRTC GEMM1's 9 units of w13) and writes H
+padded to 640, vLLM's own MoE TP4 shape. Past 8 rows route_wide.cu builds the record (an
+expert chosen by more than 8 rows owns several consecutive token tiles), which both
+GEMMs read as they read route.cu's.
 
 At MoE TP8 a rank holds each expert's intermediate 288 padded to 384. The NVRTC pair
 launches one CTA per (unit, token tile), 5 x tiles for GEMM1 and 40 x tiles for GEMM2;
@@ -14,11 +20,13 @@ ones and 32 of w13's all-zero padding rows, as the NVRTC GEMM1's 5 units do) and
 H padded to 384 (GEMM2's 3 K tiles of 128). Both read the record the route kernels build
 (route.cuh: the same layout as vLLM's without the ready words), the same MXFP8 routed
 input and the same MXFP4 weights; H keeps one 128-row scale atom per 8-row token tile
-(the layout this GEMM2 reads), so the pair is replaced together. vLLM's ready-word
-handoff (GEMM2 waiting per token tile) needs ready words in the record, so GEMM2 waits
-for the GEMM1 grid instead (the #61868 order: only GEMM2's B load warp waits; its weights
-stream before GEMM1 ends). GEMM2's rows of every routed slot are bitwise the NVRTC
-pair's."""
+(the layout this GEMM2 reads), so the pair is replaced together. With ``ready`` (vLLM's
+handoff) GEMM1 counts each token tile's finished items in the record's ready words (the
+route kernels zero them) and GEMM2's B load warp waits for its tile's count, so GEMM2
+works on the first waves' tiles while GEMM1's last wave runs; without it GEMM2 waits for
+the GEMM1 grid (the #61868 order: only GEMM2's B load warp waits; its weights stream
+before GEMM1 ends). Either way GEMM2's rows of every routed slot are bitwise the NVRTC
+pair's: the handoff moves no MMA."""
 
 from __future__ import annotations
 
@@ -28,10 +36,11 @@ import torch
 
 HIDDEN = 5120
 TILE = 8
-MAX_ROWS = 8
+MAX_ROWS = 48
 MAX_EXPERTS = 384
-# the MoE TP8 shape: (GEMM1 slice, padded H) for the NVRTC pair's padded 384
-SHAPES = {384: (320, 384)}
+# padded intermediate of the NVRTC pair -> (GEMM1 slice, padded H): MoE TP8 (288 real,
+# GEMM1 over 5 m tiles) and MoE TP4 (576 real, 9 m tiles)
+SHAPES = {384: (320, 384), 640: (576, 640)}
 # (GEMM1 K tile, GEMM1 stages, GEMM2 K tile, GEMM2 stages): vLLM's, and the
 # SM107 packed-E2M1 tiling: the K64 MMA reads the
 # weights packed, so the same ~220 KB of stages holds twice the weight bytes
@@ -64,8 +73,14 @@ def _fake(dtype, align: int):
     return make_ptr(dtype, align, cute.AddressSpace.gmem, assumed_align=align)
 
 
+def m_tiles(slice_: int) -> int:
+    """GEMM1's items per token tile: 128-row tiles of w13 (64 H columns each); with the
+    ready handoff, the count at which a tile's H is complete."""
+    return 2 * slice_ // 128
+
+
 @cache
-def _gemm1(device_index: int, slice_: int, padded: int, packed: bool):
+def _gemm1(device_index: int, slice_: int, padded: int, packed: bool, ready: bool):
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
@@ -77,7 +92,8 @@ def _gemm1(device_index: int, slice_: int, padded: int, packed: bool):
 
     k1, s1, _, _ = PACKED_TILING if packed else TILING
     gemm = RoutedExpertGemm1(HIDDEN, slice_, padded, k1, s1, packed_fp4=packed)
-    gemm.signal_ready = False  # no ready words in the record: trigger after the loads
+    # with ready: count each token tile's finished items in the record's ready words
+    gemm.signal_ready = ready
     with torch.cuda.device(device_index):
         return cute.compile(
             gemm,
@@ -100,7 +116,7 @@ def _gemm1(device_index: int, slice_: int, padded: int, packed: bool):
 
 
 @cache
-def _gemm2(device_index: int, padded: int, packed: bool):
+def _gemm2(device_index: int, slice_: int, padded: int, packed: bool, ready: bool):
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
@@ -112,7 +128,8 @@ def _gemm2(device_index: int, padded: int, packed: bool):
 
     # gemm1_m_tiles 0: no ready target, the B load warp waits for the GEMM1 grid
     _, _, k2, s2 = PACKED_TILING if packed else TILING
-    gemm = RoutedExpertGemm2(HIDDEN, padded, 0, k2, s2, packed_fp4=packed)
+    target = m_tiles(slice_) if ready else 0
+    gemm = RoutedExpertGemm2(HIDDEN, padded, target, k2, s2, packed_fp4=packed)
     with torch.cuda.device(device_index):
         return cute.compile(
             gemm,
@@ -139,7 +156,11 @@ class PersistentPair:
     """The persistent GEMM pair bound to one MoE layer's MXFP4 experts (uint8 views
     of the tensors the NVRTC pair reads)."""
 
-    def __init__(self, w13, w13_scale, w2, w2_scale, clamp, padded: int):
+    def __init__(
+        self, w13, w13_scale, w2, w2_scale, clamp, padded: int, ready: bool = False
+    ):
+        """``ready``: GEMM2 waits per token tile on the record's ready words (the route
+        kernels zero them), not for the GEMM1 grid."""
         if not applies(padded, int(w13.size(0))):
             raise ValueError(
                 f"persistent pair: padded {padded}, {int(w13.size(0))} experts"
@@ -155,11 +176,16 @@ class PersistentPair:
         # the K64 packed-E2M1 MMA: SM107 only (no other GPU has the encoding)
         self.packed = torch.cuda.get_device_capability(device) == (10, 7)
         # compiled here, never inside a capture
-        self.gemm1 = _gemm1(device, self.slice, self.padded, self.packed)
-        self.gemm2 = _gemm2(device, self.padded, self.packed)
+        self.ready = bool(ready)
+        self.gemm1 = _gemm1(device, self.slice, self.padded, self.packed, self.ready)
+        self.gemm2 = _gemm2(device, self.slice, self.padded, self.packed, self.ready)
+
+    def takes(self, rows: int) -> bool:
+        """Whether a call of ``rows`` rows runs on the pair (else the NVRTC pair)."""
+        return 1 <= rows <= MAX_ROWS
 
     def __call__(self, x_quant, x_scale, record, ctas: int, gemm2_rows):
-        """GEMM1 + GEMM2 of a 1-8-row call over ``record`` (``ctas`` token tiles) into
+        """GEMM1 + GEMM2 of a 1-48-row call over ``record`` (``ctas`` token tiles) into
         ``gemm2_rows`` (BF16, at least 8 * ctas rows, in the record's permuted order)."""
         import cuda.bindings.driver as cuda
         import cutlass
