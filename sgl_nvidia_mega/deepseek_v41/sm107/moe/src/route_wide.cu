@@ -83,6 +83,7 @@ __launch_bounds__(kThreads) void dsv41_routed_expert_route_wide(
   const int record_words = token_offset + kTile * max_ctas;
   for (int word = thread; word < record_words; word += kThreads)
     record[word] = 0;
+  // the ready words (route.cuh) after them: zeroed below for the record's CTAs
 
   const bool deal = expert_offset < 0;
   const int group = deal ? -1 - expert_offset : 0;
@@ -159,5 +160,6 @@ __launch_bounds__(kThreads) void dsv41_routed_expert_route_wide(
     const int cta = first_cta[expert] + rank / kTile;
     record[4 + cta] = expert;
     record[limit_offset + cta] = min((cta + 1) * kTile, base_row + count);
+    record[record_words + cta] = 0;
   }
 }

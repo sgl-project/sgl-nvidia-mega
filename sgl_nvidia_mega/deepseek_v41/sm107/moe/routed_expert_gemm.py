@@ -135,7 +135,13 @@ def cta_words(ctas: int) -> int:
 
 
 def route_words(ctas: int) -> int:
-    """int32 length of the route record for ``ctas`` token tiles."""
+    """int32 length of the route record for ``ctas`` token tiles, the zeroed ready
+    words last (route.cuh)."""
+    return 4 + 3 * cta_words(ctas) + TILE * ctas
+
+
+def ready_offset(ctas: int) -> int:
+    """int32 offset of the route record's ready words (one per token tile)."""
     return 4 + 2 * cta_words(ctas) + TILE * ctas
 
 

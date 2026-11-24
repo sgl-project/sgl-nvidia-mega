@@ -23,6 +23,11 @@
 //       [4, 4 + C)                CTA -> local expert
 //       [4 + C, 4 + 2C)           CTA -> row limit min((c + 1) * 8, first +
 //       count) [4 + 2C, 4 + 2C + 8 M)    padded row -> token (GEMM1 only)
+//       [4 + 2C + 8 M, 4 + 3C + 8 M)  per-CTA ready counts: zero for the
+//                                 record's CTAs, the rest unwritten (the
+//                                 persistent pair's GEMM1 counts each token
+//                                 tile's finished items there for GEMM2's
+//                                 tile-by-tile wait; nothing else reads them)
 //     where M = MaxCtas (the launch's CTA count in the token dimension) and C
 //     is M rounded up to a multiple of four.
 //
@@ -84,6 +89,8 @@ __device__ __forceinline__ void Zero(int *__restrict__ record, int rows,
   const int record_words = 4 + 2 * CtaWords(max_ctas) + kTile * max_ctas;
   for (int word = thread; word < record_words; word += threads)
     record[word] = 0;
+  // the ready words after them: Build zeroes those of the record's CTAs (a pass
+  // here measured +0.15 us a call on the NVRTC pair at 1-8 rows)
 }
 
 // Build the record from `ids` (global or shared, visible to every thread of the
@@ -102,6 +109,7 @@ __device__ __forceinline__ void Build(Scratch &scratch, const int *ids,
   const int cta_words = CtaWords(max_ctas);
   const int limit_offset = 4 + cta_words;
   const int token_offset = 4 + 2 * cta_words;
+  const int ready_offset = token_offset + kTile * max_ctas;
   if (thread == 0 && barrier != nullptr)
     atomicXor(barrier, 0x80000000U);
   const bool deal = expert_offset < 0;
@@ -157,6 +165,7 @@ __device__ __forceinline__ void Build(Scratch &scratch, const int *ids,
     record[4 + base_cta] = expert;
     record[limit_offset + base_cta] =
         min((base_cta + 1) * kTile, base_cta * kTile + count);
+    record[ready_offset + base_cta] = 0;
   }
 }
 
