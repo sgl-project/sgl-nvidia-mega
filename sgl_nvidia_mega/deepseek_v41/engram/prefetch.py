@@ -584,13 +584,29 @@ def _quarter_mismatch(prefetch, ids: dict) -> str:
     return mismatch
 
 
+def _mailbox_rows(exchange, layer: int, rows: int) -> torch.Tensor:
+    """The BF16 rows [rows, n] of ``layer`` that its last collect (or tail) read: the
+    stage of the epoch before this rank's current one, untagged."""
+    payload, control = exchange.offsets[layer]
+    epoch = int(exchange.buffer[control : control + 4].view(torch.int32).item())
+    words = exchange.buffer[payload : payload + 2 * exchange.max_rows * exchange.n * 4]
+    stage = words.view(torch.int32).view(2, exchange.max_rows, exchange.n)[
+        (epoch - 1) & 1
+    ]
+    # little-endian (tag << 16) | BF16: the low halves
+    low = stage[:rows].contiguous().view(torch.int16)[..., 0::2]
+    return low.contiguous().view(torch.bfloat16)
+
+
 def _build_tail(prefetch, model, ids: dict, group):
     """Slot engram_tail: (the tail, "") or (None, why not). Every Engram layer's tail is
-    checked against SGLang's gate (``engram_gate``) and attention-input combine
-    (``combine`` of the gated streams with the carried pre-mix) bit for bit at every width
-    it serves, on the rows SGLang's own lookup + WKV give; a failure or mismatch on any
-    rank leaves the slot off on every rank. The mailbox waits run in the same order on
-    every rank, as the executor's."""
+    checked bit for bit at every width it serves against the path it replaces: SGLang's
+    gate (``engram_gate``) of the rows the tail read from the mailbox (the collect's rows,
+    which build compared with SGLang's lookup + WKV already: bit for bit, or within
+    tolerance with slot engram_split_wkv) and SGLang's attention-input combine
+    (``combine`` of the gated streams with the carried pre-mix); a failure or mismatch on
+    any rank leaves the slot off on every rank. The mailbox waits run in the same order
+    on every rank, as the executor's."""
     from sglang.srt.layers.engram import engram_gate
     from sglang.srt.models.deepseek_v4_mhc import HcState, combine
 
@@ -624,11 +640,6 @@ def _build_tail(prefetch, model, ids: dict, group):
     for w, hash_ids in ids.items():
         if w > tail.max_rows:
             continue
-        # SGLang's rows (its lookup is a collective: every rank, in the same order)
-        want_kv = {}
-        for i, layer in prefetch.layers.items():
-            e = layer.engram
-            want_kv[i], _ = e.wkv(e.embed(hash_ids[:, e.layer_hash_index]).flatten(-2))
         gen = torch.Generator(device=device).manual_seed(1000 + w)
         inputs = {
             i: (
@@ -637,18 +648,19 @@ def _build_tail(prefetch, model, ids: dict, group):
             )
             for i in prefetch.layers
         }
-        got = {}
+        got, kv = {}, {}
         prefetch.issue(hash_ids)
         prefetch.reduce()
         for i in range(prefetch.gather_at, prefetch.last_layer + 1):
             prefetch.at_layer(i, collect=False)
             if i in prefetch.layers:
                 got[i] = tail(i, *inputs[i])
+                kv[i] = _mailbox_rows(prefetch.exchange, i, w)
         for i, layer in prefetch.layers.items():
             e = layer.engram
             streams, pre = inputs[i]
             gated = engram_gate(
-                streams, want_kv[i], e.q_weight, e.k_weight, e.eps, e.clamp_value
+                streams, kv[i], e.q_weight, e.k_weight, e.eps, e.clamp_value
             )
             quantized = []
             rows = combine(m.layers[i].attn_hc, HcState(gated, pre), quantized)
