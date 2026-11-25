@@ -758,6 +758,14 @@ class Boundaries:
             return None
         return w, float(eps)
 
+    def with_input(self, st: BoundaryState, streams, rows, values, scales) -> None:
+        """``with_residual``, and the next attention's input as SGLang's combine of the
+        new streams with the surviving pre-mix builds it (normed rows, MXFP8): its
+        ``pre`` then takes them as a fused post's (slot engram_tail)."""
+        state = st.hc.with_residual(streams)
+        state.input = _quantized(rows, values, scales)
+        st.hc = state
+
 
 # SGLang's fused MoE post quantizes the next input up to one 128-row scale tile
 SGLANG_QUANT_MAX_ROWS = 128

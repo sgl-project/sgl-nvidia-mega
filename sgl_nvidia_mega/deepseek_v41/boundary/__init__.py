@@ -6,8 +6,8 @@
 norm); ``post`` reduces a sublayer's output into the streams (all-reduce + mHC
 post) and, after attention, returns the MoE input (it folds the FFN's pre, as
 SGLang does). ``start`` / ``final`` open and close the streams around the layers;
-``materialize`` / ``set_residual`` serve the readers between layers (Engram, the
-draft's capture).
+``materialize`` / ``set_residual`` / ``set_input`` serve the readers between layers
+(Engram, the draft's capture).
 
 Today every function runs SGLang's stock decode boundary (``stock.py``): SGLang's
 own mHC functions in its stage boundary's order, without its stage objects. The
@@ -220,6 +220,15 @@ def open_stats_stream(st):
     """The stats stream of the currently open sublayer, or None."""
     opened = _state(st).open
     return None if opened is None else opened.stats_stream
+
+
+def set_input(st, residual, rows, values, scales) -> None:
+    """``set_residual``, with the next attention's input already built from it (slot
+    engram_tail): the normed ``rows`` [rows, hidden] BF16 and their MXFP8 ``values`` and
+    swizzled 128x4 ``scales``, as SGLang's combine builds them."""
+    bs = _state(st)
+    st.bound["boundary"].with_input(bs, residual, rows, values, scales)
+    st.state = bs.hc
 
 
 def pre(layer, sublayer: str, st, aux=None, need_input: bool = True):

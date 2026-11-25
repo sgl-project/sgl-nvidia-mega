@@ -29,6 +29,11 @@ later Engram layer's columns follow when the main stream reaches the layer
 from layer 0's MoE; at each Engram layer the main stream collects the layer's rows
 from its own mailbox (the only waiting kernel). The rows are SGLang's whole WKV GEMM
 bit for bit (no sum with zeros turns a -0.0 into +0.0); build checks every width.
+
+With slot ``engram_tail`` (tail.py) the layer's collect, gate and attention-input combine
+are one launch after hop B: ``at_layer`` then only joins the publish, and ``tail`` reads
+the rows from the mailbox itself; build checks the tail against SGLang's gate and combine
+at every width it serves.
 """
 
 from __future__ import annotations
@@ -65,6 +70,11 @@ SGLANG_READS = {
         "start_layer",
         "end_layer",
         "engram",
+        # slot engram_tail
+        "input_layernorm",
+        "self_attn",
+        "attn_hc",
+        "accepts_mxfp8_swizzled_input",
     ),
     "srt/layers/quantization/fp8.py": (
         "Fp8LinearMethod",
@@ -88,6 +98,8 @@ SGLANG_READS = {
         "rank_in_group",
         "cpu_group",
     ),
+    # slot engram_tail: the attention input SGLang's boundary builds at an Engram layer
+    "srt/models/deepseek_v4_mhc.py": ("HcState", "combine"),
 }
 
 MAX_ROWS = plan.ENGRAM_PREFETCH_MAX_ROWS
@@ -249,6 +261,9 @@ class EngramPrefetch:
     """The side stream, its persistent buffers and the two main-stream points."""
 
     exchange = None  # slot engram_publish: the mailbox exchange
+    # slot engram_tail: the one-launch collect + gate + attention input (tail.EngramTail)
+    tail = None
+    tail_reason = "stock (slot off)"
     whole = False  # every rank runs all the WKV columns
     # why every rank runs all the WKV columns ("": the quarters), for the summary
     whole_reason = ""
@@ -436,14 +451,17 @@ class EngramPrefetch:
             self._emb = None
             self._columns.clear()
 
-    def at_layer(self, i: int) -> None:
+    def at_layer(self, i: int, collect: bool = True) -> None:
         """Slot engram_publish, main stream at the start of layer ``i``: a later Engram
         layer's columns start on the side stream; at an Engram layer its rows are
-        collected (the last one also joins the side stream)."""
+        collected (the last one also joins the side stream). Without ``collect`` (slot
+        engram_tail) the main stream only joins the layer's publish: the tail, or
+        ``collect``, reads the rows."""
         self.start_late_project(i)
         if i in self.layers:
             self.join_published(i)
-            self.exchange.collect(i, self._rows_of(i, self.rows))
+            if collect:
+                self.collect(i)
 
     def collect_gate_combine_norm_mxfp8(
         self,
@@ -467,6 +485,11 @@ class EngramPrefetch:
             clamp_value=e.clamp_value,
             norm_eps=norm_eps,
         )
+
+    def collect(self, layer_id: int) -> None:
+        """Slot engram_publish: layer ``layer_id``'s rows from the mailbox, on the main
+        stream after its publish joined (``at_layer``)."""
+        self.exchange.collect(layer_id, self._rows_of(layer_id, self.rows))
 
     def gather(self) -> None:
         """Main stream at ``gather_at``: the zero-padded quarters summed into every
@@ -561,6 +584,92 @@ def _quarter_mismatch(prefetch, ids: dict) -> str:
     return mismatch
 
 
+def _build_tail(prefetch, model, ids: dict, group):
+    """Slot engram_tail: (the tail, "") or (None, why not). Every Engram layer's tail is
+    checked against SGLang's gate (``engram_gate``) and attention-input combine
+    (``combine`` of the gated streams with the carried pre-mix) bit for bit at every width
+    it serves, on the rows SGLang's own lookup + WKV give; a failure or mismatch on any
+    rank leaves the slot off on every rank. The mailbox waits run in the same order on
+    every rank, as the executor's."""
+    from sglang.srt.layers.engram import engram_gate
+    from sglang.srt.models.deepseek_v4_mhc import HcState, combine
+
+    from sgl_nvidia_mega.deepseek_v41.engram import tail as engram_tail
+
+    m = model.model
+    why, layers = "", {}
+    for i, layer in prefetch.layers.items():
+        decoder = m.layers[i]
+        why = engram_tail.reason(layer.engram, decoder.input_layernorm)
+        if not why and not decoder.self_attn.accepts_mxfp8_swizzled_input():
+            why = "the attention takes no MXFP8 input"
+        if why:
+            why = f"layer {i}: {why}"
+            break
+        layers[i] = (layer.engram, decoder.input_layernorm)
+    error = _any_error(group, why)
+    if error:
+        return None, error
+    tail = None
+    try:
+        tail = engram_tail.EngramTail(prefetch.exchange, layers)
+        error = ""
+    except Exception as e:  # gathered: the slot is then off on every rank
+        error = f"{type(e).__name__}: {e}"
+    error = _any_error(group, error)
+    if error:
+        return None, error
+    mismatch = ""
+    device = prefetch.looked.device
+    for w, hash_ids in ids.items():
+        if w > tail.max_rows:
+            continue
+        # SGLang's rows (its lookup is a collective: every rank, in the same order)
+        want_kv = {}
+        for i, layer in prefetch.layers.items():
+            e = layer.engram
+            want_kv[i], _ = e.wkv(e.embed(hash_ids[:, e.layer_hash_index]).flatten(-2))
+        gen = torch.Generator(device=device).manual_seed(1000 + w)
+        inputs = {
+            i: (
+                torch.randn((w, 4, 5120), device=device, generator=gen).bfloat16(),
+                torch.rand((w, 4), device=device, generator=gen),
+            )
+            for i in prefetch.layers
+        }
+        got = {}
+        prefetch.issue(hash_ids)
+        prefetch.reduce()
+        for i in range(prefetch.gather_at, prefetch.last_layer + 1):
+            prefetch.at_layer(i, collect=False)
+            if i in prefetch.layers:
+                got[i] = tail(i, *inputs[i])
+        for i, layer in prefetch.layers.items():
+            e = layer.engram
+            streams, pre = inputs[i]
+            gated = engram_gate(
+                streams, want_kv[i], e.q_weight, e.k_weight, e.eps, e.clamp_value
+            )
+            quantized = []
+            rows = combine(m.layers[i].attn_hc, HcState(gated, pre), quantized)
+            if not quantized:
+                mismatch = (
+                    mismatch or f"layer {i} at {w} rows: SGLang's combine is not MXFP8"
+                )
+                continue
+            q, sf = quantized[0]
+            for name, a, b in zip(
+                ("gated", "rows", "MXFP8", "scales"), got[i], (gated, rows, q, sf)
+            ):
+                same = a.shape == b.shape and torch.equal(
+                    a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+                )
+                if not mismatch and not same:
+                    mismatch = f"layer {i} at {w} rows: the {name} are not SGLang's"
+    error = _any_error(group, mismatch)
+    return (None, error) if error else (tail, "")
+
+
 def _supports_wkv_ll(engrams: dict) -> bool:
     """Whether slot engram_wkv_ll can serve these Engram WKV weights."""
     from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
@@ -581,11 +690,13 @@ def build(
     group,
     publish: bool = False,
     split_wkv: bool = False,
+    tail: bool = False,
     wkv_ll: bool = False,
     fused_gate: bool = False,
 ):
     """The Engram prefetch, or None, and the reason it is off (``publish``: slot
-    engram_publish, the mailbox exchange; ``split_wkv``: slot engram_split_wkv, each rank
+    engram_publish, the mailbox exchange; ``tail``: slot engram_tail, on that exchange;
+    ``split_wkv``: slot engram_split_wkv, each rank
     takes its WKV column quarter even where FlashInfer runs the quarter's N with another
     K order than SGLang's whole GEMM, split-K at TP8; the rows are then compared with
     SGLang's by value, within SPLIT_WKV_TOLERANCE; ``wkv_ll``: slot engram_wkv_ll, the
@@ -698,4 +809,11 @@ def build(
                 mismatch = f"layer {i} at {w} rows: not SGLang's rows"
     prefetch.kv = None
     error = _any_error(group, mismatch)
-    return (None, error) if error else (prefetch, "")
+    if error:
+        return None, error
+    if tail and prefetch.exchange is not None:
+        prefetch.tail, why = _build_tail(prefetch, model, ids, group)
+        prefetch.tail_reason = why or "built, checked bit for bit"
+    elif tail:
+        prefetch.tail_reason = "needs the mailbox exchange (slot engram_publish)"
+    return prefetch, ""
