@@ -93,7 +93,10 @@ def build(model, ctx, group) -> Boundaries:
             hop_b="hop_b" in runtime.SLOTS,
             early_trigger="early_trigger" in runtime.SLOTS,
             hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS,
-            hop_a_start_trigger="hop_a_start_trigger" in runtime.SLOTS,
+            # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
+            hop_a_start_trigger=runtime.default_takes(
+                "hop_a_start_trigger", m.layers[m.start_layer].self_attn.n_local_heads
+            ),
             seam="moe_seam" in runtime.SLOTS,
             batch2="hop_a_batch2" in runtime.SLOTS,
             hop_b_wide="hop_b_wide" in runtime.SLOTS,

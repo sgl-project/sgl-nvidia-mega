@@ -9,6 +9,9 @@ import pytest
 
 from sgl_nvidia_mega.deepseek_v41 import plan, runtime
 
+# the Rubin MoE slots a default start takes wherever they build
+MOE_FOUR = frozenset({"moe_persistent", "moe_seam", "moe_front", "draft_moe_front"})
+
 NUMERICS_DEFAULT_ON = {
     "swapab_h8",
     "wo_a_g1",
@@ -31,9 +34,11 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 48
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 88
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 53
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 93
     assert runtime.TP8_DEFAULT_SLOTS <= on
+    assert runtime.RUBIN_ATTN_TP8_SLOTS <= on & runtime.SM107_ONLY_SLOTS
+    assert MOE_FOUR <= on & runtime.SM107_ONLY_SLOTS
 
 
 def test_the_shipped_list_needs_no_opt_in_slot(monkeypatch):
@@ -60,6 +65,10 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "markov_shard_logits",
         "target_lm_head_xload",
         "shared_down_ll",
+        "draft_moe_front",
+        "moe_front",
+        "moe_persistent",
+        "moe_seam",
     ):
         assert slot in on and slot not in runtime.NUMERICS_CHANGE_SLOTS
     assert runtime.NUMERICS_CHANGE_SLOTS <= set(
@@ -111,6 +120,7 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
         "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},
         "wo_a_g1": {"attn_core_lean", "attn_core_lean_window_split"},
         "attn_core_lean": {"attn_core_lean_window_split"},
+        "gate_route_early": {"draft_moe_front", "moe_front"},
     }
     rest = set(runtime.SHIPPED_SLOTS) - {slot} - needed_by.get(slot, set())
     monkeypatch.setattr(runtime, "SLOTS", frozenset(rest))
@@ -138,6 +148,9 @@ def test_window_split_requires_core_lean(monkeypatch):
         (False, "attn_core_lean", 8, "v4", False),
         (True, "attn_core_lean", 8, "v4", True),
         (False, "gate_route", 16, "v4", True),
+        (False, "hop_a_start_trigger", 8, "v4", True),
+        (False, "hop_a_start_trigger", 16, "v4", False),
+        (True, "hop_a_start_trigger", 16, "v4", True),
     ],
     ids=[
         "tp8_default",
@@ -148,6 +161,9 @@ def test_window_split_requires_core_lean(monkeypatch):
         "core_lean_v4_left_off",
         "core_lean_listed",
         "other_default_at_tp4",
+        "hop_a_start_trigger_tp8_default",
+        "hop_a_start_trigger_tp4_default_left_off",
+        "hop_a_start_trigger_tp4_listed",
     ],
 )
 def test_where_a_default_start_takes_a_slot(
@@ -172,6 +188,28 @@ def test_where_a_default_start_takes_a_slot(
     assert (slot in runtime.slots_here(heads)) is takes
 
 
+@pytest.mark.parametrize("slot", sorted(MOE_FOUR | runtime.RUBIN_ATTN_TP8_SLOTS))
+@pytest.mark.parametrize("heads", [16, 8])
+@pytest.mark.parametrize("directory", ["sm107", "sm103"])
+def test_a_default_start_takes_the_rubin_slots_where_they_build(
+    monkeypatch, slot, heads, directory
+):
+    """On Rubin a default start takes the four MoE slots at any attention width (their
+    builds decide where they serve) and the RUBIN_ATTN_TP8_SLOTS at attention TP8 only;
+    off Rubin it takes none of these sm107-only slots."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: directory)
+    want = directory == "sm107" and (
+        slot in MOE_FOUR or heads == runtime.TP8_LOCAL_HEADS
+    )
+    assert runtime.default_takes(slot, heads) is want
+    assert (slot in runtime.slots_here(heads)) is want
+
+
 # The slot lists the submitted Rubin layouts were measured with, listed in full: the TP4
 # PD decode (attention TP4, MoE TP4: 1-8 requests of 6 rows) and TP8 EP1 at one request
 MEASURED_TP4_DECODE = frozenset(
@@ -186,7 +224,8 @@ MEASURED_TP4_DECODE = frozenset(
     target_lm_head_xload two_shot draft_lm_head markov markov_lowlat
     markov_shard_logits markov_tail draft draft_attn draft_gate draft_moe draft_post
     draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
-    draft_stage0_table draft_swapab draft_tail draft_wo_a draft_wo_b_ll
+    draft_stage0_table draft_swapab draft_tail draft_wo_a draft_wo_b_ll moe_persistent
+    moe_seam moe_front draft_moe_front
     attn_q_cluster wo_b_publish_split swapab_h8 wo_a_g1 draft_hop moe_balanced
     engram_publish
     """.split()
@@ -197,15 +236,15 @@ MEASURED_TP8_C1 = frozenset(
     attn_index_weights_bf16 attn_indexer attn_indexer_fused attn_indexer_logits_q6
     attn_indexer_narrow attn_q_cluster attn_q_norm_gemm attn_qkv_a attn_qkv_a_bf16
     aux_mean_stats draft draft_attn draft_embed draft_final_collapse
-    draft_gate draft_hop draft_lm_head draft_moe draft_post
+    draft_gate draft_hop draft_lm_head draft_moe draft_moe_front draft_post
     draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
     draft_stage0_first draft_stage0_table draft_swapab draft_tail draft_wo_a
     draft_wo_b_ll early_trigger embed engram engram_publish
     gate gate_route gate_route_early gate_route_quant gate_wide gemm2_pipe
-    gemm2_reg_pool hc_coeff_fused hc_prenorm hop_a hop_a_batch2
+    gemm2_reg_pool hc_coeff_fused hc_prenorm hop_a hop_a_batch2 hop_a_start_trigger
     hop_b hop_b_start_trigger hop_b_wide hop_mbar index_q_mxfp8_in kv_before_wait
-    markov markov_lowlat markov_shard_logits markov_tail moe moe_balanced
-    prologue_fork req_pos_once sched_ahead shared_fold
+    markov markov_lowlat markov_shard_logits markov_tail moe moe_balanced moe_front
+    moe_persistent moe_seam prologue_fork req_pos_once sched_ahead shared_fold
     shared_fold_early_release shared_fold_quant shared_ll swapab_h8 target_lm_head
     target_lm_head_mxfp8 target_lm_head_xload two_shot wo_a_g1
     wo_b_publish_split
@@ -326,6 +365,19 @@ def test_an_sm107_only_slot_off_rubin_is_declined_on_a_default_start_else_refuse
         assert runtime.default_takes(slot, 16)
 
 
+def test_a_gb300_start_names_every_listed_sm107_only_slot(monkeypatch):
+    """One reason per named sm107-only slot, and none for the others listed with it."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.setenv(runtime.SLOTS_ENV, "moe_persistent,moe_seam,attn_wo_a_fp8")
+    monkeypatch.setattr(runtime, "SLOTS", runtime._requested_slots())
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    assert [r for r in runtime.slot_reasons() if "sm107-only" in r] == [
+        f"{runtime.SLOTS_ENV}: slot moe_persistent is sm107-only; this GPU is sm103",
+        f"{runtime.SLOTS_ENV}: slot moe_seam is sm107-only; this GPU is sm103",
+    ]
+
+
 def test_a_gb300_default_start_at_tp8_takes_no_sm107_only_slot(monkeypatch):
     """The crash this guards: a GB300 default start at attention TP8 took
     hop_a_start_trigger and splat it into sm103's build_hop."""
@@ -374,6 +426,30 @@ def test_a_gb300_default_start_takes_no_sm107_only_slot(monkeypatch):
     monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
     monkeypatch.setattr(arch, "directory", lambda: "sm103")
     assert not [s for s in runtime.SM107_ONLY_SLOTS if runtime.takes(s)]
+
+
+def test_a_listed_sm107_only_slot_says_why_the_start_refuses_off_rubin(monkeypatch):
+    """A listed slot must build; one whose code is sm107-only names itself and the GPU's
+    kernel directory off Rubin, not as a failed build. Real build failures keep the
+    builds' reasons, and on Rubin the slot is an ordinary failed build."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    why = runtime.requested_unbuilt_error(["moe_seam"], "hop A: built")
+    assert "slot moe_seam is sm107-only; this GPU is sm103" in why
+    assert "built at no width" not in why
+    why = runtime.requested_unbuilt_error(
+        ["hop_b_wide", "moe_persistent", "moe_seam"], "r"
+    )
+    assert "slot moe_persistent is sm107-only; this GPU is sm103" in why
+    assert "slot moe_seam is sm107-only; this GPU is sm103" in why
+    assert "requested slots ['hop_b_wide'] built at no width (r)" in why
+    monkeypatch.setattr(arch, "directory", lambda: "sm107")
+    why = runtime.requested_unbuilt_error(["moe_seam"], "r")
+    assert (
+        why == "NVIDIA megakernel: requested slots ['moe_seam'] built at no width (r)"
+    )
 
 
 def test_the_sm103_only_slots_are_slots_and_no_slot_has_two_directories():
@@ -444,7 +520,7 @@ def _requested(monkeypatch, raw):
 
 
 def test_a_bare_list_is_not_a_default_start(monkeypatch):
-    assert _requested(monkeypatch, "hop_b_wide,hop_b") == {"hop_b_wide", "hop_b"}
+    assert _requested(monkeypatch, "moe_front,hop_b") == {"moe_front", "hop_b"}
     assert not runtime.default_start()
     assert _requested(monkeypatch, "") == set()
     assert not runtime.default_start()

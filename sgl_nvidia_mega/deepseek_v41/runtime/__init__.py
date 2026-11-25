@@ -59,6 +59,10 @@ DEFAULT_ON_SLOTS = (
     "draft_stage0_first",
     "draft_embed",
     "draft_final_collapse",
+    # hop_a_start_trigger: hop A's Lamport consumer releases its dependents (the router,
+    # the shared expert's quant, the next mix's coefficients) at its start, not after its
+    # poll, so their prologues and weight loads overlap the poll (bitwise; attention TP8)
+    "hop_a_start_trigger",
     # numerics changes (NUMERICS_CHANGE_SLOTS)
     "swapab_h8",
     "wo_a_g1",
@@ -382,9 +386,6 @@ OPT_IN_SLOTS = (
     # triggers at its start, so hop B's finalize polls the rows as they land and publishes
     # before GEMM2's grid completes (sm107/moe/persistent_pair.py; bitwise)
     "moe_seam",
-    # hop_a_start_trigger: hop A's Lamport consumer lets the router GEMM launch at its
-    # start, so the router's weight loads overlap the poll (sm107; bitwise)
-    "hop_a_start_trigger",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -894,7 +895,11 @@ def build(model, ctx):
         "hc_prenorm": bound["boundary"].prenorm,
         "hc_coeff_fused": bound["boundary"].prenorm and bool(prenorm.fused()),
         "early_trigger": "early_trigger" in SLOTS and facts.hop_a,
-        "hop_a_start_trigger": "hop_a_start_trigger" in SLOTS and facts.hop_a,
+        "hop_a_start_trigger": facts.hop_a
+        and default_takes(
+            "hop_a_start_trigger",
+            model.model.layers[model.model.start_layer].self_attn.n_local_heads,
+        ),
         "hop_a_batch2": any(
             s.hop_a and w > slot_plan.HOP_A_BATCH1_ROWS for w, s in slots.items()
         ),
