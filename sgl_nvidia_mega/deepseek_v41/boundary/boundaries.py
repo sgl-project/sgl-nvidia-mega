@@ -142,6 +142,8 @@ class Boundaries:
     """The boundaries of the target model's layers, built once from the loaded
     model: each layer's next-sublayer boundaries are load-time facts."""
 
+    draft_mxfp8: frozenset = frozenset()
+
     def __init__(
         self,
         layers,
@@ -178,6 +180,10 @@ class Boundaries:
         self.hop_b = hop_b and hop_a is not None  # the MoE post on hop A's mailbox
         # slot draft_hop: both posts of the draft's stages on the draft's own mailbox
         self.draft_hop = draft_hop  # draft_hop.DraftHop, or None
+        # slot draft_seam with draft_qkv_a_ll: the stages whose ported wq_a + wkv GEMM
+        # reads the 128x4 MXFP8 rows the draft hop writes at 1-8 rows (set by the draft
+        # build once its attention is built; SGLang's DSparkAttention takes no MXFP8)
+        self.draft_mxfp8 = frozenset()
         # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
         # (and folds the model's final RMSNorm when head_norm is a BF16 RMSNorm)
         self.final_collapse = final_collapse and self.hop_b
@@ -273,13 +279,22 @@ class Boundaries:
         mhc.fork_stats_stream(stream)
         if aux is not None:
             aux.append(self._aux_mean(streams, stream, st))
-        quantized = [] if attention and self._attn_mxfp8[layer.layer_id] else None
+        quantized = [] if attention and self._takes_mxfp8(layer, state) else None
         hc = layer.attn_hc if attention else layer.ffn_hc
         x = mhc.combine(hc, state, quantized) if need_input else None
         stats = state.stats
         state.release()
         st.open = Open(streams, stats, stream)
         return x, (quantized[0] if quantized else None)
+
+    def _takes_mxfp8(self, layer, state) -> bool:
+        """Whether the attention's input comes with its MXFP8 rows: SGLang's answer, or a
+        draft stage's (slot draft_seam) where the draft hop wrote them."""
+        if self._attn_mxfp8[layer.layer_id]:
+            return True
+        return layer.layer_id in self.draft_mxfp8 and isinstance(
+            state.input, self._mhc.HcQuantized
+        )
 
     def stage_input(self, layer, streams: torch.Tensor):
         """The attention input ``pre`` builds for ``layer`` from fresh ``streams``
@@ -661,7 +676,7 @@ class Boundaries:
                 )
                 st.final_normed = False
             return mhc.HcState(updated, pre)
-        if not (nxt is not None and _quantizes(nxt, rows)):
+        if not self._next_quantizes(layer, nxt, rows, hop):
             updated, _ = hop.finalize(*args, None, None, 0.0, rows=rows)
             return mhc.HcState(updated, pre)
         hidden = opened.streams.shape[-1]
@@ -680,6 +695,22 @@ class Boundaries:
             mxfp8_out=out,
         )
         return mhc.HcState(updated, pre, _quantized(normed, q, sf, row_tiles))
+
+    def _next_quantizes(self, layer, nxt, rows: int, hop) -> bool:
+        """Whether the MoE post writes the next attention input as MXFP8 rows: SGLang's
+        rule, or on the draft hop (slot draft_seam) at 1-8 rows for a stage whose ported
+        wq_a + wkv GEMM reads the 128x4 rows (draft_qkv_a_ll), in place of hc_combine's
+        norm and a quantize launch before it."""
+        if nxt is None:
+            return False
+        if _quantizes(nxt, rows):
+            return True
+        return (
+            hop is self.draft_hop
+            and nxt.norm_fusable
+            and rows <= mxfp8_ll.MAX_ROWS
+            and self._next_layer.get(layer.layer_id) in self.draft_mxfp8
+        )
 
     def _row_tiles(self, layer_id: int, rows: int) -> bool:
         """Whether hop B writes the next input's scales per 8-row tile: past 8 rows, when

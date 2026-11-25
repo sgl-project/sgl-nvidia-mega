@@ -117,9 +117,14 @@ class FusedQkvA:
         # the target wqkv_a's shape) in place of SGLang's dense dispatch
         self.ll = ll and mxfp8_ll.supported() and weight.is_contiguous()
 
-    def __call__(self, x):
+    def __call__(self, x, x_quant=None):
+        """``x_quant``: ``x`` as the draft hop's 128x4 MXFP8 rows (slot draft_seam), which
+        the low-latency GEMM reads in place of quantizing ``x`` again."""
         if self.ll and 0 < x.shape[0] <= mxfp8_ll.MAX_ROWS:
-            q, sf = mxfp8_ll.quantize(x)
+            if x_quant is not None:
+                q, sf = x_quant.data, x_quant.scales
+            else:
+                q, sf = mxfp8_ll.quantize(x)
             f = self.fused
             return mxfp8_ll.linear(
                 q, sf.reshape(-1), f.weight, f.weight_scale_inv_swizzled
@@ -331,10 +336,20 @@ def stage0_takes(attn, kernels: Optional[Kernels], rows: int, fb, view) -> bool:
 
 
 def forward(
-    attn, x, positions, fb, *, kernels: Kernels, view, stage0=None, before_kv=None
+    attn,
+    x,
+    positions,
+    fb,
+    *,
+    kernels: Kernels,
+    view,
+    stage0=None,
+    before_kv=None,
+    x_quant=None,
 ):
     """``DSparkAttention.forward(..., defer_all_reduce=True)`` with ``kernels``; ``view``:
     the draft forward's ``ForwardView`` (its KV pool, metadata and attention).
+    ``x_quant``: ``x`` as MXFP8 rows (the boundary's, slot draft_seam), or None.
     ``stage0`` (slot draft_stage0_table, where ``stage0_takes``): ``(q, kv)`` gathered
     from the token table in place of ``x``'s query and K/V kernels (``x`` is then None)."""
     from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -388,7 +403,11 @@ def forward(
         return kv
 
     # the fused GEMM runs before the fork; the side stream takes its kv columns
-    qkv_a = kernels.qkv_a(x) if kernels.qkv_a is not None and stage0 is None else None
+    qkv_a = (
+        kernels.qkv_a(x, x_quant)
+        if kernels.qkv_a is not None and stage0 is None
+        else None
+    )
 
     def query():
         if stage0 is not None:

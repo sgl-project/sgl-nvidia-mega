@@ -148,6 +148,11 @@ def _boundary(built, stages, name):
     if name == "draft_seam":
         if not bound.cross_layer:
             return DECLINED, "needs draft_post"
+        if getattr(bound, "draft_mxfp8", None):
+            return BUILT, (
+                f"the draft hop writes stages {sorted(bound.draft_mxfp8)}' input as "
+                "MXFP8 rows at 1-8 rows (draft_qkv_a_ll's GEMM reads them)"
+            )
         if not any(bound._attn_mxfp8.values()):
             return (
                 BUILT,

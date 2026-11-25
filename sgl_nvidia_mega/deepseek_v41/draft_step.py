@@ -182,6 +182,12 @@ class DraftDecode(DraftProposal):
         self._attn = draft_attention.build(stages, slots) if binding is not None else {}
         if self._attn and torch.cuda.is_available():
             draft_attention.precompile(stages, self._attn, self.widths)
+        # slot draft_seam: the draft hop writes the MXFP8 rows of the stages whose
+        # wq_a + wkv GEMM is the low-latency one (draft_qkv_a_ll)
+        if hop is not None and "draft_seam" in slots:
+            self._bound["boundary"].draft_mxfp8 = frozenset(
+                i for i, k in self._attn.items() if k.qkv_a is not None and k.qkv_a.ll
+            )
         # slot draft_stage0_table: allocated, filled and checked at the first eager forward
         self._stage0 = None  # draft_stage0.Stage0Table once filled
         self._stage0_reason = "not requested"
@@ -615,6 +621,7 @@ def attention_step(stage, x, st, ported, view=None, stage0=None, before_kv=None)
             kernels=kernels,
             view=view,
             before_kv=before_kv,
+            x_quant=st.x_quant,
         )
 
 
