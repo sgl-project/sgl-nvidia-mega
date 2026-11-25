@@ -203,6 +203,7 @@ def _boundaries(calls, hop):
     b.hop_b, b.cross_layer, b.prenorm = False, True, False
     b.final_collapse = False
     b.draft_hop = hop
+    b._seam = None  # slot moe_seam off
     b._mhc_fusions = True
     b._served = set()
     b._ffn_next = {
