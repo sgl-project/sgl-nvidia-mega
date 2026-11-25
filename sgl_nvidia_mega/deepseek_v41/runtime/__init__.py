@@ -620,6 +620,14 @@ def _engram_built(prefetch) -> str:
     return note
 
 
+def _engram_tail_note(prefetch) -> str:
+    """The build failure's note on a requested Engram tail that is off."""
+    if "engram_tail" not in SLOTS or getattr(prefetch, "tail", None) is not None:
+        return ""
+    why = getattr(prefetch, "tail_reason", "") or "no Engram prefetch"
+    return f"; Engram tail: {why}"
+
+
 def slot_reasons() -> list[str]:
     """Why the requested slots cannot be served ([] when they can)."""
     known = (*SHIPPED_SLOTS, *OPT_IN_SLOTS, *OPT_IN_COVERAGE)
@@ -1199,7 +1207,8 @@ def build(model, ctx):
                 f"{getattr(bound['moe'], 'shared_reason', '') or 'built'}; early router: "
                 f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; moe_front: "
                 f"{getattr(bound['moe'], 'front_reason', '') or 'built'}; embedding: "
-                f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'}",
+                f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'}"
+                f"{_engram_tail_note(engram.prefetch)}",
             )
         )
     # the requested slots that serve: a slot built but not requested (hop_mbar,
