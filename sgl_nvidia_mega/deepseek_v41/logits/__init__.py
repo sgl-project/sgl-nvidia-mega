@@ -251,7 +251,7 @@ def target_lm_head_reason(lm, *, mxfp8: bool = False) -> str:
 
 def build(model, ctx, group):
     """Slot target_lm_head's stand-in (tuned), or None; ``st.bound["logits"]``."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, default_takes
 
     if "target_lm_head" not in SLOTS:
         return None
@@ -276,7 +276,9 @@ def build(model, ctx, group):
         pinned="lm_head_pinned_tactic" in SLOTS,
         mxfp8=copy,
         xload="target_lm_head_xload" in SLOTS,
-        ll="target_lm_head_ll" in SLOTS and arch.kernels("mxfp8_ll").supported(),
+        # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
+        ll=default_takes("target_lm_head_ll", _local_heads(model))
+        and arch.kernels("mxfp8_ll").supported(),
     )
     head.quant_method.tune()
     error = check_against_sglang(model, head)
@@ -287,6 +289,11 @@ def build(model, ctx, group):
         )
         return None
     return head
+
+
+def _local_heads(model) -> int:
+    m = model.model
+    return m.layers[m.start_layer].self_attn.n_local_heads
 
 
 def check_against_sglang(model, head) -> str:

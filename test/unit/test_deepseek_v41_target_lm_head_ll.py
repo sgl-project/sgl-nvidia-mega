@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot target_lm_head_ll: the target's 1-8 rows on FlashInfer's low-latency MXFP8 GEMM
+"""Slot target_lm_head_ll (default at attention TP8): the target's 1-8 rows on FlashInfer's low-latency MXFP8 GEMM
 (W8A8) over the shard's MXFP8 copy, the input from ``head``'s one combine + RMSNorm +
 MXFP8 launch when it wrote it for these rows."""
 
@@ -14,8 +14,12 @@ from sgl_nvidia_mega.deepseek_v41 import logits, runtime
 N, K = 16160, 5120
 
 
-def test_slot_is_opt_in_needs_the_mxfp8_copy_and_is_a_numerics_change(monkeypatch):
-    assert "target_lm_head_ll" in runtime.OPT_IN_SLOTS
+def test_slot_is_a_tp8_default_needs_the_mxfp8_copy_and_is_a_numerics_change(
+    monkeypatch,
+):
+    assert "target_lm_head_ll" in runtime.DEFAULT_ON_SLOTS
+    assert "target_lm_head_ll" in runtime.TP8_DEFAULT_SLOTS
+    assert "target_lm_head_ll" not in runtime.OPT_IN_SLOTS
     assert "target_lm_head_ll" in runtime.NUMERICS_CHANGE_SLOTS
     monkeypatch.setattr(
         runtime, "SLOTS", frozenset({"target_lm_head", "target_lm_head_ll"})

@@ -82,6 +82,12 @@ DEFAULT_ON_SLOTS = (
     # on the ready handoff and an SM reserve (sm107/moe/persistent_pair.py; bitwise)
     "moe_seam",
     # numerics changes (NUMERICS_CHANGE_SLOTS)
+    # target_lm_head_ll (target LM head): with target_lm_head_mxfp8, the 1-8 rows
+    # on FlashInfer's low-latency MXFP8 GEMM (W8A8: the head's input as MXFP8 too), its
+    # input from one combine + RMSNorm + MXFP8 launch (SGLang's hc_combine_norm_mxfp8) in
+    # place of the combine, the norm and the weight stream (attention TP8: its tactics
+    # are tuned for the TP8 vocabulary shard)
+    "target_lm_head_ll",
     "swapab_h8",
     "wo_a_g1",
     "target_lm_head",
@@ -436,11 +442,6 @@ DRAFT_SLOTS = frozenset(
 # by the inverse RMS: no norm launch; a numerics change (the RMS scale moves past the
 # quantization; wqkv_a's output stays bitwise)
 OPT_IN_SLOTS = (
-    # target_lm_head_ll (target LM head): with target_lm_head_mxfp8, the 1-8 rows
-    # on FlashInfer's low-latency MXFP8 GEMM (W8A8: the head's input as MXFP8 too), its
-    # input from one combine + RMSNorm + MXFP8 launch (SGLang's hc_combine_norm_mxfp8) in
-    # place of the combine, the norm and the weight stream; a numerics change
-    "target_lm_head_ll",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",

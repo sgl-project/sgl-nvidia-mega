@@ -55,8 +55,17 @@ def _lm_head(dtype=torch.bfloat16):
     return SimpleNamespace(weight=weight, quant_method=UnquantizedEmbeddingMethod())
 
 
+def _layers(local_heads=16):
+    """The decoder stand-in the build reads the attention's local head count from (the
+    slots TP8_DEFAULT_SLOTS gate: 16 heads keeps them to the listed slots)."""
+    attn = SimpleNamespace(n_local_heads=local_heads)
+    return SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)], start_layer=0)
+
+
 def _model(**proc):
-    return SimpleNamespace(lm_head=_lm_head(), logits_processor=_processor(**proc))
+    return SimpleNamespace(
+        lm_head=_lm_head(), logits_processor=_processor(**proc), model=_layers()
+    )
 
 
 def test_sglang_routes_the_stand_in_to_its_quant_method_and_its_own_head_not():

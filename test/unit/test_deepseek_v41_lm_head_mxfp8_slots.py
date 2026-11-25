@@ -154,7 +154,11 @@ def _model():
     torch.nn.Module.__init__(proc)
     proc.use_fp32_lm_head, proc.rl_on_policy_target = False, None
     head = SimpleNamespace(weight=_weight(), quant_method=UnquantizedEmbeddingMethod())
-    return SimpleNamespace(lm_head=head, logits_processor=proc)
+    # the build reads the attention's local head count (TP8_DEFAULT_SLOTS); 16 heads keeps
+    # the head's slots to the listed ones
+    attn = SimpleNamespace(n_local_heads=16)
+    layers = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)], start_layer=0)
+    return SimpleNamespace(lm_head=head, logits_processor=proc, model=layers)
 
 
 def test_the_slots_need_their_low_m_heads(monkeypatch):
