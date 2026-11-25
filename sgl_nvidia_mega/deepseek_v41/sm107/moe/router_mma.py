@@ -62,11 +62,61 @@ def gate_route_release() -> int:
     return int(value)
 
 
+# slot draft_moe_front: where its launch releases GEMM1. 4 (default): the router
+# CTAs after their cluster reduction (SGLang's router kernel's point) and the gate CTA at
+# entry, so GEMM1 launches while the gate polls and takes the top-k and its launch hides
+# under them, yet after the shared expert's fork at hop A's end has its SMs; the gate CTA
+# (router CTAs at their weight loads, router_mma.cu FRONT_RELEASE) after the top-k (3:
+# gate_route_early's point, which measured ~0.3 us later at L0: the front completes too
+# soon after its top-k to hide GEMM1's launch), after its grid-dependency wait (1), at entry
+# (0) or never (2, GEMM1 at the grid's completion). Every point is bitwise.
+FRONT_RELEASE_ENV = "SGL_NVIDIA_MEGA_DRAFT_MOE_FRONT_RELEASE"
+FRONT_RELEASES = (0, 1, 2, 3, 4)
+
+
+def front_release() -> int:
+    value = os.environ.get(FRONT_RELEASE_ENV, "4")
+    if value not in tuple(str(r) for r in FRONT_RELEASES):
+        raise ValueError(
+            f"{FRONT_RELEASE_ENV} must be one of {FRONT_RELEASES}, got {value!r}"
+        )
+    return int(value)
+
+
 SYMBOL = "dsv41_router_mma"
 # rows of one token tile: the plugin's decode widths (1-8 rows) take one tile per CTA
 TILE_M = 8
 MAX_ROWS = 8
 TILE_N = 16
+# the gate references the ROUTER_FIRST routing slots (router_mma.cu), which the
+# MoE fronts build on, score as (the warp router's, whose float operations gate_topk.cuh
+# writes as PTX; the Triton reference needs flush-to-zero options that would reach the
+# router's own sums), and the hidden width the routed input's quant covers
+FIRST_REFERENCES = (1, 2)
+FIRST_HIDDEN = 5120  # route_quant.cuh kHidden
+# slot draft_moe_front: the ROUTER_FRONT build (router_mma.cu), the router and the
+# one-launch top-k + route record + routed-input quant in one grid, for these routers
+# (experts, top_k): the DSpark draft's. Its headers: ROUTER_FIRST's and route.cuh.
+FRONT_VARIANTS = frozenset({(128, 3)})
+FRONT_HEADERS = ("gate_topk.cuh", "route.cuh", "route_quant.cuh")
+_front_slots: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def front_slots(device: torch.device, experts: int) -> torch.Tensor:
+    """Slot draft_moe_front: the device's posted routing slots ([MAX_ROWS, experts]
+    uint64 as int64, all ones between launches: the gate CTA re-arms what it reads). One
+    buffer for every layer: each launch's routers post after their PDL wait, which follows
+    the previous launch's grid. Allocated at bind, never inside a capture."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _front_slots.get((index, experts))
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "the draft_moe_front slots are allocated before graph capture"
+            )
+        buf = torch.full((MAX_ROWS, experts), -1, dtype=torch.int64, device=device)
+        _front_slots[(index, experts)] = buf
+    return buf
 
 
 @cache
@@ -77,14 +127,21 @@ def load_router_mma(
     warps: int,
     cluster: int,
     early_release: bool = True,
+    front: Optional[tuple[int, int, int]] = None,
 ):
     """The router GEMM for an [n, k] BF16 weight on SGLang's (warps, cluster) schedule, one
     token tile per CTA; ``early_release`` False keeps SGLang's release point (after the
-    cluster reduction), for the kernel tests and the chain bench."""
+    cluster reduction), for the kernel tests and the chain bench. ``front`` = (reference,
+    top_k, release) (slot draft_moe_front): the ROUTER_FRONT build, whose grid
+    also takes the top-k and builds the route record (one more cluster), scoring as
+    ``reference`` (1 or 2), releasing its dependents at ``release`` (gate_route.cuh's
+    points)."""
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
+        if front is not None and front[2] == 4:
+            early_release = False  # the routers release after their cluster reduction
         options = (
             "-std=c++17",
             f"-DROUTER_N={n}",
@@ -97,8 +154,28 @@ def load_router_mma(
         name = f"router_mma_n{n}_k{k}_w{warps}_c{cluster}" + (
             "" if early_release else "_late"
         )
+        headers = None
+        if front is not None:
+            reference, top_k, release = front
+            if reference not in FIRST_REFERENCES:
+                raise ValueError(
+                    f"slot draft_moe_front scores as gate reference {FIRST_REFERENCES}, "
+                    f"got {reference}"
+                )
+            if (n, top_k) not in FRONT_VARIANTS:
+                raise ValueError(f"no draft_moe_front build for ({n}, top-{top_k})")
+            if release not in FRONT_RELEASES:
+                raise ValueError(f"no draft_moe_front release point {release}")
+            options += (
+                "-DROUTER_FRONT=1",
+                f"-DFRONT_TOP_K={top_k}",
+                f"-DFRONT_RELEASE={0 if release == 4 else release}",
+                f"-DDSV41_GATE_REFERENCE={reference}",
+            )
+            name += f"_front{reference}_k{top_k}_r{release}"
+            headers = {h: (SOURCE.parent / h).read_text() for h in FRONT_HEADERS}
         cubin = _compile_source(
-            SOURCE.read_text(), name, f"sm_{major}{minor}a", options
+            SOURCE.read_text(), name, f"sm_{major}{minor}a", options, headers
         )
         return _load(cubin, SYMBOL, (32 * warps, 1, 1), 0)
 
@@ -127,8 +204,92 @@ class EarlyRouter:
         self.max_rows = min(MAX_ROWS, int(gate.tiny_router_gemm_max_tokens))
         self.ctas = self.n // TILE_N * cluster
         self.cluster = cluster
+        self.warps = warps
         self.kernel = load_router_mma(
             gate.weight.device.index, self.n, self.k, warps, cluster
+        )
+        # slot draft_moe_front: the ROUTER_FRONT build (bind_front), else None
+        self.front_kernel = None
+        self.front_top_k = 0
+
+    def bind_front(self, reference: int, top_k: int, release: int) -> str:
+        """Slot draft_moe_front: build this router's ROUTER_FRONT variant (top-
+        ``top_k``, scoring as gate reference ``reference``, releasing GEMM1 at
+        ``release``); "" when built, else why not."""
+        if reference not in FIRST_REFERENCES:
+            return f"gate reference {reference} (draft_moe_front scores as {FIRST_REFERENCES})"
+        if self.k != FIRST_HIDDEN:
+            return f"router K {self.k} (the routed input's quant covers {FIRST_HIDDEN})"
+        if (self.n, top_k) not in FRONT_VARIANTS:
+            return f"router ({self.n} experts, top-{top_k}) (built for {sorted(FRONT_VARIANTS)})"
+        self.front_kernel = load_router_mma(
+            self.weight.device.index,
+            self.n,
+            self.k,
+            self.warps,
+            self.cluster,
+            front=(reference, top_k, release),
+        )
+        self.front_top_k = top_k
+        front_slots(self.weight.device, self.n)
+        return ""
+
+    def serves_front(self, x: torch.Tensor) -> bool:
+        """Slot draft_moe_front takes this call's router: the early router does, and the
+        routed input's quant can read ``x`` (16-byte rows)."""
+        return self.front_kernel is not None and self.serves(x)
+
+    def front(
+        self,
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        alt,
+        num_valid: Optional[torch.Tensor],
+        scale: float,
+        eps: float,
+        outputs,
+        experts: int,
+        expert_offset: int,
+        logits: Optional[torch.Tensor] = None,
+    ) -> None:
+        """The ROUTER_FRONT launch: the router, the top-k and the route record of
+        ``x``'s rows and the routed input's MXFP8, what the early router + gate_route_quant
+        write. ``outputs`` = (weights, ids, permuted, record, x_q, x_s); ``alt`` =
+        (bias_alt, input_ids, token id) or None; ``experts`` / ``expert_offset``: the
+        record's (route.cuh). ``logits`` (tests): also the router's logits."""
+        weights, ids, permuted, record, x_q, x_s = outputs
+        bias_alt, input_ids, alt_token_id = alt if alt is not None else (None, None, -1)
+        _launch(
+            self.front_kernel,
+            (self.ctas + self.cluster, 1, 1),
+            [
+                _pointer(x),
+                _pointer(self.weight),
+                ctypes.c_void_p(0) if logits is None else _pointer(logits),
+                ctypes.c_int64(x.stride(0)),
+                ctypes.c_uint32(x.size(0)),
+                _pointer(bias),
+                ctypes.c_void_p(0) if bias_alt is None else _pointer(bias_alt),
+                ctypes.c_void_p(0) if input_ids is None else _pointer(input_ids),
+                ctypes.c_int32(
+                    input_ids is not None and input_ids.dtype == torch.int64
+                ),
+                ctypes.c_int64(alt_token_id),
+                _pointer(front_slots(x.device, self.n)),
+                _pointer(x_q),
+                _pointer(x_s),
+                ctypes.c_void_p(0) if num_valid is None else _pointer(num_valid),
+                _pointer(weights),
+                _pointer(ids),
+                _pointer(permuted),
+                _pointer(record),
+                ctypes.c_float(scale),
+                ctypes.c_float(eps),
+                ctypes.c_int32(experts),
+                ctypes.c_int32(expert_offset),
+            ],
+            torch.cuda.current_stream(x.device).cuda_stream,
+            cluster=(self.cluster, 1, 1) if self.cluster > 1 else None,
         )
 
     @staticmethod

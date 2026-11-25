@@ -734,6 +734,9 @@ class RoutedExpertGemm:
         # slot gate_route_early: the builds above with GEMM1's release moved
         # (bind_early_release), keyed by quant; empty without the slot
         self.gate_route_early_kernels: dict = {}
+        # slot draft_moe_front: the early router whose ROUTER_FRONT build launches
+        # the router, the top-k, the record and the routed-input quant at once (bind_front)
+        self.front_router = None
         # route.cu flips bit 31 of this word on every launch.
         self.barrier = torch.zeros(1, dtype=torch.int32, device=w13.device)
         self._tensors = (
@@ -1014,6 +1017,112 @@ class RoutedExpertGemm:
             _launch(self.gate_topk_kernel, (rows, 1, 1), gate_args, stream)
             permuted, record = self._route(ids, rows, ctas)
         return self._gemms(x_quant, x_scale, record, ctas), weights, permuted, ids
+
+    def bind_front(self, router) -> str:
+        """Slot draft_moe_front: ``router`` (the layer's early router) launches the
+        router GEMM, the top-k, the route record and the routed input's MXFP8 in one grid
+        (router_mma.cu ROUTER_FRONT), in place of it and gate_route_quant, bit for bit;
+        GEMM1 released at ``router_mma.front_release()``. "" when bound, else why not
+        (the caller then runs ``check_front``)."""
+        from sgl_nvidia_mega.deepseek_v41.sm107.moe.router_mma import front_release
+
+        if self.gate_route_quant_kernel is None or not self.gate_route_early_kernels:
+            return "no gate_route_quant build behind the early router"
+        reference = gate_reference(self.router_experts, self.top_k)
+        why = router.bind_front(reference, self.top_k, front_release())
+        if why:
+            return why
+        self.front_router = router
+        return ""
+
+    def serves_front(self, rows: int, input_ids=None, x=None) -> bool:
+        """Slot draft_moe_front takes this call: the early router and gate_route_quant
+        would (1-8 rows from the router's narrowest MMA width; ``x`` the contiguous BF16
+        [rows, HIDDEN] routed input)."""
+        return (
+            self.front_router is not None
+            and x is not None
+            and self.front_router.serves_front(x)
+            and self.serves_gate_route_quant(rows, input_ids, x)
+        )
+
+    def front_and_gemms(
+        self,
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        routed_scaling_factor: float,
+        num_valid: Optional[torch.Tensor],
+        alt: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
+        renormalize_epsilon: float = 0.0,
+        ids_out: Optional[torch.Tensor] = None,
+    ):
+        """Slot draft_moe_front: ``gate_topk_and_gemms(x=x, early=True)`` behind
+        the early router, from the routed input ``x`` alone: one launch for the router,
+        the top-k, the record and the quant, then the GEMMs. Returns (gemm2 rows, top-k
+        weights, slot -> row, top-k ids)."""
+        rows = x.size(0)
+        device = x.device
+        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+        if ids_out is not None:
+            ids = ids_out[:rows]
+        else:
+            ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        ctas = max_ctas(rows, self.top_k, self.experts)
+        permuted = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        record = torch.empty(route_words(ctas), dtype=torch.int32, device=device)
+        x_quant = torch.empty((rows, HIDDEN), dtype=torch.uint8, device=device)
+        x_scale = torch.empty((rows, HIDDEN // 32), dtype=torch.uint8, device=device)
+        self.front_router.front(
+            x,
+            bias,
+            alt,
+            num_valid,
+            routed_scaling_factor,
+            renormalize_epsilon,
+            (weights, ids, permuted, record, x_quant, x_scale),
+            self.experts,
+            self.route_offset,
+        )
+        return self._gemms(x_quant, x_scale, record, ctas), weights, permuted, ids
+
+    def check_front(self, bias: torch.Tensor, scale: float) -> str:
+        """ "" when the front's outputs equal the early router + gate_route_quant chain's
+        bit for bit at every width it serves (the layer's router weight and ``bias``, random
+        rows over a wide exponent range, every row valid and the last one padded): the
+        top-k weights and ids, the slot -> row map and the GEMM2 rows; else why not."""
+        router = self.front_router
+        device = router.weight.device
+        generator = torch.Generator(device=device).manual_seed(43)
+        for rows in range(router.min_rows, router.max_rows + 1):
+            x = torch.randn(rows, HIDDEN, device=device, generator=generator)
+            x = x * torch.exp2(
+                torch.randint(
+                    -8, 8, (rows, 1), device=device, generator=generator
+                ).float()
+            )
+            x = x.bfloat16().contiguous()
+            for valid in sorted({rows, max(rows - 1, 1)}, reverse=True):
+                num_valid = torch.tensor([valid], dtype=torch.int32, device=device)
+                want_rows, want_w, want_p, want_i = self.gate_topk_and_gemms(
+                    None, None, router(x), bias, scale, num_valid, x=x, early=True
+                )
+                got_rows, got_w, got_p, got_i = self.front_and_gemms(
+                    x, bias, scale, num_valid
+                )
+                torch.cuda.synchronize(device)
+                kept = want_p >= 0
+                same = (
+                    torch.equal(got_i, want_i)
+                    and torch.equal(got_w.view(torch.int32), want_w.view(torch.int32))
+                    and torch.equal(got_p, want_p)
+                    and torch.equal(
+                        got_rows[got_p.clamp(min=0).long()][kept].view(torch.int16),
+                        want_rows[want_p.clamp(min=0).long()][kept].view(torch.int16),
+                    )
+                )
+                if not same:
+                    return f"the front differs from the early router + gate_route_quant at {rows} rows ({valid} valid)"
+        return ""
 
     def bind_early_release(self, release: int) -> None:
         """Slot gate_route_early: the one-launch top-k builds (with and without the
