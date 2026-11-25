@@ -112,6 +112,7 @@ Opt-in slots (run only when listed):
 | `lm_head_pinned_tactic` | untuned tactics | Both low-M LM heads on one fixed tactic per row count | Measurement aid |
 | `draft_lm_head_mxfp8` | **measurement only** | With `draft_lm_head`: the draft's LM head on the MXFP8 copy | The checkpoint ships one BF16 `head.weight` shared by the target and the draft, and InferenceX's review rules forbid a draft head below the checkpoint's precision (`plan.MEASUREMENT_ONLY_SLOTS`) |
 | `hop_b_cap16` | bitwise | Hop B's row tiles at 9-16 rows only | No served gain shown (`+16 us` on the batch-1 verify graph) |
+| `draft_moe_front` | bitwise | With `draft_gate`, `gate_route_early` and `gate_route_quant`: the DSpark draft stages' router GEMM, top-k, route record and routed-input MXFP8 in one launch at the widths the early router serves (the router CTAs post each logit's routing slot; a gate CTA of the same grid polls them, takes the top-k and builds the record), in place of the router GEMM and `gate_route_quant`'s launch; checked bit for bit against that chain at build. GEMM1 launches once the routers have reduced, while the gate takes the top-k (`SGL_NVIDIA_MEGA_DRAFT_MOE_FRONT_RELEASE`: 3 after the top-k, 1 after the gate's wait, 0 at entry, 2 at completion). Derived from internal DSV4.1 Rubin work (`dsv41_moe_front`) | Not yet measured served (L0 at attention TP8 only) |
 
 Listing `sm148` admits the 148 SMs of a B300 instead of the 152 required otherwise.
 

@@ -255,6 +255,7 @@ DRAFT_SLOTS = frozenset(
         "draft_stage0_table",
         "draft_stage0_first",
         "draft_shared_ll",
+        "draft_moe_front",
     }
 )
 # Slots that run only when listed (OPT_IN_SLOTS), and what the others do (draft_embed: the
@@ -332,6 +333,15 @@ DRAFT_SLOTS = frozenset(
 # (the draft logits stay sharded per rank as in muLLM; the kept values bitwise);
 # draft_final_collapse: with draft_hop, the last draft stage's MoE post also writes the
 # head's mHC collapse, so the draft forward skips its hc_combine (bitwise);
+# draft_moe_front (the internal tree's dsv41_moe_front,
+# SGLANG_OPT_DSV41_DRAFT_MOE_FRONT): with draft_gate, gate_route_early and
+# gate_route_quant, the draft stages' router GEMM (gate_route_early's rebuild of SGLang's
+# tiny_mma kernel), top-k, route record and routed-input MXFP8 in one launch
+# (sm107/moe/src/router_mma.cu ROUTER_FRONT: the router CTAs post each logit's routing
+# slot, a gate CTA of the same grid polls them, takes the top-k and builds the record) in
+# place of the router GEMM and gate_route_quant's launch; the DSpark draft router (128
+# experts, top-3) at the widths the early router serves, checked bit for bit against that
+# chain at build (bitwise);
 # draft_stage0_table: the first draft stage's input norm, [wq_a; wkv] GEMM, q-LoRA norm
 # and wq_b are a function of each row's token id, so one launch gathers the query rows and
 # the window K/V rows from a per-token table (draft_stage0.py; design derived from
@@ -389,6 +399,9 @@ OPT_IN_SLOTS = (
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
+    # draft_moe_front (dsv41_moe_front): the DSpark draft stages' router GEMM,
+    # top-k, route record and routed-input quant in one launch (bitwise)
+    "draft_moe_front",
 )
 # Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
 # the target spec's resident blocks)
@@ -559,6 +572,9 @@ def slot_reasons() -> list[str]:
         ("draft_stage0_first", "draft_stage0_table"),
         ("draft_shared_ll", "draft_moe"),
         ("draft_shared_ll", "shared_ll"),
+        ("draft_moe_front", "draft_gate"),
+        ("draft_moe_front", "gate_route_early"),
+        ("draft_moe_front", "gate_route_quant"),
         ("kv_before_wait", "attn"),
         ("draft_moe", "draft"),
         ("draft_gate", "draft_moe"),

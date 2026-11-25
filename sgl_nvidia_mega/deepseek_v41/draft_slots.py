@@ -103,7 +103,7 @@ def _forward(built, stages, slots, name):
         "draft_final_collapse",
     ):
         return _boundary(built, stages, name)
-    if name in ("draft_moe", "draft_gate", "draft_shared_ll"):
+    if name in ("draft_moe", "draft_gate", "draft_shared_ll", "draft_moe_front"):
         return _moe(built, name)
     if name == "draft_tail":
         return BUILT, "BF16 streams into hc_combine"
@@ -200,6 +200,18 @@ def _moe(built, name):
         return BUILT, (
             f"shared expert gate_up on the low-latency GEMM in stages {shared}"
             + (", SwiGLU folded" if fold else "")
+        )
+    if name == "draft_moe_front":
+        front = sorted(
+            i
+            for i, s in slots.items()
+            if getattr(s.gemm, "front_router", None) is not None
+        )
+        if not front:
+            return DECLINED, getattr(moe, "front_reason", "") or "no stage took it"
+        return BUILT, (
+            f"router, top-k, route record and routed-input quant in one launch in "
+            f"stages {front}"
         )
     gated = sorted(i for i, s in slots.items() if s.gate)
     if not gated:

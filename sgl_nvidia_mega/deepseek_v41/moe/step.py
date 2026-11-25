@@ -157,6 +157,20 @@ def _log_fast_gate(
         )
 
 
+# engagement of slot draft_moe_front, as above
+_FRONT_SERVED: set = set()
+
+
+def _log_front(rows: int) -> None:
+    if rows not in _FRONT_SERVED:
+        _FRONT_SERVED.add(rows)
+        logger.info(
+            "NVIDIA megakernel: slot draft_moe_front serves %d rows (the router, the "
+            "top-k, the route record and the routed input's MXFP8 in one launch)",
+            rows,
+        )
+
+
 # engagement of slot shared_ll, as above
 _SHARED_LL_SERVED: set = set()
 
@@ -304,7 +318,18 @@ def _dual_stream(
             early is not None,
             router_2stage,
         )
-        if router_2stage:
+        if (
+            early is not None
+            and quant_in_gate
+            and slot.front_serves(x, input_ids_global, use_vision_topk)
+        ):
+            # slot draft_moe_front: one launch for the router, the top-k, the
+            # route record and the routed input's MXFP8 (run launches it)
+            _log_front(x.shape[0])
+            topk_output = slot.select_front(
+                x, input_ids_global, num_token_non_padded, use_vision_topk
+            )
+        elif router_2stage:
             topk_output = slot.select_2stage(
                 input_ids_global, num_token_non_padded, use_vision_topk
             )

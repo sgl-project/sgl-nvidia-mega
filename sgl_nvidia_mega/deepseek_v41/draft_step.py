@@ -129,6 +129,9 @@ class DraftDecode(DraftProposal):
                 # SwiGLU and down_proj's quant)
                 shared_ll="draft_shared_ll" in slots,
                 widths=self.widths,
+                # slot draft_moe_front: the stages' router, top-k, route record and
+                # routed-input quant in one launch
+                front="draft_moe_front" in slots,
                 **moe.gemm2_options(slots),
             )
         # slot draft_hop: the posts on the plugin's Lamport hop where SGLang has no
