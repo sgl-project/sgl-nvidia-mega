@@ -291,6 +291,9 @@ NUMERICS = Numerics(
         # slot target_lm_head_mxfp8: the same check on the MXFP8 stream, whose weight is
         # the shard quantized (test_deepseek_v41_lm_head_mxfp8.py)
         "target_lm_head_mxfp8.logits.rel": 4e-2,
+        # slot target_lm_head_ll: the same check on the W8A8 low-latency GEMM (the rows
+        # quantized to MXFP8 as well; test_deepseek_v41_target_lm_head_ll.py)
+        "target_lm_head_ll.logits.rel": 6e-2,
         # slot attn_q_cluster (a numerics change): the query against attn_q_norm_gemm's
         # pair on the same input, in BF16 ulps (test_deepseek_v41_q_cluster.py bounds it
         # at 64; one of four runs reached 128 at 7 rows), and its error against fp64

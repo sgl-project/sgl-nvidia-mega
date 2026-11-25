@@ -180,6 +180,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "wo_a_g1",
         "target_lm_head",
         "target_lm_head_mxfp8",
+        "target_lm_head_ll",
         "draft_lm_head_bf16",
         "draft_lm_head_mxfp8",
         "attn_q_cluster",
@@ -435,6 +436,11 @@ DRAFT_SLOTS = frozenset(
 # by the inverse RMS: no norm launch; a numerics change (the RMS scale moves past the
 # quantization; wqkv_a's output stays bitwise)
 OPT_IN_SLOTS = (
+    # target_lm_head_ll (target LM head): with target_lm_head_mxfp8, the 1-8 rows
+    # on FlashInfer's low-latency MXFP8 GEMM (W8A8: the head's input as MXFP8 too), its
+    # input from one combine + RMSNorm + MXFP8 launch (SGLang's hc_combine_norm_mxfp8) in
+    # place of the combine, the norm and the weight stream; a numerics change
+    "target_lm_head_ll",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -682,6 +688,7 @@ def slot_reasons() -> list[str]:
         ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
+        ("target_lm_head_ll", "target_lm_head_mxfp8"),
     ):
         if slot in SLOTS and needs not in SLOTS:
             reasons.append(f"{SLOTS_ENV}: slot {slot!r} needs slot {needs!r}")
@@ -859,6 +866,10 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot target_lm_head_xload: that stream's build that loads x 16 bytes at a time
         "target_lm_head_xload": getattr(
             getattr(bound.get("logits"), "quant_method", None), "xload", False
+        ),
+        # slot target_lm_head_ll: the head built on the low-latency W8A8 GEMM
+        "target_lm_head_ll": getattr(
+            getattr(bound.get("logits"), "quant_method", None), "ll", False
         ),
     }
 

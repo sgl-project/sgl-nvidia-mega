@@ -161,6 +161,13 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic | RunnerTactic] = {
     (107, 576, 5120, 16): (128, 8, 1, 8),
     (107, 576, 5120, 32): (128, 5, 1, 8),
     (107, 576, 5120, 64): (128, 9, 1, 4),
+    # attention TP8's target LM-head shard (slot target_lm_head_ll; vocab 129280 / 8):
+    # best offered tactic at 1, 4, 6 and 8 rows, 8 weight copies streaming past L2
+    # (9.0 us vs 9.1-9.3 for the next ones)
+    (107, 16160, 5120, 1): (128, 12, 1, 1),
+    (107, 16160, 5120, 2): (128, 12, 1, 1),
+    (107, 16160, 5120, 4): (128, 12, 1, 1),
+    (107, 16160, 5120, 8): (128, 12, 1, 1),
     # the shared expert's TP8 down_proj (N 5120, K 288) on the folded MXFP8 (slot
     # shared_fold_quant), at 1-16 rows: FlashInfer's low-M runner, which waits on the
     # fold under PDL (slot shared_fold_early_release), where FlashInfer's autotune may
