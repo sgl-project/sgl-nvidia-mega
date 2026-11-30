@@ -286,7 +286,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     log("draft_forward") or types.SimpleNamespace(can_run_graph=True)
                 ),
             ),
-            "draft_parallel_layout": None,
+            "draft_parallel_layout": types.SimpleNamespace(tp_group=None),
             "draft_block_spec_info": None,
             "target_worker": types.SimpleNamespace(
                 model_runner=runner,
@@ -516,6 +516,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 ("agree", "DFlash draft chain offers"),
                 "prepare_sampled",
                 "prepare_bcast",
+                "embed",  # the draft block's constant mask rows
                 "attach_head",
             ],
         )
@@ -523,6 +524,41 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self.assertEqual(runtime._round_bs, {1})
         self.assertEqual(runtime._aux._draft_kv_pool, "draft pool")
         self.assertEqual(runtime._kda._target_attn_backend, "target attention")
+
+    def test_the_draft_graph_embeds_the_block(self):
+        # The draft model's forward_embed: the bonus row looked up (one row per request),
+        # the mask rows one constant computed at build.
+        model = self.bindings["target_worker"].model_runner.model
+        looked_up = []
+
+        def embed(ids):
+            looked_up.append(ids.tolist())
+            return ids[:, None].float().expand(-1, 4) * 10
+
+        model.get_input_embeddings = lambda: embed
+        runtime = self._runtime()
+        self.assertEqual(looked_up, [[3] * (self.BLOCK - 1)])
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1), [9] + [3] * (self.BLOCK - 1)])
+        rows = runtime.draft_model.forward_embed(ids.flatten())
+        self.assertEqual(looked_up[1:], [[5, 9]])
+        self.assertTrue(
+            torch.equal(rows, ids.flatten()[:, None].float().expand(-1, 4) * 10)
+        )
+
+    def test_the_draft_graph_embedding_refuses_an_independent_draft_tp_group(self):
+        # Its all-reduce would span the draft's group, not the embedding's vocab shards.
+        self.bindings["draft_parallel_layout"] = types.SimpleNamespace(
+            tp_group="attn tp"
+        )
+        with self.assertRaisesRegex(RuntimeError, "in-graph draft embedding"):
+            self._runtime()
+
+    def test_the_draft_graph_embeds_whole_blocks_only(self):
+        runtime = self._runtime()
+        with self.assertRaisesRegex(RuntimeError, "whole draft blocks"):
+            runtime.draft_model.forward_embed(
+                torch.zeros(self.BLOCK + 1, dtype=torch.long)
+            )
 
     def test_a_sampled_round_runs_the_measured_order(self):
         runtime = self._runtime()
@@ -532,7 +568,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1026,7 +1061,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1180,6 +1214,7 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
                 ("agree", "DFlash draft chain offers"),
                 ("prepare_sampled", 2048, True, 0),
                 "prepare_bcast",
+                "embed",  # the draft block's constant mask rows
             ],
         )
         self.assertIs(runtime._megakernel_sampled, self.target)
@@ -1232,7 +1267,6 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1324,7 +1358,12 @@ class K31DFlashRuntimeRoundOnOlderSGLang(K31DFlashRuntimeRound):
         self._runtime()
         self.assertEqual(
             self.calls,
-            [("agree", "DFlash draft chain offers"), "prepare_sampled", "attach_head"],
+            [
+                ("agree", "DFlash draft chain offers"),
+                "prepare_sampled",
+                "embed",
+                "attach_head",
+            ],
         )
 
     def test_sampled_rounds_the_megakernel_accept_does_not_serve_take_sglangs(self):
