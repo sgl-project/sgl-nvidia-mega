@@ -328,6 +328,20 @@ GATE_ROUTE_VARIANTS = {
     ),
 }
 GATE_ROUTE_HEADERS = ("gate_topk.cuh", "route.cuh", "route_quant.cuh", "gate_route.cuh")
+# slot gate_route past MAX_ROWS rows: the top-k and route_wide.cu's record in one
+# cluster launch of GATE_ROUTE_WIDE_CTAS CTAs, each taking rows in turn (gate_route_wide.cuh;
+# the VLLM_ROUTED front, vLLM's RoutedExpertFront and its population-count record build),
+# in place of gate_topk + route_wide; the target's router only (the DSpark draft's steps stay
+# within MAX_ROWS)
+GATE_ROUTE_WIDE_VARIANTS = {
+    (GATE_TOPK_EXPERTS, GATE_TOPK_TOP_K): ("gate_route_wide", "dsv41_gate_route_wide"),
+}
+GATE_ROUTE_WIDE_HEADERS = GATE_ROUTE_HEADERS + ("gate_route_wide.cuh",)
+# its cluster (a portable size) and block: four warps a row, up to 2 rows a CTA
+GATE_ROUTE_WIDE_CTAS = 8
+GATE_ROUTE_WIDE_THREADS = 256
+# past 16 rows gate_topk + route_wide measured as fast (their 17-48 CTAs select in parallel)
+GATE_ROUTE_WIDE_MAX_ROWS = 16
 # slot gate_route_quant: gate_route that also writes the routed input's MXFP8 quant (FlashInfer's
 # linear-layout mxfp8_quantize bit for bit, route_quant.cuh), so no routed-quant stream joins
 # the chain before the top-k
@@ -507,6 +521,30 @@ def load_gate_route(
         return _load(cubin, symbol, (experts, 1, 1), 0)
 
 
+@cache
+def load_gate_route_wide(
+    device_index: int,
+    experts: int = GATE_TOPK_EXPERTS,
+    top_k: int = GATE_TOPK_TOP_K,
+) -> _Kernel:
+    """The fused top-k + route kernel of the (experts, top_k) router past MAX_ROWS
+    rows (slot gate_route; gate_route_wide.cuh), launched as one cluster of
+    GATE_ROUTE_WIDE_CTAS CTAs. Built for the installed SGLang's router
+    (``gate_reference``)."""
+    name, symbol = GATE_ROUTE_WIDE_VARIANTS[(experts, top_k)]
+    options = gate_topk_nvrtc_options(experts, top_k)
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        torch.zeros(1, device=device)
+        major, minor = torch.cuda.get_device_capability(device)
+        source = (SOURCE_DIR / f"{name}.cu").read_text()
+        headers = {h: (SOURCE_DIR / h).read_text() for h in GATE_ROUTE_WIDE_HEADERS}
+        cubin = compile_source(
+            source, name, f"sm_{major}{minor}a", options, headers=headers
+        )
+        return _load(cubin, symbol, (GATE_ROUTE_WIDE_THREADS, 1, 1), 0)
+
+
 def _weight_map(weights: torch.Tensor, m: int, k: int, chunks: int):
     """TMA map of MXFP4 weights ``[E, m, k / 2]`` (16U4, 128B swizzle)."""
     cu = _driver()
@@ -661,7 +699,9 @@ class RoutedExpertGemm:
         router's experts and serves the step's distinct experts dealt to its group of
         two expert-parallel groups (route.cuh, "Balanced dealing");
         ``gate_route`` (with ``gate_topk``): at 1-8 rows the top-k and the route record
-        in one launch (gate_route.cuh); ``gate_route_quant`` (with ``gate_route``): that
+        in one launch (gate_route.cuh), and past 8 rows, up to
+        GATE_ROUTE_WIDE_MAX_ROWS, in one cluster launch (gate_route_wide.cuh) for the
+        target's router; ``gate_route_quant (with ``gate_route``): that
         launch also quantizes the routed input (``gate_topk_and_gemms(x=...)``);
         ``gemm2_pipe``: GEMM2 on its reference-pipeline + prelude build (slot
         gemm2_pipe), at ``gemm2_registers`` per thread when > 0 (the register pool)."""
@@ -729,6 +769,15 @@ class RoutedExpertGemm:
             if self.gate_route_kernel is not None
             and gate_route_quant
             and (self.router_experts, top_k) in GATE_ROUTE_QUANT_VARIANTS
+            else None
+        )
+        # slot gate_route past MAX_ROWS rows: the target router's top-k and
+        # route_wide.cu's record in one cluster launch
+        self.gate_route_wide_kernel = (
+            load_gate_route_wide(w13.device.index, self.router_experts, top_k)
+            if self.gate_route_kernel is not None
+            and max_rows > MAX_ROWS
+            and (self.router_experts, top_k) in GATE_ROUTE_WIDE_VARIANTS
             else None
         )
         # slot gate_route_early: the builds above with GEMM1's release moved
@@ -1014,6 +1063,25 @@ class RoutedExpertGemm:
                 stream,
                 cluster=(rows, 1, 1),
             )
+        elif self.serves_gate_route_wide(rows, input_ids):
+            # one cluster of GATE_ROUTE_WIDE_CTAS CTAs taking the rows in turn,
+            # then CTA 0 builds route_wide.cu's record
+            permuted = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+            record = torch.empty(route_words(ctas), dtype=torch.int32, device=device)
+            _launch(
+                self.gate_route_wide_kernel,
+                (GATE_ROUTE_WIDE_CTAS, 1, 1),
+                gate_args
+                + [
+                    _pointer(permuted),
+                    _pointer(record),
+                    ctypes.c_int32(rows),
+                    ctypes.c_int32(self.experts),
+                    ctypes.c_int32(self.route_offset),
+                ],
+                stream,
+                cluster=(GATE_ROUTE_WIDE_CTAS, 1, 1),
+            )
         else:
             _launch(self.gate_topk_kernel, (rows, 1, 1), gate_args, stream)
             permuted, record = self._route(ids, rows, ctas)
@@ -1156,6 +1224,16 @@ class RoutedExpertGemm:
         return (
             self.gate_route_kernel is not None
             and 1 <= rows <= MAX_ROWS
+            and (input_ids is None or input_ids.numel() >= rows)
+        )
+
+    def serves_gate_route_wide(self, rows: int, input_ids=None) -> bool:
+        """Slot gate_route takes this call past MAX_ROWS rows: up to
+        GATE_ROUTE_WIDE_MAX_ROWS (and this instance's max_rows), every launched row with
+        a token id when the router reads them."""
+        return (
+            self.gate_route_wide_kernel is not None
+            and MAX_ROWS < rows <= min(GATE_ROUTE_WIDE_MAX_ROWS, self.max_rows)
             and (input_ids is None or input_ids.numel() >= rows)
         )
 
