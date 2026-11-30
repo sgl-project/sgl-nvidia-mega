@@ -83,6 +83,12 @@ DEFAULT_ON_SLOTS = (
     # on the ready handoff and an SM reserve (sm107/moe/persistent_pair.py; bitwise)
     "moe_seam",
     # numerics changes (NUMERICS_CHANGE_SLOTS)
+    # engram_split_wkv: with the Engram prefetch, each rank multiplies only its WKV column
+    # quarter even where FlashInfer's low-M GEMM sums that N's K in another order than
+    # SGLang's whole GEMM (split-K at TP8, where the prefetch otherwise runs every column
+    # on every rank and the Engram publish and tail do not build); not
+    # bitwise there (the quarters checked by value); attention TP8
+    "engram_split_wkv",
     # target_lm_head_ll (target LM head): with target_lm_head_mxfp8, the 1-8 rows
     # on FlashInfer's low-latency MXFP8 GEMM (W8A8: the head's input as MXFP8 too), its
     # input from one combine + RMSNorm + MXFP8 launch (SGLang's hc_combine_norm_mxfp8) in
@@ -129,6 +135,7 @@ TP8_DEFAULT_SLOTS = frozenset(
         "draft_final_collapse",
         "hop_a_start_trigger",
         "target_lm_head_ll",
+        "engram_split_wkv",
     }
 )
 TP8_LOCAL_HEADS = 8
@@ -468,11 +475,6 @@ DRAFT_SLOTS = frozenset(
 # by the inverse RMS: no norm launch; a numerics change (the RMS scale moves past the
 # quantization; wqkv_a's output stays bitwise)
 OPT_IN_SLOTS = (
-    # engram_split_wkv: with the Engram prefetch, each rank multiplies only its WKV column
-    # quarter even where FlashInfer's low-M GEMM sums that N's K in another order than
-    # SGLang's whole GEMM (split-K at TP8, where the prefetch otherwise runs every column
-    # on every rank); not bitwise
-    "engram_split_wkv",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
