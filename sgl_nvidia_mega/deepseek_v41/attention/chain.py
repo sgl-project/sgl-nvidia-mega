@@ -386,6 +386,19 @@ def qkv_norm_store_applies(attn) -> bool:
     )
 
 
+def stores_window_early(q_ops, rows: int) -> bool:
+    """Whether this step's window KV rows may still be landing when the attention
+    launches: QKV_NORM_STORE (``ChainOps.qkv_norm_store``, 1-8 rows) lets its
+    dependents launch at entry, before its KV programs store, so an attention that
+    gathers the window before its PDL wait takes the window's newest tile after it
+    (swap-AB's ``swa_head_after_wait``). A superset of where the store runs: its cache
+    conditions (``qkv_norm_store_cache``) only decline more."""
+    return (
+        bool(getattr(q_ops, "qkv_norm_store", False))
+        and rows <= qkv_norm_store_kernel.MAX_ROWS
+    )
+
+
 def qkv_norm_store_cache(attn, qkv_a, positions, view):
     """The layer's V4-layout window cache (uint8 [pages, page bytes]) and its page size
     when this step's KV store can run inside the q norm launch, else None: 1-8 rows of
@@ -883,6 +896,7 @@ def sparse_decode(
     *,
     kv_before_wait=False,
     extra_after_wait=False,
+    swa_head_after_wait=False,
     cluster_merge=False,
     model="target",
 ):
@@ -891,6 +905,7 @@ def sparse_decode(
     gather the KV before the PDL wait, only where every KV and index writer joined
     the step's stream before it (the low-ratio prepare); ``extra_after_wait``: the
     sparse indices only after it (the layer's own selection is the predecessor).
+    ``swa_head_after_wait`` (``stores_window_early``): the window's head after it.
     ``cluster_merge`` (slot attn_cluster_merge): merge the tiles in the kernel where
     ``swapab`` measured it faster.
     """
@@ -915,6 +930,7 @@ def sparse_decode(
         kv_before_wait=kv_before_wait,
         combine_entry_trigger=True,
         extra_after_wait=extra_after_wait,
+        swa_head_after_wait=kv_before_wait and swa_head_after_wait,
         cluster_merge=cluster_merge,
     )
 

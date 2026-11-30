@@ -175,6 +175,7 @@ def swapab_attention(
     kv_before_wait=False,
     combine_entry_trigger=False,
     extra_after_wait=False,
+    swa_head_after_wait=False,
     stamps=None,
     cluster_merge=False,
     force_cluster=False,
@@ -187,7 +188,10 @@ def swapab_attention(
     rows before the PDL wait: the caller guarantees that only Q is still in flight.
     `extra_after_wait` (with `kv_before_wait`): only the window rows are gathered before
     the wait; the extra range's indices and lengths come from the PDL predecessor (the
-    layer's top-k). `combine_entry_trigger` launches the combine's dependent at the
+    layer's top-k). `swa_head_after_wait` (with `kv_before_wait`): the window's first
+    tile (its newest positions) is gathered after the wait, for a window whose newest
+    rows this step's KV store (a PDL predecessor that triggers before it stores) may
+    still be writing. `combine_entry_trigger` launches the combine's dependent at the
     combine's entry. `stamps` (int64
     [rows * tiles, STAMP_SLOTS]) records per-CTA %globaltimer phases for benchmarks.
     `cluster_merge` (slot attn_cluster_merge; with `narrow_combine`, where
@@ -272,6 +276,11 @@ def swapab_attention(
         **({"USE_GDC": True, "launch_pdl": True} if pdl else {}),
         **(_q_rope_kwargs(q_rope, b) if q_rope is not None else {}),
         **({"KV_BEFORE_WAIT": True} if pdl and kv_before_wait else {}),
+        **(
+            {"SWA_HEAD_AFTER_WAIT": True}
+            if pdl and kv_before_wait and swa_head_after_wait
+            else {}
+        ),
         **({"HQ": h} if h != NUM_HEADS else {}),
         **(
             {"EXTRA_AFTER_WAIT": True}

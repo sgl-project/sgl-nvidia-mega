@@ -349,6 +349,9 @@ class AttentionStep:
                 # attention reads the layer's own sparse range after its wait
                 early = self.kv_before_wait and path is prepare.low_ratio
                 after_wait = early and self.index_after_wait
+                # QKV_NORM_STORE releases the query chain before it stores this step's
+                # window rows: the window's newest tile is gathered after the wait
+                head_after = early and chain.stores_window_early(self.chain[1], rows)
                 o = chain.sparse_decode(
                     attn,
                     view,
@@ -358,6 +361,7 @@ class AttentionStep:
                     kv_before_wait=early,
                     extra_after_wait=after_wait,
                     cluster_merge=self.cluster_merge,
+                    swa_head_after_wait=head_after,
                 )
                 tiles = _publish_row_tiles(rows, publish)
                 return chain.wo_b(

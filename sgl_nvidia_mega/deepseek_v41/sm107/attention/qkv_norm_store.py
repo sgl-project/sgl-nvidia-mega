@@ -11,12 +11,13 @@ Both halves are bitwise their standalone kernels: the q half keeps Triton's layo
 sequence (8 warps), the KV half the CUDA kernel's (256 threads x 2 values, fma partials,
 the warp butterfly then the 8 warp sums, IEEE divide by 448).
 
-PDL: the q programs let their dependent (wq_b) launch at once, as ``rmsnorm_mxfp8`` does;
-the KV programs only after their row is stored, behind a GPU-scope release fence. So the
-grid's dependents launch once this step's KV rows are in the cache, and swap-AB, which
-gathers the window KV before its PDL wait (slot kv_before_wait), still finds them there
-(the internal tree instead triggers every program at start and has swap-AB gather the window's newest
-tile after its wait)."""
+PDL: every program lets the dependents (wq_b, which streams its weights before its wait)
+launch at entry, so the query chain no longer waits for the KV stores to
+start. This step's window rows may then still be landing when swap-AB, which gathers the
+window KV before its PDL wait (slot kv_before_wait), launches: it gathers the window's
+newest tile, which holds all of them, after its wait (``swa_head_after_wait``, routed by
+``chain.stores_window_early``). The window's other tiles and every other reader of this
+step's rows see them through the PDL waits."""
 
 from __future__ import annotations
 
@@ -51,19 +52,6 @@ def _gdc_wait():
 def _gdc_launch_dependents():
     gl.inline_asm_elementwise(
         "griddepcontrol.launch_dependents; // $0",
-        "=r",
-        [],
-        dtype=gl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _release_then_launch_dependents():
-    # a GPU-scope release fence ahead of the trigger synchronizes with the dependent's start
-    gl.inline_asm_elementwise(
-        "fence.acq_rel.gpu; griddepcontrol.launch_dependents; // $0",
         "=r",
         [],
         dtype=gl.int32,
@@ -231,9 +219,6 @@ def _kv_row(
             ue8.to(gl.uint8),
             (t < 224) & (t % 32 == 0),
         )
-    if USE_GDC:
-        # after the row is stored (module docstring)
-        _release_then_launch_dependents()
 
 
 @gluon.jit
@@ -262,10 +247,10 @@ def _qkv_norm_store_kernel(
     USE_GDC: gl.constexpr,
 ):
     pid = gl.program_id(0)
+    if USE_GDC:
+        # every program lets wq_b launch now and stream its weights (module docstring)
+        _gdc_launch_dependents()
     if pid < GQ:
-        if USE_GDC:
-            # let wq_b launch now and stream its weights (once the KV programs stored)
-            _gdc_launch_dependents()
         if pid < M:
             _q_row(X, W, Y, Q, S, pid, SX, K, EPS, BLOCK, GROUPS, USE_GDC)
         else:

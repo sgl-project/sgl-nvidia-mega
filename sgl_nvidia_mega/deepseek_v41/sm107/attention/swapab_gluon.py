@@ -353,10 +353,12 @@ def partial_gluon(
     XOFF=0,
     XSTATS: gl.constexpr = 0,
     EXTRA_AFTER_WAIT: gl.constexpr = False,
+    SWA_HEAD_AFTER_WAIT: gl.constexpr = False,
 ):
     gl.static_assert(SWAP_AB and H == 16 and (BT == 64 or BT == 128))
     gl.static_assert(HQ == H or HQ == 8)
     gl.static_assert(not EXTRA_AFTER_WAIT or KV_BEFORE_WAIT)
+    gl.static_assert(not SWA_HEAD_AFTER_WAIT or (USE_GDC and KV_BEFORE_WAIT))
     if CLUSTER:
         # grid (rows * NT): a row's tiles are one cluster, tile t its CTA rank t
         pid = gl.program_id(0)
@@ -408,6 +410,20 @@ def partial_gluon(
     kv_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
     n = gl.arange(0, BT, gl.SliceLayout(1, kv_layout))
     if t < KT:
+        if SWA_HEAD_AFTER_WAIT:
+            if t == 0:
+                # The window lists positions newest first, so the rows this step's KV
+                # store (a PDL predecessor that triggers before it stores) may still be
+                # writing are all in tile 0: its indices and KV after the wait. A
+                # second wait below returns at once.
+                gl.inline_asm_elementwise(
+                    "griddepcontrol.wait; // $0",
+                    "=r",
+                    [],
+                    dtype=gl.int32,
+                    is_pure=False,
+                    pack=1,
+                )
         at = t * BT + n
         length = gl.load(L + b)
         ids = gl.load(IDX + b * IS + at, at < NK, -1)

@@ -119,9 +119,10 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     # slot attn_q_norm_gemm: only where no indexer reads q_lora (fused into the index
     # query's wq_b instead, the norm delays the index chain: slower per step)
     defer = attn.indexer is None and _defers_norm(q_ops, attn, x.shape[0])
-    # QKV_NORM_STORE: the norm's launch also stores this step's window KV rows; its
-    # KV programs release the launch's dependents only once stored, so swap-AB's
-    # gather before its PDL wait (slot kv_before_wait) still finds them
+    # QKV_NORM_STORE: the norm's launch also stores this step's window KV rows; it
+    # releases its dependents at entry, so swap-AB, which gathers the window before
+    # its PDL wait (slot kv_before_wait), takes the window's newest tile after it
+    # (chain.stores_window_early)
     stored = None if defer else _norm_and_store(q_ops, attn, qkv_a, positions, fb, view)
     if stored is not None:
         q_lora, q_for_wqb = stored
