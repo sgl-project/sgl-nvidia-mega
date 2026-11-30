@@ -5,8 +5,10 @@ chain take the async launch structure (8 warps, the compensated PV in one round,
 pairs from registers, the KV tile and RoPE table before the PDL wait), and from 4 tiles
 the in-kernel async merge (two clusters of 8 heads a row up to 6 rows, the merge pipe on
 the 10-tile low-ratio range) with no combine launch; 13+ rows, attention TP8's 8 heads
-and launches without PDL keep the current launch, cluster merge included. The kernel is
-tested on GPU (bitwise vs the narrow combine) by the L0 through this launcher."""
+and launches without PDL keep the current launch, cluster merge included. The window
+alone (2 tiles) merges in the kernel at 30-48 rows, in the current launch. The
+kernel is tested on GPU (bitwise vs the narrow combine) by the L0 through this
+launcher."""
 
 import sys
 from types import ModuleType
@@ -51,12 +53,12 @@ def _cache(pages, page):
     return torch.zeros(pages, page, 1, 584, dtype=torch.uint8)
 
 
-def _call(rows, heads=16, window_only=False, chain=True, topk=512, **kw):
+def _call(rows, heads=16, window_only=False, chain=True, topk=512, window=128, **kw):
     q = torch.zeros(rows, 1, heads, 512, dtype=torch.bfloat16)
     tail = [
         _cache(4, 64),
-        torch.zeros(rows, 1, 128, dtype=torch.int32),
-        torch.full((rows,), 128, dtype=torch.int32),
+        torch.zeros(rows, 1, window, dtype=torch.int32),
+        torch.full((rows,), window, dtype=torch.int32),
         torch.zeros(heads),
     ]
     if not window_only:
@@ -113,13 +115,51 @@ def test_7_to_12_rows_merge_16_heads_a_cluster_two_a_cta(launches, rows):
     assert exchange == 16 + 10 * 2 * (512 + 2) * 4
 
 
-def test_the_window_alone_keeps_the_combine_with_the_partial_knobs(launches):
-    _call(6, window_only=True)
+@pytest.mark.parametrize("rows", [30, 36, 48])
+def test_the_window_alone_merges_in_the_kernel_from_30_rows(launches, rows):
+    _call(rows, window_only=True)
+    ((kind, (clusters, tiles, exchange), kw),) = launches
+    assert kind == "cluster" and clusters == rows and tiles == 2
+    assert kw["ASYNC_MERGE"] and kw["H"] == kw["HQ"] == 16 and kw["HG"] == 1
+    # each CTA merges 8 of the 16 heads: no merge pipe, the sink at the merge
+    assert not kw["MERGE_PIPE"] and not kw["SINK_EARLY"] and kw["ST"] == 2
+    assert exchange == 16 + 2 * 8 * (512 + 2) * 4
+    # the current launch: 4 warps, the compensated PV
+    assert kw["num_warps"] == 4 and kw["COMPENSATE"] is True
+    assert not set(ND) & set(kw)
+
+
+@pytest.mark.parametrize(
+    "rows, heads, chain, window",
+    [
+        (1, 16, True, 128),
+        (6, 16, True, 128),
+        (12, 16, True, 128),
+        (13, 16, True, 128),
+        (29, 16, True, 128),
+        (6, 8, True, 128),
+        (36, 16, False, 128),
+        (6, 16, True, 192),
+        (36, 16, True, 192),
+    ],
+)
+def test_elsewhere_the_window_alone_keeps_the_combine(
+    launches, rows, heads, chain, window
+):
+    _call(rows, heads=heads, chain=chain, window_only=True, window=window)
     (partial, combine) = launches
-    assert partial[0] == "partial" and partial[1] == (6, 2)
-    assert all(partial[2][k] == v for k, v in ND.items())
-    assert "ASYNC_MERGE" not in partial[2]
-    assert combine[0] == "combine" and combine[2]["ENTRY_TRIGGER"]
+    assert partial[0] == "partial" and partial[1] == (rows, window // 64)
+    assert "ASYNC_MERGE" not in partial[2] and combine[0] == "combine"
+
+
+def test_the_window_merge_takes_16_heads_with_pdl_on_2_tiles():
+    assert all(swapab.window_merge_takes(r, 16, True, 2) for r in range(30, 49))
+    assert not any(swapab.window_merge_takes(r, 16, True, 2) for r in range(1, 30))
+    assert not swapab.window_merge_takes(49, 16, True, 2)
+    assert not swapab.window_merge_takes(36, 8, True, 2)
+    assert not swapab.window_merge_takes(36, 16, False, 2)
+    assert not swapab.window_merge_takes(36, 16, True, 3)
+    assert not swapab.window_merge_takes(36, 16, True, 10)
 
 
 @pytest.mark.parametrize("topk", [256, 576])

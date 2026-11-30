@@ -120,7 +120,7 @@ def cluster_merge_shape(tiles: int, heads: int) -> tuple[int, int, int]:
 ASYNC_HEADS = 16
 ASYNC_MAX_ROWS = 12
 ASYNC_SPLIT_MAX_ROWS = 6
-ASYNC_TILES = 10  # the merge's add tree; other tile counts keep the combine kernel
+ASYNC_TILES = 10  # the merge's add tree (and WINDOW_TILES); others keep the combine
 ASYNC_WARPS = 8
 
 
@@ -128,6 +128,26 @@ def async_takes(rows: int, heads: int, pdl: bool) -> bool:
     """Whether a swap-AB launch of ``rows`` rows on ``heads`` local heads takes the async
     launch structure (its in-kernel async merge where the tiles allow)."""
     return pdl and heads == ASYNC_HEADS and 0 < rows <= ASYNC_MAX_ROWS
+
+
+# The window alone (the window-only layers' 2 tiles, past ASYNC_MAX_ROWS in the 4-warp
+# compensated launch) merges in the kernel too (SWAPAB_ASYNC_MERGE, which the internal tree engages
+# at 6-48 verify rows) from WINDOW_MERGE_MIN_ROWS rows. Window-only chain on Vera Rubin
+# (wq_b, swap-AB, wo_a): -1.7/-3.0/-3.4% at 36/42/48 rows, flat at 30-32, +0.6-1.9% at
+# 13-24; at 1-6 rows (8-head clusters, no merge pipe) 1.6x slower, flat at 12. Bitwise
+# the combine kernel's (swapab_gluon._merge_heads takes its FMA contractions).
+WINDOW_TILES = 2
+WINDOW_MERGE_MIN_ROWS = 30
+
+
+def window_merge_takes(rows: int, heads: int, pdl: bool, tiles: int) -> bool:
+    """Whether a window-only swap-AB launch merges its tiles in the kernel."""
+    return (
+        pdl
+        and heads == ASYNC_HEADS
+        and tiles == WINDOW_TILES
+        and WINDOW_MERGE_MIN_ROWS <= rows <= TARGET_MAX_ROWS_16H
+    )
 
 
 def async_merge_shape(rows: int, tiles: int) -> tuple[int, int, bool, int]:
@@ -270,7 +290,9 @@ def swapab_attention(
     sums = torch.empty_like(maximum)
     out = torch.empty((b, h, 512), dtype=q.dtype, device=q.device)
     oasis = async_takes(b, h, pdl)
-    merge = oasis and narrow_combine and nt == ASYNC_TILES
+    merge = narrow_combine and (
+        (oasis and nt == ASYNC_TILES) or window_merge_takes(b, h, pdl, nt)
+    )
     groups = async_merge_shape(b, nt)[1] if merge else 1
     if stamps is not None:
         assert (

@@ -557,6 +557,43 @@ def _add_rn(x, y):
 
 
 @gluon.jit
+def _fma_rn(x, y, z):
+    return gl.inline_asm_elementwise(
+        "fma.rn.f32 $0, $1, $2, $3;",
+        "=f,f,f,f",
+        [x, y, z],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _mul_rn(x, y):
+    return gl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [x, y],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_val(mbar, HDR: gl.constexpr, d, row):
+    # a tile's O row (region row `row`) as pushed
+    return gl.inline_asm_elementwise(
+        "ld.shared.v2.f32 {$0, $1}, [$2]; // $3",
+        "=f,=f,r,r",
+        [mbar + HDR + (row * 512 + d) * 4],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=2,
+    )
+
+
+@gluon.jit
 def _merge_row(
     mbar, HDR: gl.constexpr, d, factor, tt, ti: gl.constexpr, row, PIPE: gl.constexpr
 ):
@@ -602,9 +639,10 @@ def _merge_heads(
     # The owner's merge of heads [t * HPC, + HPC): swapab._combine's arithmetic, its O
     # sum as explicit mul.rn / add.rn in the order swapab._combine's tl.sum takes over the
     # ST = 16 tile rows held in one thread (a pairwise tree over rows 0..15, rows past NT
-    # adding +0); with PIPE each tile's row is summed as it lands. Recheck bitwise against
+    # adding +0); with PIPE each tile's row is summed as it lands. The window's ST = 2
+    # takes the window combine's contractions (below). Recheck bitwise against
     # swapab._combine after a Triton change.
-    gl.static_assert(NT == 10 and ST == 16)
+    gl.static_assert((NT == 10 and ST == 16) or (NT == 2 and ST == 2))
     if PIPE:
         _mbar_wait0(mbar)
     else:
@@ -640,23 +678,43 @@ def _merge_heads(
             m = gl.maximum(gl.max(mx, 0), sink)
             m = gl.where(gl.abs(m) == float("inf"), 0.0, m)
             factor = gl.exp(mx - m)
-            denominator = gl.sum(den * factor, 0) + gl.exp(sink - m)
-            p0 = _merge_row(mbar, HDR, d, factor, tt, 0, hh, PIPE)
-            p1 = _merge_row(mbar, HDR, d, factor, tt, 1, HPC + hh, PIPE)
-            s01 = _add_rn(p0, p1)
-            p2 = _merge_row(mbar, HDR, d, factor, tt, 2, 2 * HPC + hh, PIPE)
-            p3 = _merge_row(mbar, HDR, d, factor, tt, 3, 3 * HPC + hh, PIPE)
-            s03 = _add_rn(s01, _add_rn(p2, p3))
-            p4 = _merge_row(mbar, HDR, d, factor, tt, 4, 4 * HPC + hh, PIPE)
-            p5 = _merge_row(mbar, HDR, d, factor, tt, 5, 5 * HPC + hh, PIPE)
-            s45 = _add_rn(p4, p5)
-            p6 = _merge_row(mbar, HDR, d, factor, tt, 6, 6 * HPC + hh, PIPE)
-            p7 = _merge_row(mbar, HDR, d, factor, tt, 7, 7 * HPC + hh, PIPE)
-            s07 = _add_rn(s03, _add_rn(s45, _add_rn(p6, p7)))
-            p8 = _merge_row(mbar, HDR, d, factor, tt, 8, 8 * HPC + hh, PIPE)
-            p9 = _merge_row(mbar, HDR, d, factor, tt, 9, 9 * HPC + hh, PIPE)
-            s815 = _add_rn(_add_rn(_add_rn(p8, p9), zero), zero)
-            acc = _add_rn(s07, s815)
+            if NT == 2:
+                # The window combine (BD 512, 4 warps) holds a row's 2 tiles in one
+                # thread, 4 columns a thread, and LLVM contracts its O sum into
+                # fma(v0, f0, v1 * f1). Its denominator sums the tiles over a lane pair
+                # (a butterfly shuffle), each lane fusing its own tile's product: the
+                # lanes of columns d with d // 4 even hold tile 0 and take
+                # fma(f0, n0, n1 * f1), the others fma(f1, n1, n0 * f0); then the sink.
+                gl.static_assert(not PIPE)
+                f0 = zero + gl.sum(gl.where(tt == 0, factor, 0.0), 0)
+                f1 = zero + gl.sum(gl.where(tt == 1, factor, 0.0), 0)
+                n0 = zero + gl.sum(gl.where(tt == 0, den, 0.0), 0)
+                n1 = zero + gl.sum(gl.where(tt == 1, den, 0.0), 0)
+                e = zero + gl.exp(sink - m)
+                even = _add_rn(e, _fma_rn(f0, n0, _mul_rn(n1, f1)))
+                odd = _add_rn(e, _fma_rn(f1, n1, _mul_rn(n0, f0)))
+                denominator = gl.where((d // 4) % 2 == 0, even, odd)
+                v0 = _merge_val(mbar, HDR, d, hh)
+                v1 = _merge_val(mbar, HDR, d, HPC + hh)
+                acc = _fma_rn(v0, f0, _mul_rn(v1, f1))
+            else:
+                denominator = gl.sum(den * factor, 0) + gl.exp(sink - m)
+                p0 = _merge_row(mbar, HDR, d, factor, tt, 0, hh, PIPE)
+                p1 = _merge_row(mbar, HDR, d, factor, tt, 1, HPC + hh, PIPE)
+                s01 = _add_rn(p0, p1)
+                p2 = _merge_row(mbar, HDR, d, factor, tt, 2, 2 * HPC + hh, PIPE)
+                p3 = _merge_row(mbar, HDR, d, factor, tt, 3, 3 * HPC + hh, PIPE)
+                s03 = _add_rn(s01, _add_rn(p2, p3))
+                p4 = _merge_row(mbar, HDR, d, factor, tt, 4, 4 * HPC + hh, PIPE)
+                p5 = _merge_row(mbar, HDR, d, factor, tt, 5, 5 * HPC + hh, PIPE)
+                s45 = _add_rn(p4, p5)
+                p6 = _merge_row(mbar, HDR, d, factor, tt, 6, 6 * HPC + hh, PIPE)
+                p7 = _merge_row(mbar, HDR, d, factor, tt, 7, 7 * HPC + hh, PIPE)
+                s07 = _add_rn(s03, _add_rn(s45, _add_rn(p6, p7)))
+                p8 = _merge_row(mbar, HDR, d, factor, tt, 8, 8 * HPC + hh, PIPE)
+                p9 = _merge_row(mbar, HDR, d, factor, tt, 9, 9 * HPC + hh, PIPE)
+                s815 = _add_rn(_add_rn(_add_rn(p8, p9), zero), zero)
+                acc = _add_rn(s07, s815)
             out = acc / denominator
             out = gl.where((denominator > 0) & (sink != float("inf")), out, 0.0)
             gl.store(OUT + (b * H + h) * 512 + d, out.to(gl.bfloat16))
