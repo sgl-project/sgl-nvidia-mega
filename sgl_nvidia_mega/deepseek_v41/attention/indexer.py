@@ -517,6 +517,11 @@ class StepIndexer:
             out,
             logits,
             inputs_before_wait=True,
+            # TOPK_SMALL_EARLY_TRIGGER (sm107): the dependents launch at this kernel's
+            # PDL wait; each reads the selection after its own (the attention: swap-AB
+            # reads a layer's own sparse range after its wait, SGLang's attention at
+            # its own)
+            **({"trigger_after_wait": True} if arch.directory() == "sm107" else {}),
         )
 
     @staticmethod
