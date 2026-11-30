@@ -115,6 +115,7 @@ SGLANG_READS = {
     ),
     "srt/mem_cache/memory_pool.py": ("req_generation",),
     "srt/model_executor/model_runner.py": ("req_to_token_pool",),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": ('"forward_embed"',),
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
     "srt/speculative/dflash_utils.py": (
         "apply_dflash_simulated_acceptance",
@@ -152,7 +153,9 @@ SGLANG_READS = {
         "num_embeddings_per_partition",
         "shard_indices",
         "org_vocab_start_index",
+        "use_attn_tp_group",
     ),
+    "srt/configs/draft_parallel.py": ("tp_group",),
     "srt/models/dflash.py": ("candidate_selector", "draft_config", "top_k"),
     "srt/managers/schedule_batch.py": (
         "ScheduleBatch",
@@ -479,6 +482,31 @@ class K31DFlashRuntime:
         self._embed_module = unwrap_lora_layer(
             _resolve_dflash_embedding_module(self.draft_model, self._target_model)
         )
+        # The draft block is [bonus, mask x (block - 1)] (_prepare_dflash_draft_block): its
+        # mask rows are one constant, and the draft graph embeds the bonus row itself (the
+        # runner stages no input_embeds for a draft model with forward_embed).
+        # forward_embed runs in the draft's TP scope (draft_tp_context): its all-reduce must
+        # be the full TP group the embedding's vocab shards span.
+        _require(
+            self._draft_parallel_layout.tp_group is None
+            and not getattr(self._embed_module, "use_attn_tp_group", False),
+            "the in-graph draft embedding needs the draft on the target's TP group "
+            "and the embedding sharded over it",
+        )
+        # Computed once: a weight update that rewrites the mask row would need it rebuilt.
+        with torch.no_grad():
+            mask_ids = torch.full(
+                (int(self.block_size) - 1,),
+                int(self._mask_token_id),
+                dtype=torch.long,
+                device=self.device,
+            )
+            self._mask_rows = self._scaled(self._embed_module(mask_ids))
+        self.draft_model.forward_embed = self._embed_block
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft embedding inside the draft graph (constant mask rows)"
+            )
         self._aux = AuxGraphs(
             megakernel_aux=self._aux_chain,
             draft_model=self.draft_model,
@@ -737,6 +765,24 @@ class K31DFlashRuntime:
             )
         return tuple(buf[:bs] for buf in bufs)
 
+    def _scaled(self, embedding: torch.Tensor) -> torch.Tensor:
+        if self._noise_embed_scale != 1.0:
+            return embedding * self._noise_embed_scale
+        return embedding
+
+    def _embed_block(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """The draft model's ``forward_embed``, inside the draft graph: the bonus rows'
+        lookup (one row per request, one all-reduce) and the constant mask rows."""
+        block_size = int(self.block_size)
+        _require(
+            input_ids.numel() % block_size == 0,
+            f"forward_embed takes whole draft blocks, got {input_ids.numel()} ids",
+        )
+        bonus = self._scaled(self._embed_module(input_ids[::block_size].contiguous()))
+        bs = bonus.shape[0]
+        rows = torch.cat((bonus[:, None], self._mask_rows.expand(bs, -1, -1)), dim=1)
+        return rows.view(bs * block_size, -1)
+
     def _prepare_block(self, batch, *, bs) -> _DraftBlock:
         """The draft block's ids, positions, verify slots and embeddings, the draft's
         compact KV table, and the draft forward's batch."""
@@ -758,10 +804,6 @@ class K31DFlashRuntime:
             cache_loc_out=verify_out_cache_loc_2d,
             mask_token_id=int(self._mask_token_id),
         )
-        noise_embedding = self._embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
         iteration_ids = target_runner.runner_ids.plan(
@@ -822,7 +864,6 @@ class K31DFlashRuntime:
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
             positions=positions,
-            input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,

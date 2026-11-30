@@ -478,7 +478,11 @@ class DraftLayersOnChain:
                 raise RuntimeError(
                     "draft MK: a draft hop from a second stream (all-reduce program order)"
                 )
-        if input_embeds is None or input_embeds.shape != self.out.shape:
+        if input_embeds is None:
+            # The runner leaves the embedding to the draft model's forward_embed (the K3.1
+            # DFlash runtime's): it runs inside this graph.
+            input_embeds = self.model.forward_embed(input_ids)
+        if input_embeds.shape != self.out.shape:
             raise RuntimeError(
                 f"draft MK: input_embeds {None if input_embeds is None else tuple(input_embeds.shape)}"
             )
