@@ -201,6 +201,9 @@ class AttentionStep:
                     qnorm_defer=qkv_a_ll and qnorm_defer,
                     # QKV_NORM_STORE (bitwise) on the layers with an indexer
                     qkv_norm_store=True,
+                    # KV_STORE_EARLY_TRIGGER (bitwise) at 6-8 rows where the q norm runs
+                    # apart
+                    kv_store=True,
                 )
                 for rope in (False, True)
             )
@@ -350,8 +353,9 @@ class AttentionStep:
                 # attention reads the layer's own sparse range after its wait
                 early = self.kv_before_wait and path is prepare.low_ratio
                 after_wait = early and self.index_after_wait
-                # QKV_NORM_STORE releases the query chain before it stores this step's
-                # window rows: the window's newest tile is gathered after the wait
+                # QKV_NORM_STORE and the KV store launch release their dependents before
+                # they store this step's window rows: the window's newest tile is
+                # gathered after the wait
                 head_after = early and chain.stores_window_early(self.chain[1], rows)
                 o = chain.sparse_decode(
                     attn,

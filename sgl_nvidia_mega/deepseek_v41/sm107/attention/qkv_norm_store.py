@@ -17,7 +17,12 @@ start. This step's window rows may then still be landing when swap-AB, which gat
 window KV before its PDL wait (slot kv_before_wait), launches: it gathers the window's
 newest tile, which holds all of them, after its wait (``swa_head_after_wait``, routed by
 ``chain.stores_window_early``). The window's other tiles and every other reader of this
-step's rows see them through the PDL waits."""
+step's rows see them through the PDL waits.
+
+``kv_store_fp8`` launches the KV programs alone (KV_STORE_EARLY_TRIGGER, from internal
+work; chain.ChainOps ``kv_store``, 6-8 rows): the window KV store where the q norm runs
+apart, bitwise SGLang's store, with the same entry trigger and the same pairing.
+SGLang's store lets its dependents launch only after its loads and norm."""
 
 from __future__ import annotations
 
@@ -336,3 +341,85 @@ def qkv_norm_store_mxfp8(
         **({"launch_pdl": True} if pdl else {}),
     )
     return y, q, s
+
+
+@gluon.jit
+def _kv_store_kernel(
+    X,
+    KVW,
+    FREQS,
+    POS,
+    LOC,
+    CACHE,
+    SX: gl.constexpr,
+    KV_OFF: gl.constexpr,
+    KV_EPS: gl.constexpr,
+    PAGE: gl.constexpr,
+    PAGE_STRIDE: gl.constexpr,
+    USE_GDC: gl.constexpr,
+):
+    if USE_GDC:
+        # KV_STORE_EARLY_TRIGGER: the dependents launch now (module docstring)
+        _gdc_launch_dependents()
+    _kv_row(
+        X,
+        KVW,
+        FREQS,
+        POS,
+        LOC,
+        CACHE,
+        gl.program_id(0),
+        SX,
+        KV_OFF,
+        KV_EPS,
+        PAGE,
+        PAGE_STRIDE,
+        USE_GDC,
+    )
+
+
+def kv_store_fp8(
+    kv: torch.Tensor,
+    kv_weight: torch.Tensor,
+    kv_eps: float,
+    freqs_real: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    kvcache: torch.Tensor,
+    page_size: int,
+    *,
+    pdl: bool = True,
+) -> None:
+    """SGLang's ``fused_k_norm_rope_flashmla(kv, kv_weight, kv_eps, ...)`` into the
+    V4-layout window cache, as QKV_NORM_STORE's KV programs alone: one program per row,
+    any row count. ``kv`` is ``[rows, 512]`` BF16 with unit inner stride (the KV columns
+    of the fused wqkv_a output, say); ``freqs_real`` is ``[positions, 64]`` fp32; rows
+    with ``out_loc < 0`` store nothing."""
+    m = kv.shape[0]
+    assert kv.ndim == 2 and kv.shape[1] == KV_DIM and kv.stride(1) == 1
+    assert kv.dtype == kv_weight.dtype == torch.bfloat16
+    assert freqs_real.dtype == torch.float32 and freqs_real.shape[-1] == 64
+    assert freqs_real.is_contiguous()
+    assert positions.shape == (m,) and positions.dtype in (torch.int32, torch.int64)
+    assert out_loc.shape == (m,) and out_loc.dtype == torch.int32
+    assert kvcache.dtype == torch.uint8 and kvcache.stride(1) == 1
+    assert kvcache.stride(0) == page_stride(page_size)
+    if m == 0:
+        return
+    _kv_store_kernel[(m,)](
+        kv,
+        kv_weight,
+        freqs_real,
+        positions,
+        out_loc,
+        kvcache,
+        SX=kv.stride(0),
+        KV_OFF=0,
+        KV_EPS=kv_eps,
+        PAGE=page_size,
+        PAGE_STRIDE=page_stride(page_size),
+        USE_GDC=pdl,
+        num_warps=_WARPS,
+        enable_fp_fusion=False,
+        **({"launch_pdl": True} if pdl else {}),
+    )

@@ -401,16 +401,34 @@ def qkv_norm_store_applies(attn) -> bool:
     )
 
 
+def kv_store_applies(attn) -> bool:
+    """KV_STORE_EARLY_TRIGGER's layer conditions (sm107 holds the kernel): BF16 KV norm
+    weights. Its step conditions are ``kv_store_cache``'s."""
+    return arch.directory() == "sm107" and attn.kv_norm.weight.dtype == torch.bfloat16
+
+
+# The KV store launch (ChainOps.kv_store) runs at 6-8 rows: there the query chain
+# waited on SGLang's store. At 1-4 rows the query chain's own front is the longer
+# path, so the early launch saves nothing, and gathering swap-AB's window head after
+# its wait costs more (Vera Rubin L0, front + swap-AB: TP4 -1.7/-2.5% at 6/8 rows,
+# +1.2-1.4% at 1-4 rows).
+KV_STORE_MIN_ROWS = 6
+
+
 def stores_window_early(q_ops, rows: int) -> bool:
     """Whether this step's window KV rows may still be landing when the attention
-    launches: QKV_NORM_STORE (``ChainOps.qkv_norm_store``, 1-8 rows) lets its
-    dependents launch at entry, before its KV programs store, so an attention that
-    gathers the window before its PDL wait takes the window's newest tile after it
-    (swap-AB's ``swa_head_after_wait``). A superset of where the store runs: its cache
-    conditions (``qkv_norm_store_cache``) only decline more."""
+    launches: QKV_NORM_STORE (``ChainOps.qkv_norm_store``, 1-8 rows) and the KV store
+    launch (``ChainOps.kv_store``, where the q norm runs apart, 6-8 rows) let their
+    dependents launch at entry, before they store, so an attention that gathers the
+    window before its PDL wait takes the window's newest tile after it (swap-AB's
+    ``swa_head_after_wait``). A superset of where the stores run: their cache conditions
+    (``qkv_norm_store_cache``, ``kv_store_cache``) only decline more. The stores are
+    sm107's kernels: their row cap is read only where one is built."""
+    if getattr(q_ops, "qkv_norm_store", False):
+        return rows <= qkv_norm_store_kernel.MAX_ROWS
     return (
-        bool(getattr(q_ops, "qkv_norm_store", False))
-        and rows <= qkv_norm_store_kernel.MAX_ROWS
+        bool(getattr(q_ops, "kv_store", False))
+        and KV_STORE_MIN_ROWS <= rows <= qkv_norm_store_kernel.MAX_ROWS
     )
 
 
@@ -419,17 +437,49 @@ def qkv_norm_store_cache(attn, qkv_a, positions, view):
     when this step's KV store can run inside the q norm launch, else None: 1-8 rows of
     the fused wqkv_a output, SGLang's FP8 KV path, the radix (not request-window) cache
     in the V4 layout swap-AB reads."""
-    from sglang.srt.environ import envs
-
     rows = qkv_a.shape[0]
-    pool = view.kv_pool
     if not (
         qkv_a.ndim == 2
         and 0 < rows <= qkv_norm_store_kernel.MAX_ROWS
         and qkv_a.shape[1] == attn.q_lora_rank + qkv_norm_store_kernel.KV_DIM
         and qkv_a.stride(1) == 1
         and positions.shape == (rows,)
-        and pool.request_window is None
+    ):
+        return None
+    return _v4_window_cache(attn, view)
+
+
+def kv_store_cache(attn, kv, positions, out_loc, view):
+    """The layer's V4-layout window cache and its page size when ``ChainOps.kv_store``'s
+    launch can store this step's window KV rows ``kv``, else None: 6-8 rows
+    (KV_STORE_MIN_ROWS; past 8 the query chain outlasts the store, and swap-AB's window
+    head after its wait costs more than the early launch saves) of BF16 [rows, 512] with
+    unit inner stride (the fused wqkv_a output's KV columns), int32 out_loc, and the
+    cache conditions of ``qkv_norm_store_cache``."""
+    rows = kv.shape[0]
+    if not (
+        kv.ndim == 2
+        and KV_STORE_MIN_ROWS <= rows <= qkv_norm_store_kernel.MAX_ROWS
+        and kv.shape[1] == qkv_norm_store_kernel.KV_DIM
+        and kv.stride(1) == 1
+        and kv.dtype == torch.bfloat16
+        and positions.shape == (rows,)
+        and positions.dtype in (torch.int32, torch.int64)
+        and out_loc.shape == (rows,)
+        and out_loc.dtype == torch.int32
+    ):
+        return None
+    return _v4_window_cache(attn, view)
+
+
+def _v4_window_cache(attn, view):
+    """The layer's radix window cache and page size where the Mega KV stores write it
+    (SGLang's FP8 KV path, the V4 layout swap-AB reads), else None."""
+    from sglang.srt.environ import envs
+
+    pool = view.kv_pool
+    if not (
+        pool.request_window is None
         and not pool.uniform_fp8
         and pool.get_swa_key_bytes_per_token() == swapab.LAYOUT.bytes_per_token
         and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
@@ -577,6 +627,7 @@ class ChainOps:
         q_cluster: bool = False,
         qnorm_defer: bool = False,
         qkv_norm_store: bool = False,
+        kv_store: bool = False,
     ):
         self.rope_in_attention = rope_in_attention
         self.wq_b_ll = wq_b_ll_applies(attn)
@@ -639,7 +690,11 @@ class ChainOps:
         # slot attn_compressor_fast: fast low-ratio compressor + fused index-K cache
         # writer (set by the attention build), else None
         self.compressor = None
-        self.kv_to_cache = ops.kv_to_cache
+        # KV_STORE_EARLY_TRIGGER: at 1-8 rows where QKV_NORM_STORE does not run, this
+        # step's window KV rows are stored by QKV_NORM_STORE's KV programs alone, which
+        # release their dependents at entry (bitwise SGLang's store; ``store_kv``)
+        self.kv_store = kv_store and kv_store_applies(attn)
+        self.kv_to_cache = self.store_kv if self.kv_store else ops.kv_to_cache
 
     def index_q_input(self, attn, q_lora, q_for_wqb):
         """The indexer wq_b's input: at 1-8 rows the chain's 128x4 MXFP8 q_lora rows,
@@ -755,6 +810,32 @@ class ChainOps:
     def compute_q_a(self, attn, x, qkv_a, defer: bool = False):
         q = qkv_a[..., : attn.q_lora_rank] if qkv_a is not None else attn.wq_a(x)[0]
         return self.normalize_q_lora(attn, q, defer)
+
+    def store_kv(self, attn, x, positions, fb, view, qkv_a):
+        """``ops.kv_to_cache`` as Mega's launch (KV_STORE_EARLY_TRIGGER,
+        ``sm107/attention/qkv_norm_store.kv_store_fp8``) on the fused wqkv_a output's KV
+        columns: its dependents launch at its entry, before it stores, so an attention
+        that gathers the window before its PDL wait takes the window's newest tile
+        after it (``stores_window_early``). SGLang's store where ``kv_store_cache``
+        declines."""
+        if qkv_a is not None:
+            kv = qkv_a[..., attn.q_lora_rank :]
+            loc = view.swa_out_cache_loc(fb)
+            found = kv_store_cache(attn, kv, positions, loc, view)
+            if found is not None:
+                cache, page = found
+                qkv_norm_store_kernel.kv_store_fp8(
+                    kv,
+                    attn.kv_norm.weight.data,
+                    attn.eps,
+                    torch.view_as_real(attn.freqs_cis).flatten(-2),
+                    positions,
+                    loc,
+                    cache,
+                    page,
+                )
+                return
+        ops.kv_to_cache(attn, x, positions, fb, view, qkv_a)
 
     def norm_and_store(self, attn, qkv_a, positions, fb, view):
         """QKV_NORM_STORE: ``compute_q_a``'s (q_lora, ``Mxfp8Rows``) for 1-8 rows with
