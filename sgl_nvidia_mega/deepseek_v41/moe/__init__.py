@@ -53,18 +53,26 @@ def gemm2_pool_summary(bound: routed.Bound) -> str:
 def build(model, ctx, group) -> routed.Bound:
     """The routed-expert GEMM pair of every MoE layer (slot ``moe``; slot ``gate``:
     its fast top-k); the result is ``st.bound["moe"]``."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, default_takes
 
     gate_route_release = arch.kernel_module("moe.router_mma").gate_route_release
 
     if "moe" not in SLOTS:
         return routed.Bound(reason="stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
+    # slot moe_front: the target layers' router, top-k, route record and
+    # routed-input quant in one launch (default_takes: a default start would take it at
+    # attention TP8 only, were it in TP8_DEFAULT_SLOTS)
+    m = model.model
+    front = "moe_front" in SLOTS and default_takes(
+        "moe_front", m.layers[m.start_layer].self_attn.n_local_heads
+    )
     bound = routed.build(
         model,
         group,
         gate_topk="gate" in SLOTS,
         shared_ll="shared_ll" in SLOTS,
         widths=ctx.widths,
+        front="moe_front" if front else "",
         **gemm2_options(SLOTS),
     )
     logger.info(
@@ -82,6 +90,16 @@ def build(model, ctx, group) -> routed.Bound:
         bound.router_reason or "built",
         sum(s.gemm.router_2stage_spec is not None for s in bound.slots.values()),
     )
+    if "moe_front" in SLOTS:
+        logger.info(
+            "NVIDIA megakernel: DeepSeek-V4.1 MoE: moe_front (router, top-k, "
+            "route record and routed-input quant in one launch) on %d layers (%s)",
+            sum(
+                getattr(s.gemm, "front_router", None) is not None
+                for s in bound.slots.values()
+            ),
+            bound.front_reason or "built",
+        )
     if "gemm2_reg_pool" in SLOTS:
         logger.info(
             "NVIDIA megakernel: DeepSeek-V4.1 MoE: GEMM2 register pool "

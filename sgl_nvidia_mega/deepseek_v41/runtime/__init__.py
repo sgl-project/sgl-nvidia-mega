@@ -396,6 +396,16 @@ OPT_IN_SLOTS = (
     # triggers at its start, so hop B's finalize polls the rows as they land and publishes
     # before GEMM2's grid completes (sm107/moe/persistent_pair.py; bitwise)
     "moe_seam",
+    # moe_front (the internal tree's dsv41_moe_front, as draft_moe_front): with
+    # gate_route_early and gate_route_quant, the target layers' router GEMM (top-6 over 384
+    # experts), top-k, route record and routed-input MXFP8 in one launch at the widths the
+    # early router serves (sm107/moe/src/router_mma.cu ROUTER_FRONT + FRONT_ROW_CTAS: the
+    # router CTAs post each logit's routing slot, a cluster of gate CTAs of the same grid,
+    # one per row, polls them, takes the top-k and builds the record), in place of the
+    # router GEMM and gate_route_quant's launch, so GEMM1 launches once the gate has the
+    # top-k (SGL_NVIDIA_MEGA_MOE_FRONT_RELEASE); checked bit for bit against that chain on
+    # each layer at build (bitwise)
+    "moe_front",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -615,6 +625,8 @@ def slot_reasons() -> list[str]:
         ("moe_persistent", "moe"),
         ("moe_seam", "moe_persistent"),
         ("moe_seam", "hop_b"),
+        ("moe_front", "gate_route_early"),
+        ("moe_front", "gate_route_quant"),
         ("attn_indexer_logits_q6", "attn_indexer"),
         ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
@@ -768,6 +780,11 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         "moe_seam": any(
             getattr(getattr(slot.gemm, "persistent", None), "gemm2_seam", None)
             is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot moe_front: a target layer's front built and checked bit for bit
+        "moe_front": any(
+            getattr(slot.gemm, "front_router", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build

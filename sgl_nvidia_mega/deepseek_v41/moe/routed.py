@@ -85,8 +85,9 @@ class _GateTopK(msgspec.Struct):
 
 
 class _FrontTopK(msgspec.Struct):
-    """Slot draft_moe_front: the routed input and the routing inputs, for the one
-    launch of the router, the top-k, the record and the quant inside the routed call."""
+    """Slots draft_moe_front / moe_front: the routed input and the routing inputs,
+    for the one launch of the router, the top-k, the record and the quant inside the
+    routed call."""
 
     x: torch.Tensor
     bias: torch.Tensor
@@ -102,6 +103,10 @@ class MoeSlot:
     its shared expert on the low-latency GEMM (``shared``, else None); with slot
     gate_route_early, the router GEMM that releases the top-k once its weight loads are issued (``router``,
     an ``EarlyRouter``, else None)."""
+
+    # the slot whose MoE front this layer's pair bound (_bind_front:
+    # draft_moe_front on the DSpark draft's stages, moe_front on the target's layers)
+    front_slot = "draft_moe_front"
 
     def __init__(
         self, mlp: torch.nn.Module, gemm, *, gate: bool, shared=None, router=None
@@ -210,9 +215,9 @@ class MoeSlot:
     def front_serves(
         self, x: torch.Tensor, input_ids_global, use_vision_topk: bool
     ) -> bool:
-        """Slot draft_moe_front serves this call (where the early router and the
-        top-k's routed-input quant would): one launch for the router, the top-k, the
-        record and the quant."""
+        """Slot draft_moe_front / moe_front (``front_slot``) serves this call
+        (where the early router and the top-k's routed-input quant would): one launch for
+        the router, the top-k, the record and the quant."""
         serves_front = getattr(self.gemm, "serves_front", None)
         return (
             self.router is not None
@@ -230,8 +235,8 @@ class MoeSlot:
         num_token_non_padded,
         use_vision_topk: bool,
     ) -> _FrontTopK:
-        """Slot draft_moe_front: the routed call's inputs; ``run`` launches the
-        front and the GEMMs."""
+        """Slots draft_moe_front / moe_front: the routed call's inputs; ``run``
+        launches the front and the GEMMs."""
         alt, eps = self._alt(input_ids_global, use_vision_topk)
         return _FrontTopK(x, self.bias, self.scale, num_token_non_padded, alt, eps)
 
@@ -294,7 +299,8 @@ class MoeSlot:
             # the join would cost GEMM1 its PDL early launch
             torch.cuda.current_stream().wait_event(ready)
         if isinstance(topk_output, _FrontTopK):
-            # slot draft_moe_front: the router, top-k, record and quant at once
+            # slots draft_moe_front / moe_front: the router, top-k, record and
+            # quant at once
             rows, weights, permuted, ids = self.gemm.front_and_gemms(
                 topk_output.x,
                 topk_output.bias,
@@ -361,7 +367,7 @@ class Bound(msgspec.Struct):
     """``moe.build``'s result: the slot of each layer whose pair built, by layer id,
     and why none was built ("" when built); why no shared expert took slot shared_ll;
     why a layer's router did not take slot gate_route_early ("" when every one did);
-    likewise slot draft_moe_front."""
+    likewise slots draft_moe_front / moe_front (``front_reason``)."""
 
     slots: dict = msgspec.field(default_factory=dict)
     reason: str = ""
@@ -468,8 +474,10 @@ def build(
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
+    front: str = "",
 ) -> Bound:
-    """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built."""
+    """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built.
+    ``front``: "moe_front" (slot moe_front) or "" (none), as ``build_layers`` takes it."""
     m = model.model
     layers = [m.layers[i] for i in range(m.start_layer, m.end_layer)]
     return build_layers(
@@ -481,6 +489,7 @@ def build(
         gemm2_pipe=gemm2_pipe,
         gemm2_registers=gemm2_registers,
         gemm2_k128=gemm2_k128,
+        front=front,
     )
 
 
@@ -494,7 +503,7 @@ def build_layers(
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
-    front: bool = False,
+    front=False,
 ) -> Bound:
     """``build`` over a list of decoder layers (the target's, or the draft's stages),
     keyed by ``layer_id``. With ``shared_ll``, each built layer's shared expert on the
@@ -502,9 +511,11 @@ def build_layers(
     those layers too, or none takes it. Slot gate_route: the fast top-k and the route
     record in one launch at 1-8 rows; slot gate_route_quant: that launch also quantizes
     the routed input; slot gate_route_early: the router GEMM ahead of that launch
-    releases it once its weight loads are issued. ``front`` (slot draft_moe_front, the
-    draft's build): with those three, the router and that launch in one grid where the
-    router is the DSpark draft's."""
+    releases it once its weight loads are issued. ``front``: with those three, the router
+    and that launch in one grid where the router has a front build (router_mma.py
+    FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
+    draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
+    False or "" for none."""
     from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
 
     gate_route = "gate_route" in SLOTS
@@ -571,7 +582,7 @@ def build_layers(
         else "not requested"
     )
     front_reason = (
-        _bind_front(slots)
+        _bind_front(slots, "draft_moe_front" if front is True else front)
         if front and gate_route and gate_route_early and gate_route_quant
         else "not requested"
     )
@@ -600,15 +611,16 @@ def build_layers(
     )
 
 
-def _bind_front(slots: dict) -> str:
-    """Slot draft_moe_front on each layer whose early router and pair take it (the
-    DSpark draft's router), each checked bit for bit against the chain it replaces; why
-    some did not ("" when all did). Bitwise, so the ranks need not agree."""
+def _bind_front(slots: dict, name: str = "draft_moe_front") -> str:
+    """Slot ``name`` (draft_moe_front on the DSpark draft's stages, moe_front on
+    the target's layers) on each layer whose early router and pair take it, each checked
+    bit for bit against the chain it replaces; why some did not ("" when all did).
+    Bitwise, so the ranks need not agree."""
     skipped = {}
     for i, slot in slots.items():
         bind = getattr(slot.gemm, "bind_front", None)
         if bind is None:
-            skipped[i] = "no draft_moe_front on this architecture"
+            skipped[i] = f"no {name} on this architecture"
             continue
         if slot.router is None or not slot.gate:
             skipped[i] = "no early router"
@@ -625,6 +637,8 @@ def _bind_front(slots: dict) -> str:
         if why:
             slot.gemm.front_router = None
             skipped[i] = why
+        else:
+            slot.front_slot = name
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))
 
 
