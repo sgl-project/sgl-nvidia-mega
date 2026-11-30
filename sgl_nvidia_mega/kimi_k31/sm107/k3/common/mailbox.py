@@ -82,3 +82,25 @@ def poll(
                 again = again | fetch(values, i, base + i * stride)
         pending = again
     return values
+
+
+@cute.jit
+def poll_at(pointers, deadline_ns: cutlass.Constexpr[int]):
+    """``poll`` over the 16-byte fragments at ``pointers`` (a Python sequence, at most 32): every load issues
+    before any check and only dirty fragments re-poll."""
+    count: cutlass.Constexpr = len(pointers)
+    values = cute.make_rmem_tensor((count, 4), Uint32)
+    pending = Uint32(0)
+    for i in cutlass.range_constexpr(count):
+        pending = pending | fetch(values, i, pointers[i])
+    started, polls = cutlass.Int64(0), cutlass.Int32(0)
+    if pending != 0:
+        started = wait_deadline_start(deadline_ns)
+    while pending != 0:
+        polls = wait_deadline_check(started, polls, deadline_ns)
+        again = Uint32(0)
+        for i in cutlass.range_constexpr(count):
+            if (pending >> i) & 1:
+                again = again | fetch(values, i, pointers[i])
+        pending = again
+    return values

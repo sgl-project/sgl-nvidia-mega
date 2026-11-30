@@ -30,6 +30,7 @@ from ..common.primitives import (
     copy_g2s,
     float_bits,
     launch,
+    load_vector,
     load_words,
     mma_into,
     push_float,
@@ -123,7 +124,10 @@ class WsGemm:
         for j in cutlass.range_constexpr(self.rb):
             for h in cutlass.range_constexpr(2):
                 src = wp + h * 8 * self.k + j * 32
-                wr[j, h] = load_words(src, count=4, evict_first=True)
+                # The streaming load: the assembler moves an ``nc`` load behind griddepcontrol.wait (on
+                # sm_107a every one of this kernel), which would read the weights only once the
+                # predecessor's grid is done.
+                wr[j, h] = load_vector(src, cache="weight")
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.grouped):

@@ -16,6 +16,7 @@ from ... import TP
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import (
     poll,
+    poll_at,
     rearm,
     rearm_fence,
     rearm_fence_end,
@@ -73,6 +74,16 @@ class RouteSitu:
         self.deadline_ns = deadline_ns
         self.bounded = bounded and polled
         self.roles = tuple(r for r, on in zip(("route", "copy", "situ"), roles) if on)
+        # late_wait: the polled routing role at 8 rows and fewer takes its dependency wait on the front GEMM
+        # last, after the top 16 and the re-arm fence. The poll is the data barrier (above 8 rows the role has
+        # no wait), and the wait still precedes the kernel's completion.
+        self.late_wait = polled and not self.lean
+        # release_first: the polled roles of a late-releasing kernel release the dependents after their last
+        # store, ahead of their re-arm fence. The dependents take their own dependency wait before they read
+        # the ids, the latent or the plan, so only their launch overlaps the fence.
+        self.release_first = polled and not early
+        if self.release_first and "situ" in self.roles:
+            raise ValueError("release_first: the SiTU role has no release of its own")
 
     @cute.jit
     def __call__(self, *args):
@@ -113,7 +124,7 @@ class RouteSitu:
                             value = situ(gate, up, beta, linear_beta)
                             hidden[token, tid + 256 * i] = c.BFloat16(value)
         # Late release: the persistent experts must not take SMs from the down GEMM.
-        if c.const_expr(not self.early):
+        if c.const_expr(not self.early and not self.release_first):
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
@@ -287,18 +298,23 @@ class RouteSitu:
     @cute.jit
     def copy(self, base, latent, token, tid, count: c.Constexpr[int], plan=None):
         stride: c.Constexpr = 4096
-        got = poll(base, stride, count, self.deadline_ns)
-        hi = poll(base + 8, stride, count, self.deadline_ns)
+        # Both halves of every 32-byte unit in one pass: the loads of all of them issue before any is
+        # checked (rows count.. are the high halves).
+        pointers = [base + i * stride for i in range(count)]
+        pointers += [base + 8 + i * stride for i in range(count)]
+        got = poll_at(pointers, self.deadline_ns)
         for i in c.range_constexpr(count):
             dst = latent.iterator + token * latent.stride[0] + (tid + 256 * i) * 8
             words = [got[i, k] for k in range(4)]
-            words += [hi[i, k] for k in range(4)]
+            words += [got[count + i, k] for k in range(4)]
             store_words(dst + 4, words[4:])
             store_words(dst, words[:4])
             rearm(base + i * stride)
             rearm(base + i * stride + 8)
             if c.const_expr(plan is not None):
                 plan_chunk(plan, token, tid + 256 * i, words)
+        if c.const_expr(self.release_first):
+            cute.arch.griddepcontrol_launch_dependents()
         rearm_fence()
 
     @cute.jit
@@ -337,8 +353,6 @@ class RouteSitu:
                     for i in c.range_constexpr(4):
                         sig[4 * tid + i] = scores[i]
                         key[i] = ordered(router_add(scores[i], offsets[i]))
-            if c.const_expr(not self.lean):
-                cute.arch.griddepcontrol_wait()
         else:
             cute.arch.griddepcontrol_wait()
             for i in c.range_constexpr(4):
@@ -452,8 +466,12 @@ class RouteSitu:
     def late_fence(self):
         """The logits re-arm's fence after the top16, off the poll -> rank chain; the slot's next
         remote write is the next MoE layer's front GEMM."""
+        if c.const_expr(self.release_first):
+            cute.arch.griddepcontrol_launch_dependents()
         if c.const_expr(self.polled):
             rearm_fence_end()
+        if c.const_expr(self.late_wait):
+            cute.arch.griddepcontrol_wait()
 
 
 # Front GEMM geometry "ks.kb.tg.rt.ch" per batch over the 560 packed rows, from GB300

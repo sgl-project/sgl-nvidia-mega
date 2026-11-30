@@ -15,7 +15,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ..attn_res.kernel import arm_exchanges, rstd
-from ..common.mailbox import rearm, rearm_fence
+from ..common.mailbox import rearm, rearm_fence, rearm_fence_end
 from ..common.primitives import (
     add_rn,
     alloc,
@@ -367,7 +367,13 @@ class OprojConsumer:
             store_words(at(prefix, token, h), words)
             for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
                 self.rearm_slot(mailbox, r, token, h)
-            cute.arch.fence_acq_rel_gpu()  # orders the re-arms (common/mailbox.py)
+            # x_moe is polled, so a consumer that publishes it orders its re-arms (common/mailbox.py) before
+            # the cluster exchange's wait. Every reader of the output row alone takes it after this grid's
+            # completion: the sum group's re-arm fence then follows the row (``mailbox.rearm_fence_end``), the
+            # re-arms land before the kernel completes, and every later remote write into the slots follows
+            # that completion.
+            if cutlass.const_expr(xmoe is not None):
+                cute.arch.fence_acq_rel_gpu()
             self.wait_exchange(bars.iterator + 1)
             if tid < self.npost:
                 sums = [Float32(0)] * 4
@@ -410,6 +416,8 @@ class OprojConsumer:
                 value = pair_op(value, two(norm, j), op="mul")
                 final[2 * j], final[2 * j + 1] = value[0], value[1]
             self.publish(output, xmoe, hints, token, h, final)
+            if cutlass.const_expr(xmoe is None):
+                rearm_fence_end()
 
     @cute.jit
     def __call__(self, *args):
