@@ -28,16 +28,20 @@
 //   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //   SOFTWARE.
 //
-// The mHC coefficients (pre, post, comb) of up to 64 rows in one launch, bit for bit
-// what DeepGEMM's TF32 prenorm (kNumSplits K slices) followed by SGLang's Triton
-// reduce + Sinkhorn kernel (_hc_mix_reduce_sinkhorn_kernel) compute:
+// The mHC coefficients (pre, post, comb) of up to 64 rows, bit for bit what DeepGEMM's
+// TF32 prenorm (kNumSplits K slices) followed by SGLang's Triton reduce + Sinkhorn
+// kernel (_hc_mix_reduce_sinkhorn_kernel) compute, in one launch (dsv41_hc_coeff) or
+// split in two (dsv41_hc_partials, then dsv41_hc_sinkhorn: the slices' CTAs exit as
+// soon as their partials are stored, and the reduce + Sinkhorn runs one row per
+// one-warp CTA, launched under the partials by PDL):
 //  - every CTA runs one K slice exactly as DeepGEMM's kernel does (the same TMA tiles,
 //    the same BF16 -> FP32 cast into tensor memory, the same TF32 UMMA sequence and the
 //    same FFMA2 square sums), and stores its partials with plain stores;
-//  - the CTA that takes the last ticket sums the slices in slice order and runs the
-//    Triton kernel's arithmetic: the same PTX operations in the same order (fma.rn, add /
-//    mul / sub left contractible, div.full / sqrt.approx.ftz / ex2.approx, shuffle-butterfly sums
-//    over the same lanes, one warp per row as its one-warp CTA per row).
+//  - the CTA that takes the last ticket (or dsv41_hc_sinkhorn's CTA of each row) sums
+//    the slices in slice order and runs the Triton kernel's arithmetic: the same PTX
+//    operations in the same order (fma.rn, add / mul / sub left contractible, div.full /
+//    sqrt.approx.ftz / ex2.approx, shuffle-butterfly sums over the same lanes, one warp
+//    per row as its one-warp CTA per row).
 #include <cutlass/arch/barrier.h>
 
 #include <deep_gemm/common/math.cuh>
@@ -173,10 +177,12 @@ CUTLASS_DEVICE void sinkhorn_row(const uint32_t row, const uint32_t shape_m, con
         comb_out[row * HC * HC + j * HC + k] = c;
 }
 
+// kFusedTail: the CTA that finishes last runs the reduce + Sinkhorn (dsv41_hc_coeff);
+// otherwise the CTA only stores its slice's partials (dsv41_hc_partials)
 template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSplits, uint32_t kNumStages,
-          uint32_t HC, uint32_t kIters>
+          uint32_t HC, uint32_t kIters, bool kFusedTail>
 CUTLASS_DEVICE void
 hc_coeff(const uint32_t shape_m,
          const cute::TmaDescriptor& tensor_map_a,
@@ -365,6 +371,8 @@ hc_coeff(const uint32_t shape_m,
         }
     }
 
+    if constexpr (not kFusedTail)
+        return;
     // The last slice to finish runs the reduce + Sinkhorn over all of them
     __threadfence();
     __syncthreads();
@@ -394,7 +402,36 @@ dsv41_hc_coeff(const uint32_t shape_m,
                const float* scale, const float* base,
                float* pre_out, float* post_out, float* comb_out,
                uint32_t* ticket, const float inv_k, const float rms_eps) {
-    sgl_nvidia_mega::hc_coeff<(2 + HC_HC) * HC_HC, HC_K, 64, 32, 64, HC_SPLITS, HC_STAGES, HC_HC, HC_ITERS>(
+    sgl_nvidia_mega::hc_coeff<(2 + HC_HC) * HC_HC, HC_K, 64, 32, 64, HC_SPLITS, HC_STAGES, HC_HC, HC_ITERS, true>(
         shape_m, tensor_map_a, tensor_map_b, part_mix, part_sq, scale, base,
         pre_out, post_out, comb_out, ticket, inv_k, rms_eps);
+}
+
+// The K slices' partials alone. Dependents launch at once: dsv41_hc_sinkhorn's one-warp
+// CTAs wait at their grid-dependency sync for this grid's stores, so the reduce starts
+// as the last slice exits instead of a launch later.
+extern "C" __global__ void __launch_bounds__(256, 1)
+dsv41_hc_partials(const uint32_t shape_m,
+                  const __grid_constant__ cute::TmaDescriptor tensor_map_a,
+                  const __grid_constant__ cute::TmaDescriptor tensor_map_b,
+                  float* part_mix, float* part_sq) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    sgl_nvidia_mega::hc_coeff<(2 + HC_HC) * HC_HC, HC_K, 64, 32, 64, HC_SPLITS, HC_STAGES, HC_HC, HC_ITERS, false>(
+        shape_m, tensor_map_a, tensor_map_b, part_mix, part_sq, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f);
+}
+
+// The reduce + Sinkhorn of row blockIdx.x over dsv41_hc_partials' slices: one warp, as
+// the Triton kernel's one-warp CTA per row, and the same arithmetic as dsv41_hc_coeff's
+// tail. No shared memory, so its CTAs fit beside any other kernel's.
+extern "C" __global__ void __launch_bounds__(32)
+dsv41_hc_sinkhorn(const uint32_t shape_m,
+                  const float* part_mix, const float* part_sq,
+                  const float* scale, const float* base,
+                  float* pre_out, float* post_out, float* comb_out,
+                  const float inv_k, const float rms_eps) {
+    cudaGridDependencySynchronize();
+    sgl_nvidia_mega::sinkhorn_row<(2 + HC_HC) * HC_HC, HC_HC, HC_SPLITS, HC_ITERS>(
+        blockIdx.x, shape_m, threadIdx.x, part_mix, part_sq, scale, base,
+        pre_out, post_out, comb_out, inv_k, rms_eps);
 }

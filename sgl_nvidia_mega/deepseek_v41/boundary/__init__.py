@@ -131,8 +131,9 @@ def build(model, ctx, group) -> Boundaries:
 
 
 def _build_hc_coeff(model, group) -> None:
-    """Slot hc_coeff_fused: the one-launch coefficients, checked bit for bit against
-    the prenorm pair on every sublayer's weights; raises on every rank alike."""
+    """Slot hc_coeff_fused: the coefficients in one launch (on sm107, two past 8 rows),
+    checked bit for bit against the prenorm pair on every sublayer's weights at every
+    width served; raises on every rank alike."""
     from sgl_nvidia_mega.deepseek_v41.boundary import prenorm
 
     m = model.model

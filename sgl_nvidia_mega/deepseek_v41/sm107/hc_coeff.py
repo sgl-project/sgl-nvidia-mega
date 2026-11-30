@@ -1,12 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The mHC coefficients of up to 48 rows in one launch (slot ``hc_coeff_fused``).
+"""The mHC coefficients of up to 48 rows (slot ``hc_coeff_fused``).
 
 ``src/hc_coeff.cu``: DeepGEMM's TF32 prenorm over 16 K slices, one CTA per slice,
-and the CTA that finishes last runs SGLang's reduce + Sinkhorn over the partials, so
-the pair ``tf32_hc_prenorm_gemm`` + ``_hc_mix_reduce_sinkhorn_kernel`` becomes one
-kernel with the same bits. The finish tickets are a ring allocated once; the kernel
-resets the one it takes.
+then SGLang's reduce + Sinkhorn over the partials, with the bits of the pair
+``tf32_hc_prenorm_gemm`` + ``_hc_mix_reduce_sinkhorn_kernel``, in one of two forms:
+
+- fused (``dsv41_hc_coeff``, up to ``FUSED_ROWS`` rows): the CTA that finishes last
+  runs the reduce + Sinkhorn of every row, a row per warp. The finish tickets are a
+  ring allocated once; the kernel resets the one it takes.
+- split (``dsv41_hc_partials`` + ``dsv41_hc_sinkhorn``, the wider calls): the
+  slices' CTAs store their partials and exit, and a one-warp CTA per row, launched
+  under them by PDL, runs the reduce + Sinkhorn once they are done, as the pair's
+  Triton kernel does (15-19% less time than the pair at 12-48 rows, alone). The
+  slices hold their SMs (shared memory and tensor memory a co-running GEMM's CTA
+  cannot share) only for the GEMM; the tail's CTAs use no shared memory and fit
+  beside any other kernel's.
 """
 
 from __future__ import annotations
@@ -29,6 +38,12 @@ BLOCK_M, BLOCK_N, BLOCK_K = 64, 32, 64
 THREADS = 256
 # DeepGEMM's pick for this shape (prenorm.SLICES slices, 12 stages)
 STAGES = 12
+# Rows the fused form serves (its one-CTA Sinkhorn tail, a row per warp, falls behind a
+# CTA per row past them); the split form serves the rest
+FUSED_ROWS = 8
+# The widths it serves for slot hc_coeff_fused (one 64-row tile; prenorm caps them at
+# its own MAX_ROWS)
+SERVED_ROWS = BLOCK_M
 # Calls in flight before a ticket comes round again (one stream orders them anyway)
 TICKETS = 64
 # DeepGEMM's own nvcc build (its headers include the C++ standard library, which
@@ -107,7 +122,8 @@ def smem_bytes(stages: int = STAGES) -> int:
 class HcCoeff:
     """``__call__(x_flat, fn, scale, base) -> (pre, post, comb)`` for ``x_flat``
     [rows <= max_rows, hc * hidden] BF16 and ``fn`` [(2 + hc) * hc, hc * hidden] FP32,
-    on the current stream; the outputs are fresh tensors as SGLang's."""
+    on the current stream; the outputs are fresh tensors as SGLang's. The fused form
+    serves up to ``fused_rows`` rows, the split form the rest."""
 
     def __init__(
         self,
@@ -120,10 +136,12 @@ class HcCoeff:
         rms_eps: float,
         max_rows: int,
         device,
+        fused_rows: int = FUSED_ROWS,
     ) -> None:
         if max_rows > BLOCK_M:
             raise ValueError(f"at most {BLOCK_M} rows")
         self.hc, self.k, self.slices, self.max_rows = hc, k, slices, max_rows
+        self.fused_rows = fused_rows
         self.mix = (2 + hc) * hc
         if self.mix > BLOCK_N or k % BLOCK_K:
             raise ValueError(f"unsupported mix {self.mix} or K {k}")
@@ -142,7 +160,22 @@ class HcCoeff:
                 f"-DHC_ITERS={iters}",
             )
             cubin = compile_nvcc(SOURCE, f"sm_{major}{minor}a", options)
-            self._kernel = load(cubin, "dsv41_hc_coeff", (THREADS, 1, 1), smem_bytes())
+            smem = smem_bytes()
+            self._kernel = load(cubin, "dsv41_hc_coeff", (THREADS, 1, 1), smem)
+            self._partials = load(cubin, "dsv41_hc_partials", (THREADS, 1, 1), smem)
+            self._sinkhorn = load(cubin, "dsv41_hc_sinkhorn", (32, 1, 1), 0)
+            # An SM holds one shared-memory carveout while any CTA is resident: under a
+            # small one a tail CTA would keep a GEMM CTA (nearly all of the shared
+            # memory) off its SM until it exits
+            cu = driver()
+            check(
+                cu.cuFuncSetAttribute(
+                    self._sinkhorn.function,
+                    cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                ),
+                "cuFuncSetAttribute(dsv41_hc_sinkhorn)",
+            )
             self._tickets = torch.zeros(TICKETS, dtype=torch.int32, device=device)
         self._next = 0
         self._fn_maps: dict[int, object] = {}
@@ -159,6 +192,47 @@ class HcCoeff:
             (self.slices, rows, self.mix), dtype=torch.float32, device=device
         )
         part_sq = torch.empty((self.slices, rows), dtype=torch.float32, device=device)
+        stream = torch.cuda.current_stream().cuda_stream
+        x_map = _map(x_flat.data_ptr(), k, rows, k * 2, BLOCK_K, BLOCK_M, bf16=True)
+        if rows > self.fused_rows:
+            launch(
+                self._partials,
+                (self.slices, 1, 1),
+                [
+                    ctypes.c_uint32(rows),
+                    x_map,
+                    self._fn_map(fn),
+                    ctypes.c_void_p(part_mix.data_ptr()),
+                    ctypes.c_void_p(part_sq.data_ptr()),
+                ],
+                stream,
+                # Not under PDL: launched as a programmatic dependent, the slices' CTAs
+                # (each the shared and tensor memory of a GEMM CTA) would sit resident
+                # from their predecessor's trigger, keeping the GEMMs that run beside
+                # the coefficients off 16 SMs. In the L0 chains (hop -> coefficients
+                # beside the FFN or the attention front, 9-48 rows) this launch is
+                # never behind the pair it replaces; under PDL it was 1.3 us/layer
+                # behind at 24 rows.
+                pdl=False,
+            )
+            launch(
+                self._sinkhorn,
+                (rows, 1, 1),
+                [
+                    ctypes.c_uint32(rows),
+                    ctypes.c_void_p(part_mix.data_ptr()),
+                    ctypes.c_void_p(part_sq.data_ptr()),
+                    ctypes.c_void_p(scale.data_ptr()),
+                    ctypes.c_void_p(base.data_ptr()),
+                    ctypes.c_void_p(pre.data_ptr()),
+                    ctypes.c_void_p(post.data_ptr()),
+                    ctypes.c_void_p(comb.data_ptr()),
+                    self.inv_k,
+                    self.rms_eps,
+                ],
+                stream,
+            )
+            return pre, post, comb
         ticket = self._tickets[self._next]
         self._next = (self._next + 1) % TICKETS
         launch(
@@ -166,7 +240,7 @@ class HcCoeff:
             (self.slices, 1, 1),
             [
                 ctypes.c_uint32(rows),
-                _map(x_flat.data_ptr(), k, rows, k * 2, BLOCK_K, BLOCK_M, bf16=True),
+                x_map,
                 self._fn_map(fn),
                 ctypes.c_void_p(part_mix.data_ptr()),
                 ctypes.c_void_p(part_sq.data_ptr()),
@@ -179,7 +253,7 @@ class HcCoeff:
                 self.inv_k,
                 self.rms_eps,
             ],
-            torch.cuda.current_stream().cuda_stream,
+            stream,
         )
         return pre, post, comb
 
