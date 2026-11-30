@@ -117,6 +117,7 @@ SGLANG_READS = {
         "speculative_domino_candidate_pool_size",
     ),
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
+    "srt/speculative/dflash_utils.py": ("pure_draft_prefix_len",),
     "srt/speculative/dflash_worker_v2.py": (
         "_resolve_dflash_embedding_module",
         "_append_target_hidden_decode(corrector_locs)",
@@ -132,7 +133,11 @@ SGLANG_READS = {
         "deferred_argmax",
         "finish_deferred_gather",
     ),
-    "srt/layers/vocab_parallel_embedding.py": ("num_embeddings_per_partition",),
+    "srt/layers/vocab_parallel_embedding.py": (
+        "num_embeddings_per_partition",
+        "shard_indices",
+        "org_vocab_start_index",
+    ),
     "srt/models/dflash.py": ("candidate_selector", "draft_config", "top_k"),
     "srt/managers/schedule_batch.py": (
         "ScheduleBatch",
@@ -283,6 +288,7 @@ class K31DFlashRuntime:
         self._aux_overlap = False
         self._join_aux = lambda: None
         self._stock_sampled_accept = None
+        self._sampled_declined: set = set()  # causes logged once (_accept)
         self._commit_state = None
         # Why no round runs here; draft_sampler clears it once it picks the phases.
         self._stock_reason = (
@@ -290,6 +296,8 @@ class K31DFlashRuntime:
             "captures one for a selector or corrector draft)"
         )
         self._declined = set()
+        # Why SGLang's sampled accept served a batch the megakernel's was built for, logged once each.
+        self._sampled_declined: set = set()
         # SGLang sets a batch's decode-graph flag only under MLP sync.
         self._mlp_sync = require_mlp_sync()
         self._embed_module = None
@@ -340,13 +348,20 @@ class K31DFlashRuntime:
         width = self._candidate_width()
         if width is None:
             return None
+        pool = self._candidate_pool()
         lm_head = unwrap_lora_layer(self._target_model.lm_head)
         if not built.prepare_sampled_accept(
             vocab_size=int(target_lp.vocab_size),
             softcap=target_lp.final_logit_softcapping or None,
             shard_width=int(lm_head.num_embeddings_per_partition),
+            vocab_start=int(lm_head.shard_indices.org_vocab_start_index),
             seed=int(torch.initial_seed()),
             topk=width,
+            pool=pool,
+            # The corrector's leading uncorrected rows (SGLang's num_unary_slots).
+            unary=int(self.draft_model.draft_config.pure_draft_prefix_len or 0)
+            if pool
+            else 0,
         ):
             return None
         self._arm_plain_deferral("sampled accept")
@@ -362,6 +377,11 @@ class K31DFlashRuntime:
         if self._corrector is not None:
             return int(get_spec().speculative_domino_candidate_pool_size) or None
         return None
+
+    def _candidate_pool(self) -> bool:
+        """Whether the candidates are the corrector's block-shared pool (every proposed
+        row of a request draws from the same ids) rather than a selector's per-row top-k."""
+        return self.selector is None and self._corrector is not None
 
     def _plain_deferral_refused(self, consumer: str) -> bool:
         target_lp = self._target_logits_processor
@@ -979,11 +999,29 @@ class K31DFlashRuntime:
                 candidates=draft_tokens,
                 candidate_ids=selector_candidate_ids,
                 q_rows=selector_q_rows,
+                # A corrector's rows all carry the block-shared pool (its build serves no
+                # unary row), so row 0 is the pool.
+                pool=selector_candidate_ids[:, 0] if self._candidate_pool() else None,
             )
             logits = None
         else:
-            # SGLang's (top-k/top-p, block verification) on the gathered logits, as its
-            # round: the shard gathered, the adjustments (none: _unserved), the accept.
+            if (
+                sampled is not None
+            ):  # the megakernel's was built but does not serve this batch: say why, once
+                if truncates:
+                    why = "top-k/top-p/min-p"
+                elif not deferred:
+                    why = "no deferred shard"
+                else:
+                    why = "a batch the build does not fit"
+                if why not in self._sampled_declined:
+                    self._sampled_declined.add(why)
+                    logger.info(
+                        "DFLASH sampled accept: SGLang's for this batch (%s)", why
+                    )
+            # SGLang's (top-k/top-p, block verification, a build that declined, e.g. a
+            # corrector's unary rows) on the gathered logits, as its round: the shard
+            # gathered, the adjustments (none: _unserved), the accept.
             _require(
                 self._stock_sampled_accept is not None,
                 "a verify shard the megakernel sampled accept does not take",
