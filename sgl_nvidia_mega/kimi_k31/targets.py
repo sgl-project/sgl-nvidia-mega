@@ -34,6 +34,10 @@ class Target:
     # The draft tokens a request its TARGET_VERIFY kernels serve; empty: every count
     # the verify contract admits.
     verify_query_widths: Tuple[int, ...] = ()
+    # Whether a DCP sparse verify selection runs beside the direct query gather
+    # instead of after it (the gather's first reader is then the sparse core). False:
+    # the selection's cross-rank merge waits for the gather.
+    selection_beside_direct_gather: bool = False
 
 
 GB300 = Target("GB300", "sgl_nvidia_mega.kimi_k31.sm103")
@@ -45,6 +49,7 @@ RUBIN = Target(
     "sgl_nvidia_mega.kimi_k31.sm107",
     tp_sizes=(8,),
     verify_query_widths=(5,),
+    selection_beside_direct_gather=True,
 )
 
 

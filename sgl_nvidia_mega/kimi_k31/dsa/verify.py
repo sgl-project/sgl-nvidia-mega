@@ -209,8 +209,9 @@ class SparseVerifyStep(VerifyStepView):
 # DCP sparse verify whose top-k merge is the custom one-shot kernel (dsa_dcp_sharded._TOPK_MERGE usable for the
 # rows): the query all-gather and its copies run on the main stream right after the MLA query, overlapping the
 # indexer chain on the index stream, instead of on the index stream after the selection. Every rank orders its DCP
-# collectives the same way: the selection's cross-rank merge waits for the gather's event. Otherwise (no usable
-# merge: a NCCL candidate gather on the index stream) the gather follows the selection.
+# collectives the same way: the selection's cross-rank merge waits for the gather's event, except beside the direct
+# gather on a target that declares it (``Target.selection_beside_direct_gather``). Otherwise (no usable merge: a
+# NCCL candidate gather on the index stream) the gather follows the selection.
 _EARLY_QAG_LOGGED = []
 _DIRECT_QAG_LOGGED = []
 
@@ -445,6 +446,15 @@ class PreparedSparseVerifyMla:
             )
         return True
 
+    def join_at_core(self):
+        """The gather is the direct one (its own symmetric buffer and signal pad: nothing the selection's cross-rank
+        kernel uses) on a target whose selection runs beside it: the selection runs without waiting for the early
+        gather, whose first reader is the sparse core that main launches behind it."""
+        return (
+            self.direct_qag is not None
+            and targets.current().selection_beside_direct_gather
+        )
+
     def gather_query(self, query, rows):
         """This rank's FP8 query rows [rows, heads x 576] all-gathered along the rows into
         the DCP core's [rows, DCP x heads, 576] (rank-major heads, the merge's order)."""
@@ -541,9 +551,12 @@ class PreparedSparseVerifyMla:
             self.index_stream.wait_stream(self.gate_stream)
         mq(*args, *b.query_views, s)
         early = dcp and self.early_gather(rows)
+        # Whether the selection's merge waits for the early gather.
+        ordered = early and not self.join_at_core()
         if early:  # main: right behind the MLA query it gathers; overlaps the indexer chain below
             self.gather_query(b.query_scratch[:rows], rows)
-            self._q_gathered.record()
+            if ordered:
+                self._q_gathered.record()
         with torch.cuda.stream(self.index_stream):
             if self.fused_index:
                 # Not run_copy: copying the MLA query would order MlaQuery before the indexer.
@@ -556,7 +569,7 @@ class PreparedSparseVerifyMla:
                 self.index_cache,
                 block_table,
                 step,
-                collective_after=self._q_gathered if early else None,
+                collective_after=self._q_gathered if ordered else None,
             )
             if dcp and not early:
                 # After the selection's candidate gather on this stream: one DCP-group
