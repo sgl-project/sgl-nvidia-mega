@@ -86,7 +86,7 @@ class PreparedMoE:
         for b in state.batches:
             _, expanded, buffers = state.views[b]
             publish, planned = tail.publish.get(b, ()), front.planned(b)
-            experts.prepare(b, buffers, expanded, publish, planned, True)
+            experts.prepare(b, buffers, expanded, publish, planned)
 
     def run(self, x, out, *, consume=None):
         state, b = self.state, x.shape[0]
@@ -111,7 +111,6 @@ class PreparedMoE:
                 shared, beside = self.front.shared_expert(x, self.tail)
                 beside()
                 state.shared_done.record(state.stream)
-            self.experts.group(ids)
             return self.finish(out, latent, ids, weights, shared, consume)
         state.begin.record(main)
         with torch.cuda.stream(state.stream):
@@ -122,21 +121,19 @@ class PreparedMoE:
                 beside()
             state.shared_done.record(state.stream)
         ids, weights, latent = self.front.route(x)
-        self.experts.group(ids)  # pregrouped unit table, beside the shared expert
         if before or (beside is not None and self.join.get(b, 1)):
             main.wait_event(state.shared_done if before else state.gate_done)
         return self.finish(out, latent, ids, weights, shared, consume, before)
 
     def run_oproj(self, x, out, consume):
         """The shared expert's split-K chain on the main stream after the o-proj; the front
-        GEMM, routing and the experts' unit table beside it, joined before the experts."""
+        GEMM and routing beside it, joined before the experts."""
         state = self.state
         main = torch.cuda.current_stream(state.device)
         state.begin.record(main)
         with torch.cuda.stream(state.stream):
             state.stream.wait_event(state.begin)
             ids, weights, latent = self.front.route(x)
-            self.experts.group(ids)
             # gate_done is otherwise only the fused split batches' (never chained ones).
             state.gate_done.record(state.stream)
         shared, _ = self.front.shared_expert(x, self.tail)
@@ -156,7 +153,6 @@ class PreparedMoE:
             gate()
             state.gate_done.record(state.stream)
         ids, weights, latent = self.front.route(x)
-        self.experts.group(ids)
         expanded = self.experts.run(latent, ids, weights)
         main.wait_event(state.gate_done)
         down()

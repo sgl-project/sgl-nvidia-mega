@@ -5,8 +5,8 @@ MXFP8 FC1/FC2 MMAs, SiTU hidden exchange and output epilogue. Capacity <= 8 keep
 batch's activations in SMEM; capacity > 8 (grouped) runs (expert, <= 8 tokens) units
 whose FC1 stages gather 8-row slices of the grid-quantized batch.
 
-TP8 only. The hidden loader takes the FC1 images with SM107's checked bulk copy
-(``HIDDEN_ARMED``)."""
+TP8 only. The hidden loader takes the FC1 images with SM107's checked bulk copy, in
+one of two forms by row count (``HIDDEN_ARMED``)."""
 
 import cutlass
 import cutlass.cute as cute
@@ -15,7 +15,7 @@ from cutlass import Float32, Int8, Int16, Int32, Int64, Uint8, Uint32, Uint64
 from ... import TP
 from ..common.primitives import (
     CHECKED_SENTINEL,
-    acquire_tensormap,
+    acquire_tensormap_asm,
     alloc,
     asm,
     bf16,
@@ -45,12 +45,15 @@ from ..common.primitives import (
     shared_address,
     smem_desc,
     smem_words,
+    store_b128,
+    store_byte,
     store_shared_words,
     store_words,
     thread,
     view,
     wait,
     wait_checked,
+    wait_conditional,
     wait_tmem,
 )
 from .math import routed_situ as situ
@@ -65,18 +68,43 @@ def hidden_exponent(amax, floor: cutlass.Constexpr[bool] = False):
 
 
 # How the hidden loader takes an FC1 image out of the workspace: with the checked bulk
-# copy of ``common.primitives``. The K fragments (16 bytes each) are armed with
+# copy of ``common.primitives``, in a form that belongs to the image table. The kernels
+# of 1-8 rows share one table of the workspace and those of 9+ rows (grouped) the other,
+# and a call re-arms its own table for the next call but one: the workspace's first fill
+# (``arm``), the producer's stores, the loader, the reader and the re-arm of a table all
+# follow that table's form.
+# 1-8 rows: every byte of an image is checked. The K fragments (16 bytes each) and the
+# scale row are armed with 0xFF bytes (the four bytes a token that no one writes with
+# zeros) and copied with ``per_element::ff``. The producer's stores are at GPU scope:
+# one 128-bit store a fragment, one byte store a scale. Lane 0 of the loader expects the
+# bytes on a layout::v1 barrier (one per FC2 operand buffer), copies the K fragments
+# into the operand buffer and the scale row into a staging row (tcgen05 takes the
+# scales in another layout than the producer writes), waits the primary phase and
+# issues both copies again while it reports a sentinel. The reader (the MMA warp) waits
+# the barrier's conditional phase, which only a copy without sentinel advances, and
+# rewrites the staged row.
+# 9+ rows: word 0 of a K fragment is checked. The fragments are armed with
 # ``HIDDEN_ARMED`` in word 0 over zeros; lane 0 bulk-copies the image into the FC2
-# operand buffer and repeats the copy while its barrier reports an armed fragment. The
-# scale row is armed with 0xFF bytes and polled in registers. The workspace's first
-# fill (``arm``), the re-arm and the loader all follow this. Every fragment of an image
-# is written: an image has no padding fragment that would stay armed.
-# Numerics: the copy tests word 0 of a fragment, so the producer never stores
-# ``HIDDEN_ARMED`` there; a fragment starting with E4M3 +0, +0, +0, -0 is stored as four
-# +0 (``unarmed``). Those bytes are FC2's MXFP8 activations, so a partial product that
-# was a zero of one sign is a zero of the other: an FC2 sum that is not zero is the
-# same value, and one that is exactly zero can differ in its sign only.
+# operand buffer on the loader's private barrier and repeats the copy while the barrier
+# reports an armed fragment. The scale row is armed with 0xFF bytes and polled in
+# registers, and the loader then arrives at the hidden-full barrier the reader waits
+# on. The copy tests word 0 of a 16-byte chunk, so the producer writes a fragment with
+# one 128-bit store.
+# Every fragment of an image is written: an image has no padding fragment that would
+# stay armed.
+# Numerics (9+ rows): the producer never stores ``HIDDEN_ARMED`` in word 0; a fragment
+# starting with E4M3 +0, +0, +0, -0 is stored as four +0 (``unarmed``). Those bytes are
+# FC2's MXFP8 activations, so a partial product that was a zero of one sign is a zero of
+# the other: an FC2 sum that is not zero is the same value, and one that is exactly zero
+# can differ in its sign only.
 HIDDEN_ARMED = CHECKED_SENTINEL
+
+
+# The units run as two halves (FC1 A, FC1 B, FC2 A, FC2 B) above ``HALVES`` units, the
+# first holding ``SPLIT`` percent of them: its FC2 is what a CTA does while the second
+# half's hidden images are on their way. Both set the CTA cuts through the FC1 tiles,
+# and with them the order in which a tile's partial sums are added.
+HALVES, SPLIT = 20, 60
 
 
 # Capacity of the per-CTA counter, claim and partial-slot arrays in the workspace.
@@ -120,9 +148,13 @@ class ExpertsGeometry:
         self.off_window = self.off_misc + 1280
         # Stealing: FC2 unit queue (producer -> hidden loader) [8], full/empty [8, 8].
         self.off_queue, self.bar_queue = (self.off_misc + 4608, 4640)
-        # The hidden loader's private barrier of its checked copies (``copy_hidden``).
+        # The layout::v1 barriers of the hidden loader's checked copies: its private
+        # one (``copy_hidden``), or one per FC2 operand buffer with the staged scale
+        # rows [2, 128] (``copy_documented``).
         self.bar_hcopy = self.bar_queue + 128
-        assert self.off_misc + self.bar_hcopy + 8 <= self.smem_bytes
+        self.off_hstage = self.off_misc + 4800
+        assert self.off_misc + self.bar_hcopy + 16 <= self.off_hstage
+        assert self.off_hstage + 2 * 128 <= self.smem_bytes
         self.ws_partial = 2 * 128 * self.h_compact_bytes
         self.ws_counter = self.ws_partial + 2 * MAX_CTAS * 8 * 128 * 4
         self.ws_xflag = self.ws_counter + MAX_CTAS * 4
@@ -131,11 +163,9 @@ class ExpertsGeometry:
         # counters [MAX_CTAS] and unit counts [2], hidden images [2, 1024].
         self.ws_calls = self.ws_stage + 1024 * 3584 * 2
         self.ws_units = self.ws_calls + (4 * (MAX_CTAS + 2) + 1023) // 1024 * 1024
-        # Pregrouped unit table (``ExpertsGroupKernel``): header (units, call, grouped
-        # call), experts [1024], rows [1024, 8].
-        self.ws_group = self.ws_units + 2 * 1024 * self.h_compact_bytes
-        # FC2(B) tail claim counters [2 parities, MAX_CTAS] (``ExpertsKernel.steal``).
-        self.ws_steal = self.ws_group + 16 + 20 * 1024
+        # FC2(B) tail claim counters [2 parities, MAX_CTAS] (``ExpertsKernel.steal``),
+        # 16 + 20 * 1024 unused bytes behind the hidden images.
+        self.ws_steal = self.ws_units + 2 * 1024 * self.h_compact_bytes + 16 + 20 * 1024
         self.workspace_bytes = self.ws_steal + 2 * MAX_CTAS * 4
 
     def image(self, workspace, parity, unit):
@@ -146,15 +176,21 @@ class ExpertsGeometry:
         return workspace.iterator + (Int64(parity) * 128 + unit) * self.h_compact_bytes
 
     def arm(self, workspace):
-        """Arm every K fragment of both image tables of a new (all-0xFF) ``workspace``
-        (a torch uint8 tensor) for the checked copy: word 0 ``HIDDEN_ARMED``, the rest
-        zero. Scale rows stay 0xFF."""
+        """Arm both image tables of a new (all-0xFF) ``workspace`` (a torch uint8
+        tensor) for their kernels' checked copies (``HIDDEN_ARMED``). The 1-8 row
+        table: the K fragments and the scale bytes that are written stay 0xFF; the
+        four bytes of a token's scale row that no one writes become zero. The 9+ row
+        table: word 0 of every K fragment ``HIDDEN_ARMED``, the rest zero; scale rows
+        stay 0xFF."""
         size = self.h_compact_bytes
-        for start, units in ((0, 2 * 128), (self.ws_units, 2 * 1024)):
-            images = workspace[start : start + units * size].view(units, size)
-            fragments = images[:, : self.h_image_bytes]
-            fragments.zero_()
-            fragments[:, 3::16] = HIDDEN_ARMED >> 24  # little-endian word 0
+        images = workspace[: 2 * 128 * size].view(2 * 128, size)
+        rows = images[:, self.h_image_bytes :].view(2 * 128, -1, 16)
+        rows[:, :, 2 * self.tiles :] = 0
+        start, units = (self.ws_units, 2 * 1024)
+        images = workspace[start : start + units * size].view(units, size)
+        fragments = images[:, : self.h_image_bytes]
+        fragments.zero_()
+        fragments[:, 3::16] = HIDDEN_ARMED >> 24  # little-endian word 0
 
 
 @cute.jit
@@ -335,26 +371,30 @@ class ExpertsKernel(ExpertsGeometry):
     grid cannot deadlock on those waits.
     ``publish`` stages FC2 rows for ``finalize``: routing weights replace the output
     arg, and (latent multicast, parity, rank) follow the SiTU scalars. Capacity > 8
-    (grouped) takes the plan (``PLAN_BYTES``: MXFP8 x) in place of x. ``stream`` runs
-    capacity 4 and 8 on the incremental producer and CTA-scoped waits (grouped always);
-    its FC2 jobs are tile pairs: chunks 0-1 of tiles t and t + 1, then both tiles'
-    chunk 2 through one 256-row box (map 5), so every stage is 16 KB. ``pregrouped``
-    (grouped) reads the unit table ``ExpertsGroupKernel`` left in the workspace instead
-    of grouping the routes itself. ``steal`` (grouped) balances the end: each CTA's
-    last ``zone`` FC2(B) jobs are claimed by the owner from the front and by the
-    ``victims`` CTAs before it from the back, through one counter per CTA re-armed by
-    call parity; a stolen grain is computed exactly as by its owner.
+    (grouped) takes the plan (``PLAN_BYTES``: MXFP8 x) in place of x. ``stream`` runs capacity 4 and 8 on the incremental producer
+    and CTA-scoped waits (grouped always); its FC2 jobs are tile pairs: chunks 0-1 of
+    tiles t and t + 1, then both tiles' chunk 2 through one 256-row box (map 5), so
+    every stage is 16 KB. ``steal`` (grouped) balances the end: each
+    CTA's last ``zone`` FC2(B) jobs are claimed by
+    the owner from the front and by the ``victims`` CTAs before it from the back,
+    through one counter per CTA re-armed by call parity; a stolen grain is computed
+    exactly as by its owner.
     The hidden loader takes the images with the checked bulk copy (``HIDDEN_ARMED``);
-    the caller compiles for SM107, which has the instructions."""
+    the caller compiles for SM107, which has the instructions. ``rows``: the rows of
+    the calls the kernel is built for."""
 
     def __init__(
         self, capacity, experts, grid, publish=False,
-        stream=True, pregrouped=False, steal=False, activation_floor=None,
-        planned=False,
+        stream=True, steal=False, activation_floor=None,
+        planned=False, *, rows,
     ):  # fmt: skip
         super().__init__(capacity)
+        # Each half's FC2 jobs are split evenly over the grid (``fc2_cut``); the CTAs
+        # that take one job more are offset by a quarter of the grid in the first half
+        # and by three quarters in the second, so they are neither those of the FC1
+        # split nor those of the other half.
+        self.spread = (grid // 4, 3 * grid // 4)
         self.activation_floor = True if activation_floor is None else activation_floor
-        self.pregrouped = pregrouped and self.grouped
         self.steal = steal and self.grouped
         self.streamed = stream or self.grouped
         assert not self.streamed or capacity >= 4, "tile pairs need capacity 4"
@@ -369,11 +409,21 @@ class ExpertsKernel(ExpertsGeometry):
         # reaches MAX_CTAS.
         assert MAX_CTAS // 2 <= grid <= MAX_CTAS, (grid, MAX_CTAS)
         self.width = min(capacity, 8)
+        # Token columns that hold rows. At 5-7 rows the padded columns of the 8-wide
+        # engine skip the SiTU, the maxima and the FP8 conversion and take what those
+        # give all-zero accumulators: zero bytes and scale 127 (the sign of a
+        # tensor-core zero is not in the code).
+        self.live = int(rows) if capacity == 8 else self.width
         self.dense = capacity <= 4
         # Non-grouped capacity 8 only: ``x`` is the plan (``copy_plan_x``).
         self.planned_x = planned and not self.grouped and not self.dense
         assert not planned or self.planned_x, "the B8 plan copy needs capacity 8"
         self.rounds = (112 * capacity + 319) // 320 if self.dense else 3
+
+    def fc2_cut(self, k, count, offset):
+        """FC2 jobs of a group of ``count`` units ahead of CTA ``k``'s: an even split
+        over the grid; ``offset`` (below the grid) moves the CTAs that take one more."""
+        return (k * self.jobs * count + offset) // self.grid
 
     def sync(self, barrier, phase=0, tmem=False):
         """Parity wait (then tcgen05 ordering if ``tmem``). Every barrier here is
@@ -498,22 +548,20 @@ class ExpertsKernel(ExpertsGeometry):
         if stop > self.grid:
             stop = Int32(self.grid)
         count = ranges[1, 1] // (self.tiles * 14)
-        return self.jobs * ranges[1, 0] + stop * self.jobs * count // self.grid
+        return self.jobs * ranges[1, 0] + self.fc2_cut(stop, count, self.spread[1])
 
     @cute.jit
-    def group(self, sm, ids, workspace, batch: Int32, scalars=None):
+    def group(self, sm, ids, workspace, batch: Int32):
         """Grouped routing: per-expert token masks; expert e's
         tokens, in token order, fill ceil(n / 8) units numbered in expert order. Unit
         rows hold pair indices (token * 16 + slot), -1 when padded. Misc scalars:
-        units, call, grouped call (``scalars`` given: the units only)."""
+        units, call, grouped call."""
         tid, warp, lane, cta = thread()
         masks = view(sm.iterator, 0, Uint32, 2 * self.experts)
         base = view(sm.iterator, 8 * self.experts, Int32, self.experts)
         totals = view(sm.iterator, 12 * self.experts, Int32, self.threads // 32)
         experts, rows, row_words = self.tables(sm, False)
-        counted = scalars is None
-        if cutlass.const_expr(counted):
-            scalars = view(sm.iterator, self.off_misc + 1140, Int32, 3)
+        scalars = view(sm.iterator, self.off_misc + 1140, Int32, 3)
         threads: cutlass.Constexpr = self.threads
         rounds: cutlass.Constexpr = (16 * self.capacity + threads - 1) // threads
         mine = cute.make_rmem_tensor(rounds, Int32)
@@ -521,15 +569,10 @@ class ExpertsKernel(ExpertsGeometry):
             mine[k] = Int32(0)
             if tid + self.threads * k < batch * 16:
                 mine[k] = ids[tid + self.threads * k]
-        if cutlass.const_expr(counted):
-            if tid == 0:
-                scalars[1] = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)[
-                    cta
-                ]
-            if tid == 1:
-                scalars[2] = view(workspace.iterator, self.ws_calls, Int32, MAX_CTAS)[
-                    cta
-                ]
+        if tid == 0:
+            scalars[1] = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)[cta]
+        if tid == 1:
+            scalars[2] = view(workspace.iterator, self.ws_calls, Int32, MAX_CTAS)[cta]
         for i in range(tid, 2 * self.experts, self.threads):
             masks[i] = Uint32(0)
         for i in range(tid, 4 * self.units, self.threads):
@@ -588,51 +631,6 @@ class ExpertsKernel(ExpertsGeometry):
                 rank += Int32(cute.arch.popc(word & below))
                 rows[(base[e] + (rank >> 3)) * 8 + (rank & 7)] = Int16(pair)
         cute.arch.sync_threads()
-
-    @cute.jit
-    def fetch_windows(self, sm, workspace):
-        """Pregrouped: the misc scalars from the unit table's header (every CTA's call
-        counters are equal between calls), then thread w * 16 + i copies unit i of
-        window w (FC1 A, FC1 B, FC2 A, FC2 B as ``partition``) out of the table. One
-        compact block (this code runs cold at kernel start)."""
-        tid, _, _, cta = thread()
-        scalars = view(sm.iterator, self.off_misc + 1140, Int32, 3)
-        table = workspace.iterator + self.ws_group
-        if tid == 0:
-            header = load_words(table, count=4, mutable=True)
-            for i in cutlass.range_constexpr(3):
-                scalars[i] = Int32(header[i])
-        cute.arch.sync_threads()
-        if tid < 64:
-            units, fc2, group = (scalars[0], tid >= 32, tid // 16 % 2 == 1)
-            middle = units
-            if units > 40:
-                middle = (units * 50 + 99) // 100
-            start, count = (Int32(0), middle)
-            if group:
-                start, count = (middle, units - middle)
-            per = self.tiles * 14
-            lo = cta * per * count // self.grid
-            hi = (cta + 1) * per * count // self.grid
-            first, last = (start + lo // per, start + (hi - 1) // per)
-            if fc2:
-                lo = cta * self.jobs * count // self.grid
-                hi = (cta + 1) * self.jobs * count // self.grid
-                if cutlass.const_expr(self.steal):
-                    stop = cta + self.victims + 1
-                    if stop > self.grid:
-                        stop = Int32(self.grid)
-                    if group:
-                        hi = stop * self.jobs * count // self.grid
-                first, last = (start + lo // self.jobs, start + (hi - 1) // self.jobs)
-            unit = first + tid % 16
-            if (lo < hi) & (unit <= last):
-                expert = load_words(table + 16 + 4 * unit, count=1, mutable=True)
-                row = load_words(table + 16 + 4096 + 16 * unit, count=4, mutable=True)
-                window_experts, _, window_words = self.tables(sm)
-                window_experts[tid] = Int32(expert[0])
-                for i in cutlass.range_constexpr(4):
-                    window_words[4 * tid + i] = row[i]
 
     @cute.jit
     def gather_x(self, sm, plan, ranges, batch):
@@ -694,8 +692,8 @@ class ExpertsKernel(ExpertsGeometry):
     def partition(self, distinct: Int32, cta: Int32):
         """FC1(A), FC1(B), FC2(A), FC2(B) work partitions."""
         middle = distinct
-        if distinct > 40:
-            middle = (distinct * 50 + 99) // 100
+        if distinct > HALVES:
+            middle = (distinct * SPLIT + 99) // 100
         ranges = cute.make_rmem_tensor((2, 6), Int32)
         for group in cutlass.range_constexpr(2):
             start, end = (Int32(0), middle) if group == 0 else (middle, distinct)
@@ -705,8 +703,9 @@ class ExpertsKernel(ExpertsGeometry):
             ranges[group, 2] = cta * size // self.grid
             ranges[group, 3] = (cta + 1) * size // self.grid
             n = self.jobs
-            ranges[group, 4] = n * start + cta * n * count // self.grid
-            ranges[group, 5] = n * start + (cta + 1) * n * count // self.grid
+            offset = self.spread[group]
+            ranges[group, 4] = n * start + self.fc2_cut(cta, count, offset)
+            ranges[group, 5] = n * start + self.fc2_cut(cta + 1, count, offset)
         return ranges
 
     @cute.jit
@@ -746,14 +745,24 @@ class ExpertsKernel(ExpertsGeometry):
         return (kind, a, b, c), (row, chunk, scale_offset, scale_bytes)
 
     @cute.jit
+    def take_hidden(self, sm, source, buffer, phase):
+        """The hidden loader's take of one image, in its table's form."""
+        taken = phase
+        if cutlass.const_expr(self.grouped):
+            taken = self.copy_hidden(sm, source, buffer, phase)
+        else:
+            taken = self.copy_documented(sm, source, buffer, phase)
+        return taken
+
+    @cute.jit
     def copy_hidden(self, sm, source, buffer: Int32, phase: Int32):
-        """Take the image at ``source`` into operand buffer ``buffer``: the K fragments
-        with the checked bulk copy, on the loader's private barrier, whose parity
-        ``phase`` is returned advanced (every completed copy flips it); the scale row
-        by polling its bytes. The copy runs beside the scale poll; then lane 0 (alone
-        on the barrier, so only its ``phase`` advances) repeats it while the barrier
-        reports an armed fragment. The buffer has no reader before the caller's full
-        arrival: a copy that caught armed fragments is only overwritten."""
+        """9+ rows: take the image at ``source`` into operand buffer ``buffer``. The K
+        fragments with the checked bulk copy, on the loader's private barrier, whose
+        parity ``phase`` is returned advanced (every completed copy flips it); the scale
+        row by polling its bytes. The copy runs beside the scale poll; then lane 0
+        (alone on the barrier, so only its ``phase`` advances) repeats it while the
+        barrier reports an armed fragment. The buffer has no reader before the caller's
+        full arrival: a copy that caught armed fragments is only overwritten."""
         lane = thread()[2]
         size: cutlass.Constexpr = self.h_image_bytes
         image = sm.iterator + self.off_h + buffer * size
@@ -790,12 +799,61 @@ class ExpertsKernel(ExpertsGeometry):
         return phase
 
     @cute.jit
+    def copy_documented(self, sm, source, buffer: Int32, phases: Int32):
+        """1-8 rows, the issuing thread (lane 0 of the hidden loader): expect the
+        image's bytes on operand buffer ``buffer``'s layout::v1 barrier, copy the K
+        fragments into the buffer and the scale row into its staging row, both testing
+        every byte for 0xFF, wait the primary phase and repeat at once while it reports
+        a sentinel. ``phases`` holds each barrier's primary parity (bit ``buffer``;
+        every completed copy pair flips it) and is returned advanced. No one is told:
+        the reader waits the barrier's conditional phase (``take_documented``)."""
+        lane = thread()[2]
+        size: cutlass.Constexpr = self.h_image_bytes
+        image = sm.iterator + self.off_h + buffer * size
+        staged = sm.iterator + self.off_hstage + buffer * 128
+        barriers = view(sm.iterator, self.off_misc + self.bar_hcopy, Uint64, 2)
+        barrier = barriers.iterator + buffer
+        if lane == 0:
+            seen = Int32(1)
+            while seen != 0:
+                copy_g2s_checked(
+                    image, source, size, barrier, element=True, expect=size + 128
+                )
+                copy_g2s_checked(
+                    staged, source + size, 128, barrier, element=True, expect=0
+                )
+                seen = wait_checked(barrier, phases >> buffer & 1)
+                phases ^= Int32(1) << buffer
+        cute.arch.sync_warp()
+        return phases
+
+    @cute.jit
+    def take_documented(self, sm, buffer: Int32, parity: Int32):
+        """1-8 rows, the reader (the MMA warp): wait the ``parity`` conditional phase of
+        operand buffer ``buffer``'s barrier, which a copy of the whole image without
+        sentinel completes; then rewrite the staged scale row (a token's three words)
+        into the rows tcgen05 copies (each word four times) and order tcgen05 after
+        the wait."""
+        lane = thread()[2]
+        barriers = view(sm.iterator, self.off_misc + self.bar_hcopy, Uint64, 2)
+        wait_conditional(barriers.iterator + buffer, parity)
+        if lane < 8 * self.h_chunks:
+            staged = view(sm.iterator, self.off_hstage, Uint32, 64)
+            word = staged[buffer * 32 + (lane & 7) * 4 + (lane >> 3)]
+            sf = sm.iterator + self.off_hsf + buffer * self.h_scale_bytes
+            store_shared_words(sf + (lane >> 3) * 128 + (lane & 7) * 16, (word,) * 4)
+        # The scale words are generic stores (the image went through the async proxy).
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
+        fence_tmem()
+
+    @cute.jit
     def load_hidden(self, sm, workspace, ranges, parity):
         lane = thread()[2]
         full = view(sm.iterator, self.off_misc + self.bar_hfull, Uint64, 2)
         empty = view(sm.iterator, self.off_misc + self.bar_hempty, Uint64, 2)
         ordinal = Int32(-1)
-        phase = Int32(0)  # of the checked copy's private barrier (``copy_hidden``)
+        phase = Int32(0)  # parities of the checked copies' barriers (``take_hidden``)
         if cutlass.const_expr(self.steal):
             unit = self.pop_unit(sm, Int32(0))
             while unit >= 0:
@@ -805,9 +863,10 @@ class ExpertsKernel(ExpertsGeometry):
                     self.sync(empty.iterator + buffer, (ordinal >> 1) - 1 & 1)
                     cute.arch.fence_proxy("async.shared", space="cta")  # MMA read it
                 image = self.image(workspace, parity, unit)
-                phase = self.copy_hidden(sm, image, buffer, phase)
-                if lane == 0:
-                    cute.arch.mbarrier_arrive(full.iterator + buffer)
+                phase = self.take_hidden(sm, image, buffer, phase)
+                if cutlass.const_expr(self.grouped):
+                    if lane == 0:
+                        cute.arch.mbarrier_arrive(full.iterator + buffer)
                 unit = self.pop_unit(sm, ordinal + 1)
         for g in cutlass.range_constexpr(2 * (not self.steal)):
             if ranges[g, 5] > ranges[g, 4]:
@@ -819,9 +878,10 @@ class ExpertsKernel(ExpertsGeometry):
                         self.sync(empty.iterator + buffer, (ordinal >> 1) - 1 & 1)
                         cute.arch.fence_proxy("async.shared", space="cta")
                     image = self.image(workspace, parity, u)
-                    phase = self.copy_hidden(sm, image, buffer, phase)
-                    if lane == 0:
-                        cute.arch.mbarrier_arrive(full.iterator + buffer)
+                    phase = self.take_hidden(sm, image, buffer, phase)
+                    if cutlass.const_expr(self.grouped):
+                        if lane == 0:
+                            cute.arch.mbarrier_arrive(full.iterator + buffer)
 
     @cute.jit
     def queue(self, sm):
@@ -920,8 +980,8 @@ class ExpertsKernel(ExpertsGeometry):
         first = ranges[1, 4] // n
         victim = cta + 1
         while (victim <= cta + self.victims) & (victim < self.grid):
-            lo = n * start + victim * n * count // self.grid
-            hi = n * start + (victim + 1) * n * count // self.grid
+            lo = n * start + self.fc2_cut(victim, count, self.spread[1])
+            hi = n * start + self.fc2_cut(victim + 1, count, self.spread[1])
             grains = hi - lo
             if grains > self.zone:
                 grains = Int32(self.zone)
@@ -1229,7 +1289,10 @@ class ExpertsKernel(ExpertsGeometry):
                         ordinal += 1
                         hbuffer = ordinal & 1
                         ready = (hfull.iterator + hbuffer, ordinal >> 1 & 1, True)
-                        self.sync(*ready)
+                        if cutlass.const_expr(self.grouped):
+                            self.sync(*ready)
+                        else:
+                            self.take_documented(sm, hbuffer, ordinal >> 1 & 1)
                         copy_scales = Uint32(1)
                     hd = h0 + hbuffer * (self.h_image_bytes // 16)
                     hs = hsf0 + hbuffer * (self.h_scale_bytes // 16)
@@ -1346,11 +1409,11 @@ class ExpertsKernel(ExpertsGeometry):
         up = lane & 8 == 0
         h, maxima = (cute.make_rmem_tensor(self.width, Float32) for _ in range(2))
         shared_max = view(sm.iterator, self.off_misc + 884, Float32, 64)
-        for t in cutlass.range_constexpr(self.width):
+        for t in cutlass.range_constexpr(self.live):
             gate = cute.arch.shuffle_sync_bfly(values[t], 8)
             h[t] = situ(gate, values[t], *scalars) if up else Float32(0)
             maxima[t] = abs(h[t])
-        for t in cutlass.range_constexpr(self.width):
+        for t in cutlass.range_constexpr(self.live):
             for off in cutlass.range_constexpr(5):
                 other = cute.arch.shuffle_sync_bfly(maxima[t], 1 << off)
                 maxima[t] = cute.arch.fmax(maxima[t], other)
@@ -1358,7 +1421,10 @@ class ExpertsKernel(ExpertsGeometry):
                 shared_max[(eg * 4 + ew) * 8 + t] = maxima[t]
         group_barrier(eg)
         stage_base, scale_token = (self.off_misc + 3200 + (eg * 4 + ew) * 128, Int32(0))
-        for t in cutlass.range_constexpr(self.width):
+        if cutlass.const_expr(self.live < self.width):
+            if lane >= self.live:  # a padded column's scale: the exponent of zero
+                scale_token = Int32(127)
+        for t in cutlass.range_constexpr(self.live):
             peer = shared_max[(eg * 4 + (ew ^ 1)) * 8 + t]
             scale = hidden_exponent(
                 cute.arch.fmax(maxima[t], peer), floor=self.activation_floor
@@ -1371,14 +1437,19 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.sync_warp()
         if lane < 8:
             kc, data = (4 * chunk + ew, (Uint32(0), Uint32(0), Uint32(0), Uint32(0)))
-            if lane < self.width:
+            if lane < self.live:
                 data = smem_words(sm.iterator + stage_base + lane * 16)
-                # One 16-byte store per fragment whose word 0 is never the armed value:
-                # the checked copy tests word 0 of each 16-byte chunk only.
-                data = (unarmed(data[0]), data[1], data[2], data[3])
+                if cutlass.const_expr(self.grouped):
+                    # Word 0 of a fragment is never the armed value its copy tests.
+                    data = (unarmed(data[0]), data[1], data[2], data[3])
+            # One 16-byte store a fragment: a checked copy reads it whole or not at all.
             image = self.image(workspace, parity, expert)
-            store_words(image + swizzled(kc, lane), data)
-            if ew & 1 == 0:
+            store_b128(image + swizzled(kc, lane), data)
+            if cutlass.const_expr(not self.grouped):
+                if ew & 1 == 0:
+                    at_byte = self.h_image_bytes + lane * 16 + 2 * chunk + ew // 2
+                    store_byte(image + at_byte, scale_token)
+            elif ew & 1 == 0:
                 byte = view(image, 0, Uint8, self.h_compact_bytes)
                 value = Uint8(scale_token)
                 byte[self.h_image_bytes + lane * 16 + 2 * chunk + ew // 2] = value
@@ -1504,11 +1575,14 @@ class ExpertsKernel(ExpertsGeometry):
                     cute.arch.mbarrier_init(queue.iterator + i, 1)
             hcopy = view(sm.iterator, self.off_misc + self.bar_hcopy, Uint64, 1)
             init_barrier_v1(hcopy.iterator, 1)
+            if cutlass.const_expr(not self.grouped):  # the second operand buffer's
+                second = view(sm.iterator, self.off_misc + self.bar_hcopy, Uint64, 2)
+                init_barrier_v1(second.iterator + 1, 1)
             cute.arch.mbarrier_init_fence()
-            acquire_tensormap(maps.iterator)
-            acquire_tensormap(maps.iterator + 128)
+            acquire_tensormap_asm(maps.iterator)
+            acquire_tensormap_asm(maps.iterator + 128)
             if cutlass.const_expr(self.streamed):
-                acquire_tensormap(maps.iterator + 640)
+                acquire_tensormap_asm(maps.iterator + 640)
         if tid // 32 == 3:
             cute.arch.alloc_tmem(512, tmem_base.iterator)
             cute.arch.relinquish_tmem_alloc_permit()
@@ -1540,11 +1614,17 @@ class ExpertsKernel(ExpertsGeometry):
             lo, hi = (cta * used // self.grid, (cta + 1) * used // self.grid)
         other = self.image(workspace, call_count & 1 ^ 1, 0)
         for i in range(lo + lane, hi, 32):
-            # K fragments: armed word 0 over zeros; the scale row: 0xFF bytes.
             data = i % (self.h_compact_bytes // 16) < self.h_image_bytes // 16
-            first = Uint32(HIDDEN_ARMED) if data else Uint32(4294967295)
-            rest = Uint32(0) if data else Uint32(4294967295)
-            store_words(other + i * 16, (first, rest, rest, rest))
+            if cutlass.const_expr(self.grouped):
+                # K fragments: armed word 0 over zeros; the scale row: 0xFF bytes.
+                first = Uint32(HIDDEN_ARMED) if data else Uint32(4294967295)
+                rest = Uint32(0) if data else Uint32(4294967295)
+                store_words(other + i * 16, (first, rest, rest, rest))
+            else:
+                # Every byte that is written 0xFF; a token's four other scale bytes 0.
+                ones = Uint32(4294967295)
+                tail = Uint32(4294967295) if data else Uint32(0)
+                store_words(other + i * 16, (ones, ones, ones, tail), scope="gpu")
         if cutlass.const_expr(self.steal):
             # Every one of the MAX_CTAS counters: grids change with the batch.
             base = self.ws_steal + 4 * MAX_CTAS * (call_count & 1 ^ 1)
@@ -1580,11 +1660,8 @@ class ExpertsKernel(ExpertsGeometry):
         if cutlass.const_expr(self.grouped):
             # Images and rearm alternate over grouped calls; ``x`` is the plan.
             routed = view(sm.iterator, self.off_misc + 1140, Int32, 3)
-            if cutlass.const_expr(self.pregrouped):
-                self.fetch_windows(sm, workspace)
-            else:
-                self.group(sm, ids, workspace, batch)
-                self.windows(sm, self.partition(routed[0], cta))
+            self.group(sm, ids, workspace, batch)
+            self.windows(sm, self.partition(routed[0], cta))
             # Retire the routing scratch's generic accesses before weight-ring reuse.
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_threads()
@@ -1645,44 +1722,3 @@ class ExpertsKernel(ExpertsGeometry):
                     grouped[self.grid + cta] = generation + 1
                 if cta == 0:
                     grouped[MAX_CTAS + (generation & 1)] = distinct
-
-
-class ExpertsGroupKernel(ExpertsKernel):
-    """One CTA groups the routes into the workspace unit table that pregrouped
-    ``ExpertsKernel`` read (launched after routing, beside the shared expert). Every
-    experts call advances all MAX_CTAS call counters, so entry 0 stands for each CTA's."""
-
-    def __init__(self, *args, early=False):
-        super().__init__(*args)
-        self.threads = 1024
-        # early: release the experts at entry, so their launch and prologue overlap
-        # this kernel's dependency wait and grouping (they still wait for its end).
-        self.early = early
-
-    @cute.jit
-    def __call__(self, *args):
-        launch(self.kernel, args, 1, self.threads)
-
-    @cute.kernel
-    def kernel(self, args):
-        ids, workspace, batch = args
-        tid = thread()[0]
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, 32768 + 16, 1024)
-        units = view(sm.iterator, 32768, Int32, 3)
-        if cutlass.const_expr(self.early):
-            cute.arch.griddepcontrol_launch_dependents()
-        cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(not self.early):
-            cute.arch.griddepcontrol_launch_dependents()
-        self.group(sm, ids, workspace, batch, units)
-        experts, _, words = self.tables(sm, False)
-        table = workspace.iterator + self.ws_group
-        out_experts = view(table, 16, Int32, 1024)
-        for i in range(tid, units[0], self.threads):
-            out_experts[i] = experts[i]
-            row = tuple(words[4 * i + k] for k in range(4))
-            store_words(table + 16 + 4096 + 16 * i, row)
-        if tid == 0:
-            offsets = (self.ws_counter, self.ws_calls)
-            calls = [Uint32(view(workspace.iterator, o, Int32, 1)[0]) for o in offsets]
-            store_words(table, (Uint32(units[0]), *calls, Uint32(0)))

@@ -45,8 +45,8 @@ def _asm(code, constraints, operands, loc, ip):
 
 @dsl_user_op
 def _acquire_tensor_map(tensor_map, *, loc=None, ip=None):
-    code = "fence.proxy.tensormap::generic.acquire.sys [$0], 128; "
-    _asm(code + "prefetch.tensormap [$0];", "l", [tensor_map.ir_value()], loc, ip)
+    """A prefetch, as ``common.primitives.acquire_tensormap``."""
+    _asm("prefetch.tensormap [$0];", "l", [tensor_map.ir_value()], loc, ip)
 
 
 @dsl_user_op

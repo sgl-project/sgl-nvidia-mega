@@ -142,20 +142,29 @@ class RubinKernels(unittest.TestCase):
         tp = (8,) if directory == "sm103" else ()  # Rubin's experts are TP8 only
         return experts["ExpertsGeometry"](*tp), scratch(*tp, "cpu")["workspace"]
 
-    def test_the_experts_workspace_is_armed_for_the_checked_copy(self):
+    def test_the_experts_workspace_is_armed_for_the_checked_copies(self):
         geometry, workspace = self._workspace("sm107")
         size, image = geometry.h_compact_bytes, geometry.h_image_bytes
         self.assertEqual((size, image), (3200, 3072))
-        tables = ((0, 2 * 128), (geometry.ws_units, 2 * 1024))
+        other = torch.ones(workspace.numel(), dtype=torch.bool)
+        # 1-8 rows, every byte checked: the K fragments 0xFF; of a token's 16 scale
+        # bytes the 12 that are written (two a tile) 0xFF, the other four zero
+        start, units = 0, 2 * 128
+        images = workspace[start : start + units * size].view(units, size)
+        self.assertTrue((images[:, :image] == 0xFF).all())
+        scales = images[:, image:].view(units, 8, 16)
+        self.assertTrue((scales[:, :, :12] == 0xFF).all())
+        self.assertTrue((scales[:, :, 12:] == 0).all())
+        other[start : start + units * size] = False
+        # 9+ rows, word 0 of a K fragment checked
+        start, units = geometry.ws_units, 2 * 1024
+        images = workspace[start : start + units * size].view(units, size)
         armed = torch.zeros(16, dtype=torch.uint8)
         armed[3] = 0x80  # little-endian word 0 = 0x80000000 over three zero words
-        other = torch.ones(workspace.numel(), dtype=torch.bool)
-        for start, units in tables:
-            images = workspace[start : start + units * size].view(units, size)
-            self.assertTrue((images[:, :image].reshape(-1, 16) == armed).all())
-            # the scale row is polled: 0xFF bytes
-            self.assertTrue((images[:, image:] == 0xFF).all())
-            other[start : start + units * size] = False
+        self.assertTrue((images[:, :image].reshape(-1, 16) == armed).all())
+        # the scale row is polled: 0xFF bytes
+        self.assertTrue((images[:, image:] == 0xFF).all())
+        other[start : start + units * size] = False
         # the partial slots, counters and stage rows keep their 0xFF fill
         self.assertTrue((workspace[other] == 0xFF).all())
         # GB300's experts poll: an all-0xFF workspace

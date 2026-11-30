@@ -478,6 +478,24 @@ def store_words(pointer, words, *, shared=False, scope=None):
     return f"st.{space} [$0], {registers};", constraints, (pointer, *words)
 
 
+@asm()
+def store_b128(pointer, words):
+    """The four ``words`` (lowest address first) as one 128-bit store at GPU scope: the
+    store a checked bulk copy's producer writes a 16-byte chunk with."""
+    code = "{ .reg .b128 v; .reg .b64 lo,hi,t; cvt.u64.u32 lo,$1; cvt.u64.u32 t,$2; "
+    code += "shl.b64 t,t,32; or.b64 lo,lo,t; cvt.u64.u32 hi,$3; cvt.u64.u32 t,$4; "
+    code += "shl.b64 t,t,32; or.b64 hi,hi,t; mov.b128 v,{lo,hi}; "
+    code += "st.relaxed.gpu.global.b128 [$0], v; }"
+    return code, "l,r,r,r,r,~{memory}", (pointer, *(Uint32(v) for v in words))
+
+
+@asm()
+def store_byte(pointer, value):
+    """One byte as a relaxed store at GPU scope."""
+    code = "st.relaxed.gpu.global.b8 [$0], $1;"
+    return code, "l,r,~{memory}", (pointer, Uint32(value))
+
+
 store_shared_words = partial(store_words, shared=True)
 store_relaxed = partial(store_words, scope="sys")
 mailbox_store = partial(store_words, scope="gpu")
@@ -567,19 +585,28 @@ CHECKED_SENTINEL = 0x80000000
 
 
 @asm()
-def copy_g2s_checked(dst, src, size, barrier):
+def copy_g2s_checked(dst, src, size, barrier, *, element=False, expect=None):
     """Checked bulk copy (an SM107 instruction: the assembler takes it for sm_107a
     only): expect ``size`` bytes (static or dynamic; a multiple of 16, ``dst`` 16-byte
     aligned) on the layout::v1 ``barrier`` (``init_barrier_v1``) and copy them. The
     phase the copy completes reports whether word 0 of any 16-byte chunk it read was
-    ``CHECKED_SENTINEL`` (``try_wait_checked``)."""
+    ``CHECKED_SENTINEL`` (``try_wait_checked``); ``element``: whether any byte it read
+    was 0xFF. ``expect`` (static): the bytes of every copy of the phase, expected with
+    its first copy; 0 for a further copy of the phase."""
     operands = [dst, src, barrier]
     if not isinstance(size, int):
         operands.append(Int32(size))
         size = "$3"
-    code = f"mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [$2], {size}; "
+    report = f"per_16bytes::{CHECKED_SENTINEL:08x}"
+    if element:
+        report = "per_element::ff"
+    code = ""
+    if expect != 0:
+        expected = size if expect is None else expect
+        code = "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [$2], "
+        code += f"{expected}; "
     code += "cp.async.bulk.relaxed.gpu.shared::cta.global.mbarrier::complete_tx::bytes"
-    code += f".mbarrier::report::validity::per_16bytes::{CHECKED_SENTINEL:08x}.b128 "
+    code += f".mbarrier::report::validity::{report}.b128 "
     code += f"[$0], [$1], {size}, [$2];"
     constraints = ",".join(["r", "l"] + ["r"] * (len(operands) - 2))
     return "{ " + code + " }", constraints + ",~{memory}", operands
@@ -635,16 +662,17 @@ def prefetch_l2(pointer):
 
 
 def acquire_tensormap(pointer):
+    """A kernel's claim on the TMA descriptor at ``pointer``: a prefetch. No SM107
+    kernel takes a descriptor with a generic-to-tensormap proxy acquire: the host
+    writes the descriptors once, before the first launch, and no kernel changes them."""
     generic = cute.make_ptr(cutlass.Uint8, pointer.toint(), cute.AddressSpace.generic)
-    nvvm.fence_proxy_acquire("sys", generic, 128)
     nvvm.prefetch_tensormap(generic)
 
 
 @asm()
 def acquire_tensormap_asm(pointer):
     """``acquire_tensormap`` as one asm block on the unfolded address."""
-    code = "fence.proxy.tensormap::generic.acquire.sys [$0],128; "
-    return code + "prefetch.tensormap [$0];", "l", (pointer,)
+    return "prefetch.tensormap [$0];", "l", (pointer,)
 
 
 @asm(Int32)
@@ -708,6 +736,23 @@ def wait_checked(barrier, parity):
     while done == 0:
         done, report = try_wait_checked(barrier, parity)
     return report
+
+
+@asm(Int32)
+def try_wait_conditional(barrier, parity):
+    """Acquire probe of the ``parity`` conditional phase of a layout::v1 barrier (SM107
+    only). The conditional phase advances with a primary phase whose checked copies
+    saw no sentinel, so a reader of the copied bytes waits on it."""
+    code = "{ .reg .pred done; mbarrier.try_wait.parity.phase_type::conditional"
+    code += ".acquire.cta.shared::cta.b64 done,[$1],$2; selp.b32 $0,1,0,done; }"
+    return code, "=r,r,r,~{memory}", (barrier, Int32(parity))
+
+
+@cute.jit
+def wait_conditional(barrier, parity):
+    done = try_wait_conditional(barrier, parity)
+    while done == 0:
+        done = try_wait_conditional(barrier, parity)
 
 
 def init_barriers(barriers, count, *, async_proxy=False):

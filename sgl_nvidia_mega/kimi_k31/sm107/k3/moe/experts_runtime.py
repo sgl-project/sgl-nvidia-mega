@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Rubin (SM107) launcher of the routed experts (``experts.py``): it compiles them
-for the device's architecture and arms the workspace their checked copy reads.
+for the device's architecture and arms the workspace their checked copies read.
 
 Persistent routed experts for B<=64 (B>8: grouped units of <=8 tokens per expert)
 over one shared core and model-owned workspace. The entry wait completes the
@@ -31,7 +31,6 @@ from .experts import (
     MAX_CTAS,
     PLAN_BYTES,
     ExpertsGeometry,
-    ExpertsGroupKernel,
     ExpertsKernel,
     ExpertsPlanKernel,
     plan_b8,
@@ -52,25 +51,6 @@ def streamed(batch):
     return bool(batch_table("4-8:1").get(batch, 0))
 
 
-def pregrouped(batch):
-    """B>8 experts read the unit table a one-CTA kernel builds after routing, beside
-    the fused shared expert (hidden at B9-32; at B64 its time after routing outlasts
-    the shared expert)."""
-    table = batch_table(PREGROUP)
-    return batch > 8 and bool(table.get(batch, 0))
-
-
-PREGROUP = "9-32:1"
-# With the shared join skipped (moe.prepared.JOIN), B16 releases at entry.
-EARLY = "9-16:1"
-
-
-def early_group(batch):
-    """Pregrouped batches whose unit-table kernel releases the experts at its entry."""
-    table = batch_table(EARLY)
-    return pregrouped(batch) and bool(table.get(batch, 0))
-
-
 def stealing(batch):
     """B>8 experts balance the FC2(B) tail by claims."""
     return batch > 8 and bool(batch_table("9-64:1").get(batch, 0))
@@ -81,9 +61,9 @@ def compile_experts(
     experts, batch, grid, device, publish=False, *knobs, activation_floor=None
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
-    (B<=8 stream, pregrouped, steal, B8 plan)."""
-    defaults = (streamed(batch), False, False, False)
-    stream, grouped, steal, planned = knobs + defaults[len(knobs) :]
+    (B<=8 stream, steal, B8 plan)."""
+    defaults = (streamed(batch), False, False)
+    stream, steal, planned = knobs + defaults[len(knobs) :]
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         capacity,
@@ -91,10 +71,10 @@ def compile_experts(
         grid,
         publish,
         stream,
-        grouped,
         steal,
         activation_floor=activation_floor,
         planned=planned,
+        rows=batch,
     )
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -115,18 +95,6 @@ def compile_experts(
 
 
 @functools.cache
-def compile_group(experts, batch, grid, device, early=False):
-    """The pregrouped experts' unit-table kernel: (ids, workspace, batch); ``early``:
-    it releases the experts at entry."""
-    capacity = 1 << (batch - 1).bit_length()
-    kernel = ExpertsGroupKernel(capacity, experts, grid, early=early)
-    flat = lambda n, dtype=c.Uint8: fake((n,), (1,), dtype, 16)
-    args = (flat(batch * 16, c.Int32), flat(kernel.workspace_bytes), c.Int32(batch))
-    with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args, make_fake_stream())
-
-
-@functools.cache
 def compile_plan(batch, device):
     """Plan writer for callers without the routing kernel's copy role in front."""
     args = (
@@ -140,7 +108,7 @@ def compile_plan(batch, device):
 
 def scratch(device):
     """Model-owned expert buffers: the workspace, its hidden image tables armed for
-    the checked copy, and the grouped plan (MXFP8 x, written by the routing kernel or
+    the checked copies, and the grouped plan (MXFP8 x, written by the routing kernel or
     ``compile_plan``)."""
     geometry = ExpertsGeometry()
     size, u8 = (geometry.workspace_bytes, torch.uint8)
@@ -217,24 +185,22 @@ class PersistentExperts:
         self.all_maps = to_cute(self.maps, 64)  # FC2 pairs: maps 0-5
         self.prepared = {}
 
-    def prepare(self, batch, buffers, out, publish=(), planned=False, early=False):
+    def prepare(self, batch, buffers, out, publish=(), planned=False):
         """``publish``: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish; ``planned``: B>8 calls find the plan written (by the routing kernel),
-        else run writes it from x first; ``early``: the caller runs ``group``
-        (pregrouped batches) before ``run``."""
+        else run writes it from x first."""
         mode = bool(publish)
-        grouped = pregrouped(batch)
         planned_b8 = planned and plan_b8(batch)
         if planned_b8 and not _PLAN_B8_LOGGED:  # once, not per layer
             _PLAN_B8_LOGGED.append(True)
             logger.info("NVIDIA megakernel: TP8 B<=8 routed experts read the plan")
-        if not grouped and not _PREWAIT_LOGGED:
+        if not _PREWAIT_LOGGED:
             _PREWAIT_LOGGED.append(True)
             logger.info(
                 "NVIDIA megakernel: routed experts route before the PDL wait (prewait)"
             )
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
-        args += (streamed(batch), grouped, stealing(batch), planned_b8)
+        args += (streamed(batch), stealing(batch), planned_b8)
         code = compile_experts(
             self.experts, *args, activation_floor=self.activation_floor
         )
@@ -244,44 +210,26 @@ class PersistentExperts:
         plan: tuple | None = None
         if batch > 8 or streamed(batch):  # the tile pairs' map 5
             maps = self.all_maps
-        group = None
         if batch > 8 or planned_b8:
             plan = (
                 tensor(buffers["plan"]),
                 compile_plan(batch, self.device.index),
             )
             plan = plan[:1] if planned else plan
-        if grouped:
-            release = early_group(batch)
-            grouping = compile_group(self.experts, *args[:3], release)
-            group = grouping, ws, early
-        self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps, group)
-
-    def group(self, ids):
-        """Pregrouped batches prepared ``early``: the unit-table kernel (run it on the
-        stream after routing; ``run`` then skips it)."""
-        group = self.prepared[ids.shape[0]][7]
-        if group is not None and group[2]:
-            self.launch_group(ids, group)
-
-    def launch_group(self, ids, group):
-        code, ws, _ = group
-        code(tensor(ids), ws, c.Int32(ids.shape[0]), stream(self.device))
+        self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps)
 
     def grid_for(self, batch):
         return self.grids.get(batch, self.grid)
 
     def run(self, x, ids, weights=None):
         batch = x.shape[0]
-        out, output, workspace, code, box, plan, maps, group = self.prepared[batch]
+        out, output, workspace, code, box, plan, maps = self.prepared[batch]
         output = tensor(weights) if box else output
         source = to_cute(x, 16)
         if plan is not None:
             if len(plan) > 1:
                 plan[1](source, plan[0], stream(self.device))
             source = plan[0]
-        if group is not None and not group[2]:
-            self.launch_group(ids, group)
         args = (source, tensor(ids), maps, *self.views[1:], workspace, output)
         code(*args, c.Int32(batch), *self.scalars, *box, stream(self.device))
         return out
