@@ -24,8 +24,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.runtime_context import get_parallel
 
-from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import fake, layout, stream, to_cute
-from sgl_nvidia_mega.kimi_k31.sm103.k3.mla.value import MlaValue
+from sgl_nvidia_mega.kimi_k31 import targets
 
 from ..verify_binding import VerifyStepView
 from ..verify_contract import served_request_batches, verify_keys
@@ -33,6 +32,10 @@ from ..verify_spec import BuiltK31Verify
 from .indexer import IndexProjection, IndexWeights
 from .mla import _CP_MAX_ROWS, CpSparseMla, SparseMla
 from .scratch import RowScratch, row_buffer
+
+_host = targets.module("k3.common.host")
+fake, layout, stream, to_cute = _host.fake, _host.layout, _host.stream, _host.to_cute
+MlaValue = targets.module("k3.mla.value").MlaValue
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
@@ -334,11 +337,10 @@ class PreparedSparseVerifyMla:
     def __init__(self, base, weights, rows, max_context, split=None, *, scratch=None):
         self.base = base
         # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
-        # the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
+        # the layer input); it is built for 1-8 rows (the architecture directory's dsa/index_q.py), wider steps run the stock chain.
         self.fused_index = rows <= 8
         if self.fused_index:
-            from ..sm103.dsa.index_q import FusedIndexQuery
-
+            FusedIndexQuery = targets.module("dsa.index_q").FusedIndexQuery
             self.index_projection = FusedIndexQuery(weights, rows)
         else:
             self.index_projection = IndexProjection(weights, rows, scratch=scratch)

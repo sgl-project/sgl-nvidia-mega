@@ -26,6 +26,7 @@ from sglang.srt.distributed.communication_op import (
 )
 from sglang.srt.runtime_context import get_parallel
 
+from sgl_nvidia_mega.kimi_k31 import targets
 from sgl_nvidia_mega.kimi_k31.k3._host import HybridPoolView
 
 from .projection_storage import (
@@ -38,7 +39,6 @@ from .projection_storage import (
     rank_heads,
 )
 
-PAYLOAD_PACKAGE = "sgl_nvidia_mega.kimi_k31.sm103.k3"
 _BATCHES = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64)
 _MAX_BATCH = max(_BATCHES)
 
@@ -111,7 +111,7 @@ def _float(value: Any) -> float:
 
 
 def _module(suffix: str, origins: dict[str, str]) -> Any:
-    name = f"{PAYLOAD_PACKAGE}.{suffix}"
+    name = f"{targets.current().package}.k3.{suffix}"
     module = importlib.import_module(name)
     origins[name] = str(Path(inspect.getsourcefile(module) or "").resolve())
     return module

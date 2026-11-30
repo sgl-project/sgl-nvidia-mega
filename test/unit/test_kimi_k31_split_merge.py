@@ -16,7 +16,8 @@ from unittest.mock import patch
 import torch
 
 ROOT = Path(__file__).resolve().parents[2] / "sgl_nvidia_mega/kimi_k31/dsa"
-# split.py imports its kernel module as ..sm103.dsa.split_merge
+# split.py takes its kernel module from the target's architecture directory
+# (targets.module("dsa.split_merge")); the fake target below resolves it here.
 KERNEL = "split_test.sm103.dsa.split_merge"
 
 
@@ -27,7 +28,10 @@ class SplitMergeCompatibility(unittest.TestCase):
             for n in ast.parse((ROOT / "split.py").read_text()).body
             if isinstance(n, ast.ClassDef) and n.name == "SplitMerge"
         )
-        scope = {"TOPK": 2048, "PAGE": 64, "__package__": "split_test.dsa"}
+        targets = types.SimpleNamespace(
+            module=lambda suffix: sys.modules[f"split_test.sm103.{suffix}"]
+        )
+        scope = {"TOPK": 2048, "PAGE": 64, "targets": targets}
         exec(
             compile(ast.Module(body=[node], type_ignores=[]), "split.py", "exec"), scope
         )
