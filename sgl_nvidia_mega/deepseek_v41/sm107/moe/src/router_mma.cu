@@ -59,6 +59,17 @@
 //     its grid-dependency wait, 0 at entry, 2 at the grid's completion; router_mma.py's
 //     front_release). A dependent (GEMM1) therefore launches only once every CTA of this
 //     grid has been resident: the polling gate cannot hold an SM a router CTA waits for.
+//
+// With FRONT_ROW_CTAS as well (slot moe_front: the target's router, top-6 of 384
+// experts) every CTA of the gate cluster takes a row, as gate_route.cuh's cluster does, instead
+// of the first CTA taking every row: one CTA's warps would each poll and select up to two rows
+// of 384 slots, which measured slower than gate_route_quant at 5-8 rows. CTA r polls and
+// re-arms row r's slots (thread t: experts t, t + the block size, ...), each warp takes the
+// top-k of its experts as SelectRow's warps do, and warp 0 merges the warps' candidates (every
+// one of the row's top-k is in its warp's top-k), so the selection, its order, the routed sum
+// and the weights are SelectRow's; CTAs r > 0 send their ids to CTA 0 (gate_route.cuh's
+// st.async exchange), which builds the record. CTAs without a row exit after the cluster
+// barrier's arrival. The release points are the same, per gate CTA.
 
 #ifndef ROUTER_EARLY_RELEASE
 #define ROUTER_EARLY_RELEASE 1
@@ -86,6 +97,9 @@ static_assert(DSV41_GATE_REFERENCE != 0, "the routing slots score with the warp 
 static_assert(!ROUTER_FIRST, "one routing-slot build at a time");
 #ifndef FRONT_RELEASE
 #define FRONT_RELEASE 3
+#endif
+#ifndef FRONT_ROW_CTAS
+#define FRONT_ROW_CTAS 0
 #endif
 #endif
 
@@ -135,6 +149,14 @@ constexpr unsigned long long kUnposted = ~0ull;
 constexpr int kRowsPerWarp = (kNumTokens + kNumWarps - 1) / kNumWarps;  // the gate CTA's rows a warp
 static_assert(kN % 32 == 0 && kN <= route::kMaxExperts, "whole warps of experts, route.cuh's bitmap");
 static_assert(kNumTokens * kFrontTopK <= kBlockSize, "route::Build takes a thread per slot");
+#if FRONT_ROW_CTAS
+constexpr int kRowSlots = (kN + kBlockSize - 1) / kBlockSize;  // a gate thread's slots of its row
+constexpr int kCandidates = kNumWarps * kFrontTopK;           // the warps' top-k, merged by warp 0
+static_assert(kClusterSize >= kNumTokens, "a gate CTA per row");
+static_assert(kCandidates <= 32, "warp 0 merges one candidate a lane");
+static_assert(kN / kBlockSize * kWarpThreads >= static_cast<unsigned int>(kFrontTopK),
+              "every warp holds at least a top-k of experts");
+#endif
 #endif
 
 struct Words {
@@ -326,6 +348,186 @@ __device__ __forceinline__ void FrontGate(unsigned long long* slots, unsigned in
   route::Build(scratch, s_ids, permuted, record, nullptr, static_cast<int>(rows), kFrontTopK, experts,
                expert_offset, tid);
 }
+
+#if FRONT_ROW_CTAS
+__device__ __forceinline__ unsigned int GateClusterRank() {
+  unsigned int r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+
+// The gate cluster's CTA (its rank r = row r): row r's top-k from the routers' slots, written as
+// FrontRows writes it, the ids sent to CTA 0, which builds the record (gate_route.cuh's CTA 0:
+// route::Zero, then route::Build over the rows' ids, -1 for an invalid row). Every thread arrives
+// at the cluster barrier first (CTA 0's mbarrier init), a CTA without a row then exits. Nothing
+// global before the grid-dependency wait.
+__device__ __forceinline__ void FrontRowGate(unsigned long long* slots, unsigned int rows, const int* num_valid,
+                                             float* __restrict__ weights, int* __restrict__ ids,
+                                             int* __restrict__ permuted, int* __restrict__ record, float scale,
+                                             float eps, int experts, int expert_offset) {
+  __shared__ route::Scratch scratch;                      // CTA 0
+  __shared__ int s_ids[kNumTokens * kFrontTopK];          // CTA 0: every row's ids
+  __shared__ __align__(8) unsigned long long s_received;  // CTA 0: the other rows' ids landed
+  __shared__ unsigned int s_key[kCandidates];             // warp w's top-k: candidates w * k ..
+  __shared__ int s_id[kCandidates];
+  __shared__ float s_act[kCandidates];
+  const int tid = static_cast<int>(threadIdx.x);
+  const unsigned int warp = threadIdx.x / kWarpThreads;
+  const unsigned int lane = threadIdx.x % kWarpThreads;
+  const unsigned int row = GateClusterRank();
+  const unsigned int received = ToShared(&s_received);
+  if (row == 0) {
+    route::Clear(scratch, tid, kBlockSize);
+    if (tid == 0) {
+      // one arrival (this thread's, with the byte count), completed by the other rows' st.async
+      const unsigned int bytes = (rows - 1) * kFrontTopK * 4;
+      asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(received) : "memory");
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(received), "r"(bytes)
+                   : "memory");
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+  }
+  asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+#if FRONT_RELEASE == 0
+  ReleaseDependents();
+#endif
+  if (row >= rows) return;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#if FRONT_RELEASE == 1
+  ReleaseDependents();
+#endif
+  const int valid = num_valid != nullptr ? *num_valid : static_cast<int>(rows);
+  if (row == 0) route::Zero(record, static_cast<int>(rows), kFrontTopK, experts, tid, kBlockSize);
+
+  // the row's slots, polled until every one is posted, then re-armed
+  unsigned long long* const row_slots = slots + static_cast<unsigned long long>(row) * kN;
+  unsigned long long v[kRowSlots];
+#pragma unroll
+  for (int j = 0; j < kRowSlots; ++j) v[j] = kUnposted;
+  for (bool pending = true; __any_sync(0xffffffffU, pending);) {
+    pending = false;
+#pragma unroll
+    for (int j = 0; j < kRowSlots; ++j) {
+      const unsigned int e = threadIdx.x + j * kBlockSize;
+      if (e < kN && v[j] == kUnposted) v[j] = LoadPosted(row_slots + e);
+    }
+#pragma unroll
+    for (int j = 0; j < kRowSlots; ++j) pending |= threadIdx.x + j * kBlockSize < kN && v[j] == kUnposted;
+  }
+  unsigned int key[kRowSlots];
+  float act[kRowSlots];
+#pragma unroll
+  for (int j = 0; j < kRowSlots; ++j) {
+    const bool real = threadIdx.x + j * kBlockSize < kN;
+    if (real) Post(row_slots + threadIdx.x + j * kBlockSize, kUnposted);
+    key[j] = real ? static_cast<unsigned int>(v[j]) : 0U;  // no posted key is 0
+    act[j] = __uint_as_float(static_cast<unsigned int>(v[j] >> 32));
+  }
+
+  // this warp's top-k (the largest key, then the lowest expert: each lane's best, then the warp's)
+#pragma unroll
+  for (int k = 0; k < kFrontTopK; ++k) {
+    unsigned int best = key[0];
+    float best_act = act[0];
+    unsigned int best_e = threadIdx.x;
+#pragma unroll
+    for (int j = 1; j < kRowSlots; ++j) {
+      if (key[j] > best) {
+        best = key[j];
+        best_act = act[j];
+        best_e = threadIdx.x + j * kBlockSize;
+      }
+    }
+    const unsigned int top = __reduce_max_sync(0xffffffffU, best);
+    const unsigned int win = __reduce_min_sync(0xffffffffU, best == top ? best_e : 0xffffffffU);
+    if (best_e == win) {
+      s_key[warp * kFrontTopK + k] = top;
+      s_id[warp * kFrontTopK + k] = static_cast<int>(win);
+      s_act[warp * kFrontTopK + k] = best_act;
+    }
+#pragma unroll
+    for (int j = 0; j < kRowSlots; ++j) {
+      if (threadIdx.x + j * kBlockSize == win) key[j] = 0U;  // taken
+    }
+  }
+  __syncthreads();
+  if (row != 0 && warp != 0) return;
+
+  // warp 0: the row's top-k from the candidates, in SelectRow's order, with its routed sum
+  int id = 0;
+  if (warp == 0) {
+    unsigned int ck = lane < kCandidates ? s_key[lane] : 0U;
+    const unsigned int ci = lane < kCandidates ? static_cast<unsigned int>(s_id[lane]) : kN;
+    const float ca = lane < kCandidates ? s_act[lane] : 0.0f;
+    float sel_w[kFrontTopK];
+    int sel_i[kFrontTopK];
+#pragma unroll
+    for (int k = 0; k < kFrontTopK; ++k) {
+      const unsigned int top = __reduce_max_sync(0xffffffffU, ck);
+      const unsigned int pick = __reduce_min_sync(0xffffffffU, ck == top ? ci : 0xffffffffU);
+      const bool mine = ck == top && ci == pick;
+      const unsigned int owner = __ballot_sync(0xffffffffU, mine);
+      sel_w[k] = __shfl_sync(0xffffffffU, ca, __ffs(owner) - 1);
+      sel_i[k] = static_cast<int>(pick);
+      if (mine) ck = 0U;
+    }
+    const float sum = RoutedSum<kFrontTopK>(sel_w);
+    if (lane < kFrontTopK) {
+      float w = 0.0f;
+#pragma unroll
+      for (int k = 0; k < kFrontTopK; ++k) {
+        if (lane == k) {
+          w = sel_w[k];
+          id = sel_i[k];
+        }
+      }
+      w = GateWeight(w, sum, eps, scale);
+      if (static_cast<int>(row) >= valid) {
+        w = 0.0f;
+        id = -1;
+      }
+      weights[row * kFrontTopK + lane] = w;
+      ids[row * kFrontTopK + lane] = id;
+      if (row == 0) s_ids[lane] = id;
+    }
+  }
+  if (row != 0) {
+    // warp 0 of CTA r: the row's ids to CTA 0, each store completing its bytes on CTA 0's mbarrier
+#if FRONT_RELEASE == 3
+    ReleaseDependents();
+#endif
+    asm volatile("barrier.cluster.wait;" ::: "memory");  // CTA 0's mbarrier is initialized
+    if (lane < kFrontTopK) {
+      const unsigned int remote = Mapa(ToShared(&s_ids[row * kFrontTopK + lane]), 0);
+      asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];" ::"r"(remote),
+                   "r"(id), "r"(Mapa(received, 0))
+                   : "memory");
+    }
+    return;
+  }
+  asm volatile("barrier.cluster.wait;" ::: "memory");
+  if (tid == 0) {
+    unsigned int done = 0;
+    while (!done) {
+      asm volatile(
+          "{\n"
+          ".reg .pred p;\n"
+          "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0;\n"
+          "selp.u32 %0, 1, 0, p;\n"
+          "}\n"
+          : "=r"(done)
+          : "r"(received)
+          : "memory");
+    }
+  }
+  __syncthreads();
+#if FRONT_RELEASE == 3
+  ReleaseDependents();
+#endif
+  route::Build(scratch, s_ids, permuted, record, nullptr, static_cast<int>(rows), kFrontTopK, experts,
+               expert_offset, tid);
+}
+#endif
 #endif
 
 }  // namespace
@@ -354,10 +556,15 @@ extern "C" __global__ __launch_bounds__(kBlockSize, kCTAsPerSM) void dsv41_route
 #endif
 #if ROUTER_FRONT
   if (blockIdx.x >= kRouterCtas) {
+#if FRONT_ROW_CTAS
+    // the gate cluster: a row a CTA, CTA 0 builds the record
+    FrontRowGate(slots, num_tokens, num_valid, weights, ids, permuted, record, scale, eps, experts, expert_offset);
+#else
     // the gate cluster: its first CTA routes the call, the others are done
     if (blockIdx.x == kRouterCtas) {
       FrontGate(slots, num_tokens, num_valid, weights, ids, permuted, record, scale, eps, experts, expert_offset);
     }
+#endif
     return;
   }
 #endif

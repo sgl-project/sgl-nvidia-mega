@@ -734,8 +734,9 @@ class RoutedExpertGemm:
         # slot gate_route_early: the builds above with GEMM1's release moved
         # (bind_early_release), keyed by quant; empty without the slot
         self.gate_route_early_kernels: dict = {}
-        # slot draft_moe_front: the early router whose ROUTER_FRONT build launches
-        # the router, the top-k, the record and the routed-input quant at once (bind_front)
+        # slots draft_moe_front / moe_front: the early router whose ROUTER_FRONT
+        # build launches the router, the top-k, the record and the routed-input quant at
+        # once (bind_front)
         self.front_router = None
         # route.cu flips bit 31 of this word on every launch.
         self.barrier = torch.zeros(1, dtype=torch.int32, device=w13.device)
@@ -1019,26 +1020,33 @@ class RoutedExpertGemm:
         return self._gemms(x_quant, x_scale, record, ctas), weights, permuted, ids
 
     def bind_front(self, router) -> str:
-        """Slot draft_moe_front: ``router`` (the layer's early router) launches the
-        router GEMM, the top-k, the route record and the routed input's MXFP8 in one grid
-        (router_mma.cu ROUTER_FRONT), in place of it and gate_route_quant, bit for bit;
-        GEMM1 released at ``router_mma.front_release()``. "" when bound, else why not
-        (the caller then runs ``check_front``)."""
-        from sgl_nvidia_mega.deepseek_v41.sm107.moe.router_mma import front_release
+        """Slots draft_moe_front (the DSpark draft's router) and moe_front (the
+        target's): ``router`` (the layer's early router) launches the router GEMM, the
+        top-k, the route record and the routed input's MXFP8 in one grid (router_mma.cu
+        ROUTER_FRONT), in place of it and gate_route_quant, bit for bit; GEMM1 released
+        at ``router_mma.front_release`` of the router's (experts, top_k). "" when bound,
+        else why not (the caller then runs ``check_front``)."""
+        from sgl_nvidia_mega.deepseek_v41.sm107.moe.router_mma import (
+            FRONT_VARIANTS,
+            front_release,
+        )
 
         if self.gate_route_quant_kernel is None or not self.gate_route_early_kernels:
             return "no gate_route_quant build behind the early router"
-        reference = gate_reference(self.router_experts, self.top_k)
-        why = router.bind_front(reference, self.top_k, front_release())
+        variant = (self.router_experts, self.top_k)
+        if variant not in FRONT_VARIANTS:
+            return f"router ({variant[0]} experts, top-{variant[1]}) has no front build"
+        reference = gate_reference(*variant)
+        why = router.bind_front(reference, self.top_k, front_release(*variant))
         if why:
             return why
         self.front_router = router
         return ""
 
     def serves_front(self, rows: int, input_ids=None, x=None) -> bool:
-        """Slot draft_moe_front takes this call: the early router and gate_route_quant
-        would (1-8 rows from the router's narrowest MMA width; ``x`` the contiguous BF16
-        [rows, HIDDEN] routed input)."""
+        """The bound front (``bind_front``) takes this call: the early router and
+        gate_route_quant would (1-8 rows from the router's narrowest MMA width; ``x`` the
+        contiguous BF16 [rows, HIDDEN] routed input)."""
         return (
             self.front_router is not None
             and x is not None
@@ -1056,7 +1064,7 @@ class RoutedExpertGemm:
         renormalize_epsilon: float = 0.0,
         ids_out: Optional[torch.Tensor] = None,
     ):
-        """Slot draft_moe_front: ``gate_topk_and_gemms(x=x, early=True)`` behind
+        """The MoE front: ``gate_topk_and_gemms(x=x, early=True)`` behind
         the early router, from the routed input ``x`` alone: one launch for the router,
         the top-k, the record and the quant, then the GEMMs. Returns (gemm2 rows, top-k
         weights, slot -> row, top-k ids)."""
