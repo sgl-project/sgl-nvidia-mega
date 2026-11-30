@@ -542,7 +542,7 @@ def _embed_table(lm, slots):
         from sgl_nvidia_mega.deepseek_v41 import runtime
 
         # a default start leaves the slot off: it has nothing to serve
-        if runtime.default_start():
+        if runtime.default_gates("draft_embed"):
             logger.info(
                 "NVIDIA megakernel: default slot draft_embed left off: the draft has "
                 "its own vocabulary modules"
