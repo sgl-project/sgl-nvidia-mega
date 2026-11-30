@@ -158,3 +158,36 @@ class CpSparseMla:
                 backend="trtllm-gen",
                 multi_ctas_kv_counter_buffer=self.counter,
             )
+
+    def run_core_unfixed(self, cache, local_rows, counts, scales):
+        """``run_core`` without stock's zero-row fixup (dsa/dcp_value.py): the one trtllm-gen launch of
+        ``dcp_trtllm_sparse_attention`` with its arguments, returning the rows [rows, 1, 128, 512] and their
+        base-2 LSE [rows, 128] as the core wrote them. A row whose count is 0 holds no result; the caller applies
+        the empty-shard rule (DcpValue's sender)."""
+        import flashinfer.decode
+        from flashinfer.autotuner import autotune
+
+        rows, _, heads, _ = self.query.shape
+        lse = torch.empty((rows, heads), dtype=torch.float32, device=self.query.device)
+        with autotune(False, skip_ops={"trtllm_batch_decode_mla"}):
+            output, _ = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                query=self.query,
+                block_tables=local_rows.unsqueeze(1),
+                seq_lens=counts,
+                return_lse=True,
+                lse=lse,
+                sparse_mla_top_k_lens=None,
+                kv_cache=cache.view(torch.float8_e4m3fn).unsqueeze(1),
+                workspace_buffer=self.workspace,
+                qk_nope_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                max_seq_len=self.max_context,
+                sparse_mla_top_k=2048,
+                bmm1_scale=scales[0],
+                bmm2_scale=scales[1],
+                enable_pdl=True,
+                backend="trtllm-gen",
+                multi_ctas_kv_counter_buffer=self.counter,
+            )
+        return output.view(rows, 1, heads, -1), lse

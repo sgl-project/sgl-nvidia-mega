@@ -1082,6 +1082,7 @@ class K31DcpQueryGatherOrder(unittest.TestCase):
             ),
             merge_heads=lambda partial, lse: order.append("merge") or 0,
             cp_values={(rows, 5): lambda *a: order.append("value")},
+            dcp_value=None,
         )
         for name in ("early_gather", "join_at_core"):
             setattr(core, name, types.MethodType(scope[name], core))

@@ -29,6 +29,7 @@ from sgl_nvidia_mega.kimi_k31 import targets
 from ..verify_binding import VerifyStepView
 from ..verify_contract import served_request_batches, verify_keys
 from ..verify_spec import BuiltK31Verify
+from . import dcp_value
 from .indexer import IndexProjection, IndexWeights
 from .mla import _CP_MAX_ROWS, CpSparseMla, SparseMla
 from .scratch import RowScratch, row_buffer
@@ -335,7 +336,17 @@ class VerifySelection:
 
 
 class PreparedSparseVerifyMla:
-    def __init__(self, base, weights, rows, max_context, split=None, *, scratch=None):
+    def __init__(
+        self,
+        base,
+        weights,
+        rows,
+        max_context,
+        split=None,
+        *,
+        scratch=None,
+        dcp_value=None,
+    ):
         self.base = base
         # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
         # the layer input); it is built for 1-8 rows (the architecture directory's dsa/index_q.py), wider steps run the stock chain.
@@ -394,6 +405,8 @@ class PreparedSparseVerifyMla:
                 )
         self.cp_values = {}
         self.cp_latent = None
+        # This layer's dcp_value.DcpValueLayer, or None (the default kernels)
+        self.dcp_value = dcp_value
 
     def __getattr__(self, name):
         return getattr(self.base, name)
@@ -430,6 +443,8 @@ class PreparedSparseVerifyMla:
                     q,
                     latent_heads=self.base.heads,
                 )
+                if self.dcp_value is not None:
+                    self.dcp_value.prepare(self, rows, q)
         return self
 
     def early_gather(self, rows):
@@ -582,6 +597,11 @@ class PreparedSparseVerifyMla:
         main.wait_stream(self.index_stream)
         if dcp:
             local_rows, counts = selected
+            if self.dcp_value is not None:
+                self.dcp_value.run(
+                    self, rows, q, cache, local_rows, counts, projected, lengths, out, s
+                )
+                return out
             partial, lse = self.cp_mla.run_core(
                 cache, local_rows, counts, b.stock_scales
             )
@@ -660,14 +680,20 @@ class SparseVerifyIndexKey:
 class MultiSparseVerifyMla:
     """One fixed scratch profile per row capacity; no step-time allocation."""
 
-    def __init__(self, base, weights, widths, max_context, split=None):
+    def __init__(self, base, weights, widths, max_context, split=None, dcp_value=None):
         self.base = base
         split = split or {}
         # The widths replay one at a time: one set of widest-width buffers serves them all.
         scratch = RowScratch(base.device, max(widths))
         self.profiles = {
             rows: PreparedSparseVerifyMla(
-                base, weights, rows, max_context, split.get(rows), scratch=scratch
+                base,
+                weights,
+                rows,
+                max_context,
+                split.get(rows),
+                scratch=scratch,
+                dcp_value=dcp_value,
             )
             for rows in widths
         }
@@ -722,6 +748,8 @@ class BuiltSparseVerify(BuiltK31Verify):
         self._dcp_logged = set()
         self.split = None  # rows -> (LocalIndexer, SplitMerge), shared by the layers
         self.split_device = None
+        # The layers' shared dcp_value.DcpValueShared, or None (the default kernels)
+        self.dcp_value = None
         for record in weights.layers:
             if record.attention_kind != 0:
                 continue
@@ -734,18 +762,37 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.split = self._build_split(
                     self.split_device, weights.context_length
                 )
+                self.dcp_value = dcp_value.build(
+                    attention.core,
+                    self.widths,
+                    self.query_width,
+                    deadline_s,
+                    dcp_layout,
+                )
             core = MultiSparseVerifyMla(
                 attention.core,
                 IndexWeights(a[10], a[11], a[1], sc[0]),
                 self.widths,
                 weights.context_length,
                 self.split,
+                (
+                    None
+                    if self.dcp_value is None
+                    else self.dcp_value.layer(len(self.sparse_cores))
+                ),
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
             self.indexers[record.layer_id] = MultiSparseVerifyIndexKey(
                 self.indexers[record.layer_id], core
             )
+        if self.dcp_value is not None:
+            self.dcp_value.seal()
+
+    def prepare(self, pools):
+        super().prepare(pools)
+        if self.dcp_value is not None:
+            self.dcp_value.check_built()
 
     def _build_split(self, device, context_length):
         """The context-split indexer (a collective: every TP rank builds the merge's symmetric buffer), or {}
