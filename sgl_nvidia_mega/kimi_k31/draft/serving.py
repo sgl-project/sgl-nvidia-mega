@@ -544,12 +544,30 @@ class DraftLayersOnChain:
             temperatures=temperatures, greedy_mask=greedy_mask
         )
 
+    def attach_corrector(self, *, cross_kv, window, ring):
+        """A corrector's window written by the aux itself (DraftAux.attach_corrector); before
+        the aux graphs capture."""
+        self.aux.attach_corrector(cross_kv, window, ring)
+        logger.info(
+            "NVIDIA megakernel: draft MK aux writes the corrector window (%d columns, ring %d)",
+            int(cross_kv.shape[0]),
+            int(ring),
+        )
+
     def draft_aux(
-        self, *, target_hidden, positions, slots_2d, commit_lens, kv_caches, parity
+        self,
+        *,
+        target_hidden,
+        positions,
+        slots_2d,
+        commit_lens,
+        kv_caches,
+        parity,
+        req_pool_indices=None,
     ):
         """The runtime's aux append: the decode aux append on MK blocks (DraftAux); returns
         the rows' projected context (fc, gathered, hidden_norm), which a corrector's window
-        takes too."""
+        takes too (or the aux writes it itself: attach_corrector, ``req_pool_indices``)."""
         if target_hidden.shape[0] != self.aux.rows:
             raise RuntimeError(
                 f"draft MK aux: target_hidden {tuple(target_hidden.shape)}"
@@ -557,7 +575,13 @@ class DraftLayersOnChain:
         # parity is the gather's one-hop mailbox slot; SGLang alternates it over every call, eager or replayed.
         pools = self._pool_table(kv_caches, torch.cuda.is_current_stream_capturing())
         return self.aux.run(
-            target_hidden, positions, slots_2d, commit_lens, pools, parity=parity
+            target_hidden,
+            positions,
+            slots_2d,
+            commit_lens,
+            pools,
+            parity=parity,
+            req_pool_indices=req_pool_indices,
         )
 
     def _pool_table(self, caches, capturing):

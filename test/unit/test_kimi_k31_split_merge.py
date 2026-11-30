@@ -388,8 +388,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         log = self.calls.append
         runtime.draft_sampler(lm_head="lm_head")
         runtime._kda._megakernel_kda_commit = lambda **kw: log("kda_commit") or True
+        # With a corrector the aux graph derives the window's ring slots itself, from the
+        # requests (CorrectorContext.verify_locs inside the graph).
         runtime._aux._append_target_hidden_megakernel = lambda **kw: log(
-            ("draft_aux", kw.get("corrector_locs") is not None)
+            (
+                "draft_aux",
+                kw.get("req_pool_indices") is not None
+                and kw.get("corrector_context") is not None,
+            )
             if self.mk_aux_window
             else "draft_aux"
         )
@@ -914,8 +920,15 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
             candidate_selector=None,
             draft_config=types.SimpleNamespace(is_domino=True, pure_draft_prefix_len=0),
         )
-        self.bindings["corrector"] = object()
+        cross_kv = types.SimpleNamespace(weight=torch.zeros(4, 7168))
+        self.bindings["corrector"] = types.SimpleNamespace(
+            blocks=[types.SimpleNamespace(cross_kv=cross_kv)] * 2
+        )
+        self.attached = []
+        self.chain.attach_corrector = lambda **kw: self.attached.append(kw)
         self.bindings["corrector_context"] = types.SimpleNamespace(
+            ring=types.SimpleNamespace(paged=False, dcp_size=1, rows_per_req=16),
+            kv=torch.zeros(1 + 4 * 16, 2, 4, dtype=torch.bfloat16),
             verify_locs=lambda req_pool_indices, positions, commit_lens: (
                 log(("corrector_locs", tuple(positions.shape)))
                 or torch.zeros(positions.numel(), dtype=torch.int64)
@@ -930,6 +943,21 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
         )
         self.bindings["draft_sampler"].candidate_out = torch.zeros(8, 7, 2048)
         self.bindings["draft_sampler"].q_out = torch.zeros(8, 7, 2048)
+
+    def test_the_megakernel_aux_writes_the_corrector_window(self):
+        # A plain ring (DCP 1, BF16 window): the aux writes it itself, with the blocks'
+        # cross_kv rows stacked in block order; a paged ring keeps the graph's verify_locs.
+        runtime = self._runtime()
+        (kw,) = self.attached
+        self.assertEqual(tuple(kw["cross_kv"].shape), (8, 7168))
+        self.assertIs(kw["window"], self.bindings["corrector_context"].kv)
+        self.assertEqual(kw["ring"], 16)
+        self.assertTrue(runtime._aux.corrector_in_aux)
+        del self.attached[:]
+        self.bindings["corrector_context"].ring.paged = True
+        runtime = self._runtime()
+        self.assertEqual(self.attached, [])
+        self.assertFalse(runtime._aux.corrector_in_aux)
 
     def test_init_builds_the_megakernel_pool_accept(self):
         """The pool's 2048 candidates build the megakernel's pool accept (pool=True,
@@ -1016,7 +1044,6 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
                 "simulate",
                 "kda_commit",
                 "publish",
-                ("corrector_locs", (1, self.BLOCK)),
                 ("draft_aux", True),
             ],
         )

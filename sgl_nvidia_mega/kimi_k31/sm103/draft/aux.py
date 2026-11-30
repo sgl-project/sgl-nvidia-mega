@@ -13,7 +13,11 @@ into the draft KV cache (``dflash_worker_v2._append_target_hidden_decode``).
    replicated) over ctx -> [rows, layers * 576];
 4. ``ContextInsert``: per layer and committed row (r < commit_lens), kv_a RMSNorm of the
    512 latent (BF16), interleaved RoPE of k_pe at the row's position (BF16), FP8 into the
-   layer's cache slot: the format DraftMlaQuery.insert writes."""
+   layer's cache slot: the format DraftMlaQuery.insert writes;
+5. with a corrector attached (``attach_corrector``): its window's context projection rides on step 3
+   (the blocks' cross_kv rows stacked under the kv_a rows) and ContextInsert's extra layer index writes
+   each committed row's [blocks, 2 * d_model] BF16 straight to its ring slot: CorrectorContext.verify_locs
+   (plain ring, DCP 1) + project_context + write in no launch of their own."""
 
 from functools import cache
 
@@ -37,8 +41,10 @@ from ..k3.common.primitives import (
     launch,
     load_bf16x8,
     load_vector,
+    load_words,
     multicast_words,
     no_neg_zero,
+    store_words,
     warp_sum,
     zeros,
 )
@@ -106,21 +112,66 @@ class GatherFused:
 
 
 class ContextInsert:
-    """Grid (layers, rows), 96 threads: threads 0-63 own 8 latent values, 64-71 8 k_pe
-    values. Arguments: kv [rows, layers * 576] BF16, norms [layers, 512] BF16, positions
-    [rows] int64, cos_sin [max_pos, 64] FP32, slots [rows] int64, commit [B] int32, pools
-    [layers] int64 (each layer's FP8 pool base, [slots, 576] bytes), k_scale_inv, eps."""
+    """Grid (layers [+ 1], rows), 96 threads: threads 0-63 own 8 latent values, 64-71 8 k_pe
+    values. Arguments: kv [rows, layers * 576 (+ ctx_cols)] BF16, norms [layers, 512] BF16,
+    positions [rows] int64, cos_sin [max_pos, 64] FP32, slots [rows] int64, commit [B] int32,
+    pools [layers] int64 (each layer's FP8 pool base, [slots, 576] bytes), k_scale_inv, eps, then
+    req_pool_indices [B] int64 and the corrector window's base address (BF16 [ring slots,
+    ctx_cols]). With ``ctx_cols`` the extra layer index copies each committed row's last
+    ``ctx_cols`` kv columns to its window slot: the ring's last ``ring`` committed positions, slot
+    1 + req * ring + position % ring (CorrectorContext.verify_locs on a plain ring, DCP 1)."""
 
-    def __init__(self, block: int = 8):
-        self.block = block
+    def __init__(self, block: int = 8, ctx_cols: int = 0, ring: int = 0):
+        self.block, self.ctx_cols, self.ring = block, ctx_cols, ring
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, (args[1].shape[0], args[0].shape[0], 1), 96)
+        layers = args[1].shape[0] + (1 if cutlass.const_expr(self.ctx_cols > 0) else 0)
+        launch(self.kernel, args, (layers, args[0].shape[0], 1), 96)
 
     @cute.kernel
     def kernel(self, args):
         kv, norms, positions, cos_sin, slots, commit, pools, ksi, eps = args[0:9]
+        layer, row, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.ctx_cols > 0):
+            if layer == norms.shape[0]:
+                self.window(
+                    kv, positions, commit, args[9], args[10], norms.shape[0], row
+                )
+            else:
+                self.layer_insert(
+                    kv, norms, positions, cos_sin, slots, commit, pools, ksi, eps
+                )
+        else:
+            self.layer_insert(
+                kv, norms, positions, cos_sin, slots, commit, pools, ksi, eps
+            )
+
+    @cute.jit
+    def window(self, kv, positions, commit, req_pool_indices, window, layers, row):
+        tid, _, _ = cute.arch.thread_idx()
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        request, step = row // self.block, row % self.block
+        end = Int64(commit[request])
+        if (Int64(step) < end) & (Int64(step) >= end - Int64(self.ring)):
+            slot = (
+                Int64(1)
+                + Int64(req_pool_indices[request]) * Int64(self.ring)
+                + Int64(positions[row]) % Int64(self.ring)
+            )
+            dst = cute.make_ptr(cutlass.BFloat16, window, cute.AddressSpace.gmem)
+            dst = dst + slot * Int64(self.ctx_cols)
+            column = layers * ROW
+            for i in cutlass.range_constexpr((self.ctx_cols + 767) // 768):
+                c = (tid + i * 96) * 8
+                if c < self.ctx_cols:
+                    store_words(dst + c, load_words(at(kv, row, column + c), count=4))
+
+    @cute.jit
+    def layer_insert(
+        self, kv, norms, positions, cos_sin, slots, commit, pools, ksi, eps
+    ):
         layer, row, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         lane, warp = tid % 32, tid // 32
@@ -177,8 +228,9 @@ def compile_gather(rows, width, tp, deadline_ns):
 
 
 @cache
-def compile_insert(rows, layers, max_pos, block):
-    kv = fake((rows, layers * ROW), (layers * ROW, 1))
+def compile_insert(rows, layers, max_pos, block, ctx_cols=0, ring=0):
+    width = layers * ROW + ctx_cols
+    kv = fake((rows, width), (width, 1))
     norms = fake((layers, LATENT), (LATENT, 1))
     positions = fake((rows,), (1,), torch.int64, 8)
     cos_sin = fake((max_pos, ROPE), (ROPE, 1), torch.float32, 4)
@@ -187,7 +239,9 @@ def compile_insert(rows, layers, max_pos, block):
     pools = fake((layers,), (1,), torch.int64, 8)
     args = (kv, norms, positions, cos_sin, slots, commit, pools)
     args += (cutlass.Float32(1.0), cutlass.Float32(1e-6))
-    return cute.compile(ContextInsert(block), *args, make_fake_stream())
+    if ctx_cols:
+        args += (fake((rows // block,), (1,), torch.int64, 8), cutlass.Int64(0))
+    return cute.compile(ContextInsert(block, ctx_cols, ring), *args, make_fake_stream())
 
 
 class DraftAux:
@@ -218,11 +272,12 @@ class DraftAux:
             raise ValueError(f"fc slice {tuple(fc_slice.shape)} at TP {tp}")
         fc_tactic = draft_tactic("fc_slice", self.device)
         self.fc = PreparedProjection(bf16(fc_slice), {rows: fc_tactic}).prepare()
-        stacked = torch.cat([bf16(w) for w in kv_a])
+        self._kv_a = torch.cat([bf16(w) for w in kv_a])
         self.kv = PreparedProjection(
-            stacked, {rows: draft_tactic("kv_stack", self.device)}
+            self._kv_a, {rows: draft_tactic("kv_stack", self.device)}
         )
         self.kv.prepare()
+        self.ctx_cols, self.window = 0, None  # attach_corrector
         self.layers = len(kv_a)
         self.hidden_norm = to_cute(bf16(hidden_norm))
         self.norms = bf16(torch.stack([bf16(n) for n in kv_norms]))
@@ -234,14 +289,55 @@ class DraftAux:
         self.kv_rows = new(self.layers * ROW)
         self.blocks = self.gathered.view(rows, 1, HIDDEN)  # unused at nb = 0
         self.gather = compile_gather(rows, self.width, tp, deadline_ns)
+        self.block = shapes.rows
         self.insert = compile_insert(
-            rows, self.layers, self.cos_sin.shape[0], shapes.rows
+            rows, self.layers, self.cos_sin.shape[0], self.block
         )
         self.eps, self.ksi = cutlass.Float32(eps), cutlass.Float32(1.0 / k_scale)
 
-    def run(self, target_hidden, positions, slots_2d, commit_lens, pools, parity=0):
+    def attach_corrector(self, cross_kv, window, ring):
+        """A corrector's window on this aux: ``cross_kv`` [C, 7168] (its blocks' cross_kv weights,
+        stacked in block order), ``window`` [ring slots, ...] whose rows hold C BF16 values (its
+        context kv), ``ring`` its rows per request (a plain ring, DCP 1). The projection rides on the
+        kv_a stack and ContextInsert writes the committed rows' slots (step 5)."""
+        cols = int(cross_kv.shape[0])
+        if (
+            tuple(cross_kv.shape[1:]) != (HIDDEN,)
+            or window.dtype != torch.bfloat16
+            or not window.is_contiguous()
+            or window[0].numel() != cols
+            or cols % 8
+        ):
+            raise ValueError("draft MK aux: a corrector window it does not lay out")
+        stacked = torch.cat([self._kv_a, cross_kv.detach().to(torch.bfloat16)])
+        self.kv = PreparedProjection(
+            stacked.contiguous(), {self.rows: draft_tactic("kv_stack", self.device)}
+        )
+        self.kv.prepare()
+        self.ctx_cols, self.window = cols, window
+        self.kv_rows = torch.empty(
+            self.rows,
+            self.layers * ROW + cols,
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        self.insert = compile_insert(
+            self.rows, self.layers, self.cos_sin.shape[0], self.block, cols, int(ring)
+        )
+
+    def run(
+        self,
+        target_hidden,
+        positions,
+        slots_2d,
+        commit_lens,
+        pools,
+        parity=0,
+        req_pool_indices=None,
+    ):
         """``pools``: int64 [layers] base addresses of the draft layers' FP8 pools.
-        ``parity``: the gather slot (serving: 0; back-to-back runs must alternate)."""
+        ``parity``: the gather slot (serving: 0; back-to-back runs must alternate).
+        ``req_pool_indices`` int64 [B]: the requests' ring rows (with a corrector attached)."""
         s = stream(self.device)
         self.fc.run(target_hidden, self.local)
         box = to_cute(self.comm.aux[parity])
@@ -260,5 +356,10 @@ class DraftAux:
         args = (to_cute(self.kv_rows), to_cute(self.norms), to_cute(positions, 8))
         args += (to_cute(self.cos_sin, 4), to_cute(slots_2d.reshape(-1), 8))
         args += (to_cute(commit_lens, 4), to_cute(pools, 8), self.ksi, self.eps)
+        if self.ctx_cols:
+            args += (
+                to_cute(req_pool_indices, 8),
+                cutlass.Int64(self.window.data_ptr()),
+            )
         self.insert(*args, s)
         return self.ctx

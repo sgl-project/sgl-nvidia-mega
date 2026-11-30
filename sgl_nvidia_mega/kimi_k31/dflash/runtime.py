@@ -175,7 +175,14 @@ SGLANG_READS = {
 }
 # The corrector draft's window, read only with the corrector bindings (_SERVES_CORRECTOR).
 SGLANG_OPTIONAL_READS = {
-    "srt/speculative/domino_corrector.py": ("verify_locs", "start_windows"),
+    "srt/speculative/domino_corrector.py": (
+        "verify_locs",
+        "start_windows",
+        "CorrectorDraftSampler",
+        "cross_kv",
+        "ring",
+    ),
+    "srt/speculative/dflash_draft_ring.py": ("paged", "dcp_size", "rows_per_req"),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match. _plain_deferral_refused, _arm_plain_deferral and
@@ -504,6 +511,22 @@ class K31DFlashRuntime:
         # The aux writes the per-slot draft table and holds no sliding-window locations; a
         # corrector's window is appended in the same graph (AuxGraphs).
         aux_mk = self._aux_chain is not None and not self._draft_kv_ring and not sliding
+        if aux_mk and self._corrector is not None:
+            # The corrector's window written by the megakernel aux itself (its context
+            # projection on the kv stack, the ring slots in ContextInsert), where its ring is
+            # the plain one CorrectorContext builds; else the aux graph runs verify_locs +
+            # project_context + write after the aux.
+            ring = self._corrector_context.ring
+            kv = self._corrector_context.kv
+            if not ring.paged and ring.dcp_size == 1 and kv.dtype == torch.bfloat16:
+                self._aux_chain.attach_corrector(
+                    cross_kv=torch.cat(
+                        [b.cross_kv.weight for b in self._corrector.blocks]
+                    ),
+                    window=kv,
+                    ring=ring.rows_per_req,
+                )
+                self._aux.corrector_in_aux = True
         kda_mk = self._recurrent_commit and self._kda.serves()
         reason = self._round_reason(
             graph_bs=graph_bs, draft_mk=draft_mk, aux_mk=aux_mk, kda_mk=kda_mk
@@ -1124,15 +1147,15 @@ class K31DFlashRuntime:
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         runner_ids = self._draft_runner.runner_ids
         cache_loc = block.iteration_ids.write_ids(runner_ids)
-        corrector_locs = None
-        if self._corrector is not None:
-            # The committed rows' ring slots of each request's window.
-            corrector_locs = self._corrector_context.verify_locs(
-                req_pool_indices,
-                block.positions.view(bs, block_size),
-                commit_lens,
-            )
         if bs * block_size not in self._aux_rows:
+            corrector_locs = None
+            if self._corrector is not None:
+                # The committed rows' ring slots of each request's window.
+                corrector_locs = self._corrector_context.verify_locs(
+                    req_pool_indices,
+                    block.positions.view(bs, block_size),
+                    commit_lens,
+                )
             self._stock_aux(
                 target_hidden=hidden.reshape(-1, hidden.shape[-1]),
                 cache_loc=cache_loc,
@@ -1156,7 +1179,8 @@ class K31DFlashRuntime:
             commit_lens=commit_lens,
             corrector=self._corrector,
             corrector_context=self._corrector_context,
-            corrector_locs=corrector_locs,
+            # The graph derives the window's ring slots from these (verify_locs).
+            req_pool_indices=req_pool_indices,
         )
         return None
 
