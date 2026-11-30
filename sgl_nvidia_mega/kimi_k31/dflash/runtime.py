@@ -115,7 +115,10 @@ SGLANG_READS = {
     "srt/mem_cache/memory_pool.py": ("req_generation",),
     "srt/model_executor/model_runner.py": ("req_to_token_pool",),
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
-    "srt/speculative/dflash_utils.py": ("apply_dflash_simulated_acceptance",),
+    "srt/speculative/dflash_utils.py": (
+        "apply_dflash_simulated_acceptance",
+        "pure_draft_prefix_len",
+    ),
     "srt/speculative/dflash_worker_v2.py": (
         "_commit_accept",
         "_is_all_greedy",
@@ -144,7 +147,11 @@ SGLANG_READS = {
         "deferred_argmax",
         "finish_deferred_gather",
     ),
-    "srt/layers/vocab_parallel_embedding.py": ("num_embeddings_per_partition",),
+    "srt/layers/vocab_parallel_embedding.py": (
+        "num_embeddings_per_partition",
+        "shard_indices",
+        "org_vocab_start_index",
+    ),
     "srt/models/dflash.py": ("candidate_selector", "draft_config", "top_k"),
     "srt/managers/schedule_batch.py": (
         "ScheduleBatch",
@@ -162,6 +169,8 @@ SGLANG_READS = {
         "temperatures",
         "need_top_k_sampling",
         "need_top_p_sampling",
+        "need_min_p_sampling",
+        "is_all_greedy",
     ),
 }
 # The corrector draft's window, read only with the corrector bindings (_SERVES_CORRECTOR).
@@ -315,6 +324,7 @@ class K31DFlashRuntime:
         self._aux_overlap = False
         self._join_aux = lambda: None
         self._stock_sampled_accept = None
+        self._sampled_declined: set = set()  # causes logged once (_accept)
         self._commit_state = None
         # Why no round runs here; draft_sampler clears it once it picks the phases.
         self._stock_reason = (
@@ -372,13 +382,20 @@ class K31DFlashRuntime:
         width = self._candidate_width()
         if width is None:
             return None
+        pool = self._candidate_pool()
         lm_head = unwrap_lora_layer(self._target_model.lm_head)
         if not built.prepare_sampled_accept(
             vocab_size=int(target_lp.vocab_size),
             softcap=target_lp.final_logit_softcapping or None,
             shard_width=int(lm_head.num_embeddings_per_partition),
+            vocab_start=int(lm_head.shard_indices.org_vocab_start_index),
             seed=int(torch.initial_seed()),
             topk=width,
+            pool=pool,
+            # The corrector's leading uncorrected rows (SGLang's num_unary_slots).
+            unary=int(self.draft_model.draft_config.pure_draft_prefix_len or 0)
+            if pool
+            else 0,
         ):
             return None
         self._arm_plain_deferral("sampled accept")
@@ -393,6 +410,11 @@ class K31DFlashRuntime:
         if self._corrector is not None:
             return int(get_spec().speculative_domino_candidate_pool_size) or None
         return None
+
+    def _candidate_pool(self) -> bool:
+        """Whether the candidates are the corrector's block-shared pool (every proposed
+        row of a request draws from the same ids) rather than a selector's per-row top-k."""
+        return self.selector is None and self._corrector is not None
 
     def _plain_deferral_refused(self, consumer: str) -> bool:
         target_lp = self._target_logits_processor
@@ -644,8 +666,12 @@ class K31DFlashRuntime:
         # SGLang's sampled accept serves what the megakernel's does not.
         if self._stock_sampled_accept is not None:
             return None
-        if sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling:
-            return "top-k/top-p"
+        if (
+            sampling_info.need_top_k_sampling
+            or sampling_info.need_top_p_sampling
+            or sampling_info.need_min_p_sampling
+        ):
+            return "top-k/top-p/min-p"
         # The megakernel sampled accept accepts per token.
         if self._block_verification:
             return "block verification of a sampled batch"
@@ -953,8 +979,7 @@ class K31DFlashRuntime:
         if (
             sampled is not None
             and deferred
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_top_p_sampling
+            and self._megakernel_sampled_unfit(sampling_info) is None
             and sampled.sampled_accept_fits(bs, shard)
         ):
             # The megakernel's, armed with the deferral, reads the shard and samples on
@@ -966,11 +991,29 @@ class K31DFlashRuntime:
                 candidates=draft_tokens,
                 candidate_ids=selector_candidate_ids,
                 q_rows=selector_q_rows,
+                # A corrector's rows all carry the block-shared pool (its build serves no
+                # unary row), so row 0 is the pool.
+                pool=selector_candidate_ids[:, 0] if self._candidate_pool() else None,
             )
             logits = None
         else:
-            # SGLang's (top-k/top-p, block verification) on the gathered logits, as its
-            # round: the shard gathered, the adjustments (none: _unserved), the accept.
+            if (
+                sampled is not None
+            ):  # the megakernel's was built but does not serve this batch: say why, once
+                why = self._megakernel_sampled_unfit(sampling_info) or (
+                    "no deferred shard"
+                    if not deferred
+                    else "a batch the build does not fit"
+                )
+                declined = self.__dict__.setdefault("_sampled_declined", set())
+                if why not in declined:
+                    declined.add(why)
+                    logger.info(
+                        "DFLASH sampled accept: SGLang's for this batch (%s)", why
+                    )
+            # SGLang's (top-k/top-p, block verification, a build that declined, e.g. a
+            # corrector's unary rows) on the gathered logits, as its round: the shard
+            # gathered, the adjustments (none: _unserved), the accept.
             _require(
                 self._stock_sampled_accept is not None,
                 "a verify shard the megakernel sampled accept does not take",
@@ -1016,6 +1059,25 @@ class K31DFlashRuntime:
                 new_seq_lens=new_seq_lens,
             )
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
+
+    def _megakernel_sampled_unfit(self, sampling_info) -> Optional[str]:
+        """Why the megakernel sampled accept does not serve this sampled batch, or None (host flags only, no
+        device read). The kernels divide by each row's temperature and sample the full softmax, so:
+        - greedy rows: SGLang turns a temperature below 1e-6 into top_k = 1 at temperature 1.0
+          (sampling_params.py), so any greedy row sets need_top_k_sampling; an all-greedy batch never reaches
+          here (it takes the greedy accept), and is_all_greedy is checked as well so a row of temperature 0 never
+          reaches 1 / T;
+        - top-k / top-p / min-p: SGLang's accept truncates the distribution (need_truncated_sampling); the
+          megakernel's does not."""
+        if sampling_info.is_all_greedy:
+            return "greedy rows (temperature 0)"
+        if sampling_info.need_top_k_sampling:
+            return "top-k (greedy rows: SGLang serves temperature 0 as top_k = 1)"
+        if sampling_info.need_top_p_sampling:
+            return "top-p"
+        if sampling_info.need_min_p_sampling:
+            return "min-p"
+        return None
 
     def _commit(self, batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens):
         """The recurrent-state commit of the accepted steps; returns the new lengths."""

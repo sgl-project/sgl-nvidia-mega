@@ -161,7 +161,7 @@ class BuiltK31Verify:
         self._bcast = None
         # The DFLASH T > 0 sampled accept on the vocab shards: built by prepare_sampled_accept, which the
         # DFlash runtime calls on every rank once it knows the target's head.
-        self._sampled, self._sampled_logged = None, False
+        self._sampled, self._sampled_logged, self._sampled_pool = None, False, False
         self._sampled_deadline_ns = _deadline_ns(deadline_s)
 
     def summary(self):
@@ -256,31 +256,70 @@ class BuiltK31Verify:
             count[1] *= 10
 
     def prepare_sampled_accept(
-        self, *, vocab_size, softcap, shard_width, seed, topk=16
+        self,
+        *,
+        vocab_size,
+        softcap,
+        shard_width,
+        seed,
+        topk=16,
+        pool=False,
+        unary=0,
+        vocab_start=None,
     ):
-        """Build draft.sampled.SampledAccept (its multicast boxes and kernels) for a target head of
-        ``vocab_size`` over TP shards of ``shard_width`` columns and the selector's ``topk`` (16 / 32),
-        at block 5 for Q5, otherwise legacy block 8 (Q8 / Q16). True when built; False (building nothing) at TP 1
-        or for a selector K or shard width its kernels do not serve. Collective: every rank, in the same order."""
+        """Build the DFLASH sampled accept (its multicast boxes and kernels) for a target head of ``vocab_size``
+        over TP shards of ``shard_width`` columns, at block 5 for Q5, otherwise legacy block 8 (Q8 / Q16):
+        draft.sampled.SampledAccept for a selector's per-row ``topk`` (16 / 32) candidates, or with ``pool``
+        draft.sampled.PoolAccept for a corrector's block-shared pool of ``topk`` ids (2048) whose ``unary`` rows
+        must be 0. True when built; False (building nothing, the cause logged) at TP 1 or for a shape its kernels do
+        not serve. Collective: every rank, in the same order."""
         from sglang.srt.runtime_context import get_parallel
 
-        from .sm103.draft.sampled import SLICE, TOPKS, SampledAccept
+        from .sm103.draft.sampled import (
+            POOL_TOPKS,
+            SLICE,
+            TOPKS,
+            PoolAccept,
+            SampledAccept,
+        )
 
         parallel = get_parallel()
         if int(parallel.tp_size) < 2:
             return False
-        # Rank-uniform: the selector and the head shard are the same on every rank.
-        if int(topk) not in TOPKS or int(shard_width) % SLICE:
+        # Rank-uniform: the draft and the head shard are the same on every rank.
+        if pool and int(unary):
             logger.info(
-                "NVIDIA megakernel: sampled accept off (selector K %d, shard width %d; it serves K %s and "
-                "widths divisible by %d)",
+                "NVIDIA megakernel: sampled accept off (a corrector pool with %d unary rows: their point mass "
+                "on a pick outside the pool is not served)",
+                int(unary),
+            )
+            return False
+        served = POOL_TOPKS if pool else TOPKS
+        if int(topk) not in served or int(shard_width) % SLICE:
+            logger.info(
+                "NVIDIA megakernel: sampled accept off (%s %d, shard width %d; it serves %s and widths "
+                "divisible by %d)",
+                "corrector pool" if pool else "selector K",
                 int(topk),
                 int(shard_width),
-                TOPKS,
+                served,
                 SLICE,
             )
             return False
-        self._sampled = SampledAccept(
+        # The kernels place this rank's columns at rank * shard_width (unpadded, rank-contiguous shards); a head
+        # whose shard starts elsewhere (a padded layout) is not served. ``vocab_start``: the head's
+        # org_vocab_start_index on this rank (None: not checked, the caller's head is unpadded by construction).
+        if vocab_start is not None and int(vocab_start) != int(parallel.tp_rank) * int(
+            shard_width
+        ):
+            logger.info(
+                "NVIDIA megakernel: sampled accept off (this rank's head shard starts at %d, not rank x width %d)",
+                int(vocab_start),
+                int(parallel.tp_rank) * int(shard_width),
+            )
+            return False
+        build = PoolAccept if pool else SampledAccept
+        self._sampled = build(
             parallel.tp_group.device_group,
             torch.device("cuda", torch.cuda.current_device()),
             int(parallel.tp_rank),
@@ -293,25 +332,40 @@ class BuiltK31Verify:
             block=5 if self.query_width == 5 else 8,
             topk=int(topk),
         )
+        self._sampled_pool = bool(pool)
         return True
 
     def sampled_accept_fits(self, requests, logits=None):
         return self._sampled is not None and self._sampled.fits(int(requests), logits)
 
     def sampled_accept(
-        self, *, logits, temperatures, candidates, candidate_ids, q_rows
+        self, *, logits, temperatures, candidates, candidate_ids, q_rows, pool=None
     ):
         """(accept_len int32 [B], bonus int64 [B], target_predict int64 [B, block]) of the chain sampled
-        accept from this rank's raw verify shard (draft.sampled.SampledAccept.run); rank 0's decision
-        on every rank. Collective: every rank, in the same order, after prepare_sampled_accept."""
-        out = self._sampled.run(logits, temperatures, candidates, candidate_ids, q_rows)
+        accept from this rank's raw verify shard; rank 0's decision on every rank. A selector build reads
+        ``candidate_ids`` [B, block - 1, K]; a corrector pool build reads ``pool`` [B, K], the block-shared pool
+        (any request stride, unit id stride). Collective: every rank, in the same order, after
+        prepare_sampled_accept."""
+        if self._sampled_pool:
+            if pool is None:
+                raise ValueError(
+                    "the corrector pool sampled accept needs the pool [B, K]"
+                )
+            out = self._sampled.run(logits, temperatures, candidates, pool, q_rows)
+        else:
+            out = self._sampled.run(
+                logits, temperatures, candidates, candidate_ids, q_rows
+            )
         if not self._sampled_logged:
             # launch= names the host path (draft.sampled launch_mode): "driver/raw" expected; "cute (...)" is the
             # correct but ~4x slower CuTe-call fallback, which serving would otherwise hide.
             logger.info(
-                "NVIDIA megakernel: sampled accept active (shard stats + one multicast record "
+                "NVIDIA megakernel: sampled accept active (%s; shard stats + one multicast record "
                 "all-gather + rank-0 decision hop; the vocab all-gather, dense q, SoftmaxTemp and "
                 "the dflash-selector NCCL broadcasts skipped) launch=%s",
+                f"pool {self._sampled.topk}"
+                if self._sampled_pool
+                else f"selector K {self._sampled.topk}",
                 self._sampled.launch_mode,
             )
             self._sampled_logged = True
