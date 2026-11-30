@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The default-on slots: shipped, not opt-in, their dependencies shipped too, the
 numerics-changing ones labelled, where a default start takes the attention-TP8 and
-layout-dependent ones, and the measurement-only and not-bitwise-without-gain slots
-still opt-in."""
+layout-dependent ones, the default start at the submitted Rubin layouts, and the
+measurement-only and not-bitwise-without-gain slots still opt-in."""
 
 import pytest
 
@@ -103,8 +103,11 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
     default slot off), unless another listed slot needs it."""
     needed_by = {
         "gate_route_early": {"router_2stage_quant"},
-        "target_lm_head": {"target_lm_head_mxfp8", "target_lm_head_xload"},
-        "target_lm_head_mxfp8": {"target_lm_head_xload"},
+        "target_lm_head": {
+            "target_lm_head_mxfp8",
+            "target_lm_head_xload",
+        },
+        "target_lm_head_mxfp8": {"target_lm_head_xload", "target_lm_head_ll"},
         "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},
         "wo_a_g1": {"attn_core_lean", "attn_core_lean_window_split"},
         "attn_core_lean": {"attn_core_lean_window_split"},
@@ -151,7 +154,13 @@ def test_where_a_default_start_takes_a_slot(
     monkeypatch, listed, slot, heads, layout, takes
 ):
     """A default start takes the TP8_DEFAULT_SLOTS at 8 local heads only and
-    attn_core_lean on the v41_new KV layout only; a listed slot runs where it builds."""
+    attn_core_lean on the v41_new KV layout only; a listed slot runs where it builds
+    (on GB300: SM107_DEFAULT_OFF_SLOTS below)."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    # GB300 (attn_wo_a_fp8 is left off on Rubin), the sm107-only slots on Rubin
+    rubin_only = slot in runtime.SM107_ONLY_SLOTS
+    monkeypatch.setattr(arch, "directory", lambda: "sm107" if rubin_only else "sm103")
     if listed:
         monkeypatch.setenv(runtime.SLOTS_ENV, slot)
         monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
@@ -161,3 +170,281 @@ def test_where_a_default_start_takes_a_slot(
     monkeypatch.setattr(runtime, "kv_layout", lambda: layout)
     assert runtime.default_takes(slot, heads) is takes
     assert (slot in runtime.slots_here(heads)) is takes
+
+
+# The slot lists the submitted Rubin layouts were measured with, listed in full: the TP4
+# PD decode (attention TP4, MoE TP4: 1-8 requests of 6 rows) and TP8 EP1 at one request
+MEASURED_TP4_DECODE = frozenset(
+    """
+    attn attn_compressor_priority attn_indexer attn_indexer_fused attn_indexer_logits_q6
+    attn_indexer_narrow attn_q_norm_gemm attn_qkv_a attn_qkv_a_bf16 aux_mean_stats
+    early_trigger embed engram gate gate_route gate_route_early gate_route_quant
+    gate_wide gemm2_pipe gemm2_reg_pool hc_coeff_fused hc_prenorm hop_a hop_a_batch2
+    hop_b hop_b_start_trigger hop_b_wide hop_mbar index_q_mxfp8_in kv_before_wait moe
+    prologue_fork req_pos_once sched_ahead shared_fold shared_fold_early_release
+    shared_fold_quant shared_ll target_lm_head target_lm_head_mxfp8
+    target_lm_head_xload two_shot draft_lm_head markov markov_lowlat
+    markov_shard_logits markov_tail draft draft_attn draft_gate draft_moe draft_post
+    draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
+    draft_stage0_table draft_swapab draft_tail draft_wo_a draft_wo_b_ll
+    attn_q_cluster wo_b_publish_split swapab_h8 wo_a_g1 draft_hop moe_balanced
+    engram_publish
+    """.split()
+)
+MEASURED_TP8_C1 = frozenset(
+    """
+    attn attn_cluster_merge attn_compressor_priority attn_index_q_first
+    attn_index_weights_bf16 attn_indexer attn_indexer_fused attn_indexer_logits_q6
+    attn_indexer_narrow attn_q_cluster attn_q_norm_gemm attn_qkv_a attn_qkv_a_bf16
+    aux_mean_stats draft draft_attn draft_embed draft_final_collapse
+    draft_gate draft_hop draft_lm_head draft_moe draft_post
+    draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
+    draft_stage0_first draft_stage0_table draft_swapab draft_tail draft_wo_a
+    draft_wo_b_ll early_trigger embed engram engram_publish
+    gate gate_route gate_route_early gate_route_quant gate_wide gemm2_pipe
+    gemm2_reg_pool hc_coeff_fused hc_prenorm hop_a hop_a_batch2
+    hop_b hop_b_start_trigger hop_b_wide hop_mbar index_q_mxfp8_in kv_before_wait
+    markov markov_lowlat markov_shard_logits markov_tail moe moe_balanced
+    prologue_fork req_pos_once sched_ahead shared_fold
+    shared_fold_early_release shared_fold_quant shared_ll swapab_h8 target_lm_head
+    target_lm_head_mxfp8 target_lm_head_xload two_shot wo_a_g1
+    wo_b_publish_split
+    """.split()
+)
+
+
+def _default_list(monkeypatch, directory, heads):
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(runtime, "kv_layout", lambda: "v4")
+    monkeypatch.setattr(arch, "directory", lambda: directory)
+    return runtime.slots_here(heads)
+
+
+def _served_on_rubin(monkeypatch, heads):
+    """A default start's slots on Rubin at ``heads`` local heads."""
+    return _default_list(monkeypatch, "sm107", heads)
+
+
+def test_the_submitted_rubin_layouts_serve_the_measured_slot_lists(monkeypatch):
+    """The slot-list dump at the layouts submitted on Rubin: a default start serves
+    exactly the measured lists at attention TP4 (the TP4 PD decode) and attention TP8
+    (TP8 EP1); the GB300 lists take no sm107-only slot."""
+    assert _served_on_rubin(monkeypatch, 16) == MEASURED_TP4_DECODE
+    assert _served_on_rubin(monkeypatch, 8) == MEASURED_TP8_C1
+    for heads in (16, 8):
+        assert not _default_list(monkeypatch, "sm103", heads) & runtime.SM107_ONLY_SLOTS
+
+
+@pytest.mark.parametrize("slot", sorted(runtime.SM107_DEFAULT_OFF_SLOTS))
+@pytest.mark.parametrize(
+    "listed, directory, takes",
+    [(False, "sm103", True), (False, "sm107", False), (True, "sm107", True)],
+    ids=["gb300_default", "rubin_default_left_off", "rubin_listed"],
+)
+def test_a_default_start_leaves_the_sm107_default_off_slots_off_on_rubin(
+    monkeypatch, slot, listed, directory, takes
+):
+    """On Rubin a default start leaves attn_wo_a_fp8 (the BF16 wo_a is faster there),
+    hop_b_quad_trigger and hop_final_collapse off at attention TP8; listed, they run;
+    GB300 keeps them."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    assert runtime.SM107_DEFAULT_OFF_SLOTS == {
+        "attn_wo_a_fp8",
+        "hop_b_quad_trigger",
+        "hop_final_collapse",
+    }
+    assert runtime.SM107_DEFAULT_OFF_SLOTS <= set(runtime.DEFAULT_ON_SLOTS)
+    if listed:
+        monkeypatch.setenv(runtime.SLOTS_ENV, slot)
+        monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
+    else:
+        monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+        monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    monkeypatch.setattr(arch, "directory", lambda: directory)
+    assert runtime.default_takes(slot, 8) is takes
+    assert (slot in runtime.slots_here(8)) is takes
+    # the other attention-TP8 defaults are unchanged on Rubin
+    if not listed:
+        assert runtime.default_takes("attn_index_weights_bf16", 8)
+
+
+def test_the_sm107_only_slots_are_slots():
+    """Every SM107_ONLY_SLOTS entry is a default-on or opt-in slot (no stale name)."""
+    assert runtime.SM107_ONLY_SLOTS <= set(runtime.DEFAULT_ON_SLOTS) | set(
+        runtime.OPT_IN_SLOTS
+    )
+
+
+def _arch_reasons(slot):
+    return [r for r in runtime.slot_reasons() if f"slot {slot} is sm107-only" in r]
+
+
+@pytest.mark.parametrize("slot", sorted(runtime.SM107_ONLY_SLOTS))
+@pytest.mark.parametrize("form", ["default", "listed"])
+def test_an_sm107_only_slot_off_rubin_is_declined_on_a_default_start_else_refused(
+    monkeypatch, caplog, slot, form
+):
+    """Off Rubin a SM107_ONLY_SLOTS slot is declined on a default start, at attention TP8
+    and TP4 shapes, with one log and no start failure; listed, it
+    fails the start (a listed slot must build) with a reason that names the slot and the
+    GPU's kernel directory, and is declined if asked anyway. On Rubin it is taken as the
+    start asks, with no reason (a GB300 start must never reach sm107-only code)."""
+    import logging
+
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    raw = {"default": None, "listed": slot}[form]
+    if raw is None:
+        monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(runtime.SLOTS_ENV, raw)
+    requested = runtime._requested_slots() | ({slot} if form == "default" else set())
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(requested))
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    if form == "default":
+        assert _arch_reasons(slot) == []
+    else:
+        assert _arch_reasons(slot) == [
+            f"{runtime.SLOTS_ENV}: slot {slot} is sm107-only; this GPU is sm103"
+        ]
+    with caplog.at_level(logging.INFO):
+        for heads in (8, 16):
+            assert not runtime.default_takes(slot, heads)
+            assert slot not in runtime.slots_here(heads)
+        assert not runtime.takes(slot)
+    assert sum(f"slot {slot} declined" in r.getMessage() for r in caplog.records) == 1
+    monkeypatch.setattr(arch, "directory", lambda: "sm107")
+    assert _arch_reasons(slot) == []
+    assert runtime.takes(slot)
+    if form != "default":
+        assert runtime.default_takes(slot, 16)
+
+
+def test_a_gb300_default_start_at_tp8_takes_no_sm107_only_slot(monkeypatch):
+    """The crash this guards: a GB300 default start at attention TP8 took
+    hop_a_start_trigger and splat it into sm103's build_hop."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    assert not runtime.slots_here(8) & runtime.SM107_ONLY_SLOTS
+    assert not runtime.slots_here(16) & runtime.SM107_ONLY_SLOTS
+
+
+@pytest.mark.parametrize("slot", sorted(runtime.SM107_ONLY_SLOTS))
+@pytest.mark.parametrize("form", ["default", "listed"])
+def test_an_sm107_only_slot_is_declined_off_rubin_in_every_form(
+    monkeypatch, caplog, slot, form
+):
+    """Off Rubin a SM107_ONLY_SLOTS slot is declined on a default start or listed, with
+    one log; on Rubin it is taken as the start asks (a GB300 start must never reach
+    sm107-only code)."""
+    import logging
+
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    if form == "default":
+        monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(runtime.SLOTS_ENV, slot)
+    requested = runtime._requested_slots() | {slot}
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(requested))
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    with caplog.at_level(logging.INFO):
+        assert not runtime.takes(slot)
+        assert not runtime.takes(slot)
+    assert sum(f"slot {slot} declined" in r.getMessage() for r in caplog.records) == 1
+    monkeypatch.setattr(arch, "directory", lambda: "sm107")
+    assert runtime.takes(slot)
+
+
+def test_a_gb300_default_start_takes_no_sm107_only_slot(monkeypatch):
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    assert not [s for s in runtime.SM107_ONLY_SLOTS if runtime.takes(s)]
+
+
+def test_the_sm103_only_slots_are_slots_and_no_slot_has_two_directories():
+    """Every SM103_ONLY_SLOTS entry is a default-on or opt-in slot, and SLOT_DIRECTORY
+    gives each arch-only slot one kernel directory."""
+    assert runtime.SM103_ONLY_SLOTS <= set(runtime.DEFAULT_ON_SLOTS) | set(
+        runtime.OPT_IN_SLOTS
+    )
+    assert not runtime.SM103_ONLY_SLOTS & runtime.SM107_ONLY_SLOTS
+    assert runtime.SLOT_DIRECTORY == {
+        **dict.fromkeys(runtime.SM107_ONLY_SLOTS, "sm107"),
+        **dict.fromkeys(runtime.SM103_ONLY_SLOTS, "sm103"),
+    }
+
+
+@pytest.mark.parametrize("slot", sorted(runtime.SM103_ONLY_SLOTS))
+@pytest.mark.parametrize("form", ["default", "listed"])
+def test_an_sm103_only_slot_on_rubin_is_declined_on_a_default_start_else_refused(
+    monkeypatch, caplog, slot, form
+):
+    """On Rubin a SM103_ONLY_SLOTS slot is declined on a default start at every shape,
+    with one log and no start failure; listed, it fails the start with a reason that
+    names the slot and the GPU's kernel directory. On sm103 it is taken as the start
+    asks, with no reason (a Rubin start must never reach sm103-only code)."""
+    import logging
+
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    if form == "default":
+        monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(runtime.SLOTS_ENV, slot)
+    requested = runtime._requested_slots() | {slot}
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(requested))
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: "sm107")
+    reasons = [r for r in runtime.slot_reasons() if f"slot {slot} is sm103-only" in r]
+    if form == "default":
+        assert reasons == []
+    else:
+        assert reasons == [
+            f"{runtime.SLOTS_ENV}: slot {slot} is sm103-only; this GPU is sm107"
+        ]
+    with caplog.at_level(logging.INFO):
+        for heads in (8, 16):
+            assert not runtime.default_takes(slot, heads)
+            assert slot not in runtime.slots_here(heads)
+        assert not runtime.takes(slot)
+    assert sum(f"slot {slot} declined" in r.getMessage() for r in caplog.records) == 1
+    why = runtime.requested_unbuilt_error([slot], "r")
+    assert f"slot {slot} is sm103-only; this GPU is sm107" in why
+    monkeypatch.setattr(arch, "directory", lambda: "sm103")
+    assert not [r for r in runtime.slot_reasons() if "sm103-only" in r]
+    assert runtime.takes(slot)
+
+
+def test_a_gb300_default_start_refuses_for_no_sm107_only_slot():
+    """A default start's sm107-only slots are default-on ones, which it leaves off where
+    they build nothing (runtime.build's "default slots left off"), so off Rubin it
+    starts without them instead of refusing."""
+    shipped = set(runtime.SHIPPED_SLOTS) & runtime.SM107_ONLY_SLOTS
+    assert shipped <= set(runtime.DEFAULT_ON_SLOTS)
+
+
+def _requested(monkeypatch, raw):
+    monkeypatch.setenv(runtime.SLOTS_ENV, raw)
+    return runtime._requested_slots()
+
+
+def test_a_bare_list_is_not_a_default_start(monkeypatch):
+    assert _requested(monkeypatch, "hop_b_wide,hop_b") == {"hop_b_wide", "hop_b"}
+    assert not runtime.default_start()
+    assert _requested(monkeypatch, "") == set()
+    assert not runtime.default_start()

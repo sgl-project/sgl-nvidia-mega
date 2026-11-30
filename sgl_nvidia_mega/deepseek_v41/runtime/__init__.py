@@ -91,6 +91,11 @@ TP8_DEFAULT_SLOTS = frozenset(
     }
 )
 TP8_LOCAL_HEADS = 8
+# Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
+# attn_wo_a_fp8's E4M3 wo_a measured about 1% per step slower served at batch 1 at
+# attention TP8 than the BF16 wo_a it recovers exactly (bitwise either way: the
+# fused wo_a widens it in shared memory before the same MMAs); listed, it runs there too
+SM107_DEFAULT_OFF_SLOTS = frozenset({"attn_wo_a_fp8"})
 # The SGLang KV layout slot attn_core_lean reads; a default start takes the slot only on it
 CORE_LEAN_KV_LAYOUT = "v41_new"
 # The slots that are not bitwise with the path they replace (a different summation order
@@ -372,13 +377,15 @@ def kv_layout() -> str:
 def default_takes(slot: str, local_heads: int) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
     heads: listed, always; on a default start a TP8_DEFAULT_SLOTS slot only at attention
-    TP8, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds nothing a
-    step could take on another layout)."""
+    TP8, a SM107_DEFAULT_OFF_SLOTS slot not on Rubin, and attn_core_lean only on SGLang's
+    CORE_LEAN_KV_LAYOUT (it builds nothing a step could take on another layout)."""
     if slot not in SLOTS:
         return False
     if not default_start():
         return True
     if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
+        return False
+    if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
         return False
     if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
         return False
