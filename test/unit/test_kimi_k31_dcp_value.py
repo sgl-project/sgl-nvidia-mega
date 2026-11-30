@@ -635,9 +635,9 @@ class Wiring(unittest.TestCase):
 
 class UnfixedCore(unittest.TestCase):
     """``CpSparseMla.run_core_unfixed`` is the decode launch of stock's ``dcp_trtllm_sparse_attention``
-    (``run_core``) without the zero-row fixup."""
+    (``run_core``) with its own key bound and without the zero-row fixup."""
 
-    def test_it_launches_what_run_core_launches_but_the_fixup(self):
+    def test_it_launches_what_run_core_launches_but_the_key_bound_and_the_fixup(self):
         try:
             import flashinfer.decode  # noqa: F401
             from flashinfer.autotuner import autotune  # noqa: F401
@@ -690,7 +690,9 @@ class UnfixedCore(unittest.TestCase):
                 self.assertEqual(a, b)
 
         self.assertEqual(set(calls[0][1]), set(reference[0][1]))
-        self.assertEqual(calls[0][1]["max_seq_len"], 4096)  # the pool's context
+        # the pool's context bounds stock's call; the unfixed call's bound selects the build without a key split
+        self.assertEqual(reference[0][1].pop("max_seq_len"), 4096)
+        self.assertEqual(calls[0][1].pop("max_seq_len"), 256)
         for name, value in reference[0][1].items():
             with self.subTest(argument=name):
                 same(calls[0][1][name], value)
