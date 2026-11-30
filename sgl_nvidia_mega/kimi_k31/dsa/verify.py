@@ -29,7 +29,7 @@ from sgl_nvidia_mega.kimi_k31 import targets
 from ..verify_binding import VerifyStepView
 from ..verify_contract import served_request_batches, verify_keys
 from ..verify_spec import BuiltK31Verify
-from . import dcp_value
+from . import dcp_value, folded_key
 from .indexer import IndexProjection, IndexWeights
 from .mla import _CP_MAX_ROWS, CpSparseMla, SparseMla
 from .scratch import RowScratch, row_buffer
@@ -37,6 +37,7 @@ from .scratch import RowScratch, row_buffer
 _host = targets.module("k3.common.host")
 fake, layout, stream, to_cute = _host.fake, _host.layout, _host.stream, _host.to_cute
 MlaValue = targets.module("k3.mla.value").MlaValue
+PreparedIndexMla = targets.module("folded_index").PreparedIndexMla
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
@@ -367,6 +368,9 @@ class PreparedSparseVerifyMla:
         )
         self.index_stream = _index_stream(base.device)
         self.gate_stream = _gate_stream(base.device)
+        # Index-K is the MLA query's side output where the base is the folded MLA (folded_key.py): the layer's
+        # index-key writer then launches nothing in a sparse step, and the scoring waits for the MLA query.
+        self.fold_key = isinstance(base, PreparedIndexMla)
         self.packed_index_gate = False
         self._q_gathered = (
             torch.cuda.Event()
@@ -522,6 +526,11 @@ class PreparedSparseVerifyMla:
     ):
         step = self.step
         if step is None or not step.sparse:
+            if self.fold_key:
+                # the folded MLA query stores index-K at its write slots: a dense step's are not the rank's own
+                raise RuntimeError(
+                    "folded index key: a verify step under DCP must be sparse"
+                )
             return self.base.run(
                 projected,
                 out,
@@ -565,6 +574,8 @@ class PreparedSparseVerifyMla:
         if not self.packed_index_gate:
             self.index_stream.wait_stream(self.gate_stream)
         mq(*args, *b.query_views, s)
+        # The folded key: index-K is this launch's side output, and the scoring is its first reader.
+        fold_done = main.record_event() if self.fold_key else None
         early = dcp and self.early_gather(rows)
         # Whether the selection's merge waits for the early gather.
         ordered = early and not self.join_at_core()
@@ -578,6 +589,8 @@ class PreparedSparseVerifyMla:
                 iq, gates = self.index_projection.run(self.hidden, projected)
             else:
                 iq, gates = self.index_projection.project_query(projected)
+            if fold_done is not None:
+                self.index_stream.wait_event(fold_done)
             selected = self.selection.run(
                 iq,
                 gates,
@@ -626,7 +639,7 @@ class SparseVerifyIndexKey:
     def __init__(self, base, core):
         self.base, self.core = base, core
         self.packed_weight = None
-        if core.selection.rows == 8:
+        if core.selection.rows == 8 and not core.fold_key:
             # Preparation only. Both outputs retain the stock BF16 GEMM rounding.
             self.packed_weight = torch.cat(
                 (base.weights.projection, core.index_projection.weights.gate), dim=0
@@ -650,6 +663,14 @@ class SparseVerifyIndexKey:
         side = self.core.index_stream
         gate = self.core.gate_stream
         main = torch.cuda.current_stream(hidden.device)
+        if self.core.fold_key:
+            # Nothing writes index-K here: the MLA query of the core's ``run`` stores it. The index query follows
+            # the input projection alone.
+            self.core.hidden = hidden
+            gate.wait_stream(main)
+            with torch.cuda.stream(gate):
+                self.core.prepare_gate(hidden)
+            return
         side.wait_stream(main)
         # Read on the index stream after its wait on the projection; the executor keeps
         # ``hidden`` until the core has joined that stream.
@@ -742,7 +763,11 @@ class MultiSparseVerifyIndexKey:
 
 class BuiltSparseVerify(BuiltK31Verify):
     def __init__(self, weights, deadline_s):
-        super().__init__(weights, deadline_s)
+        # Where folded_key serves the server, the provider build gets the sparse layers' weights with their key
+        # rows, the packed pitch and the folded MLA, as decode's.
+        fold = folded_key.build_options(weights, dcp_layout()[0])
+        super().__init__(weights, deadline_s, **fold)
+        self.folded = bool(fold)
         self.sparse_cores = {}
         self._fused_logged = set()
         self._dcp_logged = set()
@@ -790,6 +815,13 @@ class BuiltSparseVerify(BuiltK31Verify):
             self.dcp_value.seal()
 
     def prepare(self, pools):
+        if self.folded:
+            # the folded MLA query is compiled against the index-K pages: bound before the cores are prepared
+            for layer in pools.layers:
+                if layer.mla:
+                    self.sparse_cores[layer.layer_id].base.bind_index_cache(
+                        layer.mla[1], pools.page_size
+                    )
         super().prepare(pools)
         if self.dcp_value is not None:
             self.dcp_value.check_built()
@@ -858,7 +890,8 @@ class BuiltSparseVerify(BuiltK31Verify):
 
     def summary(self):
         graphs = "dense/sparse/split" if self.split else "dense/sparse"
-        return f"TARGET_VERIFY Breq={self.request_batches} Q={self.query_width}; causal sparse DSA; host {graphs} graphs"
+        key = "; folded index-K" if self.folded else ""
+        return f"TARGET_VERIFY Breq={self.request_batches} Q={self.query_width}; causal sparse DSA; host {graphs} graphs{key}"
 
     def run_verify(self, embeddings, view):
         if not isinstance(view, SparseVerifyStep):

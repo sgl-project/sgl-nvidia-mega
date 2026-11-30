@@ -38,18 +38,23 @@ class Target:
     # instead of after it (the gather's first reader is then the sparse core). False:
     # the selection's cross-rank merge waits for the gather.
     selection_beside_direct_gather: bool = False
+    # The largest row count of a DCP sparse verify step whose index-K the folded MLA query
+    # (``folded_index``) stores; 0: the layer's own index-key chain writes it.
+    folded_verify_rows: int = 0
 
 
 GB300 = Target("GB300", "sgl_nvidia_mega.kimi_k31.sm103")
 # The SM107 kernels are tuned and served at TP8 only. Its KDA verify schedules
 # (``sm107/k3/kda/verify.py``) cover 5 draft tokens a request; at another count the
-# core would run a schedule that faults on SM107.
+# core would run a schedule that faults on SM107. Its folded query serves the verify
+# steps the target covers: 5 rows a request at 1 to 8 requests.
 RUBIN = Target(
     "Rubin (VR200)",
     "sgl_nvidia_mega.kimi_k31.sm107",
     tp_sizes=(8,),
     verify_query_widths=(5,),
     selection_beside_direct_gather=True,
+    folded_verify_rows=40,
 )
 
 

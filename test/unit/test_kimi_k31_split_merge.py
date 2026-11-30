@@ -1068,6 +1068,7 @@ class K31DcpQueryGatherOrder(unittest.TestCase):
             dcp_size=8,
             index_stream=index,
             gate_stream=gate,
+            fold_key=False,
             packed_index_gate=True,
             fused_index=True,
             hidden=0,

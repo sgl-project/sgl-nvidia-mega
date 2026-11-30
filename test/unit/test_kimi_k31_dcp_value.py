@@ -231,6 +231,7 @@ class Launches(unittest.TestCase):
             dcp_size=SIZE,
             index_stream=Stream("index"),
             gate_stream=Stream("gate"),
+            fold_key=False,
             packed_index_gate=True,
             fused_index=True,
             hidden=0,
@@ -518,6 +519,7 @@ class Wiring(unittest.TestCase):
         scope = {
             "BuiltK31Verify": Base,
             "dcp_value": types.SimpleNamespace(build=build),
+            "folded_key": types.SimpleNamespace(build_options=lambda weights, size: {}),
             "dcp_layout": layout,
             "MultiSparseVerifyMla": multi,
             "MultiSparseVerifyIndexKey": lambda indexer, core: ("key", indexer, core),
