@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Kimi K3.1 DFlash committed block in one launch (``commit_accept``) against SGLang's ``_commit_accept``:
-bitwise equal out_tokens and commit_lens for every accept length 0..block-1, batch sizes 1..16, contiguous and
+bitwise equal out_tokens and commit_lens (and new_seq_lens = prefix + commit_lens, the runtime's _commit) for every accept length 0..block-1, batch sizes 1..16, contiguous and
 row-strided candidates. Needs a CUDA (SM100+) GPU."""
 
 import unittest
@@ -42,15 +42,21 @@ class CommitAccept(unittest.TestCase):
                     bonus = torch.randint(
                         0, 163840, (bs,), device=dev, generator=g, dtype=torch.int64
                     )
+                    prefix = torch.randint(
+                        0, 1 << 20, (bs,), device=dev, generator=g, dtype=torch.int64
+                    )
                     ref_tokens, ref_lens = _commit_accept(candidates, accept_len, bonus)
-                    out_tokens, commit_lens = commit_accept(
-                        candidates, accept_len, bonus
+                    out_tokens, commit_lens, new_lens = commit_accept(
+                        candidates, accept_len, bonus, prefix
                     )
                     torch.cuda.synchronize()
                     msg = f"block {block} bs {bs} stride {candidates.stride()}"
                     self.assertTrue(torch.equal(ref_tokens, out_tokens), msg)
                     self.assertEqual(ref_lens.dtype, commit_lens.dtype, msg)
                     self.assertTrue(torch.equal(ref_lens, commit_lens), msg)
+                    self.assertTrue(
+                        torch.equal(prefix + ref_lens.to(torch.int64), new_lens), msg
+                    )
 
 
 if __name__ == "__main__":

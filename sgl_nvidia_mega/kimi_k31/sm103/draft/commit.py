@@ -97,9 +97,13 @@ def pair_sum(x0, x1, x2, x3):
 class KdaCommit:
     """Arguments (addresses in bytes, strides in elements): temporal, rawk, rawv, gk, beta
     addresses; their layer strides; slots [B] int32 (mamba slot, -1 = padded), commit_lens [B]
-    int32, prefix_lens [B] int64, track_slots [B] int32 (-1 = no track); conv address, conv
+    int32, prefix_lens [B] int64, track_slots [B] int64 (-1 = no track; the batch's
+    mamba_track_indices as they are); conv address, conv
     layer / slot strides, conv slot count; window address, window layer / request / step
-    strides, window request and step counts."""
+    strides, window request and step counts; then the scheduler's future relay (optional, 0 = none): the
+    new_seq_lens and output_tokens buffer addresses, req_pool_indices [B] int64 and bonus [B] int64. With
+    a relay, each request's new length (prefix + commit) and bonus token are scattered to its row there,
+    so SGLang's publish and stash skip their two scatter launches (FutureRelayBuffers)."""
 
     def __init__(self, layers, heads, k_heads, dim, ring, conv_elems, track_interval):
         if dim != 128 or heads % k_heads or conv_elems % 8:
@@ -171,6 +175,18 @@ class KdaCommit:
         # _prepare_dflash_mamba_commit: the step whose post-state crosses a track interval
         interval = Int64(self.track_interval)
         post = prefix + commit
+        relay_lens, relay_tokens, relay_rows, bonus = args[24:28]
+        if (head_layer == 0) & (half == 0) & (tid == 0) & (relay_lens != Int64(0)):
+            row = Int64(relay_rows[request])
+            gmem = cute.AddressSpace.gmem
+            lens = cute.make_tensor(
+                cute.make_ptr(Int64, relay_lens, gmem) + row, cute.make_layout(1)
+            )
+            tokens = cute.make_tensor(
+                cute.make_ptr(Int64, relay_tokens, gmem) + row, cute.make_layout(1)
+            )
+            lens[0] = post
+            tokens[0] = Int64(bonus[request])
         track_step = Int64(-1)
         crossing = post // interval * interval - prefix - Int64(1)
         if crossing < Int64(0):
@@ -358,9 +374,10 @@ def compile_kda_commit(layers, heads, k_heads, dim, ring, conv_elems, track_inte
     i64, i32 = cutlass.Int64(0), cutlass.Int32(0)
     args = (
         (i64,) * 10
-        + (vec32, vec32, vec64, vec32)
+        + (vec32, vec32, vec64, vec64)
         + (i64, i64, i64, i32)
         + (i64, i64, i64, i64, i32, i32)
+        + (i64, i64, vec64, vec64)
     )
     kernel = KdaCommit(layers, heads, k_heads, dim, ring, conv_elems, track_interval)
     return cute.compile(kernel, *args, make_fake_stream())
@@ -386,6 +403,9 @@ def kda_commit(
     prefix_lens,
     track_slots,
     track_interval,
+    relay=None,
+    req_pool_indices=None,
+    bonus=None,
 ):
     """Launch KdaCommit on the current stream. Tensors as the MambaPool holds them: temporal
     [layers, slots, HV, V, K] fp32, rawk [layers, slots, H, L, K] / rawv [layers, slots, HV, L, V]
@@ -404,8 +424,8 @@ def kda_commit(
     dtypes = (
         rawk.dtype == rawv.dtype == conv.dtype == window.dtype == torch.bfloat16
         and temporal.dtype == gk.dtype == beta.dtype == torch.float32
-        and slots.dtype == commit_lens.dtype == track_slots.dtype == torch.int32
-        and prefix_lens.dtype == torch.int64
+        and slots.dtype == commit_lens.dtype == torch.int32
+        and prefix_lens.dtype == track_slots.dtype == torch.int64
     )
     if not (layouts and dtypes):
         raise ValueError(
@@ -422,7 +442,7 @@ def kda_commit(
         dynamic_view(slots, 4),
         dynamic_view(commit_lens, 4),
         dynamic_view(prefix_lens, 8),
-        dynamic_view(track_slots, 4),
+        dynamic_view(track_slots, 8),
     )
     args += (address(conv), stride(conv), stride(conv, 1), cutlass.Int32(conv.shape[1]))
     args += (
@@ -433,4 +453,21 @@ def kda_commit(
         cutlass.Int32(window.shape[1]),
         cutlass.Int32(window.shape[2]),
     )
+    if relay is None:
+        args += (
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            dynamic_view(prefix_lens, 8),
+            dynamic_view(prefix_lens, 8),
+        )
+    else:
+        if not (
+            req_pool_indices.dtype == bonus.dtype == torch.int64
+            and relay.new_seq_lens.dtype == torch.int64
+        ):
+            raise ValueError(
+                "KdaCommit's relay scatter needs int64 rows, bonus and relay buffers"
+            )
+        args += (address(relay.new_seq_lens), address(relay.output_tokens))
+        args += (dynamic_view(req_pool_indices, 8), dynamic_view(bonus, 8))
     code(*args, stream(temporal.device))

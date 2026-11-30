@@ -79,7 +79,11 @@ class KdaCommit:
         batch: ScheduleBatch,
         seq_lens_pre_verify: torch.Tensor,
         commit_lens: torch.Tensor,
+        relay=None,
+        bonus: Optional[torch.Tensor] = None,
     ) -> bool:
+        """``relay`` (an adopted FutureRelayBuffers) with ``bonus``: the kernel also scatters
+        each request's new length and bonus token to its relay row."""
         if self._megakernel_kda is None:
             return False
         bs = int(commit_lens.shape[0])
@@ -92,6 +96,13 @@ class KdaCommit:
             **kwargs,
             commit_lens=commit_lens.to(torch.int32),
             prefix_lens=seq_lens_pre_verify.to(torch.int64),
+            **(
+                {}
+                if relay is None
+                else dict(
+                    relay=relay, req_pool_indices=batch.req_pool_indices, bonus=bonus
+                )
+            ),
         )
         if not used:
             # The switch is fixed at build: skip these copies from now on.
@@ -107,10 +118,11 @@ class KdaCommit:
         state_slots = linear.forward_state_slots(bs, batch.mamba_track_indices)
         # The slots are read before the kernel's griddepcontrol.wait: the forward's
         # metadata wrote them before the verify, not the launch right before this one.
+        # The track slots as the batch holds them (int64): no cast launch per round.
         track = (
             self._kda_commit_inputs(bs)
             if state_slots.track is None
-            else state_slots.track.to(torch.int32)
+            else state_slots.track
         )
         return dict(
             temporal=spec_state.temporal,
@@ -151,6 +163,6 @@ class KdaCommit:
         """The track slots of a batch without checkpoints: -1, filled once per size."""
         if self._kda_commit_buffers is None or self._kda_commit_buffers.numel() < bs:
             self._kda_commit_buffers = torch.full(
-                (bs,), -1, dtype=torch.int32, device=self.device
+                (bs,), -1, dtype=torch.int64, device=self.device
             )
         return self._kda_commit_buffers[:bs]

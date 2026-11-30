@@ -225,7 +225,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     lambda ids: log("embed") or torch.zeros(*ids.shape, 4)
                 ),
             ),
-            req_to_token_pool=types.SimpleNamespace(req_to_token=None),
+            # rows only: the runtime sizes the scheduler's future relay by them
+            req_to_token_pool=types.SimpleNamespace(req_to_token=torch.zeros(4, 1)),
             runner_ids=types.SimpleNamespace(plan=self._plan),
             attn_backend="target attention",
         )
@@ -358,11 +359,13 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             mocked.start()
             self.addCleanup(mocked.stop)
 
-    def _commit_accept_on_cpu(self, candidates, accept_len, bonus):
+    def _commit_accept_on_cpu(self, candidates, accept_len, bonus, prefix_lens):
         """The megakernel's committed block (CuTe CommitAccept) needs a GPU; SGLang's
-        ``_commit_accept`` computes the same values (test_kimi_k31_commit_accept.py). Records the call."""
+        ``_commit_accept`` computes the same values (test_kimi_k31_commit_accept.py), and the new
+        lengths are the prefix plus the committed. Records the call."""
         self.commits.append((accept_len.tolist(), bonus.tolist()))
-        return self.rt._commit_accept(candidates, accept_len, bonus)
+        out_tokens, commit_lens = self.rt._commit_accept(candidates, accept_len, bonus)
+        return out_tokens, commit_lens, prefix_lens + commit_lens.to(prefix_lens.dtype)
 
     def _verified(self):
         """The verify's output; a round consumes its hidden states."""
@@ -498,6 +501,62 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             runtime.draft_model.forward_embed(
                 torch.zeros(self.BLOCK + 1, dtype=torch.long)
             )
+
+    def test_the_kda_commit_writes_the_scheduler_relay_once_adopted(self):
+        # The KDA commit scatters the new lengths and bonus tokens to the relay rows and
+        # marks the very tensors publish / stash receive, so they skip their scatters.
+        seen = []
+        runtime = self._runtime()
+        runtime._kda._megakernel_kda_commit = lambda **kw: seen.append(kw) or True
+        relay = runtime._relay
+        self.assertEqual(tuple(relay.new_seq_lens.shape), (4,))
+        self._round(runtime, self._batch())  # not adopted (no FutureMap): no relay
+        self.assertIsNone(seen[-1]["relay"])
+        self.assertIsNone(relay.published_seq_lens)
+        relay.adopted = True
+        # an empty batch marks nothing (publish / stash consume no mark for it)
+        empty = torch.empty(0, dtype=torch.int64)
+        self.assertIsNone(runtime._relay_for_round(empty, empty))
+        self.assertIsNone(relay.published_seq_lens)
+        out, published = self._round(runtime, self._batch())
+        self.assertIs(seen[-1]["relay"], relay)
+        self.assertIs(relay.published_seq_lens, published[0])
+        self.assertIs(relay.published_bonus, seen[-1]["bonus"])
+        self.assertEqual(seen[-1]["bonus"].tolist(), [9])
+        # SGLang's publish and stash consumed the marks: the next round confirms and keeps it
+        relay.published_seq_lens = relay.published_bonus = None
+        self._round(runtime, self._batch())
+        self.assertIs(seen[-1]["relay"], relay)
+        # marks left unconsumed: the relay scatter turns off
+        self._round(runtime, self._batch())
+        self.assertIsNone(seen[-1]["relay"])
+        self.assertIsNone(runtime._relay)
+
+    def test_the_draft_graph_writes_the_verify_block_in_place(self):
+        # The draft graph's tail hook writes [bonus, the draft's tokens] into the verify
+        # graph's input_ids buffer; the round's draft_tokens is that buffer, no eager copy.
+        if "draft_sampler" not in self.bindings:
+            self.skipTest(
+                "this SGLang binds no draft sampler (the worker installs no tail hook)"
+            )
+        verify_ids = torch.full((32,), -1, dtype=torch.int64)
+        self.bindings[
+            "target_worker"
+        ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
+            buffers=types.SimpleNamespace(input_ids=verify_ids)
+        )
+        runtime = self._runtime()
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1)])
+        runtime.draft_graph_tail_hook(
+            None, None, types.SimpleNamespace(input_ids=ids.flatten()), self.BLOCK
+        )
+        out = self.bindings["draft_sampler"].out
+        want = [5] + out[: self.BLOCK - 1].tolist()
+        self.assertEqual(verify_ids[: self.BLOCK].tolist(), want)
+        self.assertEqual(runtime._draft_tokens_in_graph, {1})
+        draft_tokens = runtime._block_buffers(1)[3]
+        self.assertEqual(draft_tokens.data_ptr(), verify_ids.data_ptr())
+        self.assertEqual(tuple(draft_tokens.shape), (1, self.BLOCK))
 
     def test_a_sampled_round_runs_the_measured_order(self):
         runtime = self._runtime()
@@ -1326,7 +1385,7 @@ class K31KdaCommitInputs(unittest.TestCase):
                 self.assertEqual(kw["slots"].data_ptr(), working.data_ptr())
                 self.assertIs(kw["commit_lens"], commit_lens)
                 self.assertIs(kw["prefix_lens"], prefix)
-                self.assertEqual(kw["track_slots"].dtype, torch.int32)
+                self.assertEqual(kw["track_slots"].dtype, torch.int64)
                 want = [-1, -1] if track is None else [4, -1]
                 self.assertEqual(kw["track_slots"].tolist(), want)
                 self.assertEqual((kw["window"], kw["conv"]), ("window", "conv"))
