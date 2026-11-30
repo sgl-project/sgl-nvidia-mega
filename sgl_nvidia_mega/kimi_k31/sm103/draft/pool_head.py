@@ -38,6 +38,10 @@ SGLANG_READS = {
     "srt/speculative/domino_corrector.py": (
         "CorrectorDraftSampler",
         "pool_head",
+        "hidden_products",
+        "corrector",
+        "embed_proj",
+        "input_hidden",
         "lm_head",
         "tp_group",
         "block_size",
@@ -208,6 +212,108 @@ class CorrectorPoolHead:
     __call__ = run
 
 
+class CorrectorHiddenProducts:
+    """The corrector rollout's two products over the draft hidden (SGLang's
+    ``TransformerCorrector.one_launch_inputs``): ``hidden_part`` = hidden x
+    ``embed_proj[0].weight[:, :hidden]``^T in FP32 and ``hidden_query`` = ``input_hidden(hidden)``
+    in BF16, as two MK split-K GEMMs (weight-read-bound) in place of SGLang's cast, FP32 SIMT
+    GEMM, BF16 GEMM and their two cuBLAS split-K reductions. Both accumulate the exact BF16
+    products in FP32; the summation order differs, so the outputs are not bitwise SGLang's.
+
+    The GEMMs run over the rows after the first anchor (B * rows_per_request - 1 rows; the
+    later requests' anchor rows ride along), so one request's outputs are contiguous as they
+    are stored. The second GEMM does not release its dependents: the head GEMM, the pool head
+    and the rollout (which reads both outputs before its PDL wait) launch only once it has
+    completed, and it completes only after its own PDL wait, i.e. after the first GEMM."""
+
+    def __init__(self, head_weight, query_weight, *, batch_sizes, rows_per_request):
+        from ..k3.gemm.projection import PreparedProjection
+        from .tactics import draft_tactic
+
+        device = query_weight.device
+        tactic = draft_tactic("corrector_products", device)
+        if query_weight.shape[1] % (128 * tactic[2]):
+            raise ValueError(
+                f"hidden {query_weight.shape[1]} not a whole number of split-K tiles"
+            )
+        rows = sorted({rows_per_request * b - 1 for b in batch_sizes})
+        self.rows_per_request, self.rows = rows_per_request, frozenset(rows)
+        policies = {r: tactic for r in rows}
+        self.part = PreparedProjection(
+            head_weight, policies, output_dtype=torch.float32
+        ).prepare()
+        self.query = PreparedProjection(query_weight, policies, release=False).prepare()
+        self.part_out = torch.empty(
+            rows[-1] + 1, head_weight.shape[0], dtype=torch.float32, device=device
+        )
+        self.query_out = torch.empty(
+            rows[-1] + 1, query_weight.shape[0], dtype=torch.bfloat16, device=device
+        )
+
+    def run(self, hidden: torch.Tensor):
+        """``hidden``: [B * rows_per_request, hidden] BF16, row-major; (hidden_part [B, S, E]
+        FP32, hidden_query [B, S, W] BF16) over each block's S = rows_per_request - 1 slots,
+        or None for a batch size it was not prepared for."""
+        rows, r = hidden.shape[0] - 1, self.rows_per_request
+        if rows not in self.rows or not hidden.is_contiguous():
+            _log_once(
+                "DFLASH corrector hidden products: SGLang's for draft rows %d", rows + 1
+            )
+            return None
+        part, query = self.part_out[:rows], self.query_out[:rows]
+        self.part.run(hidden[1:], part)
+        self.query.run(hidden[1:], query)
+        b = (rows + 1) // r
+        if b == 1:
+            return part.view(1, r - 1, -1), query.view(1, r - 1, -1)
+        # Row b * r + s - 1 holds request b's slot s - 1; the anchor rows drop out in a copy.
+        part, query = self.part_out[: b * r], self.query_out[: b * r]
+        return (
+            part.view(b, r, -1)[:, : r - 1].contiguous(),
+            query.view(b, r, -1)[:, : r - 1].contiguous(),
+        )
+
+    __call__ = run
+
+
+def attach_hidden_products(sampler, *, batch_sizes: Iterable[int]) -> Optional[str]:
+    """Give the sampler the MK hidden products where the weights allow; returns why not
+    otherwise (logged once). Local to the rank: every rank has the same corrector."""
+    corrector = getattr(sampler, "corrector", None)
+    embed_proj = getattr(sampler, "embed_proj", None)
+    query = getattr(getattr(corrector, "input_hidden", None), "weight", None)
+    head = getattr(embed_proj[0], "weight", None) if embed_proj is not None else None
+    reason = None
+    if query is None or head is None:
+        reason = "no corrector input_hidden / embed_proj[0] weight"
+    elif query.dtype != torch.bfloat16 or head.dtype != torch.bfloat16:
+        reason = f"weights {query.dtype} / {head.dtype}, not BF16"
+    elif head.shape[0] % 64 or query.shape[0] % 64 or head.shape[1] < query.shape[1]:
+        reason = f"weight shapes {tuple(head.shape)} / {tuple(query.shape)}"
+    if reason is None:
+        try:
+            sampler.hidden_products = CorrectorHiddenProducts(
+                head[:, : query.shape[1]],
+                query,
+                batch_sizes=batch_sizes,
+                rows_per_request=sampler.block_size,
+            )
+        except (RuntimeError, ValueError) as error:
+            reason = f"the GEMMs did not build: {error}"
+    if reason is not None:
+        _log_once("DFLASH corrector hidden products: SGLang's, %s", reason)
+        return reason
+    _log_once(
+        "DFLASH corrector hidden products: MK split-K GEMMs (hidden %d, part %d FP32, query %d BF16, "
+        "draft batch sizes %s)",
+        query.shape[1],
+        head.shape[0],
+        query.shape[0],
+        list(batch_sizes),
+    )
+    return None
+
+
 _logged: set = set()
 
 
@@ -288,6 +394,8 @@ def attach_pool_head(sampler, *, batch_sizes: Iterable[int]) -> Optional[str]:
         reason = _agreed(group, reason, "another rank could not build the pool head")
         if reason is None:
             sampler.pool_head = head
+            # The rollout's inputs over the draft hidden, used only beside the pool head.
+            attach_hidden_products(sampler, batch_sizes=batch_sizes)
     if reason is not None:
         _log_once("DFLASH corrector scores: SGLang's, %s", reason)
         return reason
