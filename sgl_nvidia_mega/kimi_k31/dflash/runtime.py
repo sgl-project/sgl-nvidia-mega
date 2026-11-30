@@ -201,6 +201,10 @@ DFLASH_GUARDS: dict = {}
 # drafts alike; otherwise SGLang's binding declines corrector drafts by default.
 DFLASH_CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
 _SERVES_CORRECTOR = DFLASH_CORRECTOR_BINDINGS <= BINDINGS.keys()
+# The corrector's draft sampler, given the MK pool head for its scores when SGLang
+# binds it; without it the scores stay SGLang's.
+DFLASH_POOL_HEAD_BINDINGS = frozenset({"corrector_sampler"})
+_SERVES_POOL_HEAD = _SERVES_CORRECTOR and DFLASH_POOL_HEAD_BINDINGS <= BINDINGS.keys()
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +231,7 @@ class K31DFlashRuntime:
         DFLASH_BINDINGS
         | (DFLASH_STOCK_BINDINGS & BINDINGS.keys())
         | (DFLASH_CORRECTOR_BINDINGS if _SERVES_CORRECTOR else frozenset())
+        | (DFLASH_POOL_HEAD_BINDINGS if _SERVES_POOL_HEAD else frozenset())
     )
     guards = DFLASH_GUARDS
     # SGLang's DFlashRuntime member: no draft graph tail hook of its own.
@@ -397,6 +402,15 @@ class K31DFlashRuntime:
         the same on every rank."""
         pull = self._binding.pull
         self._draft_runner = pull("draft_model_runner")
+        if self._corrector is not None and _SERVES_POOL_HEAD:
+            # The corrector's scores on the MK pool head where it applies; before the
+            # draft graph captures, every rank alike.
+            from sgl_nvidia_mega.kimi_k31.sm103.draft.pool_head import attach_pool_head
+
+            attach_pool_head(
+                pull("corrector_sampler"),
+                batch_sizes=get_exec().graph.cuda_graph_config.decode.bs,
+            )
         if self._corrector is not None:
             # Set by the worker's alloc_memory_pool, which runs before the graphs capture.
             self._corrector_context = pull("corrector_context")
