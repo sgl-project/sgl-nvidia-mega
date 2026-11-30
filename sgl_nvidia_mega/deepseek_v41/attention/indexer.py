@@ -267,9 +267,11 @@ class StepIndexer:
         self, attn, q_quant, head_weights, positions, weights_bf16=None, early=False
     ) -> Query:
         """``_index_q_and_weights`` with the wq_b on the low-latency GEMM (the chain's
-        q_lora quant: 128x4 scales to 8 rows, row tiles past)."""
+        q_lora quant: 128x4 scales to 8 rows, row tiles past, or past 8 rows plain
+        128x4 scales on the wide tile where the chain's wq_b takes it)."""
         wq_b = attn.indexer.wq_b
-        q = mxfp8_ll.linear(
+        linear = mxfp8_ll.linear_wide if q_quant.wide else mxfp8_ll.linear
+        q = linear(
             q_quant.quant, q_quant.scale, wq_b.weight, wq_b.weight_scale_inv_swizzled
         )
         return self.pack(attn, q, head_weights, positions, weights_bf16, early)

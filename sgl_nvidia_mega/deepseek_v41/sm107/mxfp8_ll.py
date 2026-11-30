@@ -342,7 +342,7 @@ def linear(
     return out
 
 
-# --- wq_b / wo_b on one wide activation tile, 9-48 rows ------------------------
+# --- wq_b / wo_b / the indexer wq_b on one wide activation tile, 9-48 rows -----
 # linear() past 8 rows streams each 128-column weight tile once per 8-row tile. The
 # wide tile (mma_tiler (128, tile, cta_k), tile = wide_tile(rows)) reads every row
 # as one activation tile, on FlashInfer's plain 128x4 scales (one 128-row atom), so
@@ -366,6 +366,14 @@ WIDE_TILE_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     # TP4's wqkv_a where its row tiles take more than one wave (chain.qkv_a_wide): the
     # bucket-32 pin's K split
     (107, 1792, 5120, 32): (128, 8, 1, 4),
+    # TP4's indexer wq_b, beside wq_b on indexer layers (chain.wq_b_wide): the bucket
+    # pins' K split (2 to 16 rows, 1 past); attention TP8's wq_b, of the same shape,
+    # keeps its consumer pins' row tiles
+    (107, 4096, 1280, 16): (128, 8, 1, 2),
+    (107, 4096, 1280, 24): (128, 10, 1, 1),
+    (107, 4096, 1280, 32): (128, 10, 1, 1),
+    (107, 4096, 1280, 40): (128, 10, 1, 1),
+    (107, 4096, 1280, 48): (128, 10, 1, 1),
 }
 
 

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The low-latency MXFP8 GEMM's wide tile on CPU: which (shape, rows) have a tactic
-(Rubin TP4's wq_b and wo_b at 9-48 rows, none at TP8's shapes), and where the chain
-takes it: wq_b's norm writes plain 128x4 scales for it on layers without an indexer,
-wo_b's TP-partial runs on it where hop A does not publish, and attention TP4's wqkv_a
-reads hop B's plain rows on it where its row tiles would take a second wave."""
+(Rubin TP4's wq_b, wo_b and indexer wq_b at 9-48 rows, none at TP8's wo_b), and where
+the chain takes it: wq_b's norm writes plain 128x4 scales for it where the layer's
+indexer wq_b (which reads the same quant) has the tile too and attention TP8's wq_b
+keeps its own pins, wo_b's TP-partial runs on it where hop A does not publish, and
+attention TP4's wqkv_a reads hop B's plain rows on it where its row tiles would take
+a second wave."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -16,7 +18,9 @@ from sgl_nvidia_mega.deepseek_v41.attention import chain, ops
 from sgl_nvidia_mega.deepseek_v41.sm107 import mxfp8_ll as ll107
 
 WQ_B, WO_B = (8192, 1280), (5120, 2048)
-TP8_WQ_B, TP8_WO_B = (4096, 1280), (5120, 1024)
+# TP4's indexer wq_b and attention TP8's wq_b share a shape
+INDEX_WQ_B = TP8_WQ_B = (4096, 1280)
+TP8_WO_B = (5120, 1024)
 
 
 def _weight(shape):
@@ -36,16 +40,15 @@ def test_the_tile_is_the_rows_rounded_up_to_8_at_least_16(rows, tile):
     assert ll107.wide_tile(rows) == tile
 
 
-def test_tp4_wq_b_and_wo_b_have_a_tactic_at_9_to_48_rows_only(rubin):
-    for shape in (WQ_B, WO_B):
+def test_tp4_wq_b_wo_b_and_index_wq_b_have_a_tactic_at_9_to_48_rows_only(rubin):
+    for shape in (WQ_B, WO_B, INDEX_WQ_B):
         w = _weight(shape)
         assert all(ll107.wide_tactic(w, r) is not None for r in range(9, 49))
         assert ll107.wide_tactic(w, 8) is None and ll107.wide_tactic(w, 49) is None
 
 
-@pytest.mark.parametrize("shape", [TP8_WQ_B, TP8_WO_B])
-def test_tp8_shapes_keep_their_kernels(rubin, shape):
-    assert all(ll107.wide_tactic(_weight(shape), r) is None for r in range(1, 65))
+def test_tp8_wo_b_keeps_its_kernels(rubin):
+    assert all(ll107.wide_tactic(_weight(TP8_WO_B), r) is None for r in range(1, 65))
 
 
 def test_the_wide_tactics_keep_the_row_tile_pins_k_split():
@@ -55,31 +58,52 @@ def test_the_wide_tactics_keep_the_row_tile_pins_k_split():
         assert tactic[3] == pin[3], (n, k, tile)
 
 
-def _attn(indexer=None):
-    attn = SimpleNamespace(indexer=indexer, layer_id=0, n_local_heads=16, head_dim=512)
+def _attn(indexer=None, heads=16):
+    attn = SimpleNamespace(
+        indexer=indexer, layer_id=0, n_local_heads=heads, head_dim=512
+    )
     attn.q_norm = SimpleNamespace(weight="g", variance_epsilon=1e-6)
     attn.wq_b = SimpleNamespace(weight="w", weight_scale_inv_swizzled="w_sf")
     return attn
 
 
+def _indexer(wide: bool):
+    weight = "iw" if wide else "narrow"
+    return SimpleNamespace(
+        wq_b=SimpleNamespace(weight=weight, weight_scale_inv_swizzled="iw_sf")
+    )
+
+
 @pytest.mark.parametrize(
-    "rows, indexer, wide", [(12, None, True), (48, None, True), (12, "idx", False)]
+    "rows, indexer, heads, wide",
+    [
+        (12, None, 16, True),
+        (48, None, 16, True),
+        (12, _indexer(True), 16, True),  # TP4 indexer layer: both wq_b take the tile
+        (48, _indexer(True), 16, True),
+        (12, _indexer(False), 16, False),  # the indexer wq_b has no tile: row tiles
+        (12, None, 8, False),  # attention TP8's wq_b keeps its consumer pins
+        (12, _indexer(True), 8, False),
+    ],
 )
-def test_wq_b_takes_the_wide_tile_on_plain_scales_without_an_indexer(
-    monkeypatch, rows, indexer, wide
+def test_wq_b_takes_the_wide_tile_on_plain_scales(
+    monkeypatch, rows, indexer, heads, wide
 ):
-    attn = _attn(indexer)
+    attn = _attn(indexer, heads)
     monkeypatch.setattr(chain, "wq_b_ll_applies", lambda a: True)
-    monkeypatch.setattr(chain, "wide_tactic", lambda linear, r: (128, 10, 1, 1))
+    monkeypatch.setattr(
+        chain,
+        "wide_tactic",
+        lambda linear, r: None if linear.weight == "narrow" else (128, 10, 1, 1),
+    )
     cops = chain.ChainOps.__new__(chain.ChainOps)
     cops.wq_b_ll, cops.rope_in_attention = True, True
     norm = mock.Mock(return_value=("y", "q", "sf"))
     with mock.patch.object(chain.q_norm_quant, "rmsnorm_mxfp8", norm):
         _, q = cops.normalize_q_lora(attn, torch.zeros(rows, 4))
-    # the plugin indexer's wq_b reads the row-tile quant on indexer layers
     assert norm.call_args.kwargs["row_tiles"] is not wide
     assert q == chain.Mxfp8Rows("q", "sf", wide)
-    out = torch.zeros(rows, 16 * 512)
+    out = torch.zeros(rows, heads * 512)
     with (
         mock.patch.object(chain.mxfp8_ll, "linear_wide", create=True) as lw,
         mock.patch.object(chain.mxfp8_ll, "linear") as ll,
@@ -87,6 +111,27 @@ def test_wq_b_takes_the_wide_tile_on_plain_scales_without_an_indexer(
         (lw if wide else ll).return_value = out
         cops.compute_q_b(attn, q, None, None)
     assert lw.called is wide and ll.called is not wide
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_the_index_query_reads_the_chain_quant_on_its_tile(wide):
+    from sgl_nvidia_mega.deepseek_v41.attention import indexer
+
+    attn = _attn(_indexer(True))
+    q = chain.Mxfp8Rows("q", "sf", wide)
+    plugin = indexer.StepIndexer.__new__(indexer.StepIndexer)
+    cops = chain.ChainOps.__new__(chain.ChainOps)
+    with (
+        mock.patch.object(indexer.mxfp8_ll, "linear_wide", create=True) as lw,
+        mock.patch.object(indexer.mxfp8_ll, "linear") as ll,
+        mock.patch.object(indexer.StepIndexer, "pack", lambda self, a, out, *r: out),
+    ):
+        lw.return_value, ll.return_value = "wide", "rows"
+        assert plugin.query(attn, q, None, None) == ("wide" if wide else "rows")
+        assert (lw if wide else ll).call_args.args == ("q", "sf", "iw", "iw_sf")
+        # slot attn_index_q_first: the same tile from the chain's launch
+        out, _ = cops.index_q_b(attn, q, "iw", "iw_sf")
+        assert out == ("wide" if wide else "rows")
 
 
 def _wo_b_attn():

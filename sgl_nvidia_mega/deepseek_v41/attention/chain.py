@@ -321,7 +321,7 @@ class Mxfp8Rows(NamedTuple):
     FlashInfer's 128x4 swizzle up to 8 rows and per-8-row tiles beyond, the two
     layouts the low-latency GEMM reads; with ``wide`` (``wq_b_wide``), the 128x4
     swizzle past 8 rows too, for the wide tile. ``ChainOps.compute_q_b`` consumes it
-    (and, on indexer layers, the plugin indexer, never wide)."""
+    (and, on indexer layers, the plugin indexer's wq_b, on the same tile)."""
 
     quant: torch.Tensor
     scale: torch.Tensor
@@ -546,12 +546,16 @@ def qkv_a_wide(attn, rows: int, *, any_tp: bool = False) -> bool:
 
 def wq_b_wide(attn, rows: int) -> bool:
     """wq_b runs on the wide tile past 8 rows (bitwise with the row-tile path), its
-    norm writing plain 128x4 scales: where the shape has a wide tactic and no indexer
-    reads the chain's quant (the plugin indexer's wq_b takes row tiles)."""
+    norm writing plain 128x4 scales: where the shape has a wide tactic on the bucket
+    pins' K split (no consumer table: attention TP8's wq_b keeps its row tiles) and, on
+    an indexer layer, the indexer's wq_b, which reads the same quant (the plugin
+    indexer's query), has one too."""
+    indexer = getattr(attn, "indexer", None)
     return (
-        getattr(attn, "indexer", None) is None
-        and wq_b_ll_applies(attn)
+        wq_b_ll_applies(attn)
+        and wq_b_consumer(attn) is None
         and wide_tactic(attn.wq_b, rows) is not None
+        and (indexer is None or wide_tactic(indexer.wq_b, rows) is not None)
     )
 
 
@@ -780,6 +784,8 @@ class ChainOps:
     def index_q_b(self, attn, q, weight, weight_scale):
         """The index query's wq_b on the chain's q_lora quant (slot
         attn_index_q_first): its output, and the quant for wq_b."""
+        if q.wide:
+            return mxfp8_ll.linear_wide(q.quant, q.scale, weight, weight_scale), q
         return mxfp8_ll.linear(q.quant, q.scale, weight, weight_scale), q
 
     def compute_q_b(self, attn, q, positions, q_out):
@@ -1110,6 +1116,8 @@ def precompile(
         )
         if wide:
             mxfp8_ll.precompile_wide(attn.wq_b.weight, wide)
+            if getattr(attn, "indexer", None) is not None:
+                mxfp8_ll.precompile_wide(attn.indexer.wq_b.weight, wide)
         k = attn.q_lora_rank
         # q_lora as the prepare paths slice it: a view of wqkv_a's output when fused
         width = attn.wqkv_a.weight.shape[0] if attn.fuse_wqa_wkv else k
