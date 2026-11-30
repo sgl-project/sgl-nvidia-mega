@@ -303,6 +303,365 @@ def _merge_units(
         )
 
 
+# Async merge (ASYNC_MERGE; attention TP4's 16 heads at 1-12
+# rows): a row's (or, with HG = 2, a row's head group's) NT tile CTAs are one cluster;
+# CTA t owns heads [t * HPC, + HPC) of its H and merges them. Each tile pushes its O rows
+# and (max, sum) pairs with st.async into the owners' shared memory, completing on the
+# owner's mbarrier, so no cluster barrier sits between the PV MMA and the merge. Region
+# past the compiler's shared memory (XOFF bytes into the dynamic window): HDR bytes of
+# mbarriers, then O rows [NT tiles][HPC][512] f32, then (max, sum) pairs [NT][HPC].
+# MERGE_PIPE (HPC = 1): one mbarrier for the stats and one per tile's O row, the stats
+# pushed right after softmax and the O sum taken tile by tile as rows land.
+@gluon.jit
+def _smem_symbol():
+    # the dynamic shared memory base; the kernel's own allocations start there
+    zero = gl.program_id(0) * 0
+    return gl.inline_asm_elementwise(
+        "mov.u32 $0, global_smem; // $1",
+        "=r,r",
+        [zero],
+        dtype=gl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _async_merge_prologue(mbar, owner, nbytes):
+    # Thread 0 of an owner CTA arms its mbarrier for nbytes of pushes; every CTA then
+    # arrives on the cluster barrier, whose wait (before the first push) orders the init
+    # before any peer's push.
+    gl.inline_asm_elementwise(
+        "{ .reg .pred p, q; .reg .b32 t; mov.u32 t, %tid.x; setp.eq.u32 p, t, 0;"
+        " setp.ne.u32 q, $2, 0; and.pred p, p, q;"
+        " @p mbarrier.init.shared::cta.b64 [$1], 1;"
+        " @p fence.mbarrier_init.release.cluster;"
+        " @p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], $3;"
+        " barrier.cluster.arrive.release.aligned; mov.u32 $0, 0; }",
+        "=r,r,r,r",
+        [mbar, owner.to(gl.int32), nbytes],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _async_merge_push(
+    value,
+    mx,
+    denom,
+    mbar,
+    t,
+    H: gl.constexpr,
+    HPC: gl.constexpr,
+    NT: gl.constexpr,
+    NW: gl.constexpr,
+):
+    # every element once (a layout with no replication), as st.async into its owner
+    # CTA's region
+    lay: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [NW, 1], [1, 0])
+    vals = gl.convert_layout(value.permute((1, 0)), lay)
+    h = gl.arange(0, H, gl.SliceLayout(1, lay))
+    d = gl.arange(0, 512, gl.SliceLayout(0, lay))
+    owner = (h // HPC)[:, None] + d[None, :] * 0
+    dst = mbar + 16 + (((t * HPC + h % HPC)[:, None] * 512 + d[None, :]) * 4)
+    bar = mbar + owner * 0
+    gl.inline_asm_elementwise(
+        "barrier.cluster.wait.acquire.aligned; mov.u32 $0, 0;",
+        "=r",
+        [],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    gl.inline_asm_elementwise(
+        "{ .reg .b32 ra, rb; mapa.shared::cluster.u32 ra, $8, $12;"
+        " mapa.shared::cluster.u32 rb, $16, $12;"
+        " st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32"
+        " [ra], {$4, $5, $6, $7}, [rb];"
+        " mov.u32 $0, 0; mov.u32 $1, 0; mov.u32 $2, 0; mov.u32 $3, 0; }",
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r",
+        [vals.to(gl.int32, bitcast=True), dst, owner, bar],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=4,
+    )
+    stat: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
+    hs = gl.arange(0, H, stat)
+    sdst = mbar + 16 + NT * HPC * 512 * 4 + (t * HPC + hs % HPC) * 8
+    # an [H] tensor is replicated across the CTA's threads: only threads 0..H-1 push
+    gl.inline_asm_elementwise(
+        "{ .reg .pred p; .reg .b32 t, ra, rb; mov.u32 t, %tid.x; setp.lt.u32 p, t, $6;"
+        " mapa.shared::cluster.u32 ra, $3, $4; mapa.shared::cluster.u32 rb, $5, $4;"
+        " @p st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32"
+        " [ra], {$1, $2}, [rb]; mov.u32 $0, 0; }",
+        "=r,r,r,r,r,r,r",
+        [
+            gl.convert_layout(mx, stat).to(gl.int32, bitcast=True),
+            gl.convert_layout(denom, stat).to(gl.int32, bitcast=True),
+            sdst,
+            hs // HPC,
+            mbar + hs * 0,
+            hs * 0 + H,
+        ],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _lds_f32(addr, ok):
+    # 0.0 where ok is 0
+    return gl.inline_asm_elementwise(
+        "{ .reg .pred p; setp.ne.u32 p, $2, 0; mov.f32 $0, 0f00000000;"
+        " @p ld.shared.f32 $0, [$1]; }",
+        "=f,r,r",
+        [addr, ok],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_pipe_prologue(mbar, owner, stat_bytes, o_bytes, NT: gl.constexpr):
+    # threads 0..NT of an owner CTA arm one mbarrier each: [0] for every tile's (max,
+    # sum) pairs and [1 + t] for tile t's O rows; then _async_merge_prologue's arrive
+    gl.inline_asm_elementwise(
+        "{ .reg .pred p, q, z; .reg .b32 t, a, n; mov.u32 t, %tid.x;"
+        " setp.le.u32 p, t, $4; setp.ne.u32 q, $2, 0; and.pred p, p, q;"
+        " mad.lo.u32 a, t, 8, $1; setp.eq.u32 z, t, 0; selp.b32 n, $3, $5, z;"
+        " @p mbarrier.init.shared::cta.b64 [a], 1;"
+        " @p fence.mbarrier_init.release.cluster;"
+        " @p mbarrier.arrive.expect_tx.shared::cta.b64 _, [a], n;"
+        " barrier.cluster.arrive.release.aligned; mov.u32 $0, 0; }",
+        "=r,r,r,r,r,r",
+        [mbar, owner.to(gl.int32), stat_bytes, mbar * 0 + NT, o_bytes],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_pipe_push_stats(
+    mx,
+    denom,
+    mbar,
+    t,
+    H: gl.constexpr,
+    HPC: gl.constexpr,
+    NT: gl.constexpr,
+    NW: gl.constexpr,
+    HDR: gl.constexpr,
+):
+    # after softmax: the cluster wait (orders the owners' mbarrier init), then this
+    # tile's (max, sum) pairs to the owners' stats mbarrier, so the owners have the
+    # merge factors before any O row lands
+    gl.inline_asm_elementwise(
+        "barrier.cluster.wait.acquire.aligned; mov.u32 $0, 0;",
+        "=r",
+        [],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    stat: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
+    hs = gl.arange(0, H, stat)
+    sdst = mbar + HDR + NT * HPC * 512 * 4 + (t * HPC + hs % HPC) * 8
+    gl.inline_asm_elementwise(
+        "{ .reg .pred p; .reg .b32 t, ra, rb; mov.u32 t, %tid.x; setp.lt.u32 p, t, $6;"
+        " mapa.shared::cluster.u32 ra, $3, $4; mapa.shared::cluster.u32 rb, $5, $4;"
+        " @p st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32"
+        " [ra], {$1, $2}, [rb]; mov.u32 $0, 0; }",
+        "=r,r,r,r,r,r,r",
+        [
+            gl.convert_layout(mx, stat).to(gl.int32, bitcast=True),
+            gl.convert_layout(denom, stat).to(gl.int32, bitcast=True),
+            sdst,
+            hs // HPC,
+            mbar + hs * 0,
+            hs * 0 + H,
+        ],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_pipe_push_o(
+    value,
+    mbar,
+    t,
+    H: gl.constexpr,
+    HPC: gl.constexpr,
+    NW: gl.constexpr,
+    HDR: gl.constexpr,
+):
+    # _async_merge_push's O rows, completing on the owner's mbarrier for this tile
+    lay: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [NW, 1], [1, 0])
+    vals = gl.convert_layout(value.permute((1, 0)), lay)
+    h = gl.arange(0, H, gl.SliceLayout(1, lay))
+    d = gl.arange(0, 512, gl.SliceLayout(0, lay))
+    owner = (h // HPC)[:, None] + d[None, :] * 0
+    dst = mbar + HDR + (((t * HPC + h % HPC)[:, None] * 512 + d[None, :]) * 4)
+    bar = mbar + 8 + t * 8 + owner * 0
+    gl.inline_asm_elementwise(
+        "{ .reg .b32 ra, rb; mapa.shared::cluster.u32 ra, $8, $12;"
+        " mapa.shared::cluster.u32 rb, $16, $12;"
+        " st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32"
+        " [ra], {$4, $5, $6, $7}, [rb];"
+        " mov.u32 $0, 0; mov.u32 $1, 0; mov.u32 $2, 0; mov.u32 $3, 0; }",
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r",
+        [vals.to(gl.int32, bitcast=True), dst, owner, bar],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=4,
+    )
+
+
+@gluon.jit
+def _mbar_try0(bar):
+    return gl.inline_asm_elementwise(
+        "{ .reg .pred p;"
+        " mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], 0;"
+        " selp.u32 $0, 1, 0, p; }",
+        "=r,r",
+        [bar],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _mbar_wait0(bar):
+    done = _mbar_try0(bar)
+    while done == 0:
+        done = _mbar_try0(bar)
+
+
+@gluon.jit
+def _add_rn(x, y):
+    return gl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [x, y],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_row(
+    mbar, HDR: gl.constexpr, d, factor, tt, ti: gl.constexpr, row, PIPE: gl.constexpr
+):
+    # tile ti's O row (region row `row`), with MERGE_PIPE once its mbarrier completes,
+    # times its merge factor (mul.rn: swapab._combine multiplies, then sums)
+    f = gl.sum(gl.where(tt == ti, factor, 0.0), 0)
+    if PIPE:
+        _mbar_wait0(mbar + 8 + ti * 8)
+    v = gl.inline_asm_elementwise(
+        "ld.shared.v2.f32 {$0, $1}, [$2]; // $3",
+        "=f,=f,r,r",
+        [mbar + HDR + (row * 512 + d) * 4],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=2,
+    )
+    return gl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [v, v * 0.0 + f],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_heads(
+    mbar,
+    SINK,
+    OUT,
+    b,
+    t,
+    NT: gl.constexpr,
+    ST: gl.constexpr,
+    H: gl.constexpr,
+    HPC: gl.constexpr,
+    NW: gl.constexpr,
+    HDR: gl.constexpr,
+    PIPE: gl.constexpr,
+    sink_early=None,
+):
+    # The owner's merge of heads [t * HPC, + HPC): swapab._combine's arithmetic, its O
+    # sum as explicit mul.rn / add.rn in the order swapab._combine's tl.sum takes over the
+    # ST = 16 tile rows held in one thread (a pairwise tree over rows 0..15, rows past NT
+    # adding +0); with PIPE each tile's row is summed as it lands. Recheck bitwise against
+    # swapab._combine after a Triton change.
+    gl.static_assert(NT == 10 and ST == 16)
+    if PIPE:
+        _mbar_wait0(mbar)
+    else:
+        gl.inline_asm_elementwise(
+            "{ .reg .pred p; K2_AM_WAIT:"
+            " mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], 0;"
+            " @!p bra K2_AM_WAIT; mov.u32 $0, 0; }",
+            "=r,r",
+            [mbar],
+            dtype=gl.int32,
+            is_pure=False,
+            pack=1,
+        )
+    # the tiles along the lanes, as swapab._combine's one-warp program holds them: its
+    # sums over the tiles are cross-lane trees (an in-thread sum adds in sequence)
+    lanes: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
+    tt = gl.arange(0, ST, lanes)
+    stats = mbar + HDR + NT * HPC * 512 * 4
+    ok = (tt < NT).to(gl.int32)
+    dl: gl.constexpr = gl.BlockedLayout([2], [32], [NW], [0])
+    d = gl.arange(0, 512, dl)
+    zero = d.to(gl.float32) * 0.0
+    for hh in gl.static_range(HPC):
+        h = t * HPC + hh
+        if h < H:
+            den = _lds_f32(stats + (tt * HPC + hh) * 8 + 4, ok)
+            mx = _lds_f32(stats + (tt * HPC + hh) * 8, ok)
+            if sink_early is not None:
+                sink = sink_early
+            else:
+                sink = gl.load(SINK + h)
+            mx = gl.where(den > 0, mx, -float("inf"))
+            m = gl.maximum(gl.max(mx, 0), sink)
+            m = gl.where(gl.abs(m) == float("inf"), 0.0, m)
+            factor = gl.exp(mx - m)
+            denominator = gl.sum(den * factor, 0) + gl.exp(sink - m)
+            p0 = _merge_row(mbar, HDR, d, factor, tt, 0, hh, PIPE)
+            p1 = _merge_row(mbar, HDR, d, factor, tt, 1, HPC + hh, PIPE)
+            s01 = _add_rn(p0, p1)
+            p2 = _merge_row(mbar, HDR, d, factor, tt, 2, 2 * HPC + hh, PIPE)
+            p3 = _merge_row(mbar, HDR, d, factor, tt, 3, 3 * HPC + hh, PIPE)
+            s03 = _add_rn(s01, _add_rn(p2, p3))
+            p4 = _merge_row(mbar, HDR, d, factor, tt, 4, 4 * HPC + hh, PIPE)
+            p5 = _merge_row(mbar, HDR, d, factor, tt, 5, 5 * HPC + hh, PIPE)
+            s45 = _add_rn(p4, p5)
+            p6 = _merge_row(mbar, HDR, d, factor, tt, 6, 6 * HPC + hh, PIPE)
+            p7 = _merge_row(mbar, HDR, d, factor, tt, 7, 7 * HPC + hh, PIPE)
+            s07 = _add_rn(s03, _add_rn(s45, _add_rn(p6, p7)))
+            p8 = _merge_row(mbar, HDR, d, factor, tt, 8, 8 * HPC + hh, PIPE)
+            p9 = _merge_row(mbar, HDR, d, factor, tt, 9, 9 * HPC + hh, PIPE)
+            s815 = _add_rn(_add_rn(_add_rn(p8, p9), zero), zero)
+            acc = _add_rn(s07, s815)
+            out = acc / denominator
+            out = gl.where((denominator > 0) & (sink != float("inf")), out, 0.0)
+            gl.store(OUT + (b * H + h) * 512 + d, out.to(gl.bfloat16))
+
+
 @gluon.jit
 def partial_gluon(
     Q,
@@ -353,22 +712,54 @@ def partial_gluon(
     XOFF=0,
     XSTATS: gl.constexpr = 0,
     EXTRA_AFTER_WAIT: gl.constexpr = False,
+    HG: gl.constexpr = 1,
+    NUM_WARPS: gl.constexpr = 4,
+    PREP_BEFORE_WAIT: gl.constexpr = False,
+    ROPE_SPLIT: gl.constexpr = False,
+    PV_ONE_ROUND: gl.constexpr = False,
+    ASYNC_MERGE: gl.constexpr = False,
+    MERGE_PIPE: gl.constexpr = False,
+    SINK_EARLY: gl.constexpr = False,
     SWA_HEAD_AFTER_WAIT: gl.constexpr = False,
 ):
-    gl.static_assert(SWAP_AB and H == 16 and (BT == 64 or BT == 128))
-    gl.static_assert(HQ == H or HQ == 8)
+    # ASYNC_MERGE runs the MMA on the cluster's own heads (H = HQ: 16, or 8 a head group
+    # with HG = 2); every other launch on 16 columns with HQ real heads
+    gl.static_assert(SWAP_AB and (BT == 64 or BT == 128))
+    gl.static_assert(
+        (H == 16 and (HQ == H or HQ == 8)) or (ASYNC_MERGE and HQ == H and H * HG == 16)
+    )
     gl.static_assert(not EXTRA_AFTER_WAIT or KV_BEFORE_WAIT)
+    gl.static_assert(HG == 1 or ASYNC_MERGE)
+    gl.static_assert(not (CLUSTER and ASYNC_MERGE))
+    gl.static_assert(not PREP_BEFORE_WAIT or (USE_GDC and KV_BEFORE_WAIT))
     gl.static_assert(not SWA_HEAD_AFTER_WAIT or (USE_GDC and KV_BEFORE_WAIT))
+    # heads an owner CTA merges
+    HPC: gl.constexpr = (H + NT - 1) // NT
+    gl.static_assert(not (MERGE_PIPE or SINK_EARLY) or (ASYNC_MERGE and HPC == 1))
+    # the push region's mbarrier header
+    HDR: gl.constexpr = ((1 + NT) * 8 + 15) // 16 * 16 if MERGE_PIPE else 16
     if CLUSTER:
-        # grid (rows * NT): a row's tiles are one cluster, tile t its CTA rank t
+        # grid (rows * HG * NT): a (row, head group)'s tiles are one cluster, tile t its
+        # CTA rank t
         pid = gl.program_id(0)
         b, t = pid // NT, pid % NT
         # the cluster's first phase: every peer has started before any pushes to it
         _cluster_sync(_CLUSTER_ARRIVE_RELAXED)
+    elif ASYNC_MERGE:
+        pid = gl.program_id(0)
+        b, t = pid // NT, pid % NT
     else:
         b, t = gl.program_id(0), gl.program_id(1)
+    # the cluster's output rows: [b, HQ heads] of OUT [rows * HG, HQ, 512] = [rows, H, 512]
+    ob = b
+    if HG > 1:
+        # head split: this cluster's group g reads query heads and sinks from g * HQ on
+        g = b % HG
+        b = b // HG
+        Q = Q + g * (HQ * QH)
+        SINK = SINK + g * HQ
     if STAMPS:
-        sbase = (b * NT + t) * 16
+        sbase = (ob * NT + t) * 16
         _stamp(STAMP, sbase, 0)
         smid = gl.inline_asm_elementwise(
             "mov.u32 $0, %smid;", "=r", [], dtype=gl.int32, is_pure=True, pack=1
@@ -386,7 +777,9 @@ def partial_gluon(
                 pack=1,
             )
     if USE_GDC:
-        if EXTRA_AFTER_WAIT:
+        # with ASYNC_MERGE the dependent (wo_a, which streams its weights before its
+        # wait) launches once every CTA has started
+        if EXTRA_AFTER_WAIT and not ASYNC_MERGE:
             if t < KT:
                 gl.inline_asm_elementwise(
                     "griddepcontrol.launch_dependents; // $0",
@@ -405,9 +798,22 @@ def partial_gluon(
                 is_pure=False,
                 pack=1,
             )
+    if ASYNC_MERGE:
+        # reads no predecessor output, so it runs before the PDL wait
+        mbar = _smem_symbol() + XOFF
+        nh = H - t * HPC
+        nh = nh - (nh > HPC).to(gl.int32) * (nh - HPC)
+        if MERGE_PIPE:
+            _merge_pipe_prologue(mbar, t * HPC < H, nh * NT * 8, nh * 512 * 4, NT)
+        else:
+            _async_merge_prologue(mbar, t * HPC < H, nh * (NT * (512 + 2) * 4))
+        sink_early = None
+        if SINK_EARLY:
+            # the owner's sink (a weight) now, so the merge tail reads no global memory
+            sink_early = gl.load(SINK + t, mask=t < H, other=0.0)
     if STAMPS:
         _stamp(STAMP, sbase, 1)
-    kv_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
+    kv_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [NUM_WARPS, 1], [1, 0])
     n = gl.arange(0, BT, gl.SliceLayout(1, kv_layout))
     if t < KT:
         if SWA_HEAD_AFTER_WAIT:
@@ -451,14 +857,15 @@ def partial_gluon(
                 is_pure=False,
                 pack=1,
             )
-            gl.inline_asm_elementwise(
-                "griddepcontrol.launch_dependents; // $0",
-                "=r",
-                [],
-                dtype=gl.int32,
-                is_pure=False,
-                pack=1,
-            )
+            if not ASYNC_MERGE:
+                gl.inline_asm_elementwise(
+                    "griddepcontrol.launch_dependents; // $0",
+                    "=r",
+                    [],
+                    dtype=gl.int32,
+                    is_pure=False,
+                    pack=1,
+                )
         at = (t - KT) * BT + n
         length = gl.load(EL + b)
         ids = gl.load(EI + b * EIS + at, at < NE, -1)
@@ -476,6 +883,20 @@ def partial_gluon(
         )
     qh = gl.arange(0, H, gl.SliceLayout(1, kv_layout))
     qd = gl.arange(0, 512, gl.SliceLayout(0, kv_layout))
+    if PREP_BEFORE_WAIT:
+        # the KV tile and the RoPE table are no predecessor's output: into shared memory
+        # and registers before the wait
+        kv_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [BT, 512],
+            gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16),
+            value=kv,
+        )
+        if ROPE_Q:
+            pos = gl.load(POS + b)
+            f_idx = pos * 64 + ((qd - 448) // 2) * 2
+            cos = gl.load(FREQS + f_idx, qd >= 448, 0.0)[None, :]
+            sin = gl.load(FREQS + f_idx + 1, qd >= 448, 0.0)[None, :]
     if USE_GDC and KV_BEFORE_WAIT:
         # Only Q (and with EXTRA_AFTER_WAIT the selected slots) comes from the PDL
         # predecessor; the caller orders the KV rows and the window indices before this
@@ -500,16 +921,25 @@ def partial_gluon(
         # BF16 projection; explicit fmas match the q RoPE kernel's SASS bit for bit:
         # real = fma(xr, cos, -(xi * sin)), imag = fma(xr, sin, xi * cos).
         is_rope = qd >= 448
-        pair_ptr = Q + b * QS + qh[:, None] * QH + (qd ^ 1)[None, :]
-        if HQ < H:
-            pair = gl.load(pair_ptr, (qh < HQ)[:, None], 0.0).to(gl.float32)
+        if ROPE_SPLIT:
+            # a thread holds 8 consecutive dims, so the (d, d ^ 1) pairs are in registers
+            x = q.to(gl.float32)
+            xe, xo = gl.split(gl.reshape(x, [H, 256, 2]))
+            pair = gl.convert_layout(
+                gl.reshape(gl.join(xo, xe), [H, 512]), x.type.layout
+            )
         else:
-            pair = gl.load(pair_ptr).to(gl.float32)
-        x = q.to(gl.float32)
-        pos = gl.load(POS + b)
-        f_idx = pos * 64 + ((qd - 448) // 2) * 2
-        cos = gl.load(FREQS + f_idx, is_rope, 0.0)[None, :]
-        sin = gl.load(FREQS + f_idx + 1, is_rope, 0.0)[None, :]
+            pair_ptr = Q + b * QS + qh[:, None] * QH + (qd ^ 1)[None, :]
+            if HQ < H:
+                pair = gl.load(pair_ptr, (qh < HQ)[:, None], 0.0).to(gl.float32)
+            else:
+                pair = gl.load(pair_ptr).to(gl.float32)
+            x = q.to(gl.float32)
+        if not PREP_BEFORE_WAIT:
+            pos = gl.load(POS + b)
+            f_idx = pos * 64 + ((qd - 448) // 2) * 2
+            cos = gl.load(FREQS + f_idx, is_rope, 0.0)[None, :]
+            sin = gl.load(FREQS + f_idx + 1, is_rope, 0.0)[None, :]
         even = (qd % 2 == 0)[None, :]
         rotated = gl.where(
             even, gl.fma(x, cos, -(pair * sin)), gl.fma(pair, sin, x * cos)
@@ -521,12 +951,13 @@ def partial_gluon(
         gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16),
         value=q,
     )
-    kv_smem = gl.allocate_shared_memory(
-        gl.bfloat16,
-        [BT, 512],
-        gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16),
-        value=kv,
-    )
+    if not PREP_BEFORE_WAIT:
+        kv_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [BT, 512],
+            gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16),
+            value=kv,
+        )
     if STAMPS:
         _stamp(STAMP, sbase, 3)
     score_tmem = allocate_tensor_memory(
@@ -539,7 +970,10 @@ def partial_gluon(
     tcgen05_commit(bar)
     mbarrier.wait(bar, phase=0)
     score_layout: gl.constexpr = get_tmem_reg_layout(
-        gl.float32, (BT, H), TensorMemoryLayout(block=(BT, H), col_stride=1), 4
+        gl.float32,
+        (BT, H),
+        TensorMemoryLayout(block=(BT, H), col_stride=1),
+        NUM_WARPS,
     )
     if STAMPS:
         _stamp(STAMP, sbase, 4)
@@ -551,20 +985,35 @@ def partial_gluon(
     prob = gl.exp(scores - mx[None, :])
     denom = gl.sum(prob, 0)
     p_hi = prob.to(gl.bfloat16)
+    # P^T rows are H bf16: 32 B at 16 columns, 16 B (unswizzled) at 8
+    PSW: gl.constexpr = 32 if H == 16 else 0
     p_smem = gl.allocate_shared_memory(
         gl.bfloat16,
         [BT, H],
-        gl.NVMMASharedLayout(swizzle_byte_width=32, element_bitwidth=16),
+        gl.NVMMASharedLayout(swizzle_byte_width=PSW, element_bitwidth=16),
         value=p_hi,
     )
+    if PV_ONE_ROUND and COMPENSATE:
+        # p_lo depends only on prob: both halves in shared memory now, the two MMAs back
+        # to back (same order, same accumulator) under one commit / wait
+        p_lo_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [BT, H],
+            gl.NVMMASharedLayout(swizzle_byte_width=PSW, element_bitwidth=16),
+            value=(prob - p_hi.to(gl.float32)).to(gl.bfloat16),
+        )
     out_tmem = allocate_tensor_memory(
         gl.float32, [512, H], TensorMemoryLayout(block=(128, H), col_stride=1)
     )
     fence_async_shared()
     tcgen05_mma(kv_smem.permute((1, 0)), p_smem, out_tmem, use_acc=False)
+    if PV_ONE_ROUND and COMPENSATE:
+        tcgen05_mma(kv_smem.permute((1, 0)), p_lo_smem, out_tmem, use_acc=True)
     tcgen05_commit(bar)
+    if MERGE_PIPE:
+        _merge_pipe_push_stats(mx, denom, mbar, t, H, HPC, NT, NUM_WARPS, HDR)
     mbarrier.wait(bar, phase=1)
-    if COMPENSATE:
+    if COMPENSATE and not PV_ONE_ROUND:
         p_lo = (prob - p_hi.to(gl.float32)).to(gl.bfloat16)
         p_smem.store(p_lo)
         fence_async_shared()
@@ -575,41 +1024,72 @@ def partial_gluon(
     if STAMPS:
         _stamp(STAMP, sbase, 5)
     out_layout: gl.constexpr = get_tmem_reg_layout(
-        gl.float32, (512, H), TensorMemoryLayout(block=(128, H), col_stride=1), 4
+        gl.float32,
+        (512, H),
+        TensorMemoryLayout(block=(128, H), col_stride=1),
+        NUM_WARPS,
     )
     value = out_tmem.load(out_layout)
-    hd_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
-    value_hd = gl.convert_layout(value.permute((1, 0)), hd_layout)
-    h = gl.arange(0, H, gl.SliceLayout(1, hd_layout))
-    d = gl.arange(0, 512, gl.SliceLayout(0, hd_layout))
-    stat_layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
-    hs = gl.arange(0, H, stat_layout)
-    part_ptr = PART + ((b * NT + t) * HQ + h[:, None]) * 512 + d[None, :]
-    if CLUSTER:
-        _cluster_sync(_CLUSTER_WAIT)
-        _push_partial_rows(value, mx, denom, t, XOFF, XSTATS, NT, HQ, H)
-        if STAMPS:
-            _stamp(STAMP, sbase, 6)
-        # release the pushes, acquire every peer's
-        _cluster_sync(_CLUSTER_ARRIVE)
-        _cluster_sync(_CLUSTER_WAIT)
-        if STAMPS:
-            _stamp(STAMP, sbase, 7)
-        _merge_units(SINK, OUT, b, t, XOFF, XSTATS, NT, ST, HQ, ROUNDS)
-        if STAMPS:
-            _stamp(STAMP, sbase, 8)
-    elif HQ < H:
-        gl.store(part_ptr, value_hd, (h < HQ)[:, None])
-        gl.store(
-            MAX + (b * NT + t) * HQ + hs, gl.convert_layout(mx, stat_layout), hs < HQ
-        )
-        gl.store(
-            SUM + (b * NT + t) * HQ + hs, gl.convert_layout(denom, stat_layout), hs < HQ
-        )
+    if ASYNC_MERGE:
+        if MERGE_PIPE:
+            _merge_pipe_push_o(value, mbar, t, H, HPC, NUM_WARPS, HDR)
+        else:
+            _async_merge_push(value, mx, denom, mbar, t, H, HPC, NT, NUM_WARPS)
+        if t * HPC < H:
+            _merge_heads(
+                mbar,
+                SINK,
+                OUT,
+                ob,
+                t,
+                NT,
+                ST,
+                H,
+                HPC,
+                NUM_WARPS,
+                HDR,
+                MERGE_PIPE,
+                sink_early,
+            )
     else:
-        gl.store(part_ptr, value_hd)
-        gl.store(MAX + (b * NT + t) * H + hs, gl.convert_layout(mx, stat_layout))
-        gl.store(SUM + (b * NT + t) * H + hs, gl.convert_layout(denom, stat_layout))
-    if STAMPS:
-        if not CLUSTER:
-            _stamp(STAMP, sbase, 6)
+        hd_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [4, 8], [NUM_WARPS, 1], [1, 0]
+        )
+        value_hd = gl.convert_layout(value.permute((1, 0)), hd_layout)
+        h = gl.arange(0, H, gl.SliceLayout(1, hd_layout))
+        d = gl.arange(0, 512, gl.SliceLayout(0, hd_layout))
+        stat_layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+        hs = gl.arange(0, H, stat_layout)
+        part_ptr = PART + ((b * NT + t) * HQ + h[:, None]) * 512 + d[None, :]
+        if CLUSTER:
+            _cluster_sync(_CLUSTER_WAIT)
+            _push_partial_rows(value, mx, denom, t, XOFF, XSTATS, NT, HQ, H)
+            if STAMPS:
+                _stamp(STAMP, sbase, 6)
+            # release the pushes, acquire every peer's
+            _cluster_sync(_CLUSTER_ARRIVE)
+            _cluster_sync(_CLUSTER_WAIT)
+            if STAMPS:
+                _stamp(STAMP, sbase, 7)
+            _merge_units(SINK, OUT, ob, t, XOFF, XSTATS, NT, ST, HQ, ROUNDS)
+            if STAMPS:
+                _stamp(STAMP, sbase, 8)
+        elif HQ < H:
+            gl.store(part_ptr, value_hd, (h < HQ)[:, None])
+            gl.store(
+                MAX + (b * NT + t) * HQ + hs,
+                gl.convert_layout(mx, stat_layout),
+                hs < HQ,
+            )
+            gl.store(
+                SUM + (b * NT + t) * HQ + hs,
+                gl.convert_layout(denom, stat_layout),
+                hs < HQ,
+            )
+        else:
+            gl.store(part_ptr, value_hd)
+            gl.store(MAX + (b * NT + t) * H + hs, gl.convert_layout(mx, stat_layout))
+            gl.store(SUM + (b * NT + t) * H + hs, gl.convert_layout(denom, stat_layout))
+        if STAMPS:
+            if not CLUSTER:
+                _stamp(STAMP, sbase, 6)

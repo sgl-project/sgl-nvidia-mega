@@ -82,7 +82,7 @@ def _combine(
 # (its 124 KB CTAs need ten free SMs of one GPC beside wq_b's 64 CTAs and launch late);
 # window only (2 tiles) +0.5..+0.7 (two CTAs merge all units). At most 8 rows: one wave.
 # Served (TP8 + EP2, batch 1, nsys): partial 8.6 vs 5.7 + combine 1.7, wo_a 2.6 vs 3.5 us
-# per low-ratio layer; no step gain.
+# per low-ratio layer; no step gain. Attention TP4's 16 heads take the async merge below.
 CLUSTER_HEADS = (8,)
 CLUSTER_MIN_TILES = 4
 CLUSTER_MAX_TILES = 16  # the hardware's largest (non-portable) cluster
@@ -105,6 +105,41 @@ def cluster_merge_shape(tiles: int, heads: int) -> tuple[int, int, int]:
     rounds = triton.cdiv(triton.cdiv(heads * 4, tiles), 4)
     units = rounds * 4 * tiles * 128 * 4
     return rounds, units, units + tiles * 16 * 4 * 2
+
+
+# Attention TP4's 16 heads at 1-12 rows in the PDL chain take the async launch structure
+# (its nd swap-AB knobs, all bitwise): 8 warps a CTA; the compensated PV's two MMAs
+# under one commit; the query RoPE pairs from registers; with the KV gathered before the
+# PDL wait, the KV tile in shared memory and the RoPE table in registers before it too;
+# and on the low-ratio range (the window's 2 tiles and the top-512's 8) the combine
+# inside the kernel (ASYNC_MERGE): a row's tiles as one cluster that push their outputs
+# into the merging CTAs' shared memory (st.async), so wo_a is this kernel's direct PDL
+# dependent and launches at its start. Up to ASYNC_SPLIT_MAX_ROWS rows a row runs as two
+# clusters of 8 heads (each CTA merges one head: MERGE_PIPE sums a tile's row as it
+# lands, SINK_EARLY reads the sink at entry); past them a CTA merges two of 16.
+ASYNC_HEADS = 16
+ASYNC_MAX_ROWS = 12
+ASYNC_SPLIT_MAX_ROWS = 6
+ASYNC_TILES = 10  # the merge's add tree; other tile counts keep the combine kernel
+ASYNC_WARPS = 8
+
+
+def async_takes(rows: int, heads: int, pdl: bool) -> bool:
+    """Whether a swap-AB launch of ``rows`` rows on ``heads`` local heads takes the async
+    launch structure (its in-kernel async merge where the tiles allow)."""
+    return pdl and heads == ASYNC_HEADS and 0 < rows <= ASYNC_MAX_ROWS
+
+
+def async_merge_shape(rows: int, tiles: int) -> tuple[int, int, bool, int]:
+    """(heads per cluster, head groups, merge pipe, exchange bytes) of the async merge
+    of a ``rows`` x ``tiles`` launch on 16 heads: the exchange area holds the mbarrier
+    header, then O rows [tiles][heads a CTA merges][512] f32 and (max, sum) pairs."""
+    groups = 2 if rows <= ASYNC_SPLIT_MAX_ROWS else 1
+    heads = ASYNC_HEADS // groups
+    per_cta = triton.cdiv(heads, tiles)
+    pipe = per_cta == 1
+    header = -(-(1 + tiles) * 8 // 16) * 16 if pipe else 16
+    return heads, groups, pipe, header + tiles * per_cta * (512 + 2) * 4
 
 
 _CLUSTER_READY: dict = {}
@@ -202,7 +237,10 @@ def swapab_attention(
     `cluster_merge_takes`): each row's tiles run as one cluster and merge through
     distributed shared memory inside the attention kernel, bit for bit the narrow
     combine, with no second launch; the kernel's dependents launch at its entry.
-    `force_cluster` (tests) merges in the cluster wherever the hardware allows."""
+    `force_cluster` (tests) merges in the cluster wherever the hardware allows.
+    Where `async_takes` (16 heads, 1-12 rows, `pdl`), the async launch structure runs
+    instead, its async merge with `narrow_combine` on ASYNC_TILES tiles (bit for bit
+    the narrow combine; `cluster_merge` does not apply)."""
     from .swapab_gluon import partial_gluon  # Gluon imports only where it runs
 
     block = 64
@@ -231,10 +269,17 @@ def swapab_attention(
     maximum = torch.empty((b, nt, h), dtype=torch.float32, device=q.device)
     sums = torch.empty_like(maximum)
     out = torch.empty((b, h, 512), dtype=q.dtype, device=q.device)
+    oasis = async_takes(b, h, pdl)
+    merge = oasis and narrow_combine and nt == ASYNC_TILES
+    groups = async_merge_shape(b, nt)[1] if merge else 1
     if stamps is not None:
-        assert stamps.dtype == torch.int64 and stamps.numel() >= b * nt * STAMP_SLOTS
+        assert (
+            stamps.dtype == torch.int64
+            and stamps.numel() >= b * groups * nt * STAMP_SLOTS
+        )
     cluster = (
-        cluster_merge
+        not oasis
+        and cluster_merge
         and narrow_combine
         and (
             cluster_merge_takes(b, nt, h)
@@ -293,6 +338,27 @@ def swapab_attention(
         ),
         **({"STAMPS": True, "STAMP": stamps} if stamps is not None else {}),
     )
+    if oasis:
+        kwargs.update(num_warps=ASYNC_WARPS, NUM_WARPS=ASYNC_WARPS, PV_ONE_ROUND=True)
+        if q_rope is not None:
+            kwargs.update(ROPE_SPLIT=True)
+        if kv_before_wait:
+            kwargs.update(PREP_BEFORE_WAIT=True)
+    if merge:
+        heads, groups, pipe, exchange = async_merge_shape(b, nt)
+        kwargs.update(
+            ASYNC_MERGE=True,
+            H=heads,
+            HQ=heads,
+            HG=groups,
+            MERGE_PIPE=pipe,
+            SINK_EARLY=triton.cdiv(heads, nt) == 1,
+            SINK=sink,
+            OUT=out,
+            ST=triton.next_power_of_2(nt),
+        )
+        _launch_cluster(partial_gluon, b * groups, args, kwargs, nt, exchange)
+        return out
     if cluster:
         rounds, xstats, exchange = cluster_merge_shape(nt, h)
         kwargs.update(
