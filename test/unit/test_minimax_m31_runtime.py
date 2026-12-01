@@ -296,6 +296,7 @@ def _fake_lm(trace: _Trace, *, num_layers=5, capture=(), dense=2, hidden=8):
             self.attn_boundary = Boundary("attn", i)
             self.ffn_boundary = Boundary("ffn", i)
             self.self_attn, self.mlp = Attn(i), Mlp(i)
+            self.layer_id = i
             self.is_layer_sparse = i >= dense
             self._norm_quant = None  # gfx950 only
             if i in capture:
