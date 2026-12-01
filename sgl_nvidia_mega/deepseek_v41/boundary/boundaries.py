@@ -196,9 +196,7 @@ class Boundaries:
         # re-armed after it (sm107/moe/persistent_pair.py); None without the slot
         self._seam = None
         if seam:
-            from sgl_nvidia_mega.deepseek_v41.sm107.moe import persistent_pair
-
-            self._seam = persistent_pair
+            self._seam = arch.kernel_module("moe.persistent_pair")
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
