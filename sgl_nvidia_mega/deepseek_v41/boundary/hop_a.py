@@ -87,6 +87,12 @@ def build(
     split-K publishing projection at 1-8 rows; ``hop_a_start_trigger`` (slot
     hop_a_start_trigger, sm107 only) launches hop A's consumer's dependents (the router
     GEMM) at its start, so the router's weight loads overlap the poll."""
+    # hop_a_start_trigger and moe_seam's finalize are sm107's runner's: elsewhere they
+    # decline (Boundaries logs moe_seam's)
+    if hop_a_start_trigger and arch.directory() != "sm107":
+        logger.info("NVIDIA megakernel: slot hop_a_start_trigger declines (sm107 only)")
+        hop_a_start_trigger = False
+    seam = seam and arch.directory() == "sm107"
     Runner = arch.kernel_module("runner").Runner
     SplitPublisher = arch.kernel_module("runner").SplitPublisher
 

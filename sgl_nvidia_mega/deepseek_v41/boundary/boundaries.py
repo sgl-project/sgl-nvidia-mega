@@ -195,8 +195,10 @@ class Boundaries:
         # slot moe_seam: a seam GEMM2 output a post other than hop B reads is
         # re-armed after it (sm107/moe/persistent_pair.py); None without the slot
         self._seam = None
-        if seam:
+        if seam and arch.directory() == "sm107":
             self._seam = arch.kernel_module("moe.persistent_pair")
+        elif seam:
+            logger.info("NVIDIA megakernel: slot moe_seam declines (sm107 only)")
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm

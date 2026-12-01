@@ -93,11 +93,12 @@ def build(model, ctx, group) -> Boundaries:
             hop_b="hop_b" in runtime.SLOTS,
             early_trigger="early_trigger" in runtime.SLOTS,
             hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS,
-            # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
+            # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS); never
+            # off Rubin (SM107_ONLY_SLOTS)
             hop_a_start_trigger=runtime.default_takes(
                 "hop_a_start_trigger", m.layers[m.start_layer].self_attn.n_local_heads
             ),
-            seam="moe_seam" in runtime.SLOTS,
+            seam=runtime.takes("moe_seam"),
             batch2="hop_a_batch2" in runtime.SLOTS,
             hop_b_wide="hop_b_wide" in runtime.SLOTS,
             hop_b_cap16="hop_b_cap16" in runtime.SLOTS,
@@ -123,7 +124,7 @@ def build(model, ctx, group) -> Boundaries:
         two_shot_reason=two_shot_reason,
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
-        seam="moe_seam" in runtime.SLOTS,
+        seam=runtime.takes("moe_seam"),
         final_collapse=final_collapse,
         head_norm=m.norm,
     )
