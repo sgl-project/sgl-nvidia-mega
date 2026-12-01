@@ -29,7 +29,7 @@ def _tp_sync():
 # ---------------------------------------------------------------- GPU parity
 
 
-def _gpu_case(*, bs, graph_bs, vocab, seed):
+def _gpu_case(*, bs, graph_bs, vocab, seed, fused_accept_tail=True):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dev = "cuda"
     target = torch.randn(graph_bs * STRIDE, vocab, device=dev, generator=gen) * 3
@@ -55,7 +55,11 @@ def _gpu_case(*, bs, graph_bs, vocab, seed):
         ),
     )
     epi = dspark_verify.VerifyEpilogue(
-        max_bs=8, verify_num_draft_tokens=STRIDE, device=dev, tp_sync=_tp_sync()
+        max_bs=8,
+        verify_num_draft_tokens=STRIDE,
+        device=dev,
+        tp_sync=_tp_sync(),
+        fused_accept_tail=fused_accept_tail,
     )
     epi.static_io[(graph_bs, io.hidden.data_ptr())] = io
     epi.begin_static_step(bs, armed=False)
@@ -367,8 +371,11 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
         make_rejection_noise,
     )
 
-    io, sampler, epi = _gpu_case(bs=bs, graph_bs=bs, vocab=2048, seed=100 + bs)
+    io, sampler, epi = _gpu_case(
+        bs=bs, graph_bs=bs, vocab=2048, seed=100 + bs, fused_accept_tail=False
+    )
     graph = _graph(epi, sampler, monkeypatch, make_rejection_noise(1234, "cuda"))
+    assert not graph._sampled_tail(bs)
     ref_noise = make_rejection_noise(1234, "cuda")
     for step in range(4):  # eager warm-up, capture + replay, then replays
         ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
@@ -378,6 +385,61 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)
     assert graph.num_replays == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("bs", [1, 3, 8])
+def test_fused_sampled_tail_equals_eager_blockwise(monkeypatch, bs):
+    """With the fused accept tail the region runs block-wise rejection's stats /
+    rejection / resample kernels and one tail launch (the insert, the accept buffers,
+    the counter advance): equal to the eager block-wise accept at the same counter,
+    warm-up and replays alike, and the two noise counters stay in step."""
+    from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
+        make_rejection_noise,
+    )
+
+    io, sampler, epi = _gpu_case(
+        bs=bs, graph_bs=bs, vocab=2048, seed=200 + bs, fused_accept_tail=True
+    )
+    noise = make_rejection_noise(1234, "cuda")
+    graph = _graph(epi, sampler, monkeypatch, noise)
+    assert graph._sampled_tail(bs)
+    ref_noise = make_rejection_noise(1234, "cuda")
+    for step in range(4):  # eager warm-up, capture + replay, then replays
+        ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
+        out = graph.run(bs=bs, target_logits=io.logits, target_hidden=io.hidden)
+        torch.cuda.synchronize()
+        got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
+        for name in (*_FIELDS, "cap_trim_lens"):
+            assert torch.equal(got[name], want[name]), (step, name)
+        assert torch.equal(noise.counter, ref_noise.counter), step
+    assert graph.num_replays == 3
+
+
+def test_sampled_tail_routing():
+    """The region takes the fused sampled tail only with block-wise rejection's noise,
+    without block verification or the accept-site TP broadcast, and with the
+    epilogue's fused accept tail on."""
+    from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+
+    def region(*, noise=True, block_verification=False, sites=(), fused=True):
+        epi = SimpleNamespace(serves_sampled_tail=lambda bs: fused)
+        sync = _tp_sync()
+        sync._sites = frozenset(sites)
+        return sag.DsparkSamplingAcceptGraph(
+            epilogue=epi,
+            resolve_draft_sampler=lambda: None,
+            tp_sync=sync,
+            block_verification=block_verification,
+            device="cpu",
+            rejection_noise=object() if noise else None,
+        )
+
+    assert region()._sampled_tail(4)
+    assert not region(noise=False)._sampled_tail(4)
+    assert not region(block_verification=True)._sampled_tail(4)
+    assert not region(fused=False)._sampled_tail(4)
+    assert not region(sites=(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,))._sampled_tail(4)
 
 
 if __name__ == "__main__":
