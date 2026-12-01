@@ -41,6 +41,9 @@ TILES = 8  # per CTA: one gathering warp each
 THREADS = 256
 CLUSTER = 16  # CTAs per row (a non-portable cluster size)
 WIDTH = CLUSTER * TILES * TILE  # 16384: DeepSeek-V4.1-Flash's 2048 candidate blocks
+# The query-after-wait contract (``query_after_wait``): a caller may release this
+# kernel at the query writer's entry (SGLang's INDEX_Q_EARLY_TRIGGER) when it passes it.
+READS_QUERY_AFTER_WAIT = True
 MAX_ROWS = 8  # rows * CLUSTER CTAs within one wave of 148 SMs
 MAX_TOPK = 2048
 NVRTC_OPTIONS = ("-std=c++17", "-default-device")
@@ -78,7 +81,9 @@ def reason(rows: int, width: int, topk: int, page_size: int, heads: int) -> str:
 
 
 @cache
-def load_kernel(device_index: int) -> _Kernel:
+def load_kernel(device_index: int, query_after_wait: bool = False) -> _Kernel:
+    """The kernel's build; ``query_after_wait``: the RS_QUERY_AFTER_WAIT build (the
+    default build's source and options are unchanged by it)."""
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
@@ -88,9 +93,13 @@ def load_kernel(device_index: int) -> _Kernel:
             f"-DRS_TILES={TILES}",
             f"-DRS_SMEM_BYTES={shared_bytes()}",
         )
+        name = f"reindex_select_c{CLUSTER}_t{TILES}"
+        if query_after_wait:
+            options += ("-DRS_QUERY_AFTER_WAIT=1",)
+            name += "_qaw"
         cubin = _compile_source(
             SOURCE.read_text(),
-            f"reindex_select_c{CLUSTER}_t{TILES}",
+            name,
             f"sm_{major}{minor}a",
             options,
         )
@@ -109,6 +118,7 @@ def load_kernel(device_index: int) -> _Kernel:
 
 def precompile(device_index: int) -> None:
     load_kernel(device_index)
+    load_kernel(device_index, True)  # INDEX_Q_EARLY_TRIGGER's
 
 
 def _k_map(k_cache: torch.Tensor):
@@ -156,6 +166,7 @@ def reindex_select(
     inputs_before_wait: bool = False,
     trigger_after_write: bool = True,
     trigger_after_wait: bool = False,
+    query_after_wait: bool = False,
 ) -> None:
     """``topk_transform_sparse(sparse_logits(q_fp4, q_sf, k_cache, weights.bf16,
     schedule, n), valid_lens, blocks, out)`` with ``n = blocks.shape[1]``, on the
@@ -169,6 +180,9 @@ def reindex_select(
     wait; only when no kernel it may overlap writes those inputs. In a captured graph
     a stream join into this launch is a programmatic edge too, so an event wait does
     not order an input that its writer publishes after its own trigger.
+    ``query_after_wait`` (with ``inputs_before_wait``; INDEX_Q_EARLY_TRIGGER): the
+    query, its scales and the weights are read after the wait all the same, for a query
+    whose writer releases this kernel at its entry; the blocks and lengths stay ahead.
     ``trigger_after_write``: the dependents launch once ``out`` is written and fenced, so
     one may read it before its own wait (else just before it is written).
     ``trigger_after_wait`` (TOPK_SMALL_EARLY_TRIGGER): they launch right after this
@@ -176,6 +190,9 @@ def reindex_select(
     their own wait."""
     rows, width = blocks.shape[0], blocks.shape[1] * BLOCK
     page_size = k_cache.shape[1]
+    # query_after_wait: the RS_QUERY_AFTER_WAIT build (it reads the blocks and lengths
+    # before the wait, the query after it)
+    paired = inputs_before_wait and query_after_wait
     why = reason(rows, width, out.shape[1], page_size, q_fp4.shape[2])
     if why:
         raise ValueError(f"reindex_select: {why}")
@@ -185,7 +202,11 @@ def reindex_select(
     assert valid_lens.dtype == torch.int32 and valid_lens.is_contiguous()
     assert out.dtype == torch.int32 and out.stride(1) == 1
     assert k_cache.dtype == torch.uint8 and k_cache.stride(0) % 128 == 0
-    kernel = load_kernel(q_fp4.device.index)
+    kernel = (
+        load_kernel(q_fp4.device.index, True)
+        if paired
+        else load_kernel(q_fp4.device.index)
+    )
     args = [
         _k_map(k_cache),
         _pointer(k_cache),

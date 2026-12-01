@@ -40,6 +40,7 @@ bitwise (``CHECK_ENV`` also compares its logits with DeepGEMM's)."""
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from typing import NamedTuple, Optional
@@ -106,7 +107,11 @@ SGLANG_READS = {
     "srt/layers/attention/dsv4/v41_indexer/selector.py": ("paged_from_metadata",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/deep_gemm_wrapper/configurer.py": ("DEEPGEMM_PAGED_SPARSE_MQA_LOGITS",),
-    "kernels/ops/attention/dsv4/fp4_indexer_rope.py": ("index_q_rope_pack_weights",),
+    "kernels/ops/attention/dsv4/fp4_indexer_rope.py": (
+        "index_q_rope_pack_weights",
+        # probed by signature (StepIndexer.index_q_early; PROBED in test_contract.py)
+        "index_q_rope_pack_weights(early_trigger)",
+    ),
     "kernels/ops/attention/dsv4/index_logits.py": (
         "deep_gemm_fp4_paged_mqa_logits",
         "sparse_logits",
@@ -140,6 +145,9 @@ class Query(NamedTuple):
     # slot attn_index_weights_bf16: ``weights`` as BF16 (exact: they are BF16 values),
     # made beside the head weights before q_lora; the BF16 scorers read it uncast
     weights_bf16: Optional[torch.Tensor] = None
+    # INDEX_Q_EARLY_TRIGGER: the pack released its dependents at entry; its reader (the
+    # fused consumer) reads the query after its PDL wait (``StepIndexer.query_early``)
+    early: bool = False
 
 
 class Table(NamedTuple):
@@ -206,6 +214,7 @@ class StepIndexer:
         self.q6_compared = self.q6_differ = 0
         self._fused_logged: set[int] = set()
         self._fused_now = False  # the last consumer ran the fused kernel
+        self._q_early: Optional[bool] = None  # INDEX_Q_EARLY_TRIGGER available
         self._served_rows: set[int] = set()
         self._declined: dict[tuple, int] = {}
         self.compared = self.differ = 0
@@ -254,17 +263,22 @@ class StepIndexer:
         scorers' input without the cast in front of them."""
         return head_weights * attn.indexer.head_weight_scale
 
-    def query(self, attn, q_quant, head_weights, positions, weights_bf16=None) -> Query:
+    def query(
+        self, attn, q_quant, head_weights, positions, weights_bf16=None, early=False
+    ) -> Query:
         """``_index_q_and_weights`` with the wq_b on the low-latency GEMM (the chain's
         q_lora quant: 128x4 scales to 8 rows, row tiles past)."""
         wq_b = attn.indexer.wq_b
         q = mxfp8_ll.linear(
             q_quant.quant, q_quant.scale, wq_b.weight, wq_b.weight_scale_inv_swizzled
         )
-        return self.pack(attn, q, head_weights, positions, weights_bf16)
+        return self.pack(attn, q, head_weights, positions, weights_bf16, early)
 
-    def pack(self, attn, q, head_weights, positions, weights_bf16=None) -> Query:
-        """The index query's RoPE + FP4 pack + head weights on the wq_b output ``q``."""
+    def pack(
+        self, attn, q, head_weights, positions, weights_bf16=None, early=False
+    ) -> Query:
+        """The index query's RoPE + FP4 pack + head weights on the wq_b output ``q``;
+        ``early`` (``query_early``): the launch releases its dependents at entry."""
         from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
             index_q_rope_pack_weights,
         )
@@ -277,13 +291,83 @@ class StepIndexer:
             positions,
             head_weights,
             indexer.head_weight_scale,
+            **({"early_trigger": True} if early else {}),
         )
         return Query(
             q_fp4.view(rows, 1, heads, 64),
             q_sf.view(rows, 1, heads),
             weights,
             weights_bf16,
+            early,
         )
+
+    def index_q_early(self) -> bool:
+        """Whether INDEX_Q_EARLY_TRIGGER can pair here (decided once, logged): the
+        installed SGLang's pack takes ``early_trigger`` (its signature: an older SGLang
+        has no such parameter and keeps its exit trigger) and this arch's fused
+        consumer reads the query after its PDL wait
+        (``reindex_select.READS_QUERY_AFTER_WAIT``)."""
+        if self._q_early is None:
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
+                index_q_rope_pack_weights,
+            )
+
+            pack = inspect.signature(index_q_rope_pack_weights).parameters
+            sglang_has = "early_trigger" in pack
+            reads_after = getattr(reindex_select, "READS_QUERY_AFTER_WAIT", False)
+            self._q_early = bool(sglang_has and reads_after and self.fused)
+            if self._q_early:
+                why = "on (the fused consumer reads the query after its wait)"
+            elif not sglang_has:
+                why = "off (installed SGLang predates the index-q early trigger)"
+            elif not reads_after:
+                why = "off (this arch's fused consumer reads the query before its wait)"
+            else:
+                why = "off (slot attn_indexer_fused is off)"
+            logger.info(
+                "NVIDIA megakernel: attention indexer INDEX_Q early trigger %s", why
+            )
+        return self._q_early
+
+    def _roles(self, attn) -> tuple[bool, bool]:
+        """(candidate source, candidate consumer) of the layer's indexer this step."""
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            skip_candidate_filtering,
+        )
+
+        indexer = attn.indexer
+        if skip_candidate_filtering():
+            return False, False
+        return indexer.is_candidate_source, indexer.uses_candidates
+
+    def query_early(self, attn, view, rows: int) -> bool:
+        """INDEX_Q_EARLY_TRIGGER for this layer's step: the pack releases its dependents
+        at entry only where the query's one reader is the fused consumer, which then
+        reads it after its PDL wait (``_consume_fused``). The candidate sources' and the
+        stock consumer's DeepGEMM logits keep the exit trigger. ``topk`` takes the same
+        decision from the same shapes."""
+        from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+            get_index_k_cache,
+        )
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            skip_low_ratio_indexer,
+        )
+
+        ratio = attn.compress_ratio
+        if not self.index_q_early() or skip_low_ratio_indexer(ratio):
+            return False
+        if not self._roles(attn)[1]:
+            return False
+        meta = view.metadata
+        paged = meta.c1_indexer_metadata if ratio == 1 else meta.c2_indexer_metadata
+        out = meta.core_metadata.sparse_page_indices(ratio)
+        k_cache = get_index_k_cache(
+            token_to_kv_pool=view.kv_pool.pool,
+            layer_id=attn.layer_id,
+            page_size=paged.compressed_page_size,
+        )
+        heads = attn.indexer.n_local_heads
+        return not self._fused_why(rows, heads, k_cache, out)
 
     def topk(self, attn, data: Query, req, view) -> None:
         """``_low_ratio_index_topk`` (decode branch) on the current stream: writes the
@@ -292,17 +376,13 @@ class StepIndexer:
             get_index_k_cache,
         )
         from sglang.srt.model_executor.runner_utils.capture_mode import (
-            skip_candidate_filtering,
             skip_low_ratio_indexer,
         )
 
         ratio = attn.compress_ratio
         if skip_low_ratio_indexer(ratio):
             return
-        indexer = attn.indexer
-        is_source, is_consumer = indexer.is_candidate_source, indexer.uses_candidates
-        if skip_candidate_filtering():
-            is_source = is_consumer = False
+        is_source, is_consumer = self._roles(attn)
         meta = view.metadata
         paged = meta.c1_indexer_metadata if ratio == 1 else meta.c2_indexer_metadata
         out = meta.core_metadata.sparse_page_indices(ratio)
@@ -315,6 +395,8 @@ class StepIndexer:
             # as SGLang's consume_decode asserts a published table
             assert self._table is not None, "an indexer consumer before its source"
             self._fused_now = self.fused_takes(data, k_cache, out)
+            # an early-released query has no reader but the fused consumer
+            assert self._fused_now or not data.early, "INDEX_Q early without its reader"
             if self._fused_now:
                 self._consume_fused(data, k_cache, self._table, out)
                 if self.check and not torch.cuda.is_current_stream_capturing():
@@ -325,6 +407,7 @@ class StepIndexer:
             logits = (
                 self._paged_logits_q6(data, k_cache, paged) if self.logits_q6 else None
             )
+            assert not data.early, "INDEX_Q early on a candidate source"
             if logits is None:
                 logits = self._paged_logits(data, k_cache, paged)
             if is_source:
@@ -476,13 +559,7 @@ class StepIndexer:
         if not self.fused:
             return False
         rows = data.q_fp4.shape[0]
-        why = reindex_select.reason(
-            rows,
-            self.topk_blocks * 8,
-            out.shape[1],
-            k_cache.shape[1],
-            data.q_fp4.shape[2],
-        )
+        why = self._fused_why(rows, data.q_fp4.shape[2], k_cache, out)
         if why:
             if rows not in self._fused_logged:
                 self._fused_logged.add(rows)
@@ -500,13 +577,23 @@ class StepIndexer:
             )
         return not why
 
+    def _fused_why(self, rows: int, heads: int, k_cache, out) -> str:
+        """Why the fused consumer cannot take these shapes, or "" (slot on)."""
+        if not self.fused:
+            return "slot attn_indexer_fused is off"
+        return reindex_select.reason(
+            rows, self.topk_blocks * 8, out.shape[1], k_cache.shape[1], heads
+        )
+
     @staticmethod
     def _consume_fused(data: Query, k_cache, table: Table, out, logits=None) -> None:
         torch.cuda.current_stream().wait_event(table.ready)
         # the query (stream 1) and the table (the source's stream) join this stream by
         # events, which a captured graph turns into programmatic edges: the kernel reads
         # them before its PDL wait because their writers finished layers earlier (the
-        # table) or end at their exit (the query's RoPE + pack, which never triggers)
+        # table) or end at their exit (the query's RoPE + pack without ``early``). An
+        # early pack (INDEX_Q_EARLY_TRIGGER) releases it at entry: the query, its scales
+        # and the weights are then read after the wait (``query_after_wait``)
         reindex_select.reindex_select(
             data.q_fp4,
             data.q_sf,
@@ -517,6 +604,7 @@ class StepIndexer:
             out,
             logits,
             inputs_before_wait=True,
+            **({"query_after_wait": True} if data.early else {}),
             # TOPK_SMALL_EARLY_TRIGGER (sm107): the dependents launch at this kernel's
             # PDL wait; each reads the selection after its own (the attention: swap-AB
             # reads a layer's own sparse range after its wait, SGLang's attention at

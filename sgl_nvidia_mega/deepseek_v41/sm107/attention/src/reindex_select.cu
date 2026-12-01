@@ -32,6 +32,10 @@
 // PDL: the keys and their scales are read after the grid-dependency wait. With
 // `inputs_before_wait`, the published blocks, lengths, query and weights are read
 // before it (the caller's contract: no kernel this one may overlap writes them).
+// Built with RS_QUERY_AFTER_WAIT (INDEX_Q_EARLY_TRIGGER: the query's writer releases
+// this kernel at its entry), the blocks and lengths are read before the wait and the
+// query, its scales and the weights after it, whatever `inputs_before_wait` says; the
+// default build is unchanged.
 // `trigger` places the dependents' launch: kTriggerAfterWrite once the selection is
 // written and fenced, so one that reads it before its own wait sees it (in a captured
 // graph a stream join is a programmatic edge too); kTriggerBeforeWrite just before it is
@@ -39,10 +43,14 @@
 // from internal work: every dependent reads the selection after its own wait).
 //
 // Variant macros: RS_CLUSTER (CTAs per row), RS_TILES (tiles per CTA) and
-// RS_SMEM_BYTES (the launcher's dynamic shared memory).
+// RS_SMEM_BYTES (the launcher's dynamic shared memory); RS_QUERY_AFTER_WAIT (1: the
+// query after the wait, above; default 0).
 
 #if !defined(RS_CLUSTER) || !defined(RS_TILES) || !defined(RS_SMEM_BYTES)
 #error "reindex_select.cu: the launcher passes RS_CLUSTER, RS_TILES and RS_SMEM_BYTES"
+#endif
+#ifndef RS_QUERY_AFTER_WAIT
+#define RS_QUERY_AFTER_WAIT 0
 #endif
 
 typedef unsigned char uint8_t;
@@ -390,10 +398,13 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void dsv41_reindex_select(
   int32_t* row_out = out + row * out_stride;
   const uint8_t* q_row = q + static_cast<uint64_t>(row) * kHeads * kKeyBytes;
   __nv_bfloat162 w2[kHeads / 2];
-  // the published blocks, the query (visible to the tensor cores after the next
-  // barrier) and, in the epilogue warps, the head weights
-  const auto load_inputs = [&]() {
+  // the published blocks
+  const auto load_blocks = [&]() {
     for (uint32_t j = tid; j < kBlocks; j += kThreads) s.blocks[j] = row_blocks[me * kBlocks + j];
+  };
+  // the query (visible to the tensor cores after the next barrier) and, in the
+  // epilogue warps, the head weights
+  const auto load_query = [&]() {
     if (tid < kHeads * 4) {
       const uint32_t h = tid / 4, part = tid % 4;
       cp_async16(s.q + h * kKeyBytes + ((part ^ ((h >> 1) & 3)) * 16), q_row + h * kKeyBytes + part * 16);
@@ -414,7 +425,23 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void dsv41_reindex_select(
     asm volatile("cp.async.wait_all;" ::: "memory");
     fence_proxy_async();
   };
+  const auto load_inputs = [&]() {
+    load_blocks();
+    load_query();
+  };
 
+#if RS_QUERY_AFTER_WAIT
+  const uint32_t len = static_cast<uint32_t>(valid_lens[row]);
+  if (len > k) load_blocks();
+  tc_before_sync();
+  __syncthreads();
+  tc_after_sync();
+  const uint32_t tmem = s.tmem_base;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (trigger == kTriggerAfterWait) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  if (len > k) load_query();
+  __syncthreads();
+#else
   uint32_t len = 0;
   if (inputs_before_wait) {
     len = static_cast<uint32_t>(valid_lens[row]);
@@ -431,6 +458,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void dsv41_reindex_select(
     if (len > k) load_inputs();
     __syncthreads();
   }
+#endif
 
   if (len <= k) {
     // topk_bf16_small's short row: every column, -1 past the row
