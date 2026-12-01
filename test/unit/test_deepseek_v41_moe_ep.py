@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.moe import routed, shared_ll
 
 
@@ -60,10 +61,9 @@ def _build(layers):
             "Mxfp4FlashinferTrtllmMoEMethod",
             _Method,
         ),
-        mock.patch(
-            "sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm."
-            "RoutedExpertGemm",
-            Gemm,
+        # this GPU's kernel directory, as routed.build_layers reads it
+        mock.patch.object(
+            arch.kernel_module("moe.routed_expert_gemm"), "RoutedExpertGemm", Gemm
         ),
         mock.patch.object(torch.distributed, "all_gather_object", gather),
         mock.patch.object(routed, "MoeSlot", lambda mlp, gemm, gate: gemm),

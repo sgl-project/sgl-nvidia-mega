@@ -10,10 +10,13 @@ from unittest import mock
 import pytest
 import torch
 
-from sgl_nvidia_mega.deepseek_v41 import plan
+from sgl_nvidia_mega.deepseek_v41 import arch, plan
 from sgl_nvidia_mega.deepseek_v41.attention import chain, ops
 from sgl_nvidia_mega.deepseek_v41.boundary import boundaries
-from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+
+# this GPU's kernel directory (sm107 on Rubin, sm103 without a GPU), as chain, ops and
+# boundaries read it: their RowTileMxfp8 is that directory's
+mxfp8_ll = arch.kernels("mxfp8_ll")
 
 HIDDEN = 5120
 

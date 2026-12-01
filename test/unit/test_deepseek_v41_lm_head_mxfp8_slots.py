@@ -13,8 +13,11 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 
-from sgl_nvidia_mega.deepseek_v41 import logits, plan, runtime, sampler
-from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8 as lh
+from sgl_nvidia_mega.deepseek_v41 import arch, logits, plan, runtime, sampler
+
+# this GPU's kernel directory (sm107 on Rubin, sm103 without a GPU), as logits and the
+# sampler read it, so the stream fixture's stand-ins replace the kernels they call
+lh = arch.kernels("lm_head_mxfp8")
 
 DIM, VOCAB = 256, 200
 
