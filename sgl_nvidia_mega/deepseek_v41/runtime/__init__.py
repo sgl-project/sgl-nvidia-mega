@@ -96,6 +96,13 @@ TP8_LOCAL_HEADS = 8
 # attention TP8 than the BF16 wo_a it recovers exactly (bitwise either way: the
 # fused wo_a widens it in shared memory before the same MMAs); listed, it runs there too
 SM107_DEFAULT_OFF_SLOTS = frozenset({"attn_wo_a_fp8"})
+# Slots whose implementation is in the sm107 kernel directory alone: a build argument,
+# function or module sm103's lacks. Off Rubin a default start declines them
+# (default_takes / takes, one log each), and a listed or "+slot" one fails the start
+# (slot_reasons: a listed slot must build), so a GB300 start never reaches them. A new
+# slot that needs sm107-only code goes here.
+SM107_ONLY_SLOTS = frozenset()
+_ARCH_DECLINED: set = set()
 # The SGLang KV layout slot attn_core_lean reads; a default start takes the slot only on it
 CORE_LEAN_KV_LAYOUT = "v41_new"
 # The slots that are not bitwise with the path they replace (a different summation order
@@ -388,6 +395,12 @@ def _extra_slots() -> frozenset:
 SLOTS = _requested_slots()
 
 
+def named_slots() -> frozenset:
+    """The slots ``SLOTS_ENV`` names: every listed slot, or on a default start its
+    "+slot" extras (none when it is unset)."""
+    return _extra_slots() if default_start() else SLOTS
+
+
 def default_start() -> bool:
     """No ``SLOTS_ENV``, or only "+slot" extras in it: the default slots, each left off
     where it has nothing to serve (or, as wo_b_publish_split at TP4, where it measured
@@ -409,22 +422,64 @@ def kv_layout() -> str:
     return envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
 
 
+def arch_takes(slot: str) -> bool:
+    """Whether this GPU's kernel directory holds slot ``slot``'s code: a SM107_ONLY_SLOTS
+    slot only on Rubin (declined elsewhere, logged once; a named one has already failed
+    the start in slot_reasons)."""
+    if slot not in SM107_ONLY_SLOTS or arch.directory() == "sm107":
+        return True
+    if slot not in _ARCH_DECLINED:
+        import logging
+
+        _ARCH_DECLINED.add(slot)
+        logging.getLogger(__name__).info(
+            "NVIDIA megakernel: slot %s declined: its kernels are on Rubin (sm107) only, "
+            "this GPU's kernel directory is %s",
+            slot,
+            arch.directory(),
+        )
+    return False
+
+
+def takes(slot: str) -> bool:
+    """Whether requested slot ``slot`` runs on this GPU (``SLOTS`` and ``arch_takes``),
+    for the slots no head count gates."""
+    return slot in SLOTS and arch_takes(slot)
+
+
+def requested_unbuilt_error(missing: list, reasons: str) -> str:
+    """The start's refusal for requested slots that built at no width: one whose code is
+    in the sm107 directory alone says so off Rubin (not a failed build); the rest keep
+    the builds' ``reasons``."""
+    off = [s for s in missing if not arch_takes(s)]
+    failed = [s for s in missing if s not in off]
+    why = [
+        f"slot {s} is sm107-only; this GPU is {arch.directory()} (a listed slot must "
+        f"build: leave it out of {SLOTS_ENV} here)"
+        for s in off
+    ]
+    if failed:
+        why.append(f"requested slots {failed} built at no width ({reasons})")
+    return "NVIDIA megakernel: " + "; ".join(why)
+
+
 def default_takes(slot: str, local_heads: int) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
-    heads: listed, always; on a default start a TP8_DEFAULT_SLOTS slot only at attention
-    TP8, a SM107_DEFAULT_OFF_SLOTS slot not on Rubin, and attn_core_lean only on SGLang's
-    CORE_LEAN_KV_LAYOUT (it builds nothing a step could take on another layout)."""
+    heads: never where its code is not (SLOT_DIRECTORY); listed, always; on a default
+    start a TP8_DEFAULT_SLOTS slot at attention TP8 only, a SM107_DEFAULT_OFF_SLOTS slot
+    not on Rubin, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds
+    nothing a step could take on another layout)."""
     if slot not in SLOTS:
         return False
-    if not default_start():
-        return True
-    if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
-        return False
-    if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
-        return False
-    if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
-        return False
-    return True
+    if default_start():
+        if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
+            return False
+        if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
+            return False
+        if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
+            return False
+    # last, so the decline is logged only where the start would otherwise take it
+    return arch_takes(slot)
 
 
 def slots_here(local_heads: int) -> frozenset:
@@ -456,6 +511,14 @@ def slot_reasons() -> list[str]:
         f"{SLOTS_ENV}: unknown slot {name!r} (known: {', '.join(known)})"
         for name in sorted(SLOTS - set(known))
     ]
+    # a listed or "+slot" slot must build: one whose code is on Rubin alone fails the
+    # start off Rubin (a default start declines it instead, in arch_takes)
+    off_arch = sorted(named_slots() & SM107_ONLY_SLOTS)
+    if off_arch and arch.directory() != "sm107":
+        reasons += [
+            f"{SLOTS_ENV}: slot {slot} is sm107-only; this GPU is {arch.directory()}"
+            for slot in off_arch
+        ]
     for slot, needs in (
         ("gate", "moe"),
         ("shared_ll", "moe"),
@@ -910,12 +973,14 @@ def build(model, ctx):
     missing = sorted(name for name in (SLOTS & built.keys()) - moot if not built[name])
     if missing:
         raise RuntimeError(
-            f"NVIDIA megakernel: requested slots {missing} built at no width "
-            f"(hop A: {facts.hop_a_reason or 'built'}; MoE: "
-            f"{getattr(bound['moe'], 'reason', '') or 'built'}; shared_ll: "
-            f"{getattr(bound['moe'], 'shared_reason', '') or 'built'}; early router: "
-            f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; embedding: "
-            f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'})"
+            requested_unbuilt_error(
+                missing,
+                f"hop A: {facts.hop_a_reason or 'built'}; MoE: "
+                f"{getattr(bound['moe'], 'reason', '') or 'built'}; shared_ll: "
+                f"{getattr(bound['moe'], 'shared_reason', '') or 'built'}; early router: "
+                f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; embedding: "
+                f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'}",
+            )
         )
     # the requested slots that serve: a slot built but not requested (hop_mbar,
     # hop_b_quad_trigger follow from hop A / hop B) does not run, so it is not listed
