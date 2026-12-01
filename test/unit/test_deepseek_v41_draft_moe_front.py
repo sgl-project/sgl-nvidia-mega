@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot draft_moe_front on CPU: an opt-in bitwise draft slot needing draft_gate,
+"""Slot draft_moe_front on CPU: a bitwise default draft slot a default start takes on
+Rubin at the TP4 decode shape (TP4_DECODE_DEFAULT_SLOTS), needing draft_gate,
 gate_route_early and gate_route_quant; the MoE slot takes it only where the
 early router and the top-k's routed-input quant would, hands the call to the pair's
 front_and_gemms, and binds it only on layers whose check passes; the startup summary
@@ -17,10 +18,11 @@ from sgl_nvidia_mega.deepseek_v41.moe import routed
 SLOT = "draft_moe_front"
 
 
-def test_the_slot_is_an_opt_in_bitwise_draft_slot():
-    assert SLOT in runtime.OPT_IN_SLOTS and SLOT in runtime.DRAFT_SLOTS
-    assert SLOT not in runtime.DEFAULT_ON_SLOTS and SLOT not in runtime.SHIPPED_SLOTS
+def test_the_slot_is_a_bitwise_default_draft_slot_at_the_tp4_decode_shape():
+    assert SLOT in runtime.DEFAULT_ON_SLOTS and SLOT in runtime.SHIPPED_SLOTS
+    assert SLOT in runtime.DRAFT_SLOTS and SLOT in runtime.TP4_DECODE_DEFAULT_SLOTS
     assert SLOT not in runtime.TP8_DEFAULT_SLOTS
+    assert SLOT not in runtime.OPT_IN_SLOTS
     assert SLOT not in runtime.NUMERICS_CHANGE_SLOTS
 
 

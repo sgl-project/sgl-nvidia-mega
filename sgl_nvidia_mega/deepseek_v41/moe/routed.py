@@ -516,14 +516,16 @@ def build_layers(
     FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
     draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
     False or "" for none."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, takes
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, decode_shape, default_takes
 
     gate_route = "gate_route" in SLOTS
     gate_route_quant = "gate_route_quant" in SLOTS
     gate_route_early = "gate_route_early" in SLOTS
     router_2stage_quant = "router_2stage_quant" in SLOTS
     deal = "moe_balanced" in SLOTS
-    persistent = takes("moe_persistent")
+    # a default start takes it at the TP4 decode shape on Rubin only
+    # (TP4_DECODE_DEFAULT_SLOTS); listed, wherever it builds
+    persistent = default_takes("moe_persistent", *decode_shape(layers))
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,
     )
@@ -571,7 +573,7 @@ def build_layers(
                 **({"gemm2_k128": True} if use_k128 else {}),
             )
             if persistent and hasattr(gemm, "bind_persistent"):
-                gemm.bind_persistent()  # slot moe_persistent (sm107, MoE TP8)
+                gemm.bind_persistent()  # slot moe_persistent (sm107, MoE TP8 / TP4)
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
     except Exception as e:  # gathered, then the slot is off on every rank

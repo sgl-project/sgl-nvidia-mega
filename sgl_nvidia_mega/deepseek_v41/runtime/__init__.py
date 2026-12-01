@@ -18,8 +18,9 @@ from sgl_nvidia_mega.deepseek_v41 import arch
 # as a group, in the full stack at attention TP8) and passed the accuracy checks, and each
 # is bitwise with the path it replaces except those in NUMERICS_CHANGE_SLOTS. On a default
 # start (no SLOTS_ENV) one that has nothing to serve stays off instead of refusing the
-# start (see default_takes for where a default start takes the TP8_DEFAULT_SLOTS and
-# attn_core_lean); listed in SLOTS_ENV it must build like any other slot.
+# start (see default_takes for where a default start takes the TP8_DEFAULT_SLOTS, the
+# TP4_DECODE_DEFAULT_SLOTS and attn_core_lean); listed in SLOTS_ENV it must build like any
+# other slot.
 # markov_shard_logits and moe_balanced act only when SGLang asks for them
 # (step_logits_shard_only; balanced or redundant expert storage), and otherwise leave the
 # step as it was.
@@ -63,6 +64,25 @@ DEFAULT_ON_SLOTS = (
     # the shared expert's quant, the next mix's coefficients) at its start, not after its
     # poll, so their prologues and weight loads overlap the poll (bitwise; attention TP8)
     "hop_a_start_trigger",
+    # draft_moe_front (dsv41_moe_front): the DSpark draft stages' router GEMM,
+    # top-k, route record and routed-input quant in one launch (bitwise; the TP4 decode
+    # shape on Rubin)
+    "draft_moe_front",
+    # moe_front (dsv41_moe_front): the target MoE layers' router GEMM, top-k,
+    # route record and routed-input quant in one launch (bitwise; the TP4 decode shape on
+    # Rubin)
+    "moe_front",
+    # measured in the TP4 decode stack on Rubin (TP4_DECODE_DEFAULT_SLOTS)
+    # moe_persistent: the routed pair's GEMM1 + GEMM2 of 1-48-row calls on vLLM's
+    # persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft, bitwise
+    # with the NVRTC pair
+    "moe_persistent",
+    # moe_seam: with moe_persistent and hop_b, a
+    # target layer's GEMM2 of hop B's widths writes into a sentinel-armed buffer and
+    # triggers at its start, so hop B's finalize polls the rows as they land and publishes
+    # before GEMM2's grid completes; at the MoE TP4 shape past 8 rows with GEMM1
+    # on the ready handoff and an SM reserve (sm107/moe/persistent_pair.py; bitwise)
+    "moe_seam",
     # numerics changes (NUMERICS_CHANGE_SLOTS)
     "swapab_h8",
     "wo_a_g1",
@@ -95,6 +115,20 @@ TP8_DEFAULT_SLOTS = frozenset(
     }
 )
 TP8_LOCAL_HEADS = 8
+# Default-on slots a default start takes on Rubin at the TP4 decode shape: attention TP4
+# (16 local heads) with the routed experts at MoE TP4 (FlashInfer's padded intermediate
+# width 640, the sm107 MoE EXPERT_SHAPES key), keyed by that shape and not by the serving
+# mode. Served together there, at 1-8 requests of 6 rows (6-48 rows), as the tuned slot
+# list: moe_persistent 1-6 % per step faster, moe_seam on it a further 0.5-1.6 %, and
+# moe_front with draft_moe_front about 4 % at batch 1; all bitwise. At attention TP8 a
+# default start leaves all four off (listed, they run there). All four are
+# SM107_ONLY_SLOTS, so off Rubin a default start declines them. Wider calls never reach
+# them: the pair serves 1-48 rows, the seam hop B's widths, the fronts 1-8 rows.
+TP4_DECODE_DEFAULT_SLOTS = frozenset(
+    {"moe_front", "draft_moe_front", "moe_persistent", "moe_seam"}
+)
+TP4_DECODE_LOCAL_HEADS = 16
+TP4_DECODE_MOE_PADDED = 640
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
 # attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a
 # it recovers exactly (bitwise either way: the fused wo_a widens it in shared memory
@@ -352,6 +386,15 @@ DRAFT_SLOTS = frozenset(
 # place of the router GEMM and gate_route_quant's launch; the DSpark draft router (128
 # experts, top-3) at the widths the early router serves, checked bit for bit against that
 # chain at build (bitwise);
+# moe_front (the internal tree's dsv41_moe_front, as draft_moe_front): with
+# gate_route_early and gate_route_quant, the target layers' router GEMM (top-6 over 384
+# experts), top-k, route record and routed-input MXFP8 in one launch at the widths the
+# early router serves (sm107/moe/src/router_mma.cu ROUTER_FRONT + FRONT_ROW_CTAS: the
+# router CTAs post each logit's routing slot, a cluster of gate CTAs of the same grid,
+# one per row, polls them, takes the top-k and builds the record), in place of the
+# router GEMM and gate_route_quant's launch, so GEMM1 launches once the gate has the
+# top-k (SGL_NVIDIA_MEGA_MOE_FRONT_RELEASE); checked bit for bit against that chain on
+# each layer at build (bitwise);
 # draft_stage0_table: the first draft stage's input norm, [wq_a; wkv] GEMM, q-LoRA norm
 # and wq_b are a function of each row's token id, so one launch gathers the query rows and
 # the window K/V rows from a per-token table (draft_stage0.py; design derived from
@@ -397,32 +440,9 @@ DRAFT_SLOTS = frozenset(
 # of x in as 16-byte loads all issued before their shared stores, so the first MMAs wait one
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
 OPT_IN_SLOTS = (
-    # moe_persistent: at MoE TP8 the routed pair's GEMM1 + GEMM2 of 1-8-row calls on
-    # vLLM's persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft,
-    # bitwise with the NVRTC pair
-    "moe_persistent",
-    # moe_seam: with moe_persistent and hop_b, a
-    # target layer's GEMM2 of hop B's widths writes into a sentinel-armed buffer and
-    # triggers at its start, so hop B's finalize polls the rows as they land and publishes
-    # before GEMM2's grid completes; at the MoE TP4 shape past 8 rows with GEMM1
-    # on the ready handoff and an SM reserve (sm107/moe/persistent_pair.py; bitwise)
-    "moe_seam",
-    # moe_front (the internal tree's dsv41_moe_front, as draft_moe_front): with
-    # gate_route_early and gate_route_quant, the target layers' router GEMM (top-6 over 384
-    # experts), top-k, route record and routed-input MXFP8 in one launch at the widths the
-    # early router serves (sm107/moe/src/router_mma.cu ROUTER_FRONT + FRONT_ROW_CTAS: the
-    # router CTAs post each logit's routing slot, a cluster of gate CTAs of the same grid,
-    # one per row, polls them, takes the top-k and builds the record), in place of the
-    # router GEMM and gate_route_quant's launch, so GEMM1 launches once the gate has the
-    # top-k (SGL_NVIDIA_MEGA_MOE_FRONT_RELEASE); checked bit for bit against that chain on
-    # each layer at build (bitwise)
-    "moe_front",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
-    # draft_moe_front (dsv41_moe_front): the DSpark draft stages' router GEMM,
-    # top-k, route record and routed-input quant in one launch (bitwise)
-    "draft_moe_front",
 )
 # Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
 # the target spec's resident blocks)
@@ -498,6 +518,11 @@ def requested_unbuilt_error(missing: list, reasons: str) -> str:
     return "NVIDIA megakernel: " + "; ".join(why)
 
 
+def tp4_decode_shape(local_heads: int | None, moe_padded: int | None) -> bool:
+    """Attention TP4's 16 local heads with the routed experts at MoE TP4 (padded 640)."""
+    return local_heads == TP4_DECODE_LOCAL_HEADS and moe_padded == TP4_DECODE_MOE_PADDED
+
+
 def default_takes(slot: str, local_heads: int) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
     heads: never where its code is not (SLOT_DIRECTORY); listed, always; on a default
@@ -517,9 +542,33 @@ def default_takes(slot: str, local_heads: int) -> bool:
     return arch_takes(slot)
 
 
-def slots_here(local_heads: int) -> frozenset:
-    """``SLOTS`` less those a default start leaves off at ``local_heads`` heads."""
-    return frozenset(s for s in SLOTS if default_takes(s, local_heads))
+def slots_here(local_heads: int | None, moe_padded: int | None = None) -> frozenset:
+    """``SLOTS`` less those a default start leaves off at ``local_heads`` heads and the
+    routed experts' padded width ``moe_padded`` (``default_takes``)."""
+    return frozenset(s for s in SLOTS if default_takes(s, local_heads, moe_padded))
+
+
+def decode_shape(layers) -> tuple[int | None, int | None]:
+    """The shape a default start keys slots on for ``layers`` (the target's decoder
+    layers, or the draft's stages): the first layer's local attention heads, and the
+    padded intermediate width of the first routed MoE layer's experts (twice w2's last
+    dimension: two FP4 values a byte, the sm107 MoE ``EXPERT_SHAPES`` key); None for
+    either the layers lack."""
+    layers = list(layers)
+    attn = getattr(layers[0], "self_attn", None) if layers else None
+    heads = getattr(attn, "n_local_heads", None)
+    for layer in layers:
+        experts = getattr(getattr(layer, "mlp", None), "experts", None)
+        w2 = getattr(experts, "w2_weight", None)
+        if w2 is not None and w2.dim() == 3:
+            return heads, 2 * int(w2.size(-1))
+    return heads, None
+
+
+def target_layers(model) -> list:
+    """The target's decoder layers this rank holds."""
+    m = model.model
+    return [m.layers[i] for i in range(m.start_layer, m.end_layer)]
 
 
 def row_tile_layers(attention: dict, slots: frozenset) -> frozenset:
@@ -677,7 +726,13 @@ SGLANG_READS = {
         "start_layer",
         "end_layer",
         "layers",
+        # decode_shape: the local heads and the routed experts' padded width
+        "self_attn",
+        "n_local_heads",
+        "mlp",
     ),
+    "srt/models/deepseek_v2.py": ("experts",),
+    "srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py": ('"w2_weight"',),
 }
 
 
@@ -909,7 +964,7 @@ def build(model, ctx):
     engram = bound["engram"]
     # the boundary's hop A (its compiled widths) and the MoE step's GEMM pair, as built
     hop = getattr(bound["boundary"], "hop_a", None)
-    if takes("moe_seam"):
+    if default_takes("moe_seam", *decode_shape(target_layers(model))):
         _bind_seam(bound, group)
     facts = slot_plan.Facts(
         hop_a=hop is not None,

@@ -82,7 +82,12 @@ def build(model, ctx, group) -> Boundaries:
     from sgl_nvidia_mega.deepseek_v41.boundary import hop_a, prenorm
 
     m = model.model
+    # slot moe_seam: a default start takes it at the TP4 decode shape on Rubin
+    # only (TP4_DECODE_DEFAULT_SLOTS; runtime.build binds the GEMM2 side alike)
     heads = m.layers[m.start_layer].self_attn.n_local_heads
+    seam = runtime.default_takes(
+        "moe_seam", *runtime.decode_shape(runtime.target_layers(model))
+    )
     final_collapse = runtime.default_takes("hop_final_collapse", heads)
     hop, reason = None, "stock (slot off)"
     if "hop_a" in runtime.SLOTS:
@@ -98,7 +103,7 @@ def build(model, ctx, group) -> Boundaries:
             hop_a_start_trigger=runtime.default_takes(
                 "hop_a_start_trigger", m.layers[m.start_layer].self_attn.n_local_heads
             ),
-            seam=runtime.takes("moe_seam"),
+            seam=seam,
             batch2="hop_a_batch2" in runtime.SLOTS,
             hop_b_wide="hop_b_wide" in runtime.SLOTS,
             hop_b_cap16="hop_b_cap16" in runtime.SLOTS,
@@ -124,9 +129,9 @@ def build(model, ctx, group) -> Boundaries:
         two_shot_reason=two_shot_reason,
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
-        seam=runtime.takes("moe_seam"),
         final_collapse=final_collapse,
         head_norm=m.norm,
+        seam=seam,
     )
 
 

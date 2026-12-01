@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot moe_front on CPU: an opt-in bitwise slot needing gate_route_early and
-gate_route_quant; the target's MoE build asks for it only when it is listed; the pair
-binds it only for a router with a front build (the target's 384 experts, top-6, at
-its own release variable) and only on layers whose check passes; it is built where a
-target layer took it, and the MoE slot logs it under its own name. The launch is
-tested bitwise in test/kernels/test_deepseek_v41_moe_front.py (target variant)."""
+"""Slot moe_front on CPU: a default-on bitwise slot a default start takes on Rubin at
+the TP4 decode shape (TP4_DECODE_DEFAULT_SLOTS), needing gate_route_early and
+gate_route_quant; the target's MoE build asks for it when it is listed; the pair binds
+it only for a router with a front build (the target's 384 experts, top-6, at its own
+release variable) and only on layers whose check passes; it is built where a target
+layer took it, and the MoE slot logs it under its own name. The launch is tested
+bitwise in test/kernels/test_deepseek_v41_moe_front.py (target variant)."""
 
 import importlib
 from types import SimpleNamespace
@@ -20,9 +21,10 @@ SLOT = "moe_front"
 NEEDS = {"moe", "gate", "gate_route", "gate_route_early", "gate_route_quant"}
 
 
-def test_the_slot_is_an_opt_in_bitwise_target_slot():
-    assert SLOT in runtime.OPT_IN_SLOTS
-    assert SLOT not in runtime.DEFAULT_ON_SLOTS and SLOT not in runtime.SHIPPED_SLOTS
+def test_the_slot_is_a_tp4_decode_default_bitwise_target_slot():
+    assert SLOT not in runtime.OPT_IN_SLOTS
+    assert SLOT in runtime.DEFAULT_ON_SLOTS and SLOT in runtime.SHIPPED_SLOTS
+    assert SLOT in runtime.TP4_DECODE_DEFAULT_SLOTS
     assert SLOT not in runtime.TP8_DEFAULT_SLOTS
     assert SLOT not in runtime.DRAFT_SLOTS
     assert SLOT not in runtime.NUMERICS_CHANGE_SLOTS
