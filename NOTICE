@@ -139,3 +139,47 @@ sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/projection.py) follows its cutedsl/gemm/s
 (Apache License 2.0, Copyright contributors to the vLLM project), with the layout derived
 from the shard, fail-stop poll deadlines and fenced mailbox re-arms. Each adapted file names
 its origin in its header.
+
+Portions of the DeepSeek-V4.1 Rubin (sm107) MoE and all-reduce paths are derived from
+Baseten's DeepSeek-V4.1 patches for Vera Rubin (Apache License 2.0, Copyright (c) 2026
+Baseten, Inc.): the persistent routed pair's K64 block-scaled MMA on packed E2M1 weights
+and GEMM1's w13 zero-row skip in
+sgl_nvidia_mega/deepseek_v41/sm107/moe/persistent_pair_src.py and persistent_pair.py; the
+router's routing slots and routed-input MXFP8, which the MoE fronts build on, in
+sm107/moe/src/router_mma.cu; and slot moe_seam's armed seam buffer, polling
+finalize-publish and join in sm107/all_reduce_mhc.py and sm107/moe/persistent_pair.py,
+with the seam's load, re-arm and flag helpers in sgl_nvidia_mega/common/sync.py. By file
+and function (paths under sgl_nvidia_mega/deepseek_v41/ unless they start with
+sgl_nvidia_mega/), the Baseten-derived code is:
+
+- sm107/moe/persistent_pair_src.py: RoutedExpertGemm's packed_fp4 path (__init__,
+  _tiled_mma, _launch), RoutedExpertGemm.trigger_at_start and the seam's dependent launch
+  in RoutedExpertGemm.kernel, and RoutedExpertGemm1's w13 view of each expert's first
+  a_rows rows;
+- sm107/moe/persistent_pair.py: PACKED_TILING and PersistentPair's packed choice,
+  w13_rows_read, SEAM_TOP_K and SEAM_RESERVE, _gemm2's start trigger, seam_buffer,
+  _SeamJoinKernel, PersistentPair.seam_rows and PersistentPair.enable_seam;
+- sm107/moe/routed_expert_gemm.py: RoutedExpertGemm.enable_seam,
+  RoutedExpertGemm.join_seam and the seam rows of RoutedExpertGemm._gemms;
+- sm107/moe/src/router_mma.cu: the ROUTER_FIRST build of dsv41_router_mma (the routing
+  slots and the routed input's MXFP8 quant), and FIRST_REFERENCES in
+  sm107/moe/router_mma.py;
+- sm107/all_reduce_mhc.py: _SeamFinalizePublishDeviceKernel and AllReduceMHC's seam
+  finalize-publish;
+- sgl_nvidia_mega/common/sync.py: load_relaxed_gpu_u32x2, load_relaxed_gpu_s32,
+  load_relaxed_gpu_f32, store_lamport_sentinel_u32x2, load_acquire_shared_u32,
+  store_release_shared_u32 and fragment_has_negative_zero_u32x2;
+- slot moe_seam's wiring: _bind_seam in runtime/__init__.py, build in
+  boundary/__init__.py and boundary/hop_a.py, Boundaries' seam re-arm (_rearm_seam) in
+  boundary/boundaries.py, MoeSlot.join_seam in moe/routed.py, _dual_stream in
+  moe/step.py and Runner.build_hop in sm107/runner.py.
+
+Portions of the DeepSeek-V4.1 Rubin (sm107) kernels are copied or derived from vLLM
+(https://github.com/vllm-project/vllm; Apache License 2.0, Copyright contributors to the
+vLLM project): the persistent CuTe DSL routed-expert GEMMs in
+sgl_nvidia_mega/deepseek_v41/sm107/moe/persistent_pair_src.py (vllm-project/vllm#61868,
+#63921, copied with the Baseten changes above; it keeps the BSD-3-Clause notice of the
+FlashInfer kernel it modifies), whose compile, launch and tile-by-tile ready handoff
+sm107/moe/persistent_pair.py follows; and the router top-k and route record of 9-16 rows in one
+cluster launch in sm107/moe/src/gate_route_wide.cu and gate_route_wide.cuh, which follow
+vLLM's RoutedExpertFront and its build_record. Each file names its origin in its header.
