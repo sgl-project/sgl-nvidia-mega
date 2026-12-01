@@ -148,6 +148,13 @@ SGLANG_READS = {
         "plan_verify(watermark_full_mask)",
         "adjust",
     ),
+    "srt/sampling/verify_accept.py": (
+        "correct_len",
+        "commit_lens",
+        "bonus",
+        "out_tokens",
+        "new_seq_lens",
+    ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match. _plain_deferral_refused, _arm_plain_deferral and
@@ -730,20 +737,33 @@ class K31DFlashRuntime:
                 # SGLang's round adjusts gathered logits before its greedy argmax.
                 if sampling_info is not None:
                     pipeline = self._target_worker.model_runner.sampling_pipeline
-                    pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
-                        shard, draft_tokens
+                    shard, sampling_info = pipeline.plan_verify(
+                        batch, watermark_full_mask=False
+                    ).adjust(
+                        logits_output,
+                        draft_tokens=draft_tokens,
+                        positions=block.positions,
+                        host_tree=None,
+                        barrier=None,
                     )
                 target_predict = torch.argmax(shard, dim=-1)
-            return self._accept_block(
+            accept = self._accept_block(
                 candidates=draft_tokens,
-                next_token_logits=logits_output.next_token_logits,
+                next_token_logits=None if deferred else shard,
                 sampling_info=sampling_info,
                 draft_input=batch.spec_info,
                 prefix_lens=prefix_lens,
                 bs=bs,
                 target_predict=target_predict,
                 cutoff_verify_lens=None,
-            )[:5]
+            )
+            return (
+                accept.correct_len,
+                accept.commit_lens,
+                accept.bonus,
+                accept.out_tokens,
+                accept.new_seq_lens,
+            )
         # The sampled accept, served only with the deferral armed, reads the shard.
         if not deferred or not self._megakernel_sampled.sampled_accept_fits(bs, shard):
             raise RuntimeError(f"K3.1 DFlash runtime: a {shard.dtype} verify shard")

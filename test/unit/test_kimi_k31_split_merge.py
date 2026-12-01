@@ -168,6 +168,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             )
         except ImportError:
             self.skipTest("this SGLang has no DFlash runtime binding")
+        from sglang.srt.sampling.verify_accept import ChainAccept
+
         from sgl_nvidia_mega.kimi_k31.dflash import protocol
         from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt
 
@@ -217,7 +219,10 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             attn_backend="target attention",
             sampling_pipeline=types.SimpleNamespace(
                 plan_verify=lambda batch, **kw: types.SimpleNamespace(
-                    adjust=lambda logits, draft_tokens: log("adjust")
+                    adjust=lambda logits_output, **kw: (
+                        log("adjust")
+                        or (logits_output.next_token_logits, batch.sampling_info)
+                    )
                 )
             ),
         )
@@ -261,13 +266,12 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "rebuild_compact_draft_cache": lambda **kw: log("compact_rebuild"),
             "accept_block": lambda **kw: (
                 log(("accept_block", kw["target_predict"]))
-                or (
-                    torch.tensor([1]),
-                    torch.tensor([2]),
-                    torch.tensor([7]),
-                    torch.zeros(1, 8),
-                    None,
-                    None,
+                or ChainAccept(
+                    correct_len=torch.tensor([1]),
+                    commit_lens=torch.tensor([2]),
+                    bonus=torch.tensor([7]),
+                    out_tokens=torch.zeros(1, 8),
+                    new_seq_lens=torch.tensor([7]),
                 )
             ),
         }
@@ -597,6 +601,86 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls.index("adjust"),
             self.calls.index(("accept_block", target_predict)),
         )
+
+    def test_greedy_accept_uses_verify_stage_logits(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.sampling.logit_bias import LogitBiasRows
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.sampling.sampling_pipeline import VerifyStep
+        from sglang.srt.speculative import dflash_worker_v2
+
+        def watermark_copy(logits, **kwargs):
+            adjusted = logits.clone()
+            adjusted[:, 7] = 10.0
+            return adjusted
+
+        runtime = self._runtime()
+        runtime._target_logits_processor = None
+        worker = types.SimpleNamespace(
+            block_size=self.BLOCK,
+            _use_triton_accept_bonus=False,
+            _tp_sync=types.SimpleNamespace(sync=lambda *args: None),
+        )
+        runtime._accept_block = types.MethodType(
+            dflash_worker_v2.DFlashWorkerV2._accept_block, worker
+        )
+        block = types.SimpleNamespace(
+            draft_tokens=torch.tensor([[4, 7, 7, 9, 9, 9, 9, 9]]),
+            prefix_lens=torch.tensor([5]),
+            positions=torch.arange(5, 13).view(1, self.BLOCK),
+        )
+        # Exercise _accept directly: decode_round declines stages before launching.
+        for copy_logits in (False, True):
+            with self.subTest(copy_logits=copy_logits):
+                batch = self._batch(is_all_greedy=True)
+                batch.forward_mode = ForwardMode.TARGET_VERIFY
+                info = batch.sampling_info
+                info.facts = SamplingFacts(
+                    all_greedy=True,
+                    any_greedy=True,
+                    logit_bias=not copy_logits,
+                    watermark=copy_logits,
+                )
+                if not copy_logits:
+                    info.logit_bias = LogitBiasRows(
+                        rows=torch.tensor([0]),
+                        token_ids=torch.tensor([7]),
+                        values=torch.tensor([10.0]),
+                    )
+                step = VerifyStep(
+                    batch=batch,
+                    facts=info.facts,
+                    watermark=(
+                        types.SimpleNamespace(
+                            apply=watermark_copy, request_filtered_rows=None
+                        )
+                        if copy_logits
+                        else None
+                    ),
+                    watermark_full_mask=False,
+                )
+                runtime._target_worker.model_runner.sampling_pipeline = (
+                    types.SimpleNamespace(plan_verify=lambda *args, **kwargs: step)
+                )
+                logits = torch.zeros(self.BLOCK, 32)
+                logits[:, 5] = 1.0
+                with patch.object(dflash_worker_v2, "SIMULATE_ACC_LEN", 0):
+                    correct, committed, bonus, tokens, lengths = runtime._accept(
+                        batch,
+                        block,
+                        LogitsProcessorOutput(next_token_logits=logits),
+                        info,
+                        None,
+                        bs=1,
+                    )
+                self.assertEqual(correct.tolist(), [2])
+                self.assertEqual(committed.tolist(), [3])
+                self.assertEqual(bonus.tolist(), [7])
+                self.assertEqual(tokens[:, :3].tolist(), [[7, 7, 7]])
+                self.assertEqual(lengths.tolist(), [8])
+                if copy_logits:
+                    self.assertEqual(logits.argmax(dim=-1).tolist(), [5] * self.BLOCK)
 
     def test_no_recurrent_commit_and_a_domino_draft_follow_sglangs_round(self):
         self.bindings["need_mamba_verify_commit"] = False
