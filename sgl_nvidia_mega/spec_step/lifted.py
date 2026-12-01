@@ -49,7 +49,7 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    "srt/speculative/eagle_utils.py:_tree_accept": "64c3d92c339b7b56",
+    "srt/speculative/eagle_utils.py:_tree_accept": "cd808c09a491caf9",
 }
 
 logger = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ def _tree_accept(
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     greedy = _verify_uses_greedy(
-        is_all_greedy=sampling_info.is_all_greedy,
+        is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
         is_xpu=_is_xpu,

@@ -106,10 +106,9 @@ SGLANG_MIRRORS = {
     "srt/speculative/dspark_components/dspark_draft.py:draft_markov_block": (
         "c769d1e609a182fe"
     ),
-    # sgl-project/sglang#51298 adds a step softcap and vocab limit, which only Inkling2's
-    # MTP head sets (the chain serves VanillaMarkov, which leaves both None), and #52728
-    # a folded-bias kernel path that _draft_step never takes
-    "srt/speculative/dspark_components/dspark_draft.py:_draft_step": "386e0f37a233f738",
+    # sgl-project/sglang#51298, #51236, #50187 add step softcap, vocab limit,
+    # logits activation and folded-bias paths (all None on VanillaMarkov, which the chain serves).
+    "srt/speculative/dspark_components/dspark_draft.py:_draft_step": "27fc59a8d7a008e1",
     "kernels/ops/speculative/dspark/markov_sample.py:_markov_sample_partial_kernel": (
         "f737cbcf38bd8cd2"
     ),

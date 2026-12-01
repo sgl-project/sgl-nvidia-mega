@@ -350,6 +350,18 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             sampling_mask_batch_indices=None,
         )
         info.update(sampling)
+        info["facts"] = types.SimpleNamespace(
+            all_greedy=info["is_all_greedy"],
+            need_top_k=info["need_top_k_sampling"],
+            need_top_p=info["need_top_p_sampling"],
+            need_min_p=info["need_min_p_sampling"],
+            edits_logits=bool(
+                info["step_penalties"] is not None
+                or info["logit_bias"] is not None
+                or info["has_custom_logit_processor"]
+                or info["watermark"] is not None
+            ),
+        )
         return types.SimpleNamespace(
             seq_lens=torch.tensor([5]),
             seq_lens_cpu=torch.tensor([5]),
