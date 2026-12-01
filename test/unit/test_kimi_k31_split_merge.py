@@ -173,7 +173,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         from sgl_nvidia_mega.kimi_k31.dflash import protocol
         from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt
 
-        self.rt, self.calls = rt, []
+        self.rt, self.calls, self.commits, self.compiled = rt, [], [], []
         bound = rt.DFLASH_BINDINGS | (rt.DFLASH_STOCK_BINDINGS if self.STOCK else set())
         bindings = patch.object(rt.K31DFlashRuntime, "bindings", bound)
         bindings.start()
@@ -351,10 +351,18 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "SIMULATE_ACC_LEN": 3.69,
             "enable_num_token_non_padded": lambda: False,
             "GenerationBatchResult": lambda **kw: kw,
+            "commit_accept": self._commit_accept_on_cpu,
+            "compile_commit_accept": lambda block, device: self.compiled.append(block),
         }.items():
             mocked = patch.object(rt, name, value)
             mocked.start()
             self.addCleanup(mocked.stop)
+
+    def _commit_accept_on_cpu(self, candidates, accept_len, bonus):
+        """The megakernel's committed block (CuTe CommitAccept) needs a GPU; SGLang's
+        ``_commit_accept`` computes the same values (test_kimi_k31_commit_accept.py). Records the call."""
+        self.commits.append((accept_len.tolist(), bonus.tolist()))
+        return self.rt._commit_accept(candidates, accept_len, bonus)
 
     def _verified(self):
         """The verify's output; a round consumes its hidden states."""
@@ -448,6 +456,9 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             ],
         )
         self.assertTrue(self.bindings["target_logits_processor"].defer_plain_gather)
+        self.assertEqual(
+            self.compiled, [self.BLOCK]
+        )  # the committed-block kernel compiles with the build
         self.assertEqual(runtime._round_bs, {1})
         self.assertEqual(runtime._aux._draft_kv_pool, "draft pool")
         self.assertEqual(runtime._kda._target_attn_backend, "target attention")
@@ -478,6 +489,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 "draft_aux",
             ],
         )
+        # the committed block from the megakernel's accept outputs, in one launch
+        self.assertEqual(self.commits, [([2], [9])])
         # published once, between the KDA commit and the aux, with the simulated lengths
         self.assertEqual([t.tolist() for t in published], [[11]])
         self.assertEqual(out["new_seq_lens"].tolist(), [11])

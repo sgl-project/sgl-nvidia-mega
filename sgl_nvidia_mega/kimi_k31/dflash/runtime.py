@@ -79,6 +79,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.speculative.target_verify import adjust_verify_logits
 
+from ..sm103.draft.commit_accept import commit_accept, compile_commit_accept
 from .aux_graphs import AuxGraphs
 from .commit import KdaCommit
 from .protocol import DRAFT_CHAINS, NO_DRAFT_CHAIN, offered
@@ -399,6 +400,11 @@ class K31DFlashRuntime:
         ):
             return None
         self._arm_plain_deferral("sampled accept")
+        # The committed block after this accept (``commit_accept``): compiled with the build, not in a step.
+        # ``device`` is the worker's binding member: a str ("cuda:N") or a torch.device.
+        dev = torch.device(self.device)
+        index = dev.index if dev.index is not None else torch.cuda.current_device()
+        compile_commit_accept(int(self.block_size), index)
         return built
 
     def _candidate_width(self) -> Optional[int]:
@@ -996,6 +1002,8 @@ class K31DFlashRuntime:
                 pool=selector_candidate_ids[:, 0] if self._candidate_pool() else None,
             )
             logits = None
+            # The committed block in one launch (the five device ops of _commit_accept) on the accept's outputs.
+            out_tokens, commit_lens = commit_accept(draft_tokens, accept_len, bonus)
         else:
             if (
                 sampled is not None
@@ -1040,7 +1048,7 @@ class K31DFlashRuntime:
             if self._broadcast is not None:
                 self._broadcast(accept_len, bonus)
             target_predict, logits = None, shard
-        out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
+            out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
         new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
             new_seq_lens = apply_dflash_simulated_acceptance(
