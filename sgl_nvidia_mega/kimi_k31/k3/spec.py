@@ -38,6 +38,10 @@ WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64)
 REQUIRED_MEGAKERNEL_API_VERSION = (
     4
     if hasattr(_host_spec, "VerifyLogitBiasView")
+    or (
+        hasattr(_host_spec, "SpeculativeRuntimeHooks")
+        and not hasattr(_host_spec, "PostVerifyStrategy")
+    )
     else 3
     if hasattr(_host_spec, "VerifyPenaltiesView")
     else 2
