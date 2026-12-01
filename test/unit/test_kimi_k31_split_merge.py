@@ -168,7 +168,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             )
         except ImportError:
             self.skipTest("this SGLang has no DFlash runtime binding")
-        from sglang.srt.sampling.verify_accept import ChainAccept
+        from sglang.srt.sampling.verify_accept import BlockAccept
 
         from sgl_nvidia_mega.kimi_k31.dflash import protocol
         from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt
@@ -266,11 +266,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "rebuild_compact_draft_cache": lambda **kw: log("compact_rebuild"),
             "accept_block": lambda **kw: (
                 log(("accept_block", kw["target_predict"]))
-                or ChainAccept(
-                    correct_len=torch.tensor([1]),
-                    commit_lens=torch.tensor([2]),
-                    bonus=torch.tensor([7]),
-                    out_tokens=torch.zeros(1, 8),
+                or BlockAccept(
+                    num_correct_drafts=torch.tensor([1]),
+                    accept_lens=torch.tensor([2]),
+                    bonus_tokens=torch.tensor([7]),
+                    tokens=torch.zeros(1, 8),
                     new_seq_lens=torch.tensor([7]),
                 )
             ),
@@ -348,7 +348,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             top_ks=torch.tensor([20]),
             penalizer_orchestrator=None,
             has_custom_logit_processor=False,
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
             watermark=None,
             sampling_mask_batch_indices=None,
@@ -360,7 +360,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             need_top_p=info["need_top_p_sampling"],
             need_min_p=info["need_min_p_sampling"],
             edits_logits=bool(
-                info["step_penalties"] is not None
+                info["penalties"] is not None
                 or info["logit_bias"] is not None
                 or info["has_custom_logit_processor"]
                 or info["watermark"] is not None
@@ -454,7 +454,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         sampling = {
             "top_p": dict(need_top_p_sampling=True),
             "top_k": dict(need_top_k_sampling=True),
-            "penalties": dict(step_penalties=object()),
+            "penalties": dict(penalties=object()),
             "logit bias": dict(logit_bias=torch.zeros(1)),
             "custom logit processor": dict(has_custom_logit_processor=True),
             "watermark": dict(watermark=object()),
@@ -658,7 +658,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         if copy_logits
                         else None
                     ),
-                    watermark_full_mask=False,
                 )
                 runtime._target_worker.model_runner.sampling_pipeline = (
                     types.SimpleNamespace(plan_verify=lambda *args, **kwargs: step)
@@ -681,6 +680,54 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 self.assertEqual(lengths.tolist(), [8])
                 if copy_logits:
                     self.assertEqual(logits.argmax(dim=-1).tolist(), [5] * self.BLOCK)
+
+    def test_sampled_accept_uses_upstream_block_tokens_and_simulation(self):
+        from sglang.srt.speculative.dflash_utils import (
+            apply_dflash_simulated_acceptance,
+        )
+
+        runtime = self._runtime()
+        runtime._megakernel_sampled.sampled_accept = lambda **kw: (
+            torch.tensor([2], dtype=torch.int32),
+            torch.tensor([9]),
+            torch.arange(11, 19).view(1, self.BLOCK),
+        )
+        block = types.SimpleNamespace(
+            draft_tokens=torch.tensor([[4, 7, 7, 9, 9, 9, 9, 9]]),
+            prefix_lens=torch.tensor([5]),
+        )
+        batch = self._batch()
+        for simulate_len, mode, expected in (
+            (0, "real-draft-token", (2, 3, 9, [7, 7, 9])),
+            (4, "real-draft-token", (3, 4, 14, [7, 7, 9, 14])),
+            (4, "fixed", (3, 4, 100, [100, 100, 100, 100])),
+        ):
+            with (
+                self.subTest(simulate_len=simulate_len, mode=mode),
+                patch.object(self.rt, "SIMULATE_ACC_LEN", simulate_len),
+                patch.object(self.rt, "SIMULATE_ACC_METHOD", "match-expected"),
+                patch.object(self.rt, "SIMULATE_ACC_TOKEN_MODE", mode),
+                patch.object(
+                    self.rt,
+                    "apply_dflash_simulated_acceptance",
+                    apply_dflash_simulated_acceptance,
+                ),
+            ):
+                correct, committed, bonus, tokens, lengths = runtime._accept(
+                    batch,
+                    block,
+                    types.SimpleNamespace(
+                        next_token_logits=torch.zeros(self.BLOCK, 32)
+                    ),
+                    batch.sampling_info,
+                    (torch.zeros(1, 7, 16), torch.zeros(1, 7, 16)),
+                    bs=1,
+                )
+                self.assertEqual(correct.tolist(), [expected[0]])
+                self.assertEqual(committed.tolist(), [expected[1]])
+                self.assertEqual(bonus.tolist(), [expected[2]])
+                self.assertEqual(tokens[:, : expected[1]].tolist(), [expected[3]])
+                self.assertIsNone(lengths)
 
     def test_no_recurrent_commit_and_a_domino_draft_follow_sglangs_round(self):
         self.bindings["need_mamba_verify_commit"] = False

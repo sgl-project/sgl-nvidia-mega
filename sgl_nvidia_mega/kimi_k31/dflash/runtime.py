@@ -57,7 +57,7 @@ from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_simulated_acceptance,
-    commit_accept,
+    block_accept_tokens,
 )
 from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_embedding_module
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -104,7 +104,11 @@ SGLANG_READS = {
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
     "srt/speculative/dflash_utils.py": (
         "apply_dflash_simulated_acceptance",
-        "commit_accept",
+        "apply_dflash_simulated_acceptance(num_correct_drafts)",
+        "apply_dflash_simulated_acceptance(accept_lens)",
+        "apply_dflash_simulated_acceptance(bonus_tokens)",
+        "apply_dflash_simulated_acceptance(accept_tokens)",
+        "block_accept_tokens",
         "is_domino",
     ),
     "srt/speculative/dflash_worker_v2.py": ("_resolve_dflash_embedding_module",),
@@ -149,10 +153,10 @@ SGLANG_READS = {
         "adjust",
     ),
     "srt/sampling/verify_accept.py": (
-        "correct_len",
-        "commit_lens",
-        "bonus",
-        "out_tokens",
+        "num_correct_drafts",
+        "accept_lens",
+        "bonus_tokens",
+        "tokens",
         "new_seq_lens",
     ),
 }
@@ -758,10 +762,10 @@ class K31DFlashRuntime:
                 cutoff_verify_lens=None,
             )
             return (
-                accept.correct_len,
-                accept.commit_lens,
-                accept.bonus,
-                accept.out_tokens,
+                accept.num_correct_drafts,
+                accept.accept_lens,
+                accept.bonus_tokens,
+                accept.tokens,
                 accept.new_seq_lens,
             )
         # The sampled accept, served only with the deferral armed, reads the shard.
@@ -777,16 +781,16 @@ class K31DFlashRuntime:
             candidate_ids=selector_candidate_ids,
             q_rows=selector_q_rows,
         )
-        out_tokens, commit_lens = commit_accept(draft_tokens, accept_len, bonus)
+        out_tokens, commit_lens = block_accept_tokens(draft_tokens, accept_len, bonus)
         new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
             new_seq_lens = apply_dflash_simulated_acceptance(
                 candidates=draft_tokens,
                 target_predict=target_predict,
-                accept_len=accept_len,
-                commit_lens=commit_lens,
-                bonus=bonus,
-                out_tokens=out_tokens,
+                num_correct_drafts=accept_len,
+                accept_lens=commit_lens,
+                bonus_tokens=bonus,
+                accept_tokens=out_tokens,
                 simulate_acc_len=SIMULATE_ACC_LEN,
                 simulate_acc_method=SIMULATE_ACC_METHOD,
                 simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
