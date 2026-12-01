@@ -163,14 +163,19 @@ MEGA_TOLERANCES = {
 
 # Slot moe_lowbatch's steps' logits against SGLang's forward on the same eager step
 # (SGLANG_NVIDIA_MEGAKERNEL_PARITY=1; the 16-32-row verify steps of
-# test/e2e/test_minimax_m31_parity.py's concurrent workload, on 4 x GB300), the same
-# statistics as slot mega's. LOWBATCH_TOLERANCES_TBD
+# test/e2e/test_minimax_m31_parity.py's 16-request workload, on 4 x GB300), the same
+# statistics as slot mega's, with about 15% headroom over SGLang bc9968e1bd with
+# FlashInfer 0.7.5 (measured 0.118, 0.267; 0.940; 0.126, 1.755). As for mega, the
+# difference is FP8 / NVFP4 rounding noise carried through 57 layers: fed SGLang's
+# inputs, one layer's output after SGLang's fused finalize, all-reduce and norm is
+# within 0.05% per row of SGLang's chain at 1-32 rows
+# (benchmark/bench_minimax_m31_low_batch_ffn.py)
 LOWBATCH_TOLERANCES = {
-    "lowbatch.logits.rel.p50": 0.0,
-    "lowbatch.logits.rel.p99": 0.0,
-    "lowbatch.logits.top1": 1.0,
-    "lowbatch.logits.kl.p50": 0.0,
-    "lowbatch.logits.kl.p99": 0.0,
+    "lowbatch.logits.rel.p50": 0.14,
+    "lowbatch.logits.rel.p99": 0.31,
+    "lowbatch.logits.top1": 0.92,
+    "lowbatch.logits.kl.p50": 0.15,
+    "lowbatch.logits.kl.p99": 2.0,
 }
 
 
