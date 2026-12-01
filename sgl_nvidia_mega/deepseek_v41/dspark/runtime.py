@@ -259,6 +259,15 @@ class DSparkRuntime:
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
 
+    def flush_before_slot_reuse(self) -> bool:
+        """The optional runtime phase SGLang reads from this class: on a PD decode
+        server, on the forward stream, before the prealloc queue hands KV slots to an
+        incoming transfer or a retracted request's restore, write the deferred draft KV
+        store's pending staging. Returns whether it wrote (SGLang ignores it)."""
+        if self._deferred_draft_kv is None:
+            return False
+        return self._deferred_draft_kv.flush_before_slot_reuse()
+
     def _sampling_graph_eligible(
         self,
         *,

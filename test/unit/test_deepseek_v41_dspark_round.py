@@ -546,10 +546,16 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
             enable_unified_memory=False,
             enable_hierarchical_cache=False,
             hicache_storage_backend=None,
+            enable_hisparse=False,
         ),
     )
     monkeypatch.setattr(
-        deferred_draft_kv, "get_disagg", lambda: NS(disaggregation_mode="null")
+        deferred_draft_kv,
+        "get_disagg",
+        lambda: NS(
+            disaggregation_mode="null",
+            disaggregation_decode_enable_offload_kvcache=False,
+        ),
     )
     draft_built = NS(can_join_before_kv_write=True)
     monkeypatch.setattr(runtime, "built_megakernel", lambda model: draft_built)
