@@ -108,28 +108,51 @@ def why_not_quant_fold(mlp: torch.nn.Module) -> str:
     return ""
 
 
-# FlashInfer releases with the dense GEMM down_proj's cute-dsl MXFP8 linear launches
-# for the folded quant, read for where it waits on its producer grid (0.7.4: the same
-# kernel sources and cute-dsl runners as 0.7.3; mm_mxfp8 adds only the opt-in
-# batch_invariant branch and a per-stream workspace; 0.7.5 and 0.7.5.post1 leave
-# flashinfer/gemm and mm_mxfp8 unchanged from 0.7.4)
-EARLY_RELEASE_FLASHINFER = ("0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.5.post1")
+# FlashInfer releases whose dense cute-dsl MXFP8 GEMMs (down_proj's linear on the folded
+# quant) were read for where they wait on their producer grid, per kernel directory. sm103:
+# 0.7.4 has the same kernel sources and cute-dsl runners as 0.7.3 (mm_mxfp8 adds only the
+# opt-in batch_invariant branch and a per-stream workspace), and 0.7.5 and 0.7.5.post1 leave
+# flashinfer/gemm and mm_mxfp8 unchanged from 0.7.4. sm107: the persistent and cluster
+# split-K GEMMs wait in every warp before their first TMA load, the warp split-K GEMM in
+# both its loaders, and the low-M runner launches without PDL, so it starts after the
+# whole fold grid.
+EARLY_RELEASE_FLASHINFER = {
+    "sm103": ("0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.5.post1"),
+    "sm107": ("0.7.6.post1",),
+}
+_WARNED: set = set()
 
 
 def why_not_early_release(mlp: torch.nn.Module) -> str:
     """Why the folded GEMM may not release its dependent at its loads ("" when it
-    may): the dependent must be FlashInfer's cute-dsl MXFP8 GEMM, which does nothing
-    before its grid wait that reads the folded quant (it then reads only after the
-    whole fold grid completed)."""
-    import flashinfer
-
+    may): the dependent must be FlashInfer's cute-dsl MXFP8 GEMM from a release read for
+    this kernel directory (``EARLY_RELEASE_FLASHINFER``), which does nothing before its
+    grid wait that reads the folded quant (it then reads only after the whole fold grid
+    completed)."""
     down = mlp.shared_experts.down_proj
     backend = getattr(down.quant_method, "mxfp8_dense_backend", None)
     if backend is None or not backend.is_flashinfer_cutedsl():
         return "down_proj is not FlashInfer's cute-dsl MXFP8 GEMM"
-    if flashinfer.__version__ not in EARLY_RELEASE_FLASHINFER:
-        return f"FlashInfer {flashinfer.__version__}: its GEMM's wait is unchecked"
+    import flashinfer
+
+    version = flashinfer.__version__
+    if version not in EARLY_RELEASE_FLASHINFER[arch.directory()]:
+        return f"FlashInfer {version}: its GEMM's wait is unchecked"
     return ""
+
+
+def takes_early_release(mlp: torch.nn.Module) -> bool:
+    """Whether the layer's fold releases down_proj's GEMM at its loads; when it may
+    not, says why once (not per layer)."""
+    why = why_not_early_release(mlp)
+    if why and why not in _WARNED:
+        _WARNED.add(why)
+        logger.warning(
+            "NVIDIA megakernel: shared_fold_early_release off (%s); the fold releases "
+            "after its stores",
+            why,
+        )
+    return not why
 
 
 class SharedLL:
@@ -153,14 +176,11 @@ class SharedLL:
         self._down_ll_out = None
         if "shared_fold" in SLOTS:
             quant = "shared_fold_quant" in SLOTS and not why_not_quant_fold(mlp)
-            early = quant and "shared_fold_early_release" in SLOTS
-            if early and (why := why_not_early_release(mlp)):
-                logger.warning(
-                    "NVIDIA megakernel: shared_fold_early_release off (%s); the fold "
-                    "releases after its stores",
-                    why,
-                )
-                early = False
+            early = (
+                quant
+                and "shared_fold_early_release" in SLOTS
+                and takes_early_release(mlp)
+            )
             has_ll_width = widths is None or any(w <= mxfp8_ll.MAX_ROWS for w in widths)
             use_down_ll = (
                 quant
