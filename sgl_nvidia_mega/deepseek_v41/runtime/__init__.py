@@ -112,6 +112,16 @@ SM107_DEFAULT_OFF_SLOTS = frozenset(
 # slot that needs sm107-only code goes here.
 SM107_ONLY_SLOTS = frozenset(
     {
+        # sm107 runner.build_hop(hop_a_start_trigger=)
+        "hop_a_start_trigger",
+        # sm107 moe/router_mma front + routed_expert_gemm.bind_front
+        "moe_front",
+        "draft_moe_front",
+        # sm107 moe/persistent_pair (routed_expert_gemm.bind_persistent / enable_seam);
+        # moe_seam also sm107 build_hop(seam=) and
+        # all_reduce_mhc.compile_finalize_publish(seam=)
+        "moe_persistent",
+        "moe_seam",
     }
 )
 # Slots whose implementation is in the sm103 kernel directory alone, declined on Rubin
@@ -898,7 +908,7 @@ def build(model, ctx):
     engram = bound["engram"]
     # the boundary's hop A (its compiled widths) and the MoE step's GEMM pair, as built
     hop = getattr(bound["boundary"], "hop_a", None)
-    if "moe_seam" in SLOTS:
+    if takes("moe_seam"):
         _bind_seam(bound, group)
     facts = slot_plan.Facts(
         hop_a=hop is not None,

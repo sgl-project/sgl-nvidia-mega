@@ -77,10 +77,16 @@ class _Model:
         )
 
 
+@pytest.mark.parametrize("directory", ["sm103", "sm107"])
 @pytest.mark.parametrize("listed", [False, True])
-def test_the_target_build_asks_for_the_front_only_when_listed(monkeypatch, listed):
-    from sgl_nvidia_mega.deepseek_v41 import moe
+def test_the_target_build_asks_for_the_front_only_when_listed(
+    monkeypatch, listed, directory
+):
+    """Listed, and on Rubin only (runtime.SM107_ONLY_SLOTS): elsewhere it declines."""
+    from sgl_nvidia_mega.deepseek_v41 import arch, moe
 
+    monkeypatch.setattr(arch, "directory", lambda: directory)
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
     slots = NEEDS | ({SLOT} if listed else set())
     monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
     monkeypatch.setenv(runtime.SLOTS_ENV, ",".join(sorted(slots)))
@@ -92,7 +98,7 @@ def test_the_target_build_asks_for_the_front_only_when_listed(monkeypatch, liste
 
     monkeypatch.setattr(routed, "build", fake_build)
     moe.build(_Model(), SimpleNamespace(widths=(6,)), None)
-    assert seen["front"] == (SLOT if listed else "")
+    assert seen["front"] == (SLOT if listed and directory == "sm107" else "")
 
 
 def test_build_layers_names_the_front_slot(monkeypatch):

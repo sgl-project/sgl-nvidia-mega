@@ -516,14 +516,14 @@ def build_layers(
     FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
     draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
     False or "" for none."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, takes
 
     gate_route = "gate_route" in SLOTS
     gate_route_quant = "gate_route_quant" in SLOTS
     gate_route_early = "gate_route_early" in SLOTS
     router_2stage_quant = "router_2stage_quant" in SLOTS
     deal = "moe_balanced" in SLOTS
-    persistent = "moe_persistent" in SLOTS
+    persistent = takes("moe_persistent")
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,
     )
