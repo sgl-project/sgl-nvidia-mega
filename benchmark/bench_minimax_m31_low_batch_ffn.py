@@ -61,11 +61,11 @@ TOLERANCE = 0.02
 
 def _init(max_push_size: int = 4 * 1024 * 1024):
     import sglang.srt.distributed.parallel_state as ps
-    from sglang.kernels.ops.communication import all_reduce_fusion
     from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.layers.communication import ar_fusion
     from sglang.srt.runtime_context import get_parallel
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -87,7 +87,7 @@ def _init(max_push_size: int = 4 * 1024 * 1024):
         max_push_blocks=512,
     )
     assert not comm.disabled, "custom all-reduce v2 is disabled on this group"
-    all_reduce_fusion.register_comm(lambda: comm.obj, world_size=comm.world_size)
+    ar_fusion.register_comm(lambda: comm.obj, world_size=comm.world_size)
     register_comm_cleanup(comm)
     return coord
 
@@ -163,22 +163,20 @@ def _fake_moe(routed, shared, bias, gate):
 
 
 def _boundary(handoff, residual, gamma, world_size, routed_only=False):
-    """The fused finalize + all-reduce + residual + RMSNorm on ``handoff``;
-    ``routed_only`` leaves the shared output out."""
-    from sglang.kernels.ops.communication import all_reduce_fusion
+    """SGLang's fused finalize + all-reduce + residual + RMSNorm on ``handoff``
+    (the push-plane op the MoE boundary launches); ``routed_only`` leaves the shared
+    output out. Returns ``(normed, residual_out)``."""
+    from sglang.srt.layers.communication import ar_fusion
 
-    return all_reduce_fusion.moe_finalize_all_reduce_residual_norm(
+    return ar_fusion.moe_finalize_all_reduce_residual_norm(
+        world_size,
         handoff.routed_output,
         handoff.permuted_indices.reshape(-1),
         handoff.expert_weights,
-        handoff.expert_weights.shape[1],
         None if routed_only else handoff.gated_shared_output,
         residual,
         gamma,
         EPS,
-        world_size=world_size,
-        hidden_dim=residual.shape[1],
-        residual_out=torch.empty_like(residual),
     )
 
 
