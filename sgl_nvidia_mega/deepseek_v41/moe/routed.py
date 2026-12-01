@@ -523,8 +523,9 @@ def build_layers(
     gate_route_early = "gate_route_early" in SLOTS
     router_2stage_quant = "router_2stage_quant" in SLOTS
     deal = "moe_balanced" in SLOTS
-    # a default start takes it at the TP4 decode shape on Rubin only
-    # (TP4_DECODE_DEFAULT_SLOTS); listed, wherever it builds
+    # a default start takes it on Rubin at the TP4 decode shape and at attention TP8 with
+    # the MoE at TP8 only (TP4_DECODE_DEFAULT_SLOTS, TP8_MOE_TP8_DEFAULT_SLOTS); listed,
+    # wherever it builds
     persistent = default_takes("moe_persistent", *decode_shape(layers))
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,

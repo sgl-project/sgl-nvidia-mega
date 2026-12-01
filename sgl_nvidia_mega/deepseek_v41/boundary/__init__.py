@@ -82,9 +82,10 @@ def build(model, ctx, group) -> Boundaries:
     from sgl_nvidia_mega.deepseek_v41.boundary import hop_a, prenorm
 
     m = model.model
-    # slot moe_seam: a default start takes it at the TP4 decode shape on Rubin
-    # only (TP4_DECODE_DEFAULT_SLOTS; runtime.build binds the GEMM2 side alike)
     heads = m.layers[m.start_layer].self_attn.n_local_heads
+    # slot moe_seam: a default start takes it on Rubin at the TP4 decode shape
+    # and at attention TP8 with the MoE at TP8 only (TP4_DECODE_DEFAULT_SLOTS,
+    # TP8_MOE_TP8_DEFAULT_SLOTS; runtime.build binds the GEMM2 side alike)
     seam = runtime.default_takes(
         "moe_seam", *runtime.decode_shape(runtime.target_layers(model))
     )

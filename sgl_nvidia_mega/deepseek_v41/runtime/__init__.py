@@ -19,8 +19,8 @@ from sgl_nvidia_mega.deepseek_v41 import arch
 # is bitwise with the path it replaces except those in NUMERICS_CHANGE_SLOTS. On a default
 # start (no SLOTS_ENV) one that has nothing to serve stays off instead of refusing the
 # start (see default_takes for where a default start takes the TP8_DEFAULT_SLOTS, the
-# TP4_DECODE_DEFAULT_SLOTS and attn_core_lean); listed in SLOTS_ENV it must build like any
-# other slot.
+# TP4_DECODE_DEFAULT_SLOTS, the TP8_MOE_TP8_DEFAULT_SLOTS and attn_core_lean); listed in
+# SLOTS_ENV it must build like any other slot.
 # markov_shard_logits and moe_balanced act only when SGLang asks for them
 # (step_logits_shard_only; balanced or redundant expert storage), and otherwise leave the
 # step as it was.
@@ -72,7 +72,8 @@ DEFAULT_ON_SLOTS = (
     # route record and routed-input quant in one launch (bitwise; the TP4 decode shape on
     # Rubin)
     "moe_front",
-    # measured in the TP4 decode stack on Rubin (TP4_DECODE_DEFAULT_SLOTS)
+    # measured in the TP4 decode stack on Rubin (TP4_DECODE_DEFAULT_SLOTS), and at
+    # attention TP8 with the routed experts at MoE TP8 (TP8_MOE_TP8_DEFAULT_SLOTS)
     # moe_persistent: the routed pair's GEMM1 + GEMM2 of 1-48-row calls on vLLM's
     # persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft, bitwise
     # with the NVRTC pair
@@ -121,7 +122,9 @@ TP8_LOCAL_HEADS = 8
 # mode. Served together there, at 1-8 requests of 6 rows (6-48 rows), as the tuned slot
 # list: moe_persistent 1-6 % per step faster, moe_seam on it a further 0.5-1.6 %, and
 # moe_front with draft_moe_front about 4 % at batch 1; all bitwise. At attention TP8 a
-# default start leaves all four off (listed, they run there). All four are
+# default start leaves moe_front and draft_moe_front off and takes moe_persistent and
+# moe_seam only with the routed experts at MoE TP8 (TP8_MOE_TP8_DEFAULT_SLOTS; listed,
+# all four run at any shape they build at). All four are
 # SM107_ONLY_SLOTS, so off Rubin a default start declines them. Wider calls never reach
 # them: the pair serves 1-48 rows, the seam hop B's widths, the fronts 1-8 rows.
 TP4_DECODE_DEFAULT_SLOTS = frozenset(
@@ -129,6 +132,14 @@ TP4_DECODE_DEFAULT_SLOTS = frozenset(
 )
 TP4_DECODE_LOCAL_HEADS = 16
 TP4_DECODE_MOE_PADDED = 640
+# Default-on slots a default start also takes on Rubin at attention TP8 (8 local heads)
+# with the routed experts at MoE TP8 (FlashInfer's padded intermediate width 384), keyed
+# by that shape as the TP4 decode shape is: in the batch-1 stack at attention TP8 the
+# persistent pair with its K64 MMA measured 4.3 % per step faster, and moe_seam on it a
+# further 0.7 % (n=2); both bitwise. At attention TP8 with the MoE at TP4 x EP2 (padded
+# 640), or a MoE shape not known, a default start leaves them off. SM107_ONLY_SLOTS.
+TP8_MOE_TP8_DEFAULT_SLOTS = frozenset({"moe_persistent", "moe_seam"})
+TP8_MOE_TP8_PADDED = 384
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
 # attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a
 # it recovers exactly (bitwise either way: the fused wo_a widens it in shared memory
@@ -523,16 +534,41 @@ def tp4_decode_shape(local_heads: int | None, moe_padded: int | None) -> bool:
     return local_heads == TP4_DECODE_LOCAL_HEADS and moe_padded == TP4_DECODE_MOE_PADDED
 
 
-def default_takes(slot: str, local_heads: int) -> bool:
+def tp8_moe_tp8_shape(local_heads: int | None, moe_padded: int | None) -> bool:
+    """Attention TP8's 8 local heads with the routed experts at MoE TP8 (padded 384)."""
+    return local_heads == TP8_LOCAL_HEADS and moe_padded == TP8_MOE_TP8_PADDED
+
+
+def default_takes(
+    slot: str, local_heads: int | None, moe_padded: int | None = None
+) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
-    heads: never where its code is not (SLOT_DIRECTORY); listed, always; on a default
-    start a TP8_DEFAULT_SLOTS slot at attention TP8 only, a SM107_DEFAULT_OFF_SLOTS slot
-    not on Rubin, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds
-    nothing a step could take on another layout)."""
+    heads whose routed experts have the padded intermediate width ``moe_padded`` (None:
+    no routed experts, or not known; ``decode_shape``): never where its code is not
+    (SM107_ONLY_SLOTS off Rubin); listed (or a "+slot" extra), always; on a default start
+    (SLOT_DIRECTORY); listed, always; on a default start
+    a TP8_DEFAULT_SLOTS slot at attention TP8, a TP4_DECODE_DEFAULT_SLOTS slot at the
+    TP4 decode shape (``tp4_decode_shape``) and a TP8_MOE_TP8_DEFAULT_SLOTS slot at
+    attention TP8 with the MoE at TP8 (``tp8_moe_tp8_shape``) only (a slot in more than
+    one of them at any of their shapes), a SM107_DEFAULT_OFF_SLOTS slot not on Rubin, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds nothing a
+    step could take on another layout)."""
     if slot not in SLOTS:
         return False
     if default_start():
-        if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
+        shaped = (
+            TP8_DEFAULT_SLOTS | TP4_DECODE_DEFAULT_SLOTS | TP8_MOE_TP8_DEFAULT_SLOTS
+        )
+        if slot in shaped and not (
+            (slot in TP8_DEFAULT_SLOTS and local_heads == TP8_LOCAL_HEADS)
+            or (
+                slot in TP4_DECODE_DEFAULT_SLOTS
+                and tp4_decode_shape(local_heads, moe_padded)
+            )
+            or (
+                slot in TP8_MOE_TP8_DEFAULT_SLOTS
+                and tp8_moe_tp8_shape(local_heads, moe_padded)
+            )
+        ):
             return False
         if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
             return False
