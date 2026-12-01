@@ -13,8 +13,8 @@ the candidate launches on the same GPUs and runs the same workload.
 The workload, greedy, through the chat API:
 - GSM8K, the first N test questions one at a time: every decode step is a one-request
   step, the fused path (slot mega's 8-row verify step, the draft's Markov chain);
-- GSM8K, the first N16 questions 16 at a time: the 16-128-row verify steps (slots
-  moe_nofill and moe_swap);
+- GSM8K, the first N16 questions 16 at a time: the 16-128-row verify steps (slot
+  moe_lowbatch up to 32 rows, moe_nofill and moe_swap above);
 - three pass keys, each retrieved from about 13K tokens, where the sparse attention
   selects 16 pages of 103.
 

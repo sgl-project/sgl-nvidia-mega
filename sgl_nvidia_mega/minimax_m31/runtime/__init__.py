@@ -44,6 +44,12 @@ SGLANG_READS = {
 #   MoE (runtime/mega.py, sm103/), every MoE layer two persistent launches, with a
 #   copy of the routed experts in the kernels' layout (about 1 GiB a layer, built only
 #   with this slot). Not bitwise: spec.NUMERICS states its tolerances
+# - moe_lowbatch: at 2-4 requests (16-32 rows; at 8 rows too where mega is off) every
+#   MoE layer on the low-batch FFN (moe/moe_lowbatch.py, sm103/low_batch_ffn/): SGLang's
+#   router GEMM, then one front launch (top-4, the routed input's NVFP4, the routing
+#   record), the routed NVFP4 FC1 / FC2 and the MXFP8 shared expert as persistent CuTe
+#   DSL GEMMs chained by PDL, into SGLang's deferred-finalize handoff. Not bitwise
+#   (per-tile quantization, another summation order): spec.LOWBATCH_TOLERANCES
 # - moe_nofill: at 2-16 requests (16-128 rows; at 8 rows too where mega is off) the
 #   routed experts' per-token NVFP4 input quantized into buffers built once, without
 #   the chain's fill launch (its global scale's torch.full) and allocations per MoE
@@ -54,7 +60,13 @@ SGLANG_READS = {
 #   on the alternate stream, swapping SGLang's two streams (moe/moe_swap.py). The same
 #   kernels on the same inputs: bitwise
 # - markov: a slot of the DSpark draft (DRAFT_SLOTS below)
-SHIPPED_SLOTS: tuple[str, ...] = ("mega", "moe_nofill", "moe_swap", "markov")
+SHIPPED_SLOTS: tuple[str, ...] = (
+    "mega",
+    "moe_lowbatch",
+    "moe_nofill",
+    "moe_swap",
+    "markov",
+)
 # The DSpark draft's slots: the draft spec builds them (draft.SPEC, draft_step), not
 # the target's plan, and they replace SGLang's folded proposal, the tail of the draft's
 # CUDA graph, at 1-16 requests. Not bitwise (DRAFT_TOLERANCES, in draft.NUMERICS):
@@ -74,8 +86,8 @@ NEEDS: dict[str, tuple[str, ...]] = {
     # it swaps the streams of moe_nofill's MoE
     "moe_swap": ("moe_nofill",),
 }
-# The slots whose kernels agree with SGLang's bit for bit; slot mega makes the spec's
-# numerics TOLERANCE (spec.NUMERICS)
+# The slots whose kernels agree with SGLang's bit for bit; slots mega and moe_lowbatch
+# make the spec's numerics TOLERANCE (spec.NUMERICS)
 BITWISE_SLOTS: frozenset[str] = frozenset({"moe_nofill", "moe_swap"})
 # draft slot -> {quantity: its largest difference against SGLang's proposal}
 DRAFT_TOLERANCES: dict[str, dict[str, float]] = {
@@ -211,10 +223,16 @@ def build(model: Any, hf_config: Any, ctx: Any):
 
         mega = MegaStep(model, hf_config, ctx)
     # each slot's build result (None with its slot off) and the widths it serves
-    bound: dict[str, Any] = {"moe": moe.build(model, widths, SLOTS)}
+    bound: dict[str, Any] = {
+        "moe_lowbatch": moe.build_lowbatch(model, widths, SLOTS),
+        "moe": moe.build(model, widths, SLOTS),
+    }
     bound["moe_swap"] = moe.build_swap(model, widths, SLOTS, bound["moe"])
     facts = Facts(
         mega=frozenset({ROWS}) if mega is not None else frozenset(),
+        moe_lowbatch=frozenset(
+            w for w in widths if moe.serves(bound["moe_lowbatch"], w)
+        ),
         moe_nofill=frozenset(w for w in widths if moe.serves(bound["moe"], w)),
         moe_swap=frozenset(w for w in widths if moe.serves(bound["moe_swap"], w)),
     )
@@ -229,6 +247,7 @@ def build(model: Any, hf_config: Any, ctx: Any):
     if missing:
         why = {
             "mega": "built" if mega is not None else "not requested",
+            "moe_lowbatch": _reason(bound["moe_lowbatch"]),
             "moe_nofill": _reason(bound["moe"]),
             "moe_swap": _reason(bound["moe_swap"]),
         }

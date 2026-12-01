@@ -4,8 +4,8 @@
 stock executor's step against SGLang's own forward (MiniMaxM3SparseForConditionalGeneration,
 MiniMaxM3Model and MiniMaxM3DecoderLayer forwards over recording fakes), the parity
 switch, the per-width slot plan, the slot list, and the build: slot mega at one
-request, moe_nofill and moe_swap at 2-16, the ranks' agreement on the plan and the
-refusal of a requested slot that serves no width."""
+request, moe_lowbatch at 2-4, moe_nofill and moe_swap at 5-16, the ranks' agreement on
+the plan and the refusal of a requested slot that serves no width."""
 
 import contextlib
 import unittest
@@ -24,6 +24,7 @@ from sgl_nvidia_mega.minimax_m31 import moe as m31_moe  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import plan as m31_plan  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import runtime as m31_runtime  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import spec as m31_spec  # noqa: E402
+from sgl_nvidia_mega.minimax_m31.moe import moe_lowbatch as ml  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.moe import moe_nofill as mn  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.moe import moe_swap  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.runtime import agree as m31_agree  # noqa: E402
@@ -34,6 +35,8 @@ VERIFY_WIDTHS = tuple(range(8, 129, 8))
 STOCK = m31_plan.Slots()
 MEGA = m31_plan.Slots(mega=True)
 NOFILL_SWAP = m31_plan.Slots(moe_nofill=True, moe_swap=True)
+LOWBATCH = m31_plan.Slots(moe_lowbatch=True)
+LOWBATCH_WIDTHS = (8, 16, 24, 32)
 
 
 class _Mode:
@@ -93,8 +96,9 @@ class TestPlan(CustomTestCase):
 
 
 class TestSlotPlan(CustomTestCase):
-    """plan.slots per width: mega at one request only; moe_nofill / moe_swap at their builds' widths where mega does not take the
-    step."""
+    """plan.slots per width: mega at one request only; moe_lowbatch at its build's
+    widths where mega does not take the step; moe_nofill / moe_swap at their builds'
+    widths where neither does."""
 
     def test_the_plan_by_width(self):
         every = frozenset(VERIFY_WIDTHS)
@@ -113,6 +117,32 @@ class TestSlotPlan(CustomTestCase):
         self.assertEqual(m31_plan.describe(moe), "8-128: moe_nofill, moe_swap")
         stock = m31_plan.plan(VERIFY_WIDTHS, m31_plan.Facts())
         self.assertEqual(m31_plan.describe(stock), "8-128: stock")
+        # the shipped build: mega at one request, moe_lowbatch at 2-4, the bitwise MoE
+        # slots above
+        low = frozenset(LOWBATCH_WIDTHS)
+        shipped = m31_plan.plan(
+            VERIFY_WIDTHS,
+            m31_plan.Facts(
+                mega=frozenset({8}), moe_lowbatch=low, moe_nofill=every, moe_swap=every
+            ),
+        )
+        self.assertEqual(shipped[8], MEGA)
+        self.assertEqual(
+            [w for w in VERIFY_WIDTHS if shipped[w] == LOWBATCH], [16, 24, 32]
+        )
+        self.assertEqual(
+            m31_plan.describe(shipped),
+            "8: mega; 16-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+        )
+        # without mega moe_lowbatch takes 8 rows too
+        no_mega = m31_plan.plan(
+            VERIFY_WIDTHS,
+            m31_plan.Facts(moe_lowbatch=low, moe_nofill=every, moe_swap=every),
+        )
+        self.assertEqual(
+            m31_plan.describe(no_mega),
+            "8-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+        )
 
     def test_bounds(self):
         # mega serves only 8 rows, whatever its build says
@@ -144,7 +174,9 @@ class TestSlotList(CustomTestCase):
 
     def test_the_list_and_its_two_specs(self):
         env = m31_runtime.SLOTS_ENV
-        shipped = frozenset({"mega", "moe_nofill", "moe_swap", "markov"})
+        shipped = frozenset(
+            {"mega", "moe_lowbatch", "moe_nofill", "moe_swap", "markov"}
+        )
         self.assertEqual(m31_runtime.requested_slots({}), shipped)
         self.assertEqual(m31_runtime.requested_slots({env: ""}), frozenset())
         self.assertEqual(m31_runtime.requested_slots({env: " , "}), frozenset())
@@ -164,7 +196,18 @@ class TestSlotList(CustomTestCase):
 
         shipped = m31_spec._numerics(frozenset(m31_runtime.SHIPPED_SLOTS))
         self.assertEqual(shipped.kind, NumericsKind.TOLERANCE)
-        self.assertEqual(dict(shipped.tolerances), m31_spec.MEGA_TOLERANCES)
+        self.assertEqual(
+            dict(shipped.tolerances),
+            {**m31_spec.MEGA_TOLERANCES, **m31_spec.LOWBATCH_TOLERANCES},
+        )
+        # each non-bitwise target slot brings its own steps' tolerances
+        for slots, want in (
+            ({"mega", "moe_nofill"}, m31_spec.MEGA_TOLERANCES),
+            ({"moe_lowbatch", "moe_nofill", "markov"}, m31_spec.LOWBATCH_TOLERANCES),
+        ):
+            numerics = m31_spec._numerics(frozenset(slots))
+            self.assertEqual(numerics.kind, NumericsKind.TOLERANCE)
+            self.assertEqual(dict(numerics.tolerances), want)
         # the MoE slots are bitwise; a draft slot does not change the target's steps
         for slots in ({"moe_nofill", "moe_swap", "markov"}, {"moe_nofill"}, set()):
             self.assertEqual(
@@ -482,19 +525,34 @@ class TestParity(CustomTestCase):
         self.assertIn("min_cosine=", line)
         self.assertIn("top1=", line)
 
+    def test_slot_moe_lowbatch_logs_the_tolerance_line(self):
+        # the slot is not built here, so its layers fall back to SGLang's module: the
+        # step is SGLang's, logged on the tolerance line of the slot's widths
+        calls0, out0, _ = self._run("0", plan={16: LOWBATCH})
+        calls, out, lines = self._run("1", plan={16: LOWBATCH})
+        self.assertEqual(calls, calls0 + calls0)
+        self.assertTrue(torch.equal(out.next_token_logits, out0.next_token_logits))
+        (line,) = lines
+        self.assertIn(
+            "NVIDIA megakernel parity lowbatch logits rows=16 max_abs=0 ", line
+        )
+        self.assertIn("top1=1.000 max_kl=0", line)
+
 
 # ------------------------------------------------------------------- the build
 
 
 @contextlib.contextmanager
-def _builds(slots, *, moe=None, swap=None, agree=None, mega=None):
-    """``runtime.build`` with ``slots`` requested, moe_nofill's build returning ``moe``
-    and moe_swap's ``swap``, slot mega's step ``mega`` and the ranks' agreement
-    ``agree`` (one rank: nothing to disagree with)."""
+def _builds(slots, *, moe=None, swap=None, agree=None, mega=None, lowbatch=None):
+    """``runtime.build`` with ``slots`` requested, moe_lowbatch's build returning
+    ``lowbatch`` (None: not requested), moe_nofill's ``moe`` and moe_swap's ``swap``,
+    slot mega's step ``mega`` and the ranks' agreement ``agree`` (one rank: nothing to
+    disagree with)."""
     from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
 
     with (
         patch.object(m31_runtime, "SLOTS", frozenset(slots)),
+        patch.object(m31_moe, "build_lowbatch", return_value=lowbatch),
         patch.object(m31_moe, "build", return_value=moe),
         patch.object(moe_swap, "build", return_value=swap),
         patch.object(m31_agree, "agree_tp", agree or (lambda value, what: None)),
@@ -512,19 +570,28 @@ class TestBuild(CustomTestCase):
         mega.return_value.summary.return_value = "MegaAttention"
         nofill = mn.Bound(widths=VERIFY_WIDTHS)
         swap = moe_swap.Bound(widths=VERIFY_WIDTHS)
+        lowbatch = ml.Bound(widths=LOWBATCH_WIDTHS)
         # SGLang may ask for wider steps than the megakernel covers
         ctx = SimpleNamespace(widths=tuple(range(8, 257, 8)))
-        with _builds(m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega):
+        with _builds(
+            m31_runtime.SHIPPED_SLOTS,
+            moe=nofill,
+            swap=swap,
+            mega=mega,
+            lowbatch=lowbatch,
+        ):
             built = m31_runtime.build("model", "hf", ctx)
         mega.assert_called_once_with("model", "hf", ctx)
         self.assertIs(built.mega, mega.return_value)
         self.assertEqual(built.widths, VERIFY_WIDTHS)
         self.assertEqual(built.slot_plan[8], MEGA)
+        self.assertTrue(all(built.slot_plan[w] == LOWBATCH for w in (16, 24, 32)))
         self.assertTrue(
-            all(built.slot_plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[1:])
+            all(built.slot_plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[4:])
         )
         self.assertIn(
-            "slots by width 8: mega; 16-128: moe_nofill, moe_swap", built.summary()
+            "slots by width 8: mega; 16-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+            built.summary(),
         )
         self.assertIn("mega: MegaAttention", built.summary())
         # the built object SGLang reads (BuiltMegakernel)
@@ -574,6 +641,7 @@ class TestBuild(CustomTestCase):
             m31_runtime.SHIPPED_SLOTS,
             moe=mn.Bound(widths=(8,)),
             swap=moe_swap.Bound(widths=(8,)),
+            lowbatch=ml.Bound(widths=(8,)),
         ):
             built = m31_runtime.build("model", "hf", ctx)
         self.assertEqual(built.slot_plan, {8: MEGA})
@@ -584,6 +652,7 @@ class TestBuild(CustomTestCase):
             m31_runtime.SHIPPED_SLOTS,
             moe=mn.Bound(widths=VERIFY_WIDTHS),
             swap=moe_swap.Bound(widths=VERIFY_WIDTHS),
+            lowbatch=ml.Bound(widths=LOWBATCH_WIDTHS),
             agree=lambda value, what: agreed.append((value, what)),
         ):
             m31_runtime.build("model", "hf", VERIFY)
@@ -593,6 +662,7 @@ class TestBuild(CustomTestCase):
             facts,
             m31_plan.Facts(
                 mega=frozenset({8}),
+                moe_lowbatch=frozenset(LOWBATCH_WIDTHS),
                 moe_nofill=frozenset(VERIFY_WIDTHS),
                 moe_swap=frozenset(VERIFY_WIDTHS),
             ),
@@ -621,8 +691,9 @@ class TestBuild(CustomTestCase):
         self.assertEqual(
             str(caught.exception),
             "NVIDIA megakernel: requested slots ['moe_nofill', 'moe_swap'] serve no "
-            f"width of {list(VERIFY_WIDTHS)} (mega: not requested; moe_nofill: "
-            f"{nofill.reason}; moe_swap: slot moe_nofill serves no width)",
+            f"width of {list(VERIFY_WIDTHS)} (mega: not requested; moe_lowbatch: not "
+            f"requested; moe_nofill: {nofill.reason}; moe_swap: slot moe_nofill serves "
+            "no width)",
         )
 
 

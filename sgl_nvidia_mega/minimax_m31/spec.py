@@ -3,8 +3,9 @@
 """The MiniMax-M3.1 megakernel's spec: the setups it serves and its build.
 
 One spec serves DSpark verify steps of 1-16 requests (8 rows a request, 8-128 rows) in
-one server: slot mega at one request, SGLang's step code with the bitwise MoE slots
-moe_nofill and moe_swap at 2-16 (``plan``, ``runtime``). SGLang checks the
+one server: slot mega at one request, SGLang's step code with the low-batch FFN (slot
+moe_lowbatch) at 2-4 and the bitwise MoE slots moe_nofill and moe_swap at 5-16
+(``plan``, ``runtime``). SGLang checks the
 requirements at argument resolution and the model at load
 (``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
 every rank, listing every reason. The checks of slot mega's kernels (their toolchain,
@@ -160,16 +161,35 @@ MEGA_TOLERANCES = {
 }
 
 
+# Slot moe_lowbatch's steps' logits against SGLang's forward on the same eager step
+# (SGLANG_NVIDIA_MEGAKERNEL_PARITY=1; the 16-32-row verify steps of
+# test/e2e/test_minimax_m31_parity.py's concurrent workload, on 4 x GB300), the same
+# statistics as slot mega's. LOWBATCH_TOLERANCES_TBD
+LOWBATCH_TOLERANCES = {
+    "lowbatch.logits.rel.p50": 0.0,
+    "lowbatch.logits.rel.p99": 0.0,
+    "lowbatch.logits.top1": 1.0,
+    "lowbatch.logits.kl.p50": 0.0,
+    "lowbatch.logits.kl.p99": 0.0,
+}
+
+
 def _numerics(slots: frozenset = SLOTS) -> Numerics:
-    """TOLERANCE with slot mega (its steps' tolerances above), else BITWISE: the stock
-    executor runs SGLang's modules in SGLang's order, and the other slots
-    (runtime.BITWISE_SLOTS) run SGLang's kernels with SGLang's arguments. These are the
-    target's verify steps against SGLang's on the same inputs; the DSpark draft's slots
-    change the draft tokens those steps verify, and state their tolerances in the draft
-    spec's numerics (draft.NUMERICS)."""
-    if target_slots(slots) <= BITWISE_SLOTS:
+    """TOLERANCE with slot mega or moe_lowbatch (their steps' tolerances above), else
+    BITWISE: the stock executor runs SGLang's modules in SGLang's order, and the other
+    slots (runtime.BITWISE_SLOTS) run SGLang's kernels with SGLang's arguments. These
+    are the target's verify steps against SGLang's on the same inputs; the DSpark
+    draft's slots change the draft tokens those steps verify, and state their
+    tolerances in the draft spec's numerics (draft.NUMERICS)."""
+    target = target_slots(slots)
+    if target <= BITWISE_SLOTS:
         return Numerics(kind=NumericsKind.BITWISE)
-    return Numerics(kind=NumericsKind.TOLERANCE, tolerances=MEGA_TOLERANCES)
+    tolerances = {}
+    if "mega" in target:
+        tolerances.update(MEGA_TOLERANCES)
+    if "moe_lowbatch" in target:
+        tolerances.update(LOWBATCH_TOLERANCES)
+    return Numerics(kind=NumericsKind.TOLERANCE, tolerances=tolerances)
 
 
 NUMERICS = _numerics()
@@ -196,7 +216,8 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
     """The requested slots' toolchains, by import spec only: slot mega's kernels build
     with the CUDA Python bindings and nvcc 13.4 or newer; slot markov's chain with the
     bindings and any nvcc, its noise kernel with Triton; slot moe_nofill launches
-    FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL)."""
+    FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL); slot moe_lowbatch's kernels
+    are CuTe DSL, launched through the CUDA Python bindings."""
     reasons = []
     if slots & {"mega", "markov"}:
         if not _has_module("cuda.bindings"):
@@ -209,6 +230,15 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
             reasons += [reason] if reason else []
     if "markov" in slots and not _has_module("triton"):
         reasons.append("slot markov needs Triton")
+    if "moe_lowbatch" in slots:
+        reasons += [
+            f"slot moe_lowbatch needs {what}"
+            for module, what in (
+                ("cutlass", "CuTe DSL (nvidia-cutlass-dsl)"),
+                ("cuda.bindings", "the CUDA Python bindings"),
+            )
+            if not _has_module(module)
+        ]
     if "moe_nofill" in slots:
         reasons += [
             f"slot moe_nofill needs {what}"
