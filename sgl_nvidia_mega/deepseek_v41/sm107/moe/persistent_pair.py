@@ -45,7 +45,15 @@ completes. The contract, every piece needed:
 * The shared expert's side stream ends with ``seam_join`` (a one-warp grid that waits
   for its primary and exits without triggering), so the programmatic edge stream capture
   gives that join releases the finalize only after the shared expert's grid completed:
-  the finalize reads the shared row before its own wait."""
+  the finalize reads the shared row before its own wait.
+* GEMM2 stores a tile only after its grid-dependency wait or, on the ready handoff, after
+  its acquire of the tile's ready count, which GEMM1 releases after its own wait: either
+  way after the previous hop B's finalize re-armed the rows, through the kernels between
+  them, each of which waits for its primary before it completes.
+
+At the MoE TP4 shape the seam also serves 9-48 rows (SEAM_WIDE_SHAPE): there the
+pair runs GEMM1 on the ready handoff on all but WIDE_GEMM1_RESERVE SMs, so GEMM2 and then
+the finalize start while GEMM1's last items run (as the internal tree's TP4 PD decode at 9-48 rows)."""
 
 from __future__ import annotations
 
@@ -75,6 +83,17 @@ SEAM_RESERVE = 40
 # up to 8 rows: GEMM2 on 40 fewer SMs pays off while its tiles are few (Rubin L0, MoE + hop B
 # per layer: TP8 shape 1-8 rows -7..-8%, TP4 shape 6 rows -2.6% but 16-32 rows +1%)
 SEAM_MAX_ROWS = 8
+# (HOPB_B10_WIDE_MAX_ROWS=48 on the VLLM_ROUTED pair: the TP4 PD decode at 9-48
+# rows) At the MoE TP4 shape the seam also takes the 9-48-row calls, with the pair
+# configured so that GEMM2 and the finalize run beside GEMM1's tail there: GEMM1 on the
+# ready handoff and on all but WIDE_GEMM1_RESERVE SMs, GEMM2 ready-gated into the seam on
+# all but SEAM_RESERVE. GEMM2 launches right after GEMM1's wait, its first CTAs take the
+# SMs GEMM1 leaves and work on the token tiles GEMM1 has finished, the rest land as
+# GEMM1's CTAs exit, and the last one launches the finalize onto the SMs GEMM2 leaves.
+# Past 8 rows the seam alone measured slower: GEMM2, waiting for the GEMM1 grid, ran its
+# whole body on SEAM_RESERVE fewer SMs.
+SEAM_WIDE_SHAPE = 640
+WIDE_GEMM1_RESERVE = 70
 SEAM_SENTINEL_I16 = -32768  # int16 view of BF16 0x8000
 _seam_buffers: dict[int, torch.Tensor] = {}
 
@@ -290,22 +309,45 @@ class PersistentPair:
         self.seam_rows: frozenset = frozenset()
         self.gemm2_seam = None
         self.grid2_seam = self.grid2
+        # of those, the 9-48-row calls at the MoE TP4 shape, on the wide builds
+        self.wide_rows: frozenset = frozenset()
+        self.gemm1_wide = self.gemm2_wide = None
+        self.grid1_wide = self.grid1
 
     def enable_seam(self, rows, top_k: int) -> bool:
         """Slot moe_seam: GEMM2 of the ``rows``-row calls into the armed seam
-        buffer, triggering at its start on all but SEAM_RESERVE SMs; False (unchanged)
-        unless top-k is SEAM_TOP_K. Outside a capture: allocates and compiles."""
-        rows = frozenset(r for r in rows if self.takes(r) and r <= SEAM_MAX_ROWS)
-        if top_k != SEAM_TOP_K or not rows:
+        buffer, triggering at its start on all but SEAM_RESERVE SMs: up to SEAM_MAX_ROWS
+        rows, and at the MoE TP4 shape also 9-48 rows on the wide builds (GEMM1 on
+        the ready handoff on all but WIDE_GEMM1_RESERVE SMs, GEMM2 ready-gated); False
+        (unchanged) unless top-k is SEAM_TOP_K. Outside a capture: allocates and compiles."""
+        taken = [r for r in rows if self.takes(r)]
+        narrow = frozenset(r for r in taken if r <= SEAM_MAX_ROWS)
+        wide = (
+            frozenset(r for r in taken if r > SEAM_MAX_ROWS)
+            if self.padded == SEAM_WIDE_SHAPE
+            else frozenset()
+        )
+        if top_k != SEAM_TOP_K or not (narrow or wide):
             return False
         device = self.w2.device
-        seam_buffer(device, max(rows))
+        seam_buffer(device, max(narrow | wide))
         self.gemm2_seam = _gemm2(
             device.index, self.slice, self.padded, self.packed, self.ready, True
         )
         _seam_join(device.index)
         self.grid2_seam = min(self.grid2, self._sms - SEAM_RESERVE)
-        self.seam_rows = rows
+        if wide:
+            # the ready handoff: GEMM1 triggers after its wait and counts each
+            # token tile's finished items, GEMM2's B load warp waits for its tile's count
+            self.gemm1_wide = _gemm1(
+                device.index, self.slice, self.padded, self.packed, True
+            )
+            self.gemm2_wide = _gemm2(
+                device.index, self.slice, self.padded, self.packed, True, True
+            )
+            self.grid1_wide = max(1, min(self.grid1, self._sms - WIDE_GEMM1_RESERVE))
+        self.wide_rows = wide
+        self.seam_rows = narrow | wide
         return True
 
     def seam_out(self, rows: int) -> Optional[torch.Tensor]:
@@ -340,7 +382,13 @@ class PersistentPair:
             ctas * tile_scale_bytes(self.padded), dtype=torch.uint8, device=device
         )
         stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-        self.gemm1(
+        seam = self.gemm2_seam is not None and is_seam(gemm2_rows)
+        # the 9-48-row seam calls at the MoE TP4 shape: the wide builds and grids
+        wide = seam and x_quant.size(0) in self.wide_rows
+        gemm1, grid1 = (
+            (self.gemm1_wide, self.grid1_wide) if wide else (self.gemm1, self.grid1)
+        )
+        gemm1(
             _ptr(cutlass.Float4E2M1FN, self.w13, 32),
             _ptr(cutlass.Float8E8M0FNU, self.w13_scale, 16),
             _ptr(cutlass.Float8E4M3FN, x_quant, 16),
@@ -353,12 +401,14 @@ class PersistentPair:
             Int32(self.experts),
             words,
             Int32(padded_rows),
-            Int32(self.grid1),
+            Int32(grid1),
             Int32(self.a_rows),
             stream,
         )
-        seam = self.gemm2_seam is not None and is_seam(gemm2_rows)
-        gemm2 = self.gemm2_seam if seam else self.gemm2
+        if wide:
+            gemm2 = self.gemm2_wide
+        else:
+            gemm2 = self.gemm2_seam if seam else self.gemm2
         gemm2(
             _ptr(cutlass.Float4E2M1FN, self.w2, 32),
             _ptr(cutlass.Float8E8M0FNU, self.w2_scale, 16),

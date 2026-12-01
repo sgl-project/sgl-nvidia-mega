@@ -404,7 +404,8 @@ OPT_IN_SLOTS = (
     # moe_seam: with moe_persistent and hop_b, a
     # target layer's GEMM2 of hop B's widths writes into a sentinel-armed buffer and
     # triggers at its start, so hop B's finalize polls the rows as they land and publishes
-    # before GEMM2's grid completes (sm107/moe/persistent_pair.py; bitwise)
+    # before GEMM2's grid completes; at the MoE TP4 shape past 8 rows with GEMM1
+    # on the ready handoff and an SM reserve (sm107/moe/persistent_pair.py; bitwise)
     "moe_seam",
     # moe_front (the internal tree's dsv41_moe_front, as draft_moe_front): with
     # gate_route_early and gate_route_quant, the target layers' router GEMM (top-6 over 384
