@@ -905,7 +905,8 @@ def sparse_decode(
     gather the KV before the PDL wait, only where every KV and index writer joined
     the step's stream before it (the low-ratio prepare); ``extra_after_wait``: the
     sparse indices only after it (the layer's own selection is the predecessor).
-    ``swa_head_after_wait`` (``stores_window_early``): the window's head after it.
+    ``swa_head_after_wait`` (``stores_window_early``): the window's head after it,
+    passed only where set (sm103's swap-AB has no such parameter).
     ``cluster_merge`` (slot attn_cluster_merge): merge the tiles in the kernel where
     ``swapab`` measured it faster.
     """
@@ -930,8 +931,13 @@ def sparse_decode(
         kv_before_wait=kv_before_wait,
         combine_entry_trigger=True,
         extra_after_wait=extra_after_wait,
-        swa_head_after_wait=kv_before_wait and swa_head_after_wait,
         cluster_merge=cluster_merge,
+        # sm107's swap-AB only: the stores that set it are sm107's (stores_window_early)
+        **(
+            {"swa_head_after_wait": True}
+            if kv_before_wait and swa_head_after_wait
+            else {}
+        ),
     )
 
 
