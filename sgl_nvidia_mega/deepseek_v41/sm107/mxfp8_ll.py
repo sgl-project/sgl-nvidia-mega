@@ -95,6 +95,21 @@ class RowTileMxfp8(NamedTuple):
     scale: torch.Tensor
 
 
+class RunnerTactic(NamedTuple):
+    """A BUCKET_TACTICS entry for another FlashInfer GEMM than this module's: one of
+    ``mm_mxfp8(backend="cute-dsl")``'s runners (its class name) and that runner's tactic,
+    which its user launches directly (moe/shared_ll.py ``pinned_runner``)."""
+
+    runner: str
+    tactic: tuple
+
+
+# FlashInfer's SM100 cute-dsl MXFP8 runner restricted to M <= 32 (on sm107 its narrow
+# tiles and split-K, launched with PDL), at its 8-token tile, cluster 1 x 1, swap-AB,
+# no prefetch, no split-K
+_LOW_M = "CuteDSLMxfp8GemmRunner"
+_LOW_M_N8 = ((128, 8), (1, 1), True, False, 1)
+
 # Tactics per (SM, N, K, row bucket), ahead of PINNED_TACTICS (bucket 8); a bucket is
 # the row count rounded up to a power of two.
 # 1 / 2 / 4: the GB300 table chain-picked for SGLang's autotune
@@ -103,7 +118,7 @@ class RowTileMxfp8(NamedTuple):
 # 16 / 32 / 64: BEST's row-tile pins (best of 92 / 80 at 12 / 24 / 48 rows, 16 weights
 # streaming from DRAM).
 # wqkv_a's 16 / 32 / 64 rows are unused while slot attn_qkv_a serves 1-8 rows only.
-BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
+BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic | RunnerTactic] = {
     (103, 1792, 5120, 1): (128, 8, 1, 4),
     (103, 1792, 5120, 2): (128, 9, 1, 2),
     (103, 1792, 5120, 4): (256, 1, 1, 8),
@@ -145,6 +160,17 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (107, 576, 5120, 16): (128, 8, 1, 8),
     (107, 576, 5120, 32): (128, 5, 1, 8),
     (107, 576, 5120, 64): (128, 9, 1, 4),
+    # the shared expert's TP8 down_proj (N 5120, K 288) on the folded MXFP8 (slot
+    # shared_fold_quant), at 1-16 rows: FlashInfer's low-M runner, which waits on the
+    # fold under PDL (slot shared_fold_early_release), where FlashInfer's autotune may
+    # pick its SM107 GEMM, which launches after the whole fold grid. Bitwise with it at
+    # any row count (K 288); 26% less time per call back to back under PDL at 6-8 rows.
+    # TP4's K 576 keeps FlashInfer's pick.
+    (107, 5120, 288, 1): RunnerTactic(_LOW_M, _LOW_M_N8),
+    (107, 5120, 288, 2): RunnerTactic(_LOW_M, _LOW_M_N8),
+    (107, 5120, 288, 4): RunnerTactic(_LOW_M, _LOW_M_N8),
+    (107, 5120, 288, 8): RunnerTactic(_LOW_M, _LOW_M_N8),
+    (107, 5120, 288, 16): RunnerTactic(_LOW_M, _LOW_M_N8),
 }
 # Attention TP8's wq_b (N 4096, K 1280): the indexer wq_b's shape, whose bucket-8 pin
 # above it keeps (TP4 serves it); the chain asks for these by consumer instead. Best of
@@ -198,6 +224,8 @@ def select_tactic(
     pinned = CONSUMER_TACTICS.get((consumer, sm_version, n, k, bucket))
     if pinned is None:
         pinned = BUCKET_TACTICS.get((sm_version, n, k, bucket))
+    if isinstance(pinned, RunnerTactic):  # another GEMM's pin
+        pinned = None
     if pinned is None and bucket == MAX_ROWS:
         pinned = PINNED_TACTICS.get((sm_version, n, k))
     offered = offered_tactics(n, k, min(bucket, MAX_ROWS))
