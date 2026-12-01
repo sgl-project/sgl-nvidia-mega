@@ -117,7 +117,9 @@ REQUIREMENTS = Requirements(
     # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
     isas=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset({TP}),
-    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144)
+    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144);
+    # slot mega16's sixteen-row grids take every SM, which its build checks
+    # (runtime.mega.sixteen_row_reason), leaving the slot off where they do not fit
     resident_blocks=148 if "mega" in SLOTS else 0,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=frozenset({"full", "disabled"} if parity() else {"full"}),
