@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot engram_tail on CPU: default-on, needs engram and engram_publish, reported built
-only with the prefetch's tail; before_layer leaves an Engram layer's collect to the tail
-on the text-only steps it takes; apply hands the boundary the tail's outputs, or collects
-and gates as before when the tail declines; the boundary's input is the one SGLang's
-combine short-circuits to; the gate's constants round as Triton rounds them."""
+"""Slot engram_tail on CPU: default-on at attention TP8, needs engram and
+engram_publish, reported built only with the prefetch's tail; before_layer leaves an
+Engram layer's collect to the tail on the text-only steps it takes; apply hands the
+boundary the tail's outputs, or collects and gates as before when the tail declines; the
+boundary's input is the one SGLang's combine short-circuits to; the gate's constants
+round as Triton rounds them."""
 
 import struct
 from types import SimpleNamespace
@@ -20,7 +21,8 @@ def test_the_slot_runs_by_default_and_needs_engram_publish(monkeypatch):
     assert "engram_tail" in runtime.DEFAULT_ON_SLOTS
     assert "engram_tail" not in runtime.OPT_IN_SLOTS
     assert "engram_tail" not in runtime.NUMERICS_CHANGE_SLOTS
-    assert "engram_tail" not in runtime.TP8_DEFAULT_SLOTS
+    # a default start takes it at attention TP8 only
+    assert "engram_tail" in runtime.TP8_DEFAULT_SLOTS
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram", "engram_tail"}))
     assert any("needs slot 'engram_publish'" in r for r in runtime.slot_reasons())
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram_publish", "engram_tail"}))

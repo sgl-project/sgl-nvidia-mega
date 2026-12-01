@@ -69,11 +69,9 @@ def build(model, ctx, group):
         bound = Bound(None, "stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     else:
         publish = "engram_publish" in runtime.SLOTS
-        # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
-        split_wkv = runtime.default_takes(
-            "engram_split_wkv",
-            model.model.layers[model.model.start_layer].self_attn.n_local_heads,
-        )
+        heads = model.model.layers[model.model.start_layer].self_attn.n_local_heads
+        # a default start takes these at attention TP8 only (TP8_DEFAULT_SLOTS)
+        split_wkv = runtime.default_takes("engram_split_wkv", heads)
         wkv_ll = "engram_wkv_ll" in runtime.SLOTS
         fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS
         bound = Bound(
@@ -83,7 +81,7 @@ def build(model, ctx, group):
                 group,
                 publish=publish,
                 split_wkv=split_wkv,
-                tail="engram_tail" in runtime.SLOTS,
+                tail=runtime.default_takes("engram_tail", heads),
                 wkv_ll=wkv_ll,
                 fused_gate=fused_gate,
             )

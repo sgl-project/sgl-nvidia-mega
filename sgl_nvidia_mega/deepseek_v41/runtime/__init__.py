@@ -123,7 +123,9 @@ DEFAULT_ON_SLOTS = (
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
 # batch 1, and seeded T=1 outputs changed (attn_cluster_merge and draft_final_collapse do
-# not build there: 8 local heads only, no draft hop); listed, they run at TP4 too
+# not build there: 8 local heads only, no draft hop); engram_tail was measured at
+# attention TP8 only (at TP4 it builds only where a WKV column quarter is SGLang's GEMM
+# bit for bit, which it is not on Rubin); listed, they run at TP4 too
 TP8_DEFAULT_SLOTS = frozenset(
     {
         "attn_wo_a_fp8",
@@ -136,6 +138,7 @@ TP8_DEFAULT_SLOTS = frozenset(
         "hop_a_start_trigger",
         "target_lm_head_ll",
         "engram_split_wkv",
+        "engram_tail",
     }
 )
 TP8_LOCAL_HEADS = 8
