@@ -167,6 +167,7 @@ def test_the_step_gates_it_on_slot_attn_qnorm_defer(qkv_a_ll, slot, want):
         compressor=None,
         alt_streams=None,
         use_fused_wo_a=False,
+        n_local_heads=16,  # attention TP4 (chain.swapab_max_rows reads it)
     )
     with (
         mock.patch.object(

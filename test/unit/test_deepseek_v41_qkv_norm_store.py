@@ -247,6 +247,7 @@ def test_the_step_asks_every_chain_for_it():
         compressor=None,
         alt_streams=None,
         use_fused_wo_a=False,
+        n_local_heads=16,  # attention TP4 (chain.swapab_max_rows reads it)
     )
     with (
         mock.patch.object(

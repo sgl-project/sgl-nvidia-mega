@@ -598,6 +598,7 @@ def test_swapab_reads_the_layers_own_sparse_range_after_its_wait(
         compressor=object() if has_compressor else None,
         alt_streams=None,
         use_fused_wo_a=False,
+        n_local_heads=16,  # attention TP4 (chain.swapab_max_rows reads it)
     )
     with (
         mock.patch.object(chain, "ChainOps", lambda *a, **k: SimpleNamespace()),
