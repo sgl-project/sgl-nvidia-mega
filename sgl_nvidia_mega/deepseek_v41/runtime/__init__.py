@@ -151,6 +151,8 @@ SM107_ONLY_SLOTS = frozenset(
         # all_reduce_mhc.compile_finalize_publish(seam=)
         "moe_persistent",
         "moe_seam",
+        # sm107 attention/qnorm_defer
+        "attn_qnorm_defer",
     }
 )
 # Slots whose implementation is in the sm103 kernel directory alone, declined on Rubin
