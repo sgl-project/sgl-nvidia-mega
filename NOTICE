@@ -182,4 +182,5 @@ sgl_nvidia_mega/deepseek_v41/sm107/moe/persistent_pair_src.py (vllm-project/vllm
 FlashInfer kernel it modifies), whose compile, launch and tile-by-tile ready handoff
 sm107/moe/persistent_pair.py follows; and the router top-k and route record of 9-16 rows in one
 cluster launch in sm107/moe/src/gate_route_wide.cu and gate_route_wide.cuh, which follow
-vLLM's RoutedExpertFront and its build_record. Each file names its origin in its header.
+vLLM's RoutedExpertFront and its build_record.
+Each file names its origin in its header.

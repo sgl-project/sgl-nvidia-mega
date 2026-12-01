@@ -47,6 +47,8 @@ SGLANG_READS = {
         "routed_hidden_size",
         "quantize_routed_input",
         "_gemm1_clamp_limit_tensor",
+        # localize: the w13 parameters the bind writes (``.data``)
+        "w13_weight",
         "w13_weight_scale_inv",
         '"w2_weight_scale_inv"',
     ),
@@ -58,9 +60,23 @@ SGLANG_READS = {
         "quant_method",
         "uses_expert_location",
     ),
-    # router_experts: the layer's slots less SGLang's redundant experts
-    "srt/runtime_context.py": ("get_exec",),
-    "srt/arg_groups/fields/*.py": ("ep_num_redundant_experts",),
+    # router_experts: the layer's slots less SGLang's redundant experts;
+    # localize: the features that hold or publish the weights' addresses before the bind
+    "srt/runtime_context.py": (
+        "get_exec",
+        "get_model",
+        "get_parallel",
+        "remote_instance_transfer_engine_enabled",
+    ),
+    "srt/arg_groups/fields/*.py": (
+        "ep_num_redundant_experts",
+        '"exec.features"',
+        "weight_cache_mode",
+        "enable_memory_saver",
+        "enable_weights_cpu_backup",
+        "dwdp_size",
+        "enable_elastic_expert_backup",
+    ),
     "srt/models/deepseek_v2.py": (
         "e_score_correction_bias_vl",
         "is_hash",
@@ -480,6 +496,7 @@ def build(
     ``front``: "moe_front" (slot moe_front) or "" (none), as ``build_layers`` takes it."""
     m = model.model
     layers = [m.layers[i] for i in range(m.start_layer, m.end_layer)]
+    localize(layers, group)
     return build_layers(
         layers,
         group,
@@ -490,6 +507,98 @@ def build(
         gemm2_registers=gemm2_registers,
         gemm2_k128=gemm2_k128,
         front=front,
+    )
+
+
+def _held_elsewhere() -> str:
+    """The SGLang feature that holds, backs up or publishes the
+    weights' addresses before the megakernel binds ("" for none): a copy at a new
+    address would leave it on the old one."""
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_model,
+        get_parallel,
+        remote_instance_transfer_engine_enabled,
+    )
+
+    features = get_exec().features
+    if get_model().weight_cache_mode != "off":
+        return f"the weight cache ({get_model().weight_cache_mode})"
+    if features.enable_memory_saver:
+        return "the memory saver"
+    if features.enable_weights_cpu_backup:
+        return "the weights' CPU backup"
+    if remote_instance_transfer_engine_enabled():
+        return "remote-instance weight transfer"
+    if get_parallel().dwdp_size > 1:
+        return "DWDP"
+    if get_exec().moe.enable_elastic_expert_backup:
+        return "the elastic expert backup"
+    return ""
+
+
+def localize(layers, group) -> None:
+    """Where the wide pair serves (slots moe_persistent and moe_seam
+    at the decode shape: the TP4 decode on Rubin), place the target MoE layers' w13 and
+    scales by locality domain on GPUs with two, before anything binds their address:
+    the wide GEMM1 then takes its localized build (sm107 persistent_pair.py). Same
+    bytes, new addresses, the old copies back to the driver. Every rank agrees, or none
+    places; one log line either way. Not on the draft: its MoE is not on the wide pair."""
+    from sgl_nvidia_mega.deepseek_v41.runtime import decode_shape, default_takes
+
+    gemms = arch.kernel_module("moe.routed_expert_gemm")
+    place = getattr(gemms, "localize_w13", None)
+    if place is None:
+        return  # no localized GEMM1 on this architecture
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+        Mxfp4FlashinferTrtllmMoEMethod,
+    )
+
+    experts = [
+        layer.mlp.experts
+        for layer in layers
+        if isinstance(
+            getattr(getattr(layer.mlp, "experts", None), "quant_method", None),
+            Mxfp4FlashinferTrtllmMoEMethod,
+        )
+        and layer.mlp.alt_stream is not None
+        and not layer.mlp.num_fused_shared_experts
+    ]
+    shape = decode_shape(layers)
+    try:
+        if not (
+            default_takes("moe_persistent", *shape)
+            and default_takes("moe_seam", *shape)
+        ):
+            reason = "no wide pair at this shape (moe_persistent, moe_seam)"
+        else:
+            reason = _held_elsewhere() or gemms.localize_reason(experts)
+    except Exception as e:  # gathered, then no rank places
+        reason = f"{type(e).__name__}: {e}"
+    gathered = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, reason, group=group.cpu_group)
+    reasons = sorted({r for r in gathered if r})
+    if reasons:
+        logger.info(
+            "NVIDIA megakernel: DeepSeek-V4.1 MoE: w13 not placed by locality domain "
+            "(the wide GEMM1 stays unlocalized): %s",
+            "; ".join(reasons),
+        )
+        return
+    placed = place(experts)
+    gib = 1 << 30
+    free, reserved = placed["free"], placed["reserved"]
+    logger.info(
+        "NVIDIA megakernel: DeepSeek-V4.1 MoE: w13 of %d layers (%.2f GiB) placed by "
+        "locality domain for the localized wide GEMM1; free %.2f -> "
+        "lowest %.2f -> %.2f GiB, allocator reserved %.2f -> %.2f GiB",
+        placed["layers"],
+        placed["bytes"] / gib,
+        free[0] / gib,
+        free[1] / gib,
+        free[2] / gib,
+        reserved[0] / gib,
+        reserved[1] / gib,
     )
 
 

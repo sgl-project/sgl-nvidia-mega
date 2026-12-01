@@ -6,6 +6,9 @@
 # Modified with two of Baseten's DeepSeek-V4.1 low-batch MoE patches for Vera Rubin (see
 # NOTICE): SM107's K64 block-scaled MMA on packed E2M1 weights, and GEMM1 reading only the
 # first a_rows rows of each expert's w13.
+# GEMM1's localized scheduling: with w13
+# placed by locality domain (locality.py), each CTA takes the items whose w13 tile is in
+# its SM's domain (RoutedExpertGemm1Localized; the module docstring's last bullet).
 
 # RoutedExpertGemm is modified from LowLatencyBlockscaledGemmKernel in
 # FlashInfer (flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py,
@@ -63,10 +66,19 @@ record uses:
 * the MMAs run in ascending K order without split-K, the order of the
   TRT-LLM-gen `t128x8` tactics, so every output is bitwise theirs;
 * the accumulator has two tensor-memory stages, so the epilogue of one item
-  overlaps the MMAs of the next.
+  overlaps the MMAs of the next;
+* with ``localized`` (GEMM1 on a GPU with two locality domains), A lives in
+  alternating locality domains by 2 MB chunk (``locality.py``) and each CTA takes the
+  items whose A tile is in its SM's domain: before its grid dependency wait a CTA takes
+  a rank in a domain from one 64-bit ticket word (domain ``d`` has ``(G + 1 - d) // 2``
+  ranks; a CTA past its SM's domain's takes the other's from the top; the call's last
+  CTA zeroes the word); after it, warp 3 lists the domain's items (token tile, then m
+  tile; an m tile in the domain of the chunk holding most of it) ``rank``,
+  ``rank + cap``, .. into shared memory. Only which CTA takes which item changes, so
+  every output is bitwise the round-robin order's.
 
 Warps: 0 loads A and its scales, 1 loads B and its scales, 2 issues the MMAs,
-4-7 run the epilogue (warp 3 is idle).
+4-7 run the epilogue (warp 3 is idle, or lists a localized CTA's items).
 
 Programmatic dependent launch. GEMM1 needs the record to pick its experts, so
 all its warps wait for the kernel before it first; it then triggers its
@@ -135,6 +147,11 @@ TILE = 8  # token rows per tile
 TMEM_COLUMNS = 128
 # L2 eviction priority of the streamed weights: evict first.
 EVICT_FIRST = 0x12F0000000000000
+# ``localized``: a CTA's most items, a call's most token tiles (192 rows of top-8
+# over 384 experts) and the locality domains' chunk (2 MB: locality.CHUNK_SHIFT)
+DOMAIN_UNITS = 48
+DOMAIN_TILES = 528
+DOMAIN_CHUNK_SHIFT = 21
 
 
 def tile_scale_bytes(k: int) -> int:
@@ -163,6 +180,9 @@ class RoutedExpertGemm:
     # dependent grid when the A load warp starts instead of after its last load, so the
     # MoE finalize that polls the rows as they land is resident before the last ones do.
     trigger_at_start = False
+    # GEMM1 takes its domain's items (module docstring); ``local`` then
+    # carries the ticket word's address
+    localized = False
     # Operand types, which a subclass's ``__call__`` sets.
     a_dtype: type[cutlass.Numeric]
     b_dtype: type[cutlass.Numeric]
@@ -271,10 +291,12 @@ class RoutedExpertGemm:
         ready: Int32,
         ctas: Int32,
         stream: cuda.CUstream,
+        local: tuple = (),
     ):
         """Build the TMA atoms and launch `ctas` persistent CTAs. `sfb`
         None: the B load warp writes B's scales itself (`b_side`).
-        `ready`: the record's first ready word."""
+        `ready`: the record's first ready word. `local`: the localized GEMM1's
+        ticket word address (empty without it)."""
         self.mxf8f6f4 = self.a_dtype.width != self.b_dtype.width
         # the K32 mixed-width MMA reads sub-byte operands unpacked to a byte
         # each; the SM107 K64 form (packed_fp4) reads them packed.
@@ -365,6 +387,7 @@ class RoutedExpertGemm:
             route,
             epi,
             b_side,
+            local,
             cta_words,
             ready,
             self.cluster_layout_vmnk,
@@ -396,6 +419,7 @@ class RoutedExpertGemm:
         mRoute: cute.Tensor,
         epi: tuple,
         b_side: tuple,
+        local: tuple,
         cta_words: Int32,
         ready: Int32,
         cluster_layout_vmnk: cute.Layout,
@@ -440,6 +464,11 @@ class RoutedExpertGemm:
 
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
+        local_storage = None
+        if cutlass.const_expr(self.localized):
+            # the CTA's domain and rank (domain << 16 | rank) and item count, its
+            # items and the record's tile experts
+            local_storage = smem.allocate(local_struct())
         # The A and B load warps each arrive once per stage; the MMA warp
         # releases a stage with one commit.
         ab_pipeline = PipelineAsync.create(
@@ -491,14 +520,35 @@ class RoutedExpertGemm:
             byte_alignment=128,
         )
 
-        # This CTA's work items: b, b + G, .. below tiles * m_tiles.
+        # This CTA's work items: b, b + G, .. below tiles * m_tiles, or its
+        # domain's (localized).
+        units = None
+        if cutlass.const_expr(self.localized):
+            unit_words = cute.make_tensor(
+                local_storage.unit_words.data_ptr(), cute.make_layout(2)
+            )
+            units = cute.make_tensor(
+                local_storage.units.data_ptr(), cute.make_layout(DOMAIN_UNITS)
+            )
+            tile_experts = cute.make_tensor(
+                local_storage.tile_experts.data_ptr(), cute.make_layout(DOMAIN_TILES)
+            )
+            if warp_idx == 3:
+                self.take_rank(local, unit_words)
         if cutlass.const_expr(not self.route_before_wait):
             cute.arch.griddepcontrol_wait()
         total = mRoute[1] * self.m_tiles
         count = Int32(0)
         if bid < total:
             count = (total - 1 - bid) // grid + 1
-        if cutlass.const_expr(self.signal_ready):
+        if cutlass.const_expr(self.localized):
+            if warp_idx == 3:
+                self.domain_units(mRoute, unit_words, units, tile_experts, cta_words)
+            # The items, and every warp has read the record's tile count before warp 0
+            # triggers GEMM2.
+            cute.arch.barrier()
+            count = unit_words[1]
+        elif cutlass.const_expr(self.signal_ready):
             # Every warp has read the tile count before warp 0 triggers
             # GEMM2, which may finish before a CTA without items exits.
             cute.arch.barrier()
@@ -542,9 +592,14 @@ class RoutedExpertGemm:
             state = make_pipeline_state(PipelineUserType.Producer, AB_Stage)
             for i in cutlass.range(count, unroll=1):
                 item = bid + i * grid
+                if cutlass.const_expr(self.localized):
+                    item = units[i]
                 n_tile = item // self.m_tiles
                 m_tile = item - n_tile * self.m_tiles
-                expert = mRoute[4 + n_tile]
+                if cutlass.const_expr(self.localized):
+                    expert = tile_experts[n_tile]
+                else:
+                    expert = mRoute[4 + n_tile]
                 tAgA_item = tAgA[(None, m_tile, None, expert)]
                 tAgSFA_item = tAgSFA[(None, m_tile, None, expert)]
                 for k_tile in cutlass.range(self.k_tiles, unroll=1):
@@ -588,6 +643,7 @@ class RoutedExpertGemm:
                     b_side,
                     cta_words,
                     count,
+                    units,
                 )
             else:
                 # B and its scales, from the previous kernel.
@@ -668,6 +724,8 @@ class RoutedExpertGemm:
             state = make_pipeline_state(PipelineUserType.Consumer, Acc_Stage)
             for i in cutlass.range(count, unroll=1):
                 item = bid + i * grid
+                if cutlass.const_expr(self.localized):
+                    item = units[i]
                 n_tile = item // self.m_tiles
                 m_tile = item - n_tile * self.m_tiles
                 acc_pipeline.consumer_wait(state)
@@ -695,6 +753,116 @@ class RoutedExpertGemm:
             cute.arch.mbarrier_arrive(tmem_bar)
             cute.arch.mbarrier_wait(tmem_bar, 1)
         cute.arch.barrier()
+
+    @cute.jit
+    def take_rank(self, local: tuple, unit_words: cute.Tensor):
+        """Warp 3 of a localized CTA, before the grid dependency wait:
+        the CTA's domain and rank from the ticket word ``local[0]`` (module docstring)."""
+        (tickets,) = local
+        grid, _, _ = cute.arch.grid_dim()
+        if cute.arch.lane_idx() == 0:
+            home = (cute.arch.smid() >> 1) & 1
+            add = Int64(1) + (Int64(1) << Int64(32 + 16 * home))
+            old = atom_add_u64(tickets, add)
+            if Int32(old & Int64(0xFFFFFFFF)) == grid - 1:
+                store_u64(tickets, Int64(0))
+            ticket = Int32((old >> Int64(32 + 16 * home)) & Int64(0xFFFF))
+            home_cap = (grid + 1 - home) // 2
+            domain = home
+            rank = ticket
+            if ticket >= home_cap:
+                domain = 1 - home
+                rank = grid - home_cap - 1 - (ticket - home_cap)
+            unit_words[0] = (domain << 16) | rank
+
+    @cute.jit
+    def domain_mask(self, expert: Int32, domain: Int32) -> Int32:
+        """The m tiles of ``expert``'s A in ``domain``: that of the
+        chunk holding the middle of a tile."""
+        tile_bytes = self.cta_m * self.k * self.a_dtype.width // 8
+        expert_bytes = self.m * self.k * self.a_dtype.width // 8
+        base = Int64(expert) * expert_bytes + tile_bytes // 2
+        mask = Int32(0)
+        for m_tile in cutlass.range_constexpr(self.m_tiles):
+            at = base + m_tile * tile_bytes
+            if Int32((at >> DOMAIN_CHUNK_SHIFT) & 1) == domain:
+                mask = mask | (1 << m_tile)
+        return mask
+
+    @cute.jit
+    def domain_units(
+        self,
+        mRoute: cute.Tensor,
+        unit_words: cute.Tensor,
+        units: cute.Tensor,
+        experts: cute.Tensor,
+        cta_words: Int32,
+    ):
+        """Warp 3 of a localized CTA, after the wait: the CTA's items
+        (module docstring) and their count; the record's tile experts kept in shared
+        memory. Lane ``l`` takes tiles ``l, l + 32, ..``: a scan of their item counts in
+        the domain gives each tile's first item, from which the lane stores the CTA's
+        items in it at their place in its list (items ``rank + k cap`` are the CTA's
+        ``k``-th)."""
+        grid, _, _ = cute.arch.grid_dim()
+        lane = cute.arch.lane_idx()
+        cute.arch.sync_warp()
+        domain = unit_words[0] >> 16
+        rank = unit_words[0] & 0xFFFF
+        cap = (grid + 1 - domain) // 2
+        # The first tiles' experts load with the tile count (the record holds
+        # C >= tiles words of them).
+        first_expert = Int32(0)
+        if lane < cta_words:
+            first_expert = Int32(mRoute[4 + lane])
+        tiles = Int32(mRoute[1])
+        running = Int32(0)
+        for base in cutlass.range(0, tiles, 32, unroll=1):
+            c = base + lane
+            n = Int32(0)
+            mask = Int32(0)
+            if c < tiles:
+                expert = first_expert
+                if base > 0:
+                    expert = Int32(mRoute[4 + c])
+                experts[c] = expert
+                mask = self.domain_mask(expert, domain)
+                n = Int32(cute.arch.popc(mask))
+            total = n
+            for step in cutlass.range_constexpr(5):
+                other = cute.arch.shuffle_sync_up(total, 1 << step)
+                if lane >= (1 << step):
+                    total = total + other
+            first = running + total - n
+            j = rank
+            k = Int32(0)
+            while j < first:
+                j = j + cap
+                k = k + 1
+            while j < first + n:
+                units[k] = c * self.m_tiles + self.nth_m_tile(mask, j - first)
+                j = j + cap
+                k = k + 1
+            running = running + cute.arch.shuffle_sync(total, 31)
+        if lane == 0:
+            count = Int32(0)
+            j = rank
+            while j < running:
+                j = j + cap
+                count = count + 1
+            unit_words[1] = count
+
+    @cute.jit
+    def nth_m_tile(self, mask: Int32, nth: Int32) -> Int32:
+        """The ``nth`` set bit of ``mask`` (an m tile mask)."""
+        found = Int32(0)
+        seen = Int32(0)
+        for m_tile in cutlass.range_constexpr(self.m_tiles):
+            if (mask >> m_tile) & 1 == 1:
+                if seen == nth:
+                    found = Int32(m_tile)
+                seen = seen + 1
+        return found
 
     def _acc_layout(self, tiled_mma: cute.TiledMma) -> cute.Layout:
         """Tensor-memory layout of the staged accumulators."""
@@ -917,9 +1085,10 @@ class RoutedExpertGemm:
         b_side: tuple,
         cta_words: Int32,
         count: Int32,
+        units=None,
     ):
         """The B load warp of a subclass that gathers B's rows itself
-        (`gather_b`)."""
+        (`gather_b`); ``units``: a localized CTA's items."""
         raise NotImplementedError
 
 
@@ -1143,6 +1312,59 @@ def cp_async_4(dst: Int32, src: Int64, *, loc=None, ip=None) -> None:
         [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
         "cp.async.ca.shared.global [$0], [$1], 4;",
         "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+def local_struct():
+    """A localized GEMM1's shared memory (module docstring): its domain
+    and rank (``domain << 16 | rank``) and item count, its items, and the record's tile
+    experts."""
+    # The fields as objects: this module's postponed annotations would reach cute.struct
+    # as strings.
+    fields = {
+        "unit_words": cute.struct.MemRange[cutlass.Int32, 2],
+        "units": cute.struct.MemRange[cutlass.Int32, DOMAIN_UNITS],
+        "tile_experts": cute.struct.MemRange[cutlass.Int32, DOMAIN_TILES],
+    }
+    return cute.struct(type("LocalUnits", (), {"__annotations__": fields}))
+
+
+@dsl_user_op
+def atom_add_u64(addr: Int64, value: Int64, *, loc=None, ip=None) -> Int64:
+    """Add ``value`` to the 64-bit word at global address ``addr``
+    (relaxed, GPU scope); returns the old value."""
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Int64(value).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.relaxed.gpu.global.add.u64 $0, [$1], $2;",
+            "=l,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def store_u64(addr: Int64, value: Int64, *, loc=None, ip=None) -> None:
+    """Store the 64-bit ``value`` at global address ``addr``
+    (relaxed, GPU scope)."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int64(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.u64 [$0], $1;",
+        "l,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1383,6 +1605,46 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         hidden), `b_scale_ptr` its scales as Uint32 words (rows, hidden /
         128); H (`h_rows`, padded) as Uint16 pairs; HS in the per-tile
         layout; `clamp` FP32 per expert; `ctas` persistent CTAs."""
+        self._call(
+            a_ptr,
+            sfa_ptr,
+            b_ptr,
+            b_scale_ptr,
+            h_ptr,
+            hs_ptr,
+            route_ptr,
+            clamp_ptr,
+            rows,
+            experts,
+            cta_words,
+            h_rows,
+            ctas,
+            a_rows,
+            stream,
+            (),
+        )
+
+    @cute.jit
+    def _call(
+        self,
+        a_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        b_scale_ptr: cute.Pointer,
+        h_ptr: cute.Pointer,
+        hs_ptr: cute.Pointer,
+        route_ptr: cute.Pointer,
+        clamp_ptr: cute.Pointer,
+        rows: Int32,
+        experts: Int32,
+        cta_words: Int32,
+        h_rows: Int32,
+        ctas: Int32,
+        a_rows: Int32,
+        stream: cuda.CUstream,
+        local: tuple,
+    ):
+        """``__call__``'s body; ``local``: (tickets,) of the localized build."""
         self.a_dtype = a_ptr.value_type
         self.b_dtype = b_ptr.value_type
         self.sf_dtype = sfa_ptr.value_type
@@ -1429,6 +1691,7 @@ class RoutedExpertGemm1(RoutedExpertGemm):
             ready,
             ctas,
             stream,
+            local,
         )
 
     @cute.jit
@@ -1447,8 +1710,10 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         b_side: tuple,
         cta_words: Int32,
         count: Int32,
+        units=None,
     ):
-        """Gather each item's tile rows of `x` and their scales into B.
+        """Gather each item's tile rows of `x` and their scales into B
+        (``units``: a localized CTA's items).
 
         Per stage, lane `l` copies the 16-byte chunk `l % 16` of tile rows
         `l // 16 + 2 j` (`j < 4`) with `cp.async`, to its address under
@@ -1482,6 +1747,8 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         newer = Int32(-1)
         for i in cutlass.range(count, unroll=1):
             item = bid + i * grid
+            if cutlass.const_expr(self.localized):
+                item = units[i]
             n_tile = item // self.m_tiles
             row0 = n_tile * TILE
             valid = mRoute[4 + cta_words + n_tile] - row0
@@ -1635,3 +1902,52 @@ class RoutedExpertGemm1(RoutedExpertGemm):
                         + pad_row * 16
                         + pad_block % 4
                     ] = Uint8(127)
+
+
+class RoutedExpertGemm1Localized(RoutedExpertGemm1):
+    """GEMM1 with localized scheduling
+    (module docstring): w13 placed by locality domain (``locality.relocate_by_chunks``),
+    ``tickets`` the address of a zeroed 64-bit word (each call's last CTA zeroes it
+    again). Bitwise :class:`RoutedExpertGemm1`: the same items, each on another CTA."""
+
+    localized = True
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        b_scale_ptr: cute.Pointer,
+        h_ptr: cute.Pointer,
+        hs_ptr: cute.Pointer,
+        route_ptr: cute.Pointer,
+        clamp_ptr: cute.Pointer,
+        tickets: Int64,
+        rows: Int32,
+        experts: Int32,
+        cta_words: Int32,
+        h_rows: Int32,
+        ctas: Int32,
+        a_rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        """As :class:`RoutedExpertGemm1`, plus the ticket word's address."""
+        self._call(
+            a_ptr,
+            sfa_ptr,
+            b_ptr,
+            b_scale_ptr,
+            h_ptr,
+            hs_ptr,
+            route_ptr,
+            clamp_ptr,
+            rows,
+            experts,
+            cta_words,
+            h_rows,
+            ctas,
+            a_rows,
+            stream,
+            (tickets,),
+        )

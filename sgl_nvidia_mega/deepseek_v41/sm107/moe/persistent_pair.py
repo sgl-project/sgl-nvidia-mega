@@ -53,16 +53,28 @@ completes. The contract, every piece needed:
 
 At the MoE TP4 shape the seam also serves 9-48 rows (SEAM_WIDE_SHAPE): there the
 pair runs GEMM1 on the ready handoff on all but WIDE_GEMM1_RESERVE SMs, so GEMM2 and then
-the finalize start while GEMM1's last items run (as the internal tree's TP4 PD decode at 9-48 rows)."""
+the finalize start while GEMM1's last items run (as the internal tree's TP4 PD decode at 9-48 rows).
+
+On a GPU with two locality domains
+(VR200) that wide GEMM1 is the localized build (persistent_pair_src's last docstring
+bullet): the MoE bind places w13 and its scales by locality domain (``localize_w13``,
+locality.py) before anything reads their addresses, and each GEMM1 CTA takes the items
+whose w13 tile is in its SM's domain, which it streams faster than interleaved memory.
+Bitwise the round-robin build: the same items, each on another CTA. Every other build
+(1-8 rows, MoE TP8, the draft's) is unchanged and reads the same bytes at their new
+address."""
 
 from __future__ import annotations
 
+import logging
 from functools import cache
 from typing import Optional
 
 import cuda.bindings.driver as _cuda
 import cutlass.cute as _cute
 import torch
+
+logger = logging.getLogger(__name__)
 
 HIDDEN = 5120
 TILE = 8
@@ -94,6 +106,9 @@ SEAM_MAX_ROWS = 8
 # whole body on SEAM_RESERVE fewer SMs.
 SEAM_WIDE_SHAPE = 640
 WIDE_GEMM1_RESERVE = 70
+# the wide GEMM1's localized build: the top-k and expert count it serves
+LOCALIZED_TOP_K = 6
+LOCALIZED_EXPERTS = 384
 SEAM_SENTINEL_I16 = -32768  # int16 view of BF16 0x8000
 _seam_buffers: dict[int, torch.Tensor] = {}
 
@@ -163,6 +178,94 @@ def _gemm1(device_index: int, slice_: int, padded: int, packed: bool, ready: boo
             Int32(1),
             make_fake_stream(),
         )
+
+
+@cache
+def _gemm1_localized(device_index: int, slice_: int, padded: int):
+    """The wide GEMM1 (packed, ready handoff) with localized scheduling:
+    RoutedExpertGemm1Localized, which takes the device's ticket word after ``clamp``."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+    from cutlass.cute.runtime import make_fake_stream
+
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe.persistent_pair_src import (
+        RoutedExpertGemm1Localized,
+    )
+
+    k1, s1, _, _ = PACKED_TILING
+    gemm = RoutedExpertGemm1Localized(HIDDEN, slice_, padded, k1, s1, packed_fp4=True)
+    gemm.signal_ready = True
+    with torch.cuda.device(device_index):
+        return cute.compile(
+            gemm,
+            _fake(cutlass.Float4E2M1FN, 32),
+            _fake(cutlass.Float8E8M0FNU, 16),
+            _fake(cutlass.Float8E4M3FN, 16),
+            _fake(cutlass.Uint32, 16),
+            _fake(cutlass.Uint16, 16),
+            _fake(cutlass.Uint8, 16),
+            _fake(cutlass.Int32, 16),
+            _fake(cutlass.Float32, 16),
+            Int64(0),
+            Int32(1),
+            Int32(MAX_EXPERTS),
+            Int32(4),
+            Int32(TILE),
+            Int32(1),
+            Int32(1),
+            make_fake_stream(),
+        )
+
+
+@cache
+def tickets(device_index: int) -> torch.Tensor:
+    """The localized GEMM1's ticket word on a device, zeroed (each
+    call's last CTA zeroes it again). One word a device: the localized GEMM1 calls of a
+    device never overlap (one decode stream, the target's layers only). Allocated at
+    bind, never inside a capture."""
+    return torch.zeros(1, dtype=torch.int64, device=torch.device("cuda", device_index))
+
+
+@cache
+def most_domain_m_tiles(experts: int, slice_: int, padded: int) -> int:
+    """The most m tiles of one expert's w13 that the localized GEMM1
+    puts in one locality domain (persistent_pair_src's ``domain_mask``)."""
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe.persistent_pair_src import (
+        DOMAIN_CHUNK_SHIFT,
+    )
+
+    tiles = m_tiles(slice_)
+    tile_bytes, expert_bytes = 128 * HIDDEN // 2, 2 * padded * HIDDEN // 2
+    most = 0
+    for e in range(experts):
+        for d in (0, 1):
+            mids = (
+                e * expert_bytes + tile_bytes // 2 + t * tile_bytes
+                for t in range(tiles)
+            )
+            most = max(most, sum(((at >> DOMAIN_CHUNK_SHIFT) & 1) == d for at in mids))
+    return most
+
+
+def localized_fits(
+    rows: int, grid: int, top_k: int, experts: int, slice_: int, padded: int
+) -> bool:
+    """Whether the localized GEMM1 of up to ``rows`` rows on ``grid``
+    CTAs fits its shared-memory lists: the record's tiles (DOMAIN_TILES) and a CTA's items
+    (DOMAIN_UNITS) even if every tile's expert put its most m tiles in one domain, which
+    has ``grid // 2`` ranks."""
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe.persistent_pair_src import (
+        DOMAIN_TILES,
+        DOMAIN_UNITS,
+    )
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe.routed_expert_gemm import max_ctas
+
+    tiles = max_ctas(rows, top_k, experts)
+    most = most_domain_m_tiles(experts, slice_, padded)
+    return (
+        tiles <= DOMAIN_TILES and -(-tiles * most // max(1, grid // 2)) <= DOMAIN_UNITS
+    )
 
 
 @cache
@@ -272,6 +375,74 @@ def seam_join(device: torch.device) -> None:
     _seam_join(index)(cuda.CUstream(torch.cuda.current_stream(device).cuda_stream))
 
 
+def localize_reason(experts_list) -> str:
+    """Why the MoE bind does not place these layers' w13 by locality
+    domain ("" when it does): the localized GEMM1 serves the wide pair at the MoE TP4
+    shape with every expert held, on SM107 with two locality domains."""
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe import locality
+
+    if not experts_list:
+        return "no routed MoE layer"
+    device = experts_list[0].w13_weight.device
+    if torch.cuda.get_device_capability(device) != (10, 7):
+        return "not SM107 (the localized GEMM1 is the packed build)"
+    domains = locality.domain_count(device.index)
+    if domains != 2:
+        return f"{domains} locality domain(s)"
+    want = (LOCALIZED_EXPERTS, 2 * SEAM_WIDE_SHAPE, HIDDEN // 2)
+    for experts in experts_list:
+        w13, scales = experts.w13_weight, experts.w13_weight_scale_inv
+        if tuple(w13.shape) != want or w13.element_size() != 1:
+            return f"w13 {tuple(w13.shape)} {w13.dtype}, not {want} bytes"
+        if scales.element_size() != 1 or int(scales.size(0)) != LOCALIZED_EXPERTS:
+            return f"w13 scales {tuple(scales.shape)} {scales.dtype}"
+        if not (w13.is_contiguous() and scales.is_contiguous()):
+            return "w13 or its scales not contiguous"
+        if int(experts.top_k) != LOCALIZED_TOP_K:
+            return f"top-{experts.top_k}"
+    return ""
+
+
+def localize_w13(experts_list) -> dict:
+    """Place each layer's w13 and its scales by locality domain
+    (locality.relocate_by_chunks): copies at new addresses, written back to the layer's
+    parameters (``.data``), so every reader that takes the address afterwards (the
+    pair's builds, the NVRTC pair, SGLang's own MoE, CUDA graphs) reads the copy, the
+    same bytes. Each layer's old copy goes back to the driver before the next layer's
+    is placed. A tensor already placed is kept (a second bind places nothing). Returns
+    the layers and bytes placed and the device's free memory (before, lowest during,
+    after) and the caching allocator's reserved bytes (before, after)."""
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe import locality
+
+    device = experts_list[0].w13_weight.device
+    torch.cuda.synchronize(device)
+    free0 = lowest = torch.cuda.mem_get_info(device)[0]
+    reserved0 = torch.cuda.memory_reserved(device)
+    layers = placed = 0
+    for experts in experts_list:
+        moved = False
+        for name in ("w13_weight", "w13_weight_scale_inv"):
+            param = getattr(experts, name)
+            if locality.is_relocated(param):
+                continue
+            copy = locality.relocate_by_chunks(param.data.view(torch.uint8))
+            param.data = copy.view(param.dtype)
+            placed += copy.numel()
+            moved = True
+        if moved:
+            layers += 1
+            torch.cuda.synchronize(device)
+            lowest = min(lowest, torch.cuda.mem_get_info(device)[0])
+            torch.cuda.empty_cache()
+    torch.cuda.synchronize(device)
+    return {
+        "layers": layers,
+        "bytes": placed,
+        "free": (free0, lowest, torch.cuda.mem_get_info(device)[0]),
+        "reserved": (reserved0, torch.cuda.memory_reserved(device)),
+    }
+
+
 def applies(padded: int, experts: int) -> bool:
     """The persistent pair serves this layer shape."""
     return padded in SHAPES and 0 < experts <= MAX_EXPERTS and experts % 32 == 0
@@ -313,6 +484,8 @@ class PersistentPair:
         self.wide_rows: frozenset = frozenset()
         self.gemm1_wide = self.gemm2_wide = None
         self.grid1_wide = self.grid1
+        # the wide GEMM1 is the localized build (enable_seam)
+        self.localized = False
 
     def enable_seam(self, rows, top_k: int) -> bool:
         """Slot moe_seam: GEMM2 of the ``rows``-row calls into the armed seam
@@ -339,16 +512,42 @@ class PersistentPair:
         if wide:
             # the ready handoff: GEMM1 triggers after its wait and counts each
             # token tile's finished items, GEMM2's B load warp waits for its tile's count
-            self.gemm1_wide = _gemm1(
-                device.index, self.slice, self.padded, self.packed, True
-            )
+            self.grid1_wide = max(1, min(self.grid1, self._sms - WIDE_GEMM1_RESERVE))
+            # where the bind placed w13 by locality domain, the
+            # localized build of that GEMM1 (module docstring)
+            self.localized = self.localizes(max(wide), top_k)
+            if self.localized:
+                tickets(device.index)
+                self.gemm1_wide = _gemm1_localized(
+                    device.index, self.slice, self.padded
+                )
+            else:
+                self.gemm1_wide = _gemm1(
+                    device.index, self.slice, self.padded, self.packed, True
+                )
             self.gemm2_wide = _gemm2(
                 device.index, self.slice, self.padded, self.packed, True, True
             )
-            self.grid1_wide = max(1, min(self.grid1, self._sms - WIDE_GEMM1_RESERVE))
         self.wide_rows = wide
         self.seam_rows = narrow | wide
         return True
+
+    def localizes(self, rows: int, top_k: int) -> bool:
+        """The wide GEMM1 of up to ``rows`` rows takes the localized
+        build: w13 starts at a copy placed by locality domain (``localize_w13``), at
+        the MoE TP4 shape with every expert held, packed, and the lists fit."""
+        from sgl_nvidia_mega.deepseek_v41.sm107.moe import locality
+
+        return (
+            self.packed
+            and self.padded == SEAM_WIDE_SHAPE
+            and top_k == LOCALIZED_TOP_K
+            and self.experts == LOCALIZED_EXPERTS
+            and locality.is_relocated(self.w13)
+            and localized_fits(
+                rows, self.grid1_wide, top_k, self.experts, self.slice, self.padded
+            )
+        )
 
     def seam_out(self, rows: int) -> Optional[torch.Tensor]:
         """GEMM2's output for a ``rows``-row call: a prefix of the armed seam buffer, or
@@ -360,6 +559,43 @@ class PersistentPair:
     def takes(self, rows: int) -> bool:
         """Whether a call of ``rows`` rows runs on the pair (else the NVRTC pair)."""
         return 1 <= rows <= MAX_ROWS
+
+    def gemm1_into(
+        self, x_quant, x_scale, record, ctas: int, h_values, h_scales, wide: bool
+    ) -> None:
+        """GEMM1 of a call over ``record`` (``ctas`` token tiles) into ``h_values`` /
+        ``h_scales``: the wide build and grid (``wide``: a 9-48-row seam call at the MoE
+        TP4 shape; localized where ``localized``) or the narrow one."""
+        import cuda.bindings.driver as cuda
+        import cutlass
+        from cutlass import Int32, Int64
+
+        device = x_quant.device
+        stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+        gemm1, grid1 = (
+            (self.gemm1_wide, self.grid1_wide) if wide else (self.gemm1, self.grid1)
+        )
+        local = ()
+        if wide and self.localized:
+            local = (Int64(tickets(device.index).data_ptr()),)
+        gemm1(
+            _ptr(cutlass.Float4E2M1FN, self.w13, 32),
+            _ptr(cutlass.Float8E8M0FNU, self.w13_scale, 16),
+            _ptr(cutlass.Float8E4M3FN, x_quant, 16),
+            _ptr(cutlass.Uint32, x_scale, 16),
+            _ptr(cutlass.Uint16, h_values, 16),
+            _ptr(cutlass.Uint8, h_scales, 16),
+            _ptr(cutlass.Int32, record, 16),
+            _ptr(cutlass.Float32, self.clamp, 16),
+            *local,
+            Int32(x_quant.size(0)),
+            Int32(self.experts),
+            Int32((ctas + 3) // 4 * 4),
+            Int32(TILE * ctas),
+            Int32(grid1),
+            Int32(self.a_rows),
+            stream,
+        )
 
     def __call__(self, x_quant, x_scale, record, ctas: int, gemm2_rows):
         """GEMM1 + GEMM2 of a 1-48-row call over ``record`` (``ctas`` token tiles) into
@@ -385,26 +621,7 @@ class PersistentPair:
         seam = self.gemm2_seam is not None and is_seam(gemm2_rows)
         # the 9-48-row seam calls at the MoE TP4 shape: the wide builds and grids
         wide = seam and x_quant.size(0) in self.wide_rows
-        gemm1, grid1 = (
-            (self.gemm1_wide, self.grid1_wide) if wide else (self.gemm1, self.grid1)
-        )
-        gemm1(
-            _ptr(cutlass.Float4E2M1FN, self.w13, 32),
-            _ptr(cutlass.Float8E8M0FNU, self.w13_scale, 16),
-            _ptr(cutlass.Float8E4M3FN, x_quant, 16),
-            _ptr(cutlass.Uint32, x_scale, 16),
-            _ptr(cutlass.Uint16, h_values, 16),
-            _ptr(cutlass.Uint8, h_scales, 16),
-            _ptr(cutlass.Int32, record, 16),
-            _ptr(cutlass.Float32, self.clamp, 16),
-            Int32(x_quant.size(0)),
-            Int32(self.experts),
-            words,
-            Int32(padded_rows),
-            Int32(grid1),
-            Int32(self.a_rows),
-            stream,
-        )
+        self.gemm1_into(x_quant, x_scale, record, ctas, h_values, h_scales, wide)
         if wide:
             gemm2 = self.gemm2_wide
         else:

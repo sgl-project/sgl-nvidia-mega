@@ -130,6 +130,22 @@ def max_ctas(rows: int, top_k: int, experts: int) -> int:
     return filled + (slots - filled) // TILE
 
 
+def localize_reason(experts_list) -> str:
+    """Why the MoE bind does not place these layers' w13 by locality
+    domain for the wide pair's localized GEMM1 ("" when it does; persistent_pair)."""
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe import persistent_pair
+
+    return persistent_pair.localize_reason(experts_list)
+
+
+def localize_w13(experts_list) -> dict:
+    """Place these layers' w13 and scales by locality domain
+    (persistent_pair.localize_w13); the bind's memory figures."""
+    from sgl_nvidia_mega.deepseek_v41.sm107.moe import persistent_pair
+
+    return persistent_pair.localize_w13(experts_list)
+
+
 def cta_words(ctas: int) -> int:
     return (ctas + 3) // 4 * 4
 

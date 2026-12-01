@@ -951,11 +951,17 @@ def _bind_seam(bound: dict, group) -> None:
             "NVIDIA megakernel: slot moe_seam: "
             + ("; ".join(failed) or f"the ranks disagree on the layers: {gathered}")
         )
+    slots = getattr(bound["moe"], "slots", {})
+    localized = sum(
+        bool(getattr(getattr(slots[i].gemm, "persistent", None), "localized", False))
+        for i in taken
+    )
     logging.getLogger(__name__).info(
         "NVIDIA megakernel: slot moe_seam: %d target MoE layers write GEMM2 of %s rows "
-        "into the seam",
+        "into the seam; the wide GEMM1 localized in %d",
         len(taken),
         sorted(hop.hop_b_rows) if hop is not None else [],
+        localized,
     )
 
 
