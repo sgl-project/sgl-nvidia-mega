@@ -54,6 +54,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_simulated_acceptance,
@@ -148,10 +149,12 @@ SGLANG_READS = {
         "temperatures",
     ),
     "srt/sampling/sampling_pipeline.py": (
-        "plan_verify",
-        "plan_verify(watermark_full_mask)",
+        "bind_verify",
         "adjust",
+        "adjust(host_tree)",
+        "adjust(barrier)",
     ),
+    "srt/sampling/verify_rows.py": ("VerifyRows", "block", "block(positions)"),
     "srt/sampling/verify_accept.py": (
         "num_correct_drafts",
         "accept_lens",
@@ -500,10 +503,27 @@ class K31DFlashRuntime:
         )
         block = self._prepare_block(batch, bs=bs)
         selector_sample = self._draft(block, sampling_info, bs=bs, sampled=sampled)
+        verify = (
+            self._target_worker.model_runner.sampling_pipeline.bind_verify(
+                batch,
+                VerifyRows.block(
+                    block.draft_tokens,
+                    positions=block.positions.view_as(block.draft_tokens),
+                ),
+            )
+            if sampling_info is not None
+            else None
+        )
         target_out, seq_lens_pre_verify = self._verify(batch, block)
         logits_output = target_out.logits_output
         _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
-            batch, block, logits_output, sampling_info, selector_sample, bs=bs
+            batch,
+            block,
+            logits_output,
+            sampling_info,
+            selector_sample,
+            bs=bs,
+            verify=verify,
         )
         new_seq_lens = self._commit(
             batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens
@@ -722,7 +742,7 @@ class K31DFlashRuntime:
         return target_out, seq_lens_pre_verify
 
     def _accept(
-        self, batch, block, logits_output, sampling_info, selector_sample, *, bs
+        self, batch, block, logits_output, sampling_info, selector_sample, *, bs, verify
     ) -> tuple:
         """(accept_len, commit_lens, bonus, out_tokens, new_seq_lens or None) from the
         verify's logits: the kept vocab shard, or the gathered logits of a greedy batch
@@ -739,16 +759,9 @@ class K31DFlashRuntime:
                 logits_output.next_token_logits = None
             else:
                 # SGLang's round adjusts gathered logits before its greedy argmax.
-                if sampling_info is not None:
-                    pipeline = self._target_worker.model_runner.sampling_pipeline
-                    shard, sampling_info = pipeline.plan_verify(
-                        batch, watermark_full_mask=False
-                    ).adjust(
-                        logits_output,
-                        draft_tokens=draft_tokens,
-                        positions=block.positions,
-                        host_tree=None,
-                        barrier=None,
+                if verify is not None:
+                    shard, sampling_info = verify.adjust(
+                        logits_output, host_tree=None, barrier=None
                     )
                 target_predict = torch.argmax(shard, dim=-1)
             accept = self._accept_block(

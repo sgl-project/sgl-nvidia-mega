@@ -218,10 +218,13 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             runner_ids=types.SimpleNamespace(plan=self._plan),
             attn_backend="target attention",
             sampling_pipeline=types.SimpleNamespace(
-                plan_verify=lambda batch, **kw: types.SimpleNamespace(
-                    adjust=lambda logits_output, **kw: (
-                        log("adjust")
-                        or (logits_output.next_token_logits, batch.sampling_info)
+                bind_verify=lambda batch, rows: (
+                    log("bind_verify")
+                    or types.SimpleNamespace(
+                        adjust=lambda logits_output, *, host_tree, barrier: (
+                            log("adjust")
+                            or (logits_output.next_token_logits, batch.sampling_info)
+                        )
                     )
                 )
             ),
@@ -418,6 +421,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 "bind",
                 "stage_head",
                 "draft_forward",
+                "bind_verify",
                 "prepare_verify",
                 "verify",
                 "is_deferred_shard",
@@ -597,6 +601,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self._round(runtime, self._batch(is_all_greedy=True))
         ((_, target_predict),) = [c for c in self.calls if c[0] == "accept_block"]
         self.assertEqual(target_predict.tolist(), [5] * 8)
+        self.assertLess(self.calls.index("bind_verify"), self.calls.index("verify"))
         self.assertLess(
             self.calls.index("adjust"),
             self.calls.index(("accept_block", target_predict)),
@@ -607,7 +612,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.sampling.logit_bias import LogitBiasRows
         from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-        from sglang.srt.sampling.sampling_pipeline import VerifyStep
+        from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
         from sglang.srt.speculative import dflash_worker_v2
 
         def watermark_copy(logits, **kwargs):
@@ -648,19 +653,23 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         token_ids=torch.tensor([7]),
                         values=torch.tensor([10.0]),
                     )
-                step = VerifyStep(
-                    batch=batch,
-                    facts=info.facts,
+                pipeline = SamplingPipeline(
+                    sampler=None,
                     watermark=(
                         types.SimpleNamespace(
-                            apply=watermark_copy, request_filtered_rows=None
+                            bind_verify=lambda state: types.SimpleNamespace(
+                                apply=watermark_copy, request_filtered_rows=None
+                            )
                         )
                         if copy_logits
                         else None
                     ),
                 )
-                runtime._target_worker.model_runner.sampling_pipeline = (
-                    types.SimpleNamespace(plan_verify=lambda *args, **kwargs: step)
+                step = pipeline.bind_verify(
+                    batch,
+                    self.rt.VerifyRows.block(
+                        block.draft_tokens, positions=block.positions
+                    ),
                 )
                 logits = torch.zeros(self.BLOCK, 32)
                 logits[:, 5] = 1.0
@@ -672,6 +681,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         info,
                         None,
                         bs=1,
+                        verify=step,
                     )
                 self.assertEqual(correct.tolist(), [2])
                 self.assertEqual(committed.tolist(), [3])
@@ -722,6 +732,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     batch.sampling_info,
                     (torch.zeros(1, 7, 16), torch.zeros(1, 7, 16)),
                     bs=1,
+                    verify=None,
                 )
                 self.assertEqual(correct.tolist(), [expected[0]])
                 self.assertEqual(committed.tolist(), [expected[1]])
