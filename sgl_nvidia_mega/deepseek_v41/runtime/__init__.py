@@ -252,7 +252,8 @@ SHIPPED_SLOTS = (
     "hop_b_wide",
     "early_trigger",
     # hop_b_start_trigger: the MoE post's Lamport consumer lets the next layer's
-    # first GEMM launch at its start, so its weight loads overlap the poll (bitwise)
+    # first GEMM launch at its start, so its weight loads overlap the poll (bitwise;
+    # from a FlashInfer whose low-latency GEMM waits before it reads: ll_release)
     "hop_b_start_trigger",
     "draft",
     "draft_moe",
@@ -965,7 +966,7 @@ def build(model, ctx):
 
     from sgl_nvidia_mega.deepseek_v41 import plan as slot_plan
     from sgl_nvidia_mega.deepseek_v41.attention.chain import SWAPAB_MAX_ROWS
-    from sgl_nvidia_mega.deepseek_v41.boundary import prenorm
+    from sgl_nvidia_mega.deepseek_v41.boundary import ll_release, prenorm
     from sgl_nvidia_mega.deepseek_v41.runtime import bench, embedding
     from sgl_nvidia_mega.deepseek_v41.runtime.executor import (
         PACKAGES,
@@ -1038,8 +1039,10 @@ def build(model, ctx):
         "hop_a_batch2": any(
             s.hop_a and w > slot_plan.HOP_A_BATCH1_ROWS for w, s in slots.items()
         ),
+        # from a checked FlashInfer only (boundary/ll_release.py)
         "hop_b_start_trigger": "hop_b_start_trigger" in SLOTS
-        and bound["boundary"].hop_b,
+        and bound["boundary"].hop_b
+        and not ll_release.why_not(),
         # hop B past 8 rows, with a chain that reads its row-tile rows
         "hop_b_wide": bound["boundary"].hop_b
         and any(w > slot_plan.HOP_A_BATCH1_ROWS for w in hop.hop_b_rows)
