@@ -224,7 +224,11 @@ SGLANG_MIRRORS = {
     "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": (
         "022f63bb0f5b24b8"
     ),
-    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": "23230fc181ea929e",
+    # sgl-project/sglang#47588 passes a permute platform that only the SAIL backend sets.
+    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": (
+        "23230fc181ea929e",
+        "53b7c5006253cdba",
+    ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
