@@ -8,6 +8,7 @@ from typing import Any
 import msgspec
 from sglang.srt.runtime_context import get_model, get_parallel
 
+from sgl_nvidia_mega.kimi_k31 import targets
 from sgl_nvidia_mega.kimi_k31.k3._host import BuildContext, Feature, MegakernelSpec
 from sgl_nvidia_mega.kimi_k31.k3.spec import SPEC as K3_SPEC
 from sgl_nvidia_mega.kimi_k31.k3.spec import (
@@ -103,15 +104,31 @@ def _context_reasons(context_length: int, text: Any) -> list[str]:
     return []
 
 
+def _target_reasons(cfg: Any) -> list[str]:
+    """The TP size and the draft token count the kernels of this GPU's architecture do
+    not serve."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return []
+    sm = torch.cuda.get_device_capability()
+    reasons = targets.tp_reasons(sm, int(cfg.tp_size))
+    if getattr(cfg, "speculative_algorithm", None) is not None:
+        q = int(cfg.speculative_num_draft_tokens or 0)
+        reasons += targets.verify_reasons(sm, q)
+    return reasons
+
+
 def _config_disable_reasons(cfg: Any, hf_config: Any) -> list[str]:
     if not _K31_HOST:
         return [_NO_K31_HOST]
     text = _text_config(hf_config)
+    reasons = _dsa_reasons(text) + _target_reasons(cfg)
     if getattr(cfg, "speculative_algorithm", None) is not None:
         from .verify_spec import config_disable_reasons
 
-        return _dsa_reasons(text) + config_disable_reasons(cfg, hf_config)
-    reasons = _dsa_reasons(text) + _context_reasons(int(cfg.context_length or 0), text)
+        return reasons + config_disable_reasons(cfg, hf_config)
+    reasons += _context_reasons(int(cfg.context_length or 0), text)
     if (
         (getattr(cfg, "dcp_size", 1) or 1) > 1
         or (getattr(cfg, "attn_cp_size", 1) or 1) > 1
@@ -207,7 +224,8 @@ def _build(model: Any, hf_config: Any, context: BuildContext) -> _BuiltK31:
     from sgl_nvidia_mega.kimi_k31.k3.providers import _cuda_memory, build_resources
 
     from .projection_storage import coalesce_index_projection, pitch
-    from .sm103.folded_index import PreparedIndexMla
+
+    PreparedIndexMla = targets.module("folded_index").PreparedIndexMla
 
     validate_runtime_compatibility()
     resources = build_resources(

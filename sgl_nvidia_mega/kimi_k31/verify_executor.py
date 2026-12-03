@@ -7,10 +7,12 @@ from functools import partial
 
 import torch
 
-from .sm103.k3.attn_res.prepared import join_aux
-from .sm103.k3.mla.verify_overlap import VerifyMlaIndexOverlap
+from . import targets
 from .verify_binding import VerifyStepView
 from .verify_contract import verify_keys
+
+join_aux = targets.module("k3.attn_res.prepared").join_aux
+VerifyMlaIndexOverlap = targets.module("k3.mla.verify_overlap").VerifyMlaIndexOverlap
 
 # The process's live executors: the buffer owners the draft chain's build checks its mailboxes against
 # (draft/serving.py, chain.DraftComm.assert_disjoint).
