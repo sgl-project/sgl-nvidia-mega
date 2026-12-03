@@ -5,7 +5,7 @@
 | GB300 (SM103); 148-SM B300 (SM103) with `sm148` | 4 | DSpark target verify steps of 1 to 384 rows (batch 1 to 64 at 6 rows a request); on B300, speed was measured at one request only, serving passed a GSM8K canary at client concurrency 12 and 16 with decode CUDA graphs up to batch 16 (DSpark block 5), and larger batches and other block sizes rely on the kernel tests |
 | GB300 (SM103) | 8, with the MoE at TP4 x EP2 (two trays, one NVLink domain) | The same verify widths and the DSpark draft step; served and measured at one request (DSpark block 5); larger batches rely on the world-8 kernel tests. See [TP8 + EP2](#tp8--ep2) |
 
-Larger verify steps, prefill and extend run SGLang's standard path. The draft spec provides the DSpark proposal.
+Larger verify steps, prefill and extend run SGLang's standard path. The draft spec provides the DSpark proposal. Disaggregated PD decode (`--disaggregation-mode decode`) is also admitted when prefill and decode match TP size per SGLang's DeepSeek-V4.1 DSpark PD requirement.
 
 ## Requirements
 
