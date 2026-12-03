@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from sgl_nvidia_mega.kimi_k31.k3._host import HybridStepView
+from sgl_nvidia_mega.kimi_k31.sm103.k3.moe.prepared import join_moe
 
 # Names read from SGLang internals. A contract test checks these before GPU use.
 SGLANG_READS = {
@@ -230,6 +231,7 @@ class KimiK3MegakernelExecutor:
 
         if not next_input_ready:
             resources.final.run(hidden, prefix, blocks, output)
+        join_moe(resources)
         if last_layer_id != 92:
             raise RuntimeError(f"Kimi K3 megakernel stopped at layer {last_layer_id}")
         return output

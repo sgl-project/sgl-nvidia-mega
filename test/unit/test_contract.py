@@ -13,7 +13,8 @@ SGLang into the package is listed in ``SGLANG_MOVED`` the same way: while SGLang
 defines it, both copies must be the same code; once SGLang drops it, the pin retires.
 A DFlash runtime declares the worker names it binds (``DFLASH_BINDINGS``) and the
 guard values it serves (``DFLASH_GUARDS``); SGLang's DFlash binding must bind and
-guard each by name. A file that moved between SGLang versions is named newest first,
+guard each by name, and bind all or none of the names of SGLang's own phases
+(``DFLASH_STOCK_BINDINGS``). A file that moved between SGLang versions is named newest first,
 ``"new.py|old.py"``; the first one present is checked. A read name such as
 "replication|layout" accepts either field.
 An explicitly guarded opt-in extension uses ``SGLANG_OPTIONAL_READS``: its
@@ -557,6 +558,41 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
         _assigned(binding, "GUARDS")
     )
     assert not unguarded, f"{_id(path)}: SGLang has no guard key {sorted(unguarded)}"
+    # SGLang's own phases, its corrector with the corrector's window (sglang#52165), its
+    # corrector sampler's builder, its draft KV ring and its draft window ring: an SGLang
+    # before each binds none of it, one with it binds all.
+    offered = _strings(_assigned(binding, "BINDINGS"))
+    for group in (
+        "DFLASH_STOCK_BINDINGS",
+        "DFLASH_CORRECTOR_BINDINGS",
+        "DFLASH_CORRECTOR_SAMPLER_BINDINGS",
+        "DFLASH_RING_BINDINGS",
+        "DFLASH_WINDOW_RING_BINDINGS",
+        "DFLASH_SPLIT_AUX_BINDINGS",
+    ):
+        names = _strings(_assigned(runtime, group))
+        bound = names & offered
+        assert bound in (frozenset(), names), (
+            f"{_id(path)}: SGLang binds only {sorted(bound)} of {group} {sorted(names)}"
+        )
+    # Binding the corrector and its window is what serving a corrector draft takes:
+    # SGLang's binding lifts its default corrector guard on exactly this set.
+    corrector = _strings(_assigned(runtime, "DFLASH_CORRECTOR_BINDINGS"))
+    lifted = _strings(_assigned(binding, "CORRECTOR_BINDINGS"))
+    if corrector and lifted:
+        assert corrector == lifted, (
+            f"{_id(path)}: binds {sorted(corrector)}, SGLang serves a corrector draft "
+            f"to a runtime binding {sorted(lifted)}"
+        )
+    # Binding the window ring is what serving a draft that attends rank-local over it
+    # takes: SGLang's binding lifts its default window-ring guard on exactly this set.
+    window_ring = _strings(_assigned(runtime, "DFLASH_WINDOW_RING_BINDINGS"))
+    lifted = _strings(_assigned(binding, "WINDOW_RING_BINDINGS"))
+    if window_ring and lifted:
+        assert window_ring == lifted, (
+            f"{_id(path)}: binds {sorted(window_ring)}, SGLang serves a rank-local "
+            f"window draft to a runtime binding {sorted(lifted)}"
+        )
 
 
 def _built_classes() -> dict:

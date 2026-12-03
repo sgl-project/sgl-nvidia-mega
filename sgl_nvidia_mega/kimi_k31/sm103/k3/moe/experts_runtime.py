@@ -1,5 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts_runtime.py as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the claimed,
+# static and dynamic schedule tables and helpers (CLAIMED, STATIC, DYNAMIC, static(),
+# dynamic(), PREGROUP) and run()'s `ahead` table. The rest follows the same module as
+# this package's Kimi K3 base.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): per-TP (plain decode, verify) tables, two tile pairs per claim at TP8
+# 9-64 rows, no environment switches.
 """Persistent routed experts for B<=64 (B>8: grouped units of <=8 tokens per expert)
 over one shared core and model-owned workspace. The entry wait completes the
 predecessor (incl. workspace rearm/counters) before shared state is read; output rows
@@ -19,6 +30,7 @@ from ..common.policy import batch_table
 from .experts import (
     MAX_CTAS,
     PLAN_BYTES,
+    PREFETCH_ROWS,
     ExpertsGeometry,
     ExpertsGroupKernel,
     ExpertsKernel,
@@ -42,23 +54,26 @@ def streamed(batch):
     return bool(batch_table("4-8:1").get(batch, 0))
 
 
-def pregrouped(tp, batch):
+def pregrouped(tp, batch, verify=False):
     """B>8 experts read the unit table a one-CTA kernel builds after routing, beside
     the fused shared expert (hidden at B9-32; at B64 its time after routing outlasts
-    the shared expert)."""
-    table = batch_table(PREGROUP[tp])
+    the shared expert). ``verify``: a target-verify deployment (its PREGROUP entry)."""
+    table = batch_table(PREGROUP[tp][verify])
     return batch > 8 and bool(table.get(batch, 0))
 
 
-PREGROUP = {8: "9-32:1", 16: "9-32:1"}
-# With the shared join skipped (moe.prepared.JOIN), TP8 B16 releases at entry.
-EARLY = {8: "9-16:1", 16: ""}
+# Per TP for (q = 1, verify steps). TP8 grouped batches run the claimed work list
+# (``CLAIMED``), which groups the routes in the experts kernel: a released batch groups
+# right after the routing kernel's end instead of waiting for a one-CTA kernel launched
+# behind it.
+PREGROUP = {8: ("", ""), 16: ("9-32:1", "9-32:1")}
+EARLY = {8: "", 16: ""}
 
 
-def early_group(tp, batch):
+def early_group(tp, batch, verify=False):
     """Pregrouped batches whose unit-table kernel releases the experts at its entry."""
     table = batch_table(EARLY[tp])
-    return pregrouped(tp, batch) and bool(table.get(batch, 0))
+    return pregrouped(tp, batch, verify) and bool(table.get(batch, 0))
 
 
 def stealing(batch):
@@ -66,14 +81,53 @@ def stealing(batch):
     return batch > 8 and bool(batch_table("9-64:1").get(batch, 0))
 
 
+def static(batch):
+    """Streamed B<=8 with TP8 FC2 pairs: the MMA warp walks the producer's static
+    schedule (``ExpertsKernel.consume_static``) and FC2(B) is dealt by stage count
+    (``ExpertsKernel.balance``)."""
+    return bool(batch_table(STATIC).get(batch, 0))
+
+
+def dynamic(batch):
+    """Static B<=8: FC2 tile-pair jobs claimed from a grid-wide counter
+    (``ExpertsKernel.dynamic``): CTA stream rates vary by a few us per call, so a
+    static FC2 slice leaves the slowest CTA as the kernel's tail."""
+    return static(batch) and bool(batch_table(DYNAMIC).get(batch, 0))
+
+
+# TP8 4-8 rows (GB300 one-GPU experts, bit-identical): q = 5 routings 5 rows 27.0 ->
+# 23.8 us, 8 rows 33.2 -> 28.8 us (static walk alone: 24.8 / 30.4); q = 1 routings
+# 5 rows 37.0 -> 32.2 us, 8 rows 50.5 -> 44.9 us.
+STATIC = "4-8:1"
+DYNAMIC = "4-8:1"
+
+
+def claimed_pairs(tp, batch, verify=False):
+    """FC2 tile pairs per claim of the claimed work list (``ExpertsKernel.claimed``)
+    for a grouped batch, or 0 (the static grouped engine)."""
+    return batch_table(CLAIMED[tp][verify]).get(batch, 0) if batch > 8 else 0
+
+
+# Per TP for (q = 1, verify steps): grouped batches whose experts run the claimed work
+# list, and its FC2 tile pairs per claim (bit-identical outputs: FC1 tiles keep the
+# static split's K segments and their sum order). TP8 claims two tile pairs at every
+# grouped width (GB300 one-GPU experts, q = 1, 5 and 8 routings: 9-64 rows 4-8 us
+# faster than the static engine; one pair per claim loses at 35+ rows).
+CLAIMED = {8: ("9-64:2", "9-64:2"), 16: ("", "")}
+
+
 @functools.cache
 def compile_experts(
     tp, experts, batch, grid, device, publish=False, *knobs, activation_floor=None
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
-    (B<=8 stream, pregrouped, steal, B8 plan)."""
-    defaults = (streamed(batch), False, False, False)
-    stream, grouped, steal, planned = knobs + defaults[len(knobs) :]
+    (B<=8 stream, pregrouped, steal, B8 plan, warm grouping pass, static walk, dynamic
+    FC2, claimed tile pairs, the static grid whose split cuts claimed FC1 tiles, ahead:
+    the next weights' trailing L2 prefetch table)."""
+    defaults = (streamed(batch), False, False, False, False, False, False, 0, 0, False)
+    stream, grouped, steal, planned, warm, walk, claims, claimed, cuts, ahead = (
+        knobs + defaults[len(knobs) :]
+    )
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         tp,
@@ -86,6 +140,12 @@ def compile_experts(
         steal,
         activation_floor=activation_floor,
         planned=planned,
+        warm=warm,
+        static=walk,
+        dynamic=claims,
+        claimed=claimed,
+        cut_grid=cuts,
+        prefetch=ahead,
     )
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -99,6 +159,8 @@ def compile_experts(
     maps = flat(768 if moe.paired else 256, align=64)
     tensors = (x, ids, maps, *scales, flat(moe.workspace_bytes), out)
     scalars = (c.Int32(batch), *map(c.Float32, (4, 25, 0)), *box)
+    if ahead:  # the next weights' (address, bytes) table
+        scalars += (fake((2 * PREFETCH_ROWS,), (1,), c.Int64),)
     with torch.accelerator.device_index(device):
         return cute.compile(moe, *tensors, *scalars, make_fake_stream())
 
@@ -178,6 +240,10 @@ class PersistentExperts:
         self.activation_floor = False if activation_floor is None else activation_floor
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         self.grid, self.grids = device_grids(self.tp, sms)
+        # Per batch, the grid whose static split cuts claimed FC1 tiles into K segments
+        # (default: the launch grid); a caller that launches the claimed list on fewer
+        # CTAs keeps the static engine's outputs by keeping its grid here.
+        self.cuts: dict[int, int] = {}
         scalars = (beta, linear_beta, 0)
         self.scalars = tuple(map(c.Float32, scalars))
         # The experts kernel uses maps 0-1 (L2 promotion on w13); the TP8 B1 cluster
@@ -206,28 +272,50 @@ class PersistentExperts:
         scales = (tensor(s.view(torch.uint8)) for s in (s13, s2))
         self.views = (to_cute(self.maps[:256], 64), *scales)
         self.all_maps = to_cute(self.maps, 64)  # TP8 FC2 pairs: maps 0-5
-        self.prepared = {}
+        self.prepared, self.ahead = {}, {}
 
     def prepare(
-        self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False
-    ):
+        self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False,
+        verify=False, released=False, claimed=None, walk=None, ahead=False,
+    ):  # fmt: skip
         """``publish``: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (``twoshot``: the ``common.twoshot`` push box); ``planned``: B>8 calls
         find the plan written (by the routing kernel), else run writes it from x first;
-        ``early``: the caller runs ``group`` (pregrouped batches) before ``run``."""
+        ``early``: the caller runs ``group`` (pregrouped batches) before ``run``;
+        ``verify``: a target-verify deployment (``PREGROUP``); ``released``: the routing
+        kernel releases the experts at entry, so grouped batches that group the routes
+        themselves warm the grouping up before the dependency wait. ``claimed`` / ``walk``
+        replace the tables' (``claimed_pairs``; (``static``, ``dynamic``)) for tests.
+        ``ahead``: the producers L2-prefetch a [PREFETCH_ROWS, 2] (address, bytes) table
+        (``run``'s ``ahead``) once their last weight stage is issued: the incremental
+        ``stream`` producer (B4-8 streamed, unclaimed grouped) and the claimed list's
+        (once the list is exhausted); else ignored."""
         mode = "twoshot" if twoshot else bool(publish)
-        grouped = pregrouped(self.tp, batch)
+        grouped = pregrouped(self.tp, batch, verify)
         planned_b8 = planned and plan_b8(self.tp, batch)
-        if planned_b8 and not _PLAN_B8_LOGGED:  # once, not per layer
-            _PLAN_B8_LOGGED.append(True)
-            logger.info("NVIDIA megakernel: TP8 B8 routed experts read the plan")
+        if planned_b8 and batch not in _PLAN_B8_LOGGED:  # once per batch, not per layer
+            _PLAN_B8_LOGGED.append(batch)
+            logger.info(
+                "NVIDIA megakernel: TP8 B%d routed experts read the plan", batch
+            )
         if not grouped and not _PREWAIT_LOGGED:
             _PREWAIT_LOGGED.append(True)
             logger.info(
                 "NVIDIA megakernel: routed experts route before the PDL wait (prewait)"
             )
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
-        args += (streamed(batch), grouped, stealing(batch), planned_b8)
+        if claimed is None:
+            claimed = claimed_pairs(self.tp, batch, verify)
+        claimed = claimed if self.tp == 8 and batch > 8 else 0
+        if claimed:
+            grouped = False  # the claimed engine groups the routes itself
+        warm = released and batch > 8 and not grouped
+        steal = stealing(batch) and not claimed
+        walk = (static(batch), dynamic(batch)) if walk is None else walk
+        args += (streamed(batch), grouped, steal, planned_b8, warm, *walk)
+        args += (claimed, self.cuts.get(batch, args[1]) if claimed else 0)
+        ahead = bool(ahead) and (streamed(batch) or batch > 8)
+        args += (ahead,)
         code = compile_experts(
             self.tp, self.experts, *args, activation_floor=self.activation_floor
         )
@@ -246,10 +334,11 @@ class PersistentExperts:
             )
             plan = plan[:1] if planned else plan
         if grouped:
-            release = early_group(self.tp, batch)
+            release = early_group(self.tp, batch, verify)
             grouping = compile_group(self.tp, self.experts, *args[:3], release)
             group = grouping, ws, early
         self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps, group)
+        self.ahead[batch] = ahead
 
     def group(self, ids):
         """Pregrouped batches prepared ``early``: the unit-table kernel (run it on the
@@ -265,7 +354,9 @@ class PersistentExperts:
     def grid_for(self, batch):
         return self.grids.get(batch, self.grid)
 
-    def run(self, x, ids, weights=None):
+    def run(self, x, ids, weights=None, ahead=None):
+        """``ahead``: the next weights' [PREFETCH_ROWS, 2] (address, bytes) table, for
+        batches prepared ``ahead`` (else unused)."""
         batch = x.shape[0]
         out, output, workspace, code, box, plan, maps, group = self.prepared[batch]
         output = tensor(weights) if box else output
@@ -277,5 +368,12 @@ class PersistentExperts:
         if group is not None and not group[2]:
             self.launch_group(ids, group)
         args = (source, tensor(ids), maps, *self.views[1:], workspace, output)
-        code(*args, c.Int32(batch), *self.scalars, *box, stream(self.device))
+        tail = ()
+        if self.ahead.get(batch):
+            if ahead is None:
+                raise ValueError(
+                    f"B{batch} experts were prepared ahead: pass its table"
+                )
+            tail = (to_cute(ahead.reshape(-1), 16),)
+        code(*args, c.Int32(batch), *self.scalars, *box, *tail, stream(self.device))
         return out

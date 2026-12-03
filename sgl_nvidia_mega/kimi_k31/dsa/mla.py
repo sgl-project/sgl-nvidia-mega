@@ -92,6 +92,28 @@ _CP_MAX_ROWS = 8 * max(Q8_REQUEST_BATCHES)
 _CP_WORKSPACE_BYTES = (128 << 20) + _CP_MAX_ROWS * 128 * 2048
 
 
+# The sparse core's top-k (the verify selects 2048 keys per row).
+_TOP_K = 2048
+
+
+def cp_split_window(dcp_size, top_k=_TOP_K):
+    """The ``max_seq_len`` the DCP sparse core passes to trtllm-gen: the keys one rank holds
+    of a row's top-k, ``ceil(top_k / dcp_size)`` (256 at DCP8).
+
+    trtllm-gen sizes a token-sparse row's KV split from ``max_seq_len`` alone (FlashInfer
+    fmhaKernels.cuh, computeCtaAndClusterConfig): ``ceil(min(max_seq_len, top_k) / 256)``
+    CTAs per row (twice its 128-key tile), capped by the SMs per row, merged afterwards by a
+    separate fmhaReduction kernel. Each split walks a contiguous range of the row's
+    compacted keys. The DCP KV is token-interleaved (a token lives on rank slot % DCP), so a
+    rank holds about ``top_k / dcp_size`` keys of a row and all of them fall in the first
+    of the ``min(8, SMs / CTAs)`` splits that the context length would give: the others
+    walk no key and only add the reduction. Sized from the local share, a DCP8 row runs one
+    CTA (pair) and no reduction; trtllm-gen then writes the output and softmax stats directly.
+    ``max_seq_len`` bounds nothing else in the sparse core: every row still reads all its
+    ``seq_lens`` keys, up to ``top_k``."""
+    return -(-top_k // dcp_size)
+
+
 @cache
 def _cp_workspace(device):
     from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
@@ -109,9 +131,10 @@ class CpSparseMla:
     trtllm-gen 128) over the selected keys it owns, rows compacted to the front of
     ``local_rows`` with ``counts`` of them, and returns BF16 rows with their base-2 LSE
     for the cross-rank merge (stock ``dcp_trtllm_sparse_attention``; ranks owning no
-    selected key get the zero-row fixup)."""
+    selected key get the zero-row fixup). ``split_window`` is the ``max_seq_len`` the core
+    passes (``cp_split_window``): it sizes trtllm-gen's KV split only."""
 
-    def __init__(self, device, max_context, rows, *, heads, scratch=None):
+    def __init__(self, device, max_context, rows, *, heads, dcp_size, scratch=None):
         from sglang.srt.layers.attention.dsa.dsa_dcp import trtllm_rows_per_call
 
         if heads > 128:
@@ -121,6 +144,7 @@ class CpSparseMla:
                 f"DCP sparse MLA workspace runs at most {_CP_MAX_ROWS} rows per launch"
             )
         self.max_context, self.rows, self.heads = max_context, rows, heads
+        self.split_window = min(max_context, cp_split_window(dcp_size))
         self.workspace, self.counter = _cp_workspace(device)
         self.query = row_buffer(
             scratch,
@@ -146,8 +170,8 @@ class CpSparseMla:
             qk_nope_head_dim=128,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            max_seq_len=self.max_context,
-            sparse_mla_top_k=2048,
+            max_seq_len=self.split_window,
+            sparse_mla_top_k=_TOP_K,
             bmm1_scale=scales[0],
             bmm2_scale=scales[1],
             enable_pdl=True,

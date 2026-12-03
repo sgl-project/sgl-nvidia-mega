@@ -10,9 +10,9 @@ import torch
 from sgl_nvidia_mega.kimi_k31.k3.providers import _cuda_memory, build_resources
 from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
 
-from .dflash.protocol import DRAFT_CHAINS, RUNTIME
+from .dflash.protocol import RUNTIME
 from .verify_binding import KdaVerifyWeights
-from .verify_contract import supported_query_width, verify_keys
+from .verify_contract import SERVED_BLOCKS, supported_query_width, verify_keys
 from .verify_executor import K31VerifyExecutor
 from .verify_indexer import IndexKeyWeights, PreparedVerifyIndexKey
 
@@ -30,7 +30,7 @@ def config_disable_reasons(cfg, hf_config):
         reasons.append("K31 verify requires DFLASH")
     q = int(cfg.speculative_num_draft_tokens or 0)
     if not supported_query_width(q):
-        reasons.append("K31 verify requires Q5, Q8 or Q16")
+        reasons.append("K31 verify requires Q5, Q6, Q8 or Q16")
     if not cfg.enable_linear_replayssm_spec:
         reasons.append("K31 verify requires KDA ReplaySSM spec rings")
     if cfg.enable_linear_replayssm:
@@ -49,15 +49,15 @@ def config_disable_reasons(cfg, hf_config):
     prefill_cp = bool(getattr(cfg, "enable_prefill_cp", False))
     if dcp > 1 or cp > 1 or prefill_cp:
         # Sparse verify's context-parallel path: index-K / latent KV token-strided over the
-        # whole TP group, Q5/Q8 rows (dsa/verify.py PreparedSparseVerifyMla).
+        # whole TP group, Q5/Q6/Q8 rows (dsa/verify.py PreparedSparseVerifyMla).
         if not (
             dcp == int(cfg.tp_size)
             and dcp in DCP_SIZES
-            and q in (5, 8)
+            and q in SERVED_BLOCKS
             and cp == 1
             and not prefill_cp
         ):
-            reasons.append("K31 verify supports DCP8/TP8 or DCP16/TP16 at Q5 or Q8")
+            reasons.append("K31 verify supports DCP8/TP8 or DCP16/TP16 at Q5, Q6 or Q8")
     reasons += _disaggregation_reasons(cfg)
     return reasons
 
@@ -83,6 +83,94 @@ def _disaggregation_reasons(cfg):
     return reasons
 
 
+def _row_view_of(tensor, packed, row, shape):
+    """Whether ``tensor`` is the ``shape`` row block of ``packed`` starting at ``row``."""
+    return (
+        tuple(tensor.shape) == shape
+        and tensor.dtype == packed.dtype
+        and tensor.stride() == packed.stride()
+        and tensor.data_ptr()
+        == packed.data_ptr() + row * packed.stride(0) * packed.element_size()
+    )
+
+
+def _projection_layout(weights):
+    """(MLA projection rows, (index-key row, head-gate row) or None) of the host's packed MLA projections: the
+    [qkv-a | gate] packing, or (verify_binding.FOLD_INDEX_PROJECTION) the folded [qkv-a | gate | wk | weights_proj |
+    pad] one, whose wk rows must be the indexer's own Parameter storage."""
+    from sgl_nvidia_mega.kimi_k31.k3.projection_storage import mla_pitch, rank_heads
+
+    from .verify_binding import folded_index_layout
+
+    mla = [r for r in weights.layers if r.attention_kind == 0]
+    rows = {int(r.attention[0].shape[0]) for r in mla}
+    if len(rows) != 1:
+        raise ValueError(f"K31 verify MLA projections disagree in rows: {sorted(rows)}")
+    rows = rows.pop()
+    from sglang.srt.runtime_context import get_parallel
+
+    base = mla_pitch(rank_heads(int(get_parallel().tp_size)))
+    if rows == base:
+        return rows, None
+    key, gate, folded = folded_index_layout(base)
+    if rows != folded:
+        raise ValueError(
+            f"K31 verify MLA projection has {rows} rows: [qkv-a | gate] is {base}, folded {folded}"
+        )
+    for record in mla:
+        a = record.attention
+        if not _row_view_of(a[7], a[0], key, (128, 7168)):
+            raise ValueError(
+                f"layer {record.layer_id}: the folded projection's index-key rows are not the indexer's wk"
+            )
+    return rows, (key, gate)
+
+
+class _WidthProjection:
+    """An MLA layer's folded projection for ``front`` widths, and over the packed weight's first ``rows`` rows
+    ([qkv-a | gate], same tactic as the unfolded build) for the other widths, into the same projected rows."""
+
+    def __init__(self, folded, unfolded, rows, front):
+        self.folded, self.unfolded, self.rows, self.front = (
+            folded,
+            unfolded,
+            rows,
+            front,
+        )
+
+    def run(self, x, out):
+        if x.shape[0] in self.front:
+            return self.folded.run(x, out)
+        self.unfolded.run(x, out[:, : self.rows])
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self.folded, name)
+
+
+def _split_projections(resources, rows, front):
+    """Give each folded MLA projection an unfolded companion for the widths outside ``front``."""
+    import sys
+
+    for attention in resources.attention.values():
+        if attention.kind != "mla":
+            continue
+        folded = attention.projection
+        module = sys.modules[type(folded).__module__]
+        wide = [b for b in folded.kernels if b not in front]
+        if not wide:
+            continue
+        weight = folded.weight[:rows]
+        unfolded = module.PreparedProjection(
+            weight,
+            {
+                b: module.projection_tactic("mla", b, weight.device, rows=rows)
+                for b in wide
+            },
+        ).prepare()
+        attention.projection = _WidthProjection(folded, unfolded, rows, front)
+
+
 class BuiltK31Verify:
     tensor_binding_kind = 31
     draft_sampler = None
@@ -94,12 +182,13 @@ class BuiltK31Verify:
     def dflash_runtime(self) -> str:
         """The DFlash runtime (SGLang's SupportsDFlashRuntime), by "module:attribute":
         SGLang's DFlash worker imports it at its start and builds it with this target. It
-        runs its rounds on the DFlash2 draft's megakernel chain, so it is named only once
-        a draft is built on the chain (draft/serving.py registers it); without one, or
-        with K31MK_DFLASH_RUNTIME=0, SGLang's DFlash round runs beside this target. It
-        calls prepare_sampled_accept, sampled_accept_fits, sampled_accept and kda_commit
-        below."""
-        if not DRAFT_CHAINS or not RUNTIME:
+        runs every round, each phase on the megakernel where it serves (this verify
+        always; the draft chain's head and aux where a draft is built on it) and SGLang's
+        own phase elsewhere. With K31MK_DFLASH_RUNTIME=0, SGLang's DFlash round runs
+        beside this target. It calls prepare_sampled_accept, sampled_accept_fits,
+        sampled_accept, prepare_rank0_broadcast, rank0_broadcast, kda_commit_serves and
+        kda_commit below."""
+        if not RUNTIME:
             return ""
         return "sgl_nvidia_mega.kimi_k31.dflash.runtime:K31DFlashRuntime"
 
@@ -108,7 +197,7 @@ class BuiltK31Verify:
 
         self.query_width = int(weights.query_width)
         if not supported_query_width(self.query_width):
-            raise ValueError("K31 verify requires Q5, Q8 or Q16")
+            raise ValueError("K31 verify requires Q5, Q6, Q8 or Q16")
         self.keys = verify_keys(self.query_width, weights.request_batches)
         self.request_batches = tuple(b for b, _, _ in self.keys)
         self.widths = tuple(r for _, _, r in self.keys)
@@ -119,6 +208,7 @@ class BuiltK31Verify:
             self.widths,
         )
         model = WeightModel(weights)
+        mla_rows, self.folded_index = _projection_layout(weights)
         self.resources = build_resources(
             model,
             context_length=min(2048, weights.context_length),
@@ -127,7 +217,15 @@ class BuiltK31Verify:
             query_widths=(self.query_width,),
             packed_projection_weights=tuple(model.packed),
             batches=self.widths,
+            mla_pitch=mla_rows,
         )
+        # Widths the folded index front serves; the others project [qkv-a | gate] only (bitwise the unfolded path).
+        self.front_widths = frozenset()
+        if self.folded_index is not None:
+            from .verify_binding import FRONT_MAX_ROWS
+
+            self.front_widths = frozenset(w for w in self.widths if w <= FRONT_MAX_ROWS)
+            _split_projections(self.resources, self.folded_index[0], self.front_widths)
         self.indexers = {}
         for layer in self.resources.layers:
             if not hasattr(layer.self_attn, "q_b_proj"):
@@ -153,8 +251,11 @@ class BuiltK31Verify:
         self.pool_view = None
         self._active_logged = set()
         self._kda_commit_logged = False
-        # Use-time round counts of the DFLASH sampled accept, logged at 1, 10, 100, ... rounds per process.
-        self._rounds = {"sampled accept": [0, 1]}
+        # Use-time round counts of the DFLASH sampled accept and rank-0 broadcast, logged at 1, 10, 100, ...
+        # rounds per process.
+        self._rounds = {"sampled accept": [0, 1], "rank-0 broadcast": [0, 1]}
+        # The rank-0 broadcast of SGLang's sampled accept: built by prepare_rank0_broadcast.
+        self._bcast = None
         # The DFLASH T > 0 sampled accept on the vocab shards: built by prepare_sampled_accept, which the
         # DFlash runtime calls on every rank once it knows the target's head.
         self._sampled, self._sampled_logged = None, False
@@ -195,6 +296,22 @@ class BuiltK31Verify:
                 self.executor.kda_pools[layer.layer_id] = layer.kda[0]
         self.resources.binding_fingerprint = "k31-verify-abi1"
         self._prepare_front_kda()
+        self._log_records()
+
+    def _log_records(self):
+        """The ReplaySSM record dtype the KDA verify writes, as SGLang's pool declares
+        it (rank-uniform: every rank allocates the same pool); once, on TP rank 0."""
+        from sglang.srt.runtime_context import get_parallel
+
+        pools = next(iter(self.executor.kda_pools.values()), None)
+        if pools is None or int(get_parallel().tp_rank) != 0:
+            return
+        logger.info(
+            "NVIDIA megakernel: KDA verify ReplaySSM records %s (raw k/v, as SGLang's "
+            "pool declares them; g/beta %s; KDA commit folds them as stored)",
+            str(pools.rawv.dtype).removeprefix("torch."),
+            str(pools.log_g.dtype).removeprefix("torch."),
+        )
 
     def _prepare_front_kda(self):
         # front owns this module. Missing implementation must fail loudly before
@@ -256,14 +373,24 @@ class BuiltK31Verify:
     ):
         """Build draft.sampled.SampledAccept (its multicast boxes and kernels) for a target head of
         ``vocab_size`` over TP shards of ``shard_width`` columns and the selector's ``topk`` (16 / 32),
-        at block 5 for Q5, otherwise legacy block 8 (Q8 / Q16). True when built; False (building nothing) at TP 1
-        or for a selector K or shard width its kernels do not serve. Collective: every rank, in the same order."""
+        at block 5 for Q5, otherwise legacy block 8 (Q8 / Q16). True when built; False (building nothing) at TP 1,
+        at a block its kernels are not built for (Q6), or for a selector K or shard width they do not serve.
+        Collective: every rank, in the same order."""
         from sglang.srt.runtime_context import get_parallel
 
-        from .sm103.draft.sampled import SLICE, TOPKS, SampledAccept
+        from .sm103.draft.sampled import BLOCKS, SLICE, TOPKS, SampledAccept
 
         parallel = get_parallel()
         if int(parallel.tp_size) < 2:
+            return False
+        block = 5 if self.query_width == 5 else 8
+        if self.query_width != 16 and self.query_width not in BLOCKS:
+            # Rank-uniform (the server's draft tokens): its kernels hold blocks BLOCKS only.
+            logger.info(
+                "NVIDIA megakernel: sampled accept off (block %d; it serves blocks %s)",
+                self.query_width,
+                BLOCKS,
+            )
             return False
         # Rank-uniform: the selector and the head shard are the same on every rank.
         if int(topk) not in TOPKS or int(shard_width) % SLICE:
@@ -286,7 +413,7 @@ class BuiltK31Verify:
             softcap=softcap,
             seed=int(seed),
             deadline_ns=self._sampled_deadline_ns,
-            block=5 if self.query_width == 5 else 8,
+            block=block,
             topk=int(topk),
         )
         return True
@@ -313,6 +440,48 @@ class BuiltK31Verify:
             self._sampled_logged = True
         self._count_round("sampled accept")
         return out
+
+    def prepare_rank0_broadcast(self):
+        """Build draft.sampled.Rank0Bcast (its multicast box and kernel) for the DFLASH runtime's
+        broadcast of SGLang's sampled accept. True when built; False (building nothing) at TP 1,
+        where no rank waits on another. Collective: every rank, in the same order."""
+        from sglang.srt.runtime_context import get_parallel
+
+        from .sm103.draft.sampled import Rank0Bcast
+
+        parallel = get_parallel()
+        if int(parallel.tp_size) < 2:
+            return False
+        self._bcast = Rank0Bcast(
+            parallel.tp_group.device_group,
+            torch.device("cuda", torch.cuda.current_device()),
+            int(parallel.tp_rank),
+            deadline_ns=self._sampled_deadline_ns,
+        )
+        return True
+
+    def rank0_broadcast(self, accept_len, bonus):
+        """Rank 0's accept (accept_len int32 [B], bonus int64 [B]) on every rank, in place, in one
+        multicast hop: SGLANG_SPEC_TP_SYNC's dflash-selector NCCL broadcasts without NCCL. Collective:
+        every rank, in the same order, after prepare_rank0_broadcast."""
+        self._bcast.run(accept_len, bonus)
+        if self._bcast.calls == 1:
+            logger.info(
+                "NVIDIA megakernel: rank-0 sampled-accept broadcast active (one multicast hop; "
+                "the dflash-selector NCCL broadcasts skipped)"
+            )
+        self._count_round("rank-0 broadcast")
+
+    def kda_commit_serves(self, spec_state):
+        """Whether kda_commit's kernel folds the target's speculative KDA state (its ring,
+        record dtype and verify steps; draft.commit.kda_commit_serves)."""
+        from .sm103.draft.commit import kda_commit_serves
+
+        return kda_commit_serves(
+            spec_state.replayssm_rawk,
+            spec_state.replayssm_rawv,
+            spec_state.intermediate_conv_window[0],
+        )
 
     def kda_commit(self, **kwargs):
         """Stage 3b: the post-verify KDA commit in one launch (draft.commit.kda_commit, keyword

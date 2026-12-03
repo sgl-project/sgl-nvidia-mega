@@ -1,9 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py (ExpertsKernel) as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the claimed
+# work list (scheduler warp, claimed producer and MMA walk, claimed_units / claimed_fc2,
+# segment sums), the static walk (consume_static, walk_fc1, balance), the dynamic FC2
+# claims (fc2_dynamic) and the in-kernel next-weights L2 prefetch (prefetch,
+# PREFETCH_ROWS; vLLM PR #66532). The rest of the file is this package's Kimi K3 base
+# engine, which follows the same vLLM module.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): claimed FC1 K segments cut at the static grid's boundaries
+# (cut_grid), so the outputs are bitwise the static engine's; work-list counters at
+# ExpertsGeometry.ws_claim; the unit-rows ring in free misc bytes above capacity 16; the
+# prefetch table named `ahead` (flat Int64 [2 x PREFETCH_ROWS]); the routing-plan copy at
+# TP8 5-7 rows; no environment switches.
 """Persistent routed experts: TMA producer, MXFP8 activations, FP4 x MXFP8 FC1/FC2 MMAs,
 SiTU hidden exchange and output epilogue. Capacity <= 8 keeps the batch's activations in
 SMEM; capacity > 8 (grouped) runs (expert, <= 8 tokens) units whose FC1 stages gather
 8-row slices of the grid-quantized batch."""
+
+import os
 
 import cutlass
 import cutlass.cute as cute
@@ -34,6 +52,7 @@ from ..common.primitives import (
     mx_rescale,
     pack_fp8,
     pack_pair,
+    prefetch_bulk,
     release_tmem,
     shared_address,
     smem_desc,
@@ -50,6 +69,9 @@ from ..common.twoshot import push
 from .math import routed_situ as situ
 
 shuffle = cute.arch.shuffle_sync
+
+# Rows of the experts' next-weights prefetch table (``ExpertsKernel`` ``prefetch``).
+PREFETCH_ROWS = 8
 
 
 @cute.jit
@@ -115,7 +137,10 @@ class ExpertsGeometry:
         self.ws_group = self.ws_units + 2 * 1024 * self.h_compact_bytes
         # FC2(B) tail claim counters [2 parities, MAX_CTAS] (``ExpertsKernel.steal``).
         self.ws_steal = self.ws_group + 16 + 20 * 1024
-        self.workspace_bytes = self.ws_steal + 2 * MAX_CTAS * 4
+        # Work-list counters, -1 between calls: the dynamic FC2 claim counter
+        # (``ExpertsKernel.dynamic``) and the claimed list's (``ExpertsKernel.claimed``).
+        self.ws_claim = self.ws_steal + 2 * MAX_CTAS * 4
+        self.workspace_bytes = self.ws_claim + 16
 
     def image(self, workspace, parity, unit):
         """Compact hidden image of ``unit`` in the ``parity`` half of the workspace."""
@@ -172,13 +197,31 @@ PLAN_XSF = 64 * 3584
 PLAN_BYTES = PLAN_XSF + 64 * 448
 
 
+# TP8 batches below 8 rows whose experts copy the plan too: they run the same non-grouped
+# capacity-8 engine (capacity = the next power of two), so the copy holds the bytes
+# ``quantize_x`` writes (bitwise). sgl-project/sgl-nvidia-mega#99 measured 5 rows on Rubin
+# (decode round -1.3 % at one request); on GB300 it serves the 5-7 row verifies (Q5 B1).
+# A/B switch (to be removed before merge): SGLANG_NVIDIA_MEGAKERNEL_PLAN_COPY_ROWS lists
+# the TP8 rows below 8 that copy the plan ("" = none, the previous behavior).
+PLAN_COPY_ROWS = {
+    8: tuple(
+        int(b)
+        for b in os.environ.get(
+            "SGLANG_NVIDIA_MEGAKERNEL_PLAN_COPY_ROWS", "5,6,7"
+        ).split(",")
+        if b.strip() and 0 < int(b) < 8
+    )
+}
+
+
 def plan_b8(tp, batch):
     """Whether the TP8 B8 streamed experts copy the plan the routing kernel's copy role writes (as at B>8)
     into their SMEM activation image, instead of every CTA loading the FP32 rows and quantizing them; the
     image holds the same bytes (bitwise; Rubin TP8 serving TPOT -3.42 %). The copy needs the non-grouped
-    capacity-8 engine (``copy_plan_x``, the ExpertsKernel assert). TP16 B8, the GB300 BEST path, keeps the
-    per-CTA quantization it was measured with; the plan copy there has no measurement yet."""
-    return tp == 8 and batch == 8
+    capacity-8 engine (``copy_plan_x``, the ExpertsKernel assert), which also serves 5-7 rows
+    (``PLAN_COPY_ROWS``). TP16 B8, the GB300 BEST path, keeps the per-CTA quantization it was measured
+    with; the plan copy there has no measurement yet."""
+    return tp == 8 and (batch == 8 or batch in PLAN_COPY_ROWS.get(tp, ()))
 
 
 @cute.jit
@@ -307,6 +350,15 @@ def claim(pointer, value):
     return code, "=r,l,r,~{memory}", (pointer, Uint32(value))
 
 
+@asm(Uint32)
+def claim_if(pointer, lane):
+    """``claim(pointer, 1)`` by the thread whose ``lane`` is 0 (others: no access, an
+    undefined result), with no branch around it, so nothing waits for the result
+    before its first use."""
+    code = "{ .reg .pred p; setp.eq.u32 p,$2,0; @p atom.relaxed.gpu.global.add.u32 $0,[$1],1; }"
+    return code, "=r,l,r,~{memory}", (pointer, Uint32(lane))
+
+
 def fc2_pairs(tp, capacity, streamed):
     """TP8 FC2 jobs are tile pairs on the incremental producer from capacity 4 (the
     grouped engine always streams): chunks 0-1 of tiles t and t + 1, then both tiles'
@@ -330,21 +382,88 @@ class ExpertsKernel(ExpertsGeometry):
     ``steal`` (grouped) balances the end: each CTA's last ``zone`` FC2(B) grains (TP8 a
     tile pair, TP16 three tiles) are claimed by the owner from the front and by the
     ``victims`` CTAs before it from the back, through one counter per CTA re-armed by
-    call parity; a stolen grain is computed exactly as by its owner."""
+    call parity; a stolen grain is computed exactly as by its owner.
+    ``static`` / ``dynamic`` (streamed capacity <= 8 with TP8 FC2 pairs) and ``claimed``
+    (grouped TP8) are work-list schedules of the same stages; every output is
+    bit-identical to the static engine's at the same grid (see each attribute)."""
+
+    # Claimed grouped engine: SMEM (misc) unit map [256] Int16 (expert | v << 12, v the
+    # expert's 8-token group), FC2 unit rows ring [16, 8] Int16 (by hidden ordinal), the
+    # routes [16 x 16] Int32; capacity > 16 moves the ring to CLAIM_WIDE_RING (free misc
+    # bytes past CLAIM_BARS; the unit map then runs past CLAIM_RING) and the routes past
+    # the misc block.
+    CLAIM_UNITS, CLAIM_RING, CLAIM_IDS = 1280, 1792, 2080
+    # Claimed work queue (misc): two decoded items [2, 8] Int32 (item, unit word, FC1
+    # segment-close mask or FC2 first job, FC2 end job, FC1 unit rows [8] Int16), full
+    # [2] and started barriers.
+    CLAIM_QUEUE, CLAIM_BARS, CLAIM_WIDE_RING = 4224, 4288, 4320
 
     def __init__(
         self, tp, capacity, experts, grid, publish=False,
         stream=True, pregrouped=False, steal=False, activation_floor=None,
-        planned=False,
+        planned=False, warm=False, static=False, dynamic=False, claimed=0, cut_grid=0,
+        prefetch=False,
     ):  # fmt: skip
         super().__init__(tp, capacity)
+        # ``prefetch`` (the incremental ``stream`` producer and the ``claimed`` list's):
+        # a trailing flat [PREFETCH_ROWS x 2] (address, bytes) Int64 table of the next
+        # weights; each CTA's producer pulls its share into L2 once its last weight stage
+        # is issued (the experts' drain leaves HBM idle; on the claimed list, once the
+        # list is exhausted). L2 only: no output changes.
+        self.prefetch = prefetch
+        # ``claimed`` (grouped TP8): one grid-wide work list, claimed in order from a
+        # counter: FC1(A) tiles, FC1(B) tiles, then FC2(A) and FC2(B) items of
+        # ``claimed`` tile pairs each. A CTA computes a whole FC1 tile, in the K segments
+        # the static split over ``cut_grid`` CTAs makes, each on its own accumulator,
+        # and sums them in that order (the static owner's ``partials`` order), so every
+        # output is bit-identical to the static engine's at ``cut_grid``. CTAs that
+        # stream faster take more items, and FC2(A) behind FC1(B) covers the last FC1
+        # tiles. The engine groups the routes itself (``claimed_units``).
+        self.claimed = claimed if capacity > 8 and capacity <= 64 else 0
+        assert not self.claimed or tp == 8, "claimed: TP8 FC2 pairs only"
+        self.cut_grid = cut_grid or grid
+        self.claim_wide = bool(self.claimed) and capacity > 16
+        self.claim_cap = 256
+        self.at_units = self.off_misc + self.CLAIM_UNITS
+        self.at_ring = self.off_misc + self.CLAIM_RING
+        self.at_ids = self.off_misc + self.CLAIM_IDS
+        if self.claim_wide:
+            pairs = 16 * capacity
+            distinct = min(experts, pairs)
+            self.claim_cap = distinct + (pairs - distinct) // 8
+            self.at_ring = self.off_misc + self.CLAIM_WIDE_RING
+            assert self.at_units + 2 * self.claim_cap <= self.off_misc + 3200
+            assert self.at_ring + 256 <= self.off_queue
+            self.at_ids = self.smem_bytes
+            self.smem_bytes += 2 * pairs
+        if self.claimed:
+            static, dynamic, steal, pregrouped = (False,) * 4
+        # ``warm`` (grouped, not pregrouped): a routeless pass of the grouping before
+        # the dependency wait. Its first run in a launch is slower than a repeat, and a
+        # launch the routing kernel releases at entry hides it behind routing. It only
+        # writes this CTA's SMEM, which the grouping after the wait rewrites.
+        self.warm = warm and self.grouped and not pregrouped
         self.activation_floor = (
             tp == 8 if activation_floor is None else activation_floor
         )
         self.pregrouped = pregrouped and self.grouped
         self.steal = steal and self.grouped
         self.streamed = stream or self.grouped
+        assert not prefetch or self.streamed, "prefetch: stream() / stream_claimed()"
         self.paired = fc2_pairs(tp, capacity, self.streamed)
+        # ``static``: the MMA warp walks the streamed capacity <= 8 producer's schedule
+        # itself (``consume_static``) instead of reading each slot's metadata; the
+        # FC2(B) cut points are dealt by stage count (``balance``; FC1 is unchanged).
+        self.static = static and self.paired and not self.grouped
+        # ``dynamic`` (static walk): every FC2 tile-pair job is claimed from one
+        # grid-wide counter instead of the CTA's static slice, so CTAs that stream
+        # faster take more of the tail (a pair job is computed alone: bit-identical
+        # wherever it runs).
+        self.dynamic = dynamic and self.static
+        # Claimed TP8 FC2 pairs: the MMA warp walks each claimed item from its first
+        # slot's metadata (``consume_claimed``).
+        self.walked = bool(self.claimed) and self.paired
+        assert not self.claimed or self.walked
         self.jobs = 14 if self.paired else 28  # FC2 jobs per unit
         self.grain, self.zone, self.victims = (1 if self.paired else 3, 8, 3)
         self.threads = 384
@@ -694,7 +813,32 @@ class ExpertsKernel(ExpertsGeometry):
             n = self.jobs
             ranges[group, 4] = n * start + cta * n * count // self.grid
             ranges[group, 5] = n * start + (cta + 1) * n * count // self.grid
+        if cutlass.const_expr(self.static):
+            self.balance(ranges, cta)
         return ranges
+
+    @cute.jit
+    def balance(self, ranges, cta: Int32):
+        """FC2(B) jobs (three stages each) dealt so that every CTA's FC1 + FC2 stage
+        count is within one job of the grid's mean, once FC2(B) has >= 2 jobs per
+        CTA (so the cut points stay monotone); else the even split stays. Only FC2
+        boundaries move: the FC1 split, hence every FP32 partial sum, is unchanged."""
+        n, per = (self.jobs, self.tiles * 14)
+        jobs_a, jobs_b = (n * (ranges[0, 1] // per), n * (ranges[1, 1] // per))
+        if jobs_b >= 2 * self.grid:
+            total = ranges[0, 1] + ranges[1, 1] + 3 * (jobs_a + jobs_b)
+            cuts = cute.make_rmem_tensor(2, Int32)
+            for i in cutlass.range_constexpr(2):
+                c = cta + i
+                fc1 = c * ranges[0, 1] // self.grid + c * ranges[1, 1] // self.grid
+                x = c * total // self.grid - fc1 - 3 * (c * jobs_a // self.grid)
+                cut = (x + 1) // 3
+                if cut < 0:
+                    cut = Int32(0)
+                if cut > jobs_b:
+                    cut = jobs_b
+                cuts[i] = n * ranges[1, 0] + cut
+            ranges[1, 4], ranges[1, 5] = (cuts[0], cuts[1])
 
     @cute.jit
     def schedule(self, ranges, experts, n: Int32):
@@ -770,12 +914,16 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.sync_warp()
 
     @cute.jit
-    def load_hidden(self, sm, workspace, ranges, parity):
+    def load_hidden(self, sm, workspace, ranges, parity, ids=None, batch=None):
+        """``ids`` (grouped ``claimed``): also each unit's rows into the ring entry of
+        its ordinal (the epilogue's FC2 rows; a ring entry is reused 16 units later,
+        while the epilogue trails the MMA by at most 16 accumulators)."""
         lane = thread()[2]
         full = view(sm.iterator, self.off_misc + self.bar_hfull, Uint64, 2)
         empty = view(sm.iterator, self.off_misc + self.bar_hempty, Uint64, 2)
         ordinal = Int32(-1)
-        if cutlass.const_expr(self.steal):
+        queued: cutlass.Constexpr = self.steal or self.dynamic or bool(self.claimed)
+        if cutlass.const_expr(queued):
             unit = self.pop_unit(sm, Int32(0))
             while unit >= 0:
                 ordinal += 1
@@ -783,12 +931,17 @@ class ExpertsKernel(ExpertsGeometry):
                 if ordinal >= 2:
                     self.sync(empty.iterator + buffer, (ordinal >> 1) - 1 & 1)
                     cute.arch.fence_proxy("async.shared", space="cta")  # MMA read it
+                if cutlass.const_expr(ids is not None):
+                    units_map = view(sm.iterator, self.at_units, Int16, self.claim_cap)
+                    entry = self.at_ring + (ordinal & 15) * 16
+                    rows = view(sm.iterator, entry, Int16, 8)
+                    self.unit_rows(sm, batch, Int32(units_map[unit]), rows)
                 image = self.image(workspace, parity, unit)
                 self.poll_hidden(sm, image, buffer)
                 if lane == 0:
                     cute.arch.mbarrier_arrive(full.iterator + buffer)
                 unit = self.pop_unit(sm, ordinal + 1)
-        for g in cutlass.range_constexpr(2 * (not self.steal)):
+        for g in cutlass.range_constexpr(2 * (not queued)):
             if ranges[g, 5] > ranges[g, 4]:
                 lo, hi = (ranges[g, 4] // self.jobs, (ranges[g, 5] - 1) // self.jobs)
                 for u in range(lo, hi + 1):
@@ -965,10 +1118,13 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.mbarrier_arrive(barriers.iterator + slot)
 
     @cute.jit
-    def stream(self, sm, maps, w13_scales, w2_scales, ranges, experts, steal=None):
+    def stream(
+        self, sm, maps, w13_scales, w2_scales, ranges, experts, steal=None, table=None
+    ):
         """Producer lane walking its FC1 then FC2 stages incrementally (no per-stage
         divisions; the expert is re-read only when the unit changes). Grouped expert
-        tables are this CTA's windows; else they hold every distinct expert."""
+        tables are this CTA's windows; else they hold every distinct expert. ``table``:
+        the next weights' L2 prefetch (``prefetch_next``) after the last stage issues."""
         tiles, w13, w2 = (self.tiles, maps.iterator, maps.iterator + 128)
         barriers = view(sm.iterator, self.off_misc, Uint64, 2 * self.stages)
         metadata = view(sm.iterator, self.off_meta, Int32, 4 * self.stages)
@@ -1000,7 +1156,13 @@ class ExpertsKernel(ExpertsGeometry):
             state = (slot, phase, issued, Int32(0), Int32(-1))
             work = (ring, state, maps, experts, ranges, *steal)
             slot, phase, issued = self.fc2_steal(*work)
-        for group in cutlass.range_constexpr(2 * (not self.steal)):
+        if cutlass.const_expr(self.dynamic):
+            work = (ring, slot, phase, issued, maps, experts, ranges, steal[0])
+            slot, phase, issued = self.fc2_dynamic(*work)
+            self.end_ring(barriers, metadata, slot, phase, issued)
+            if cutlass.const_expr(table is not None):
+                self.prefetch_next(table)
+        for group in cutlass.range_constexpr(2 * (not (self.steal or self.dynamic))):
             lo, hi = (ranges[group, 4], ranges[group, 5])
             unit, tile, index = (lo // self.jobs, lo % self.jobs, lo // self.jobs)
             if cutlass.const_expr(self.grouped):
@@ -1025,12 +1187,499 @@ class ExpertsKernel(ExpertsGeometry):
                 if tile == self.jobs:
                     unit, tile, index = (unit + 1, Int32(0), index + 1)
                     expert = experts[index]
+        if cutlass.const_expr(not self.dynamic):
+            if cutlass.const_expr(table is not None):
+                self.prefetch_next(table)
+            self.end_ring(barriers, metadata, slot, phase, issued)
+
+    @cute.jit
+    def prefetch_next(self, table):
+        """This CTA's share of the (address, bytes) rows (``table``: flat Int64
+        [2 x PREFETCH_ROWS]) in 16 KB L2 prefetches, chunks dealt round-robin over the
+        grid in table order (zero rows skipped)."""
+        cta = Int64(thread()[3])
+        workers, phase = Int64(self.grid), Int64(0)
+        for row in cutlass.range(PREFETCH_ROWS, unroll=1):
+            base, nbytes = table[2 * row], table[2 * row + 1]
+            if (base != 0) & (nbytes > 0):
+                chunks = (nbytes + 16383) // 16384
+                index = cta - phase % workers
+                if index < 0:
+                    index += workers
+                while index < chunks:
+                    size = nbytes - index * 16384
+                    if size > 16384:
+                        size = Int64(16384)
+                    size = size & Int64(-16)
+                    if size > 0:
+                        address = (base + index * 16384) & Int64(-16)
+                        prefetch_bulk(address, size.to(Int32))
+                    index += workers
+                phase += chunks
+
+    @cute.jit
+    def end_ring(self, barriers, metadata, slot, phase, issued):
+        """The end marker (kind 2) in the next ring slot."""
         if issued >= self.stages:
             self.sync(barriers.iterator + self.stages + slot, phase ^ 1)
         for i in cutlass.range_constexpr(4):
             metadata[4 * slot + i] = Int32(2 if i == 0 else 0)
         arrivals = 33 if self.grouped else 1
         cute.arch.mbarrier_arrive(barriers.iterator + slot, arrive_count=arrivals)
+
+    @cute.jit
+    def fc2_dynamic(self, ring, slot, phase, issued, maps, experts, ranges, ws):
+        """Every FC2 tile-pair job (unit-major over all distinct experts) claimed
+        from the grid-wide counter (-1 at entry), the next claim in flight while one
+        issues; units are queued for the hidden loader as they change, then -1.
+        Every CTA ends on exactly one claim past the jobs, so the grid's last claim
+        returns total + grid - 2: its CTA re-arms the counter for the next call (no
+        CTA of this call touches it again; the next call starts after this one)."""
+        units = ranges[1, 0] + ranges[1, 1] // (self.tiles * 14)
+        total = self.jobs * units
+        counter = ws.iterator + self.ws_claim
+        pending = claim(counter, 1)
+        pushed, current, active = (Int32(0), Int32(-1), True)
+        while active:
+            job = Int32(pending) + 1
+            active = job < total
+            if active:
+                ahead = claim(counter, 1)
+                unit = job // self.jobs
+                if unit != current:
+                    pushed = self.push_unit(ring[0], pushed, unit)
+                    current = unit
+                work = (maps.iterator, experts[unit], unit, 2 * (job % self.jobs))
+                slot, phase, issued = self.fc2_pair(ring, slot, phase, issued, *work)
+                pending = ahead
+        if Int32(pending) == total + self.grid - 2:
+            store_words(counter, (Uint32(4294967295),), scope="gpu")
+        self.push_unit(ring[0], pushed, Int32(-1))
+        return slot, phase, issued
+
+    @cute.jit
+    def claim_plan(self, distinct: Int32):
+        """(middle, FC1(A) tiles, FC1 tiles, items, FC2 items per unit) of the claimed
+        work list; the groups are ``partition``'s."""
+        middle = distinct
+        if distinct > 40:
+            middle = (distinct * 50 + 99) // 100
+        per = (self.jobs + self.claimed - 1) // self.claimed
+        fc1 = self.tiles * distinct
+        return middle, self.tiles * middle, fc1, fc1 + per * distinct, per
+
+    @cute.jit
+    def claimed_units(self, sm, ids, workspace, batch: Int32):
+        """Grouped ``claimed``: each expert's token count, then (in expert order) its
+        ceil(n / 8) units into the unit map, and the misc scalars (units, call,
+        grouped call), as ``group`` numbers them. Scratch at SMEM 0 (the weight ring
+        is not in use yet): a byte per (expert, token), cleared before the
+        dependency wait; each route sets its own byte (no shared atomics), each
+        expert's count is the popcount of its bytes."""
+        if cutlass.const_expr(self.claim_wide):
+            self.claimed_units_wide(sm, ids, workspace, batch)
+        else:
+            tid, warp, lane, cta = thread()
+            marks = view(sm.iterator, 0, Uint8, 16 * self.experts)
+            totals = view(sm.iterator, 16 * self.experts, Int32, self.threads // 32)
+            units_map = view(sm.iterator, self.at_units, Int16, self.claim_cap)
+            routes = view(sm.iterator, self.at_ids, Int32, 256)
+            scalars = view(sm.iterator, self.off_misc + 1140, Int32, 3)
+            mine = Int32(0)
+            if tid < batch * 16:
+                mine = ids[tid]
+            if tid == 0:
+                counters = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)
+                scalars[1] = counters[cta]
+            if tid == 1:
+                scalars[2] = view(workspace.iterator, self.ws_calls, Int32, MAX_CTAS)[
+                    cta
+                ]
+            if tid < batch * 16:
+                routes[tid] = mine
+                marks[mine * 16 + (tid >> 4)] = Uint8(1)
+            cute.arch.sync_threads()
+            self.number_units(sm, units_map, totals, scalars, 16)
+
+    @cute.jit
+    def number_units(self, sm, units_map, totals, scalars, cap: cutlass.Constexpr):
+        """Units of every expert from its ``cap`` token mark bytes at SMEM 0: ceil(n /
+        8) each, numbered in expert order into the unit map (expert | v << 12) and
+        their count into ``scalars[0]``."""
+        tid, warp, lane, _ = thread()
+        span: cutlass.Constexpr = (self.experts + self.threads - 1) // self.threads
+        units = cute.make_rmem_tensor(span, Int32)
+        count = Int32(0)
+        for j in cutlass.range_constexpr(span):
+            units[j], e = (Int32(0), span * tid + j)
+            if e < self.experts:
+                n = Int32(0)
+                for q in cutlass.range_constexpr(cap // 16):
+                    words = smem_words(sm.iterator + e * cap + 16 * q)
+                    for w in cutlass.range_constexpr(4):
+                        n += Int32(cute.arch.popc(words[w]))
+                units[j] = (n + 7) >> 3
+            count += units[j]
+        total = count
+        for shift in cutlass.range_constexpr(5):
+            other = cute.arch.shuffle_sync_up(total, 1 << shift)
+            if lane >= 1 << shift:
+                total += other
+        if lane == 31:
+            totals[warp] = total
+        cute.arch.sync_threads()
+        start = total - count
+        for w in cutlass.range_constexpr(self.threads // 32 - 1):
+            if warp > w:
+                start += totals[w]
+        if tid == self.threads - 1:
+            scalars[0] = start + count
+        for j in cutlass.range_constexpr(span):
+            e = span * tid + j
+            if e < self.experts:
+                for v in range(units[j]):
+                    units_map[start + v] = Int16(e | v << 12)
+            start += units[j]
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def claimed_units_wide(self, sm, ids, workspace, batch: Int32):
+        """``claimed_units`` for capacity > 16: a byte per (expert, token) over
+        ``capacity`` tokens, rounds of 384 pairs; each route is kept as Int16 expert |
+        rank << 10 (rank: the expert's earlier tokens), so ``unit_rows_wide`` places
+        a unit's pairs without a scan."""
+        tid, warp, lane, cta = thread()
+        cap: cutlass.Constexpr = self.capacity
+        marks = view(sm.iterator, 0, Uint8, cap * self.experts)
+        totals = view(sm.iterator, cap * self.experts, Int32, self.threads // 32)
+        units_map = view(sm.iterator, self.at_units, Int16, self.claim_cap)
+        routes = view(sm.iterator, self.at_ids, Int16, 16 * cap)
+        scalars = view(sm.iterator, self.off_misc + 1140, Int32, 3)
+        if tid == 0:
+            scalars[1] = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)[cta]
+        if tid == 1:
+            scalars[2] = view(workspace.iterator, self.ws_calls, Int32, MAX_CTAS)[cta]
+        rounds: cutlass.Constexpr = (16 * cap + self.threads - 1) // self.threads
+        mine = cute.make_rmem_tensor(rounds, Int32)
+        for k in cutlass.range_constexpr(rounds):
+            pair = tid + self.threads * k
+            mine[k] = Int32(0)
+            if pair < batch * 16:
+                mine[k] = ids[pair]
+                marks[mine[k] * cap + (pair >> 4)] = Uint8(1)
+        cute.arch.sync_threads()
+        for k in cutlass.range_constexpr(rounds):
+            pair = tid + self.threads * k
+            if pair < batch * 16:
+                token, rank = (pair >> 4, Int32(0))
+                for q in cutlass.range_constexpr(cap // 16):
+                    if 16 * q < token:
+                        words = smem_words(sm.iterator + mine[k] * cap + 16 * q)
+                        for w in cutlass.range_constexpr(4):
+                            below = token - (16 * q + 4 * w)
+                            if below >= 4:
+                                rank += Int32(cute.arch.popc(words[w]))
+                            elif below > 0:
+                                keep = (Uint32(1) << (8 * below)) - 1
+                                rank += Int32(cute.arch.popc(words[w] & keep))
+                routes[pair] = Int16(mine[k] | rank << 10)
+        self.number_units(sm, units_map, totals, scalars, cap)
+
+    @cute.jit
+    def unit_rows(self, sm, batch: Int32, word: Int32, rows):
+        """Warp: the pair indices (token * 16 + slot) of unit ``word`` (expert | v <<
+        12: the expert's tokens 8v..8v+7 in token order, as ``group`` fills units) into
+        ``rows`` (8 x Int16, -1 padded), from the routes in SMEM. Lane l scans pairs
+        8l..8l+7."""
+        if cutlass.const_expr(self.claim_wide):
+            self.unit_rows_wide(sm, batch, word, rows)
+        else:
+            lane = thread()[2]
+            expert, v = (word & 4095, word >> 12)
+            first = lane * 8
+            hits = Uint32(0)
+            if first < batch * 16:
+                for h in cutlass.range_constexpr(2):
+                    routes = sm.iterator + self.at_ids + (first + 4 * h) * 4
+                    words = smem_words(routes)
+                    for i in cutlass.range_constexpr(4):
+                        if Int32(words[i]) == expert:
+                            hits |= Uint32(1) << (4 * h + i)
+            count = Int32(cute.arch.popc(hits))
+            total = count
+            for shift in cutlass.range_constexpr(5):
+                other = cute.arch.shuffle_sync_up(total, 1 << shift)
+                if lane >= 1 << shift:
+                    total += other
+            if lane < 8:
+                rows[lane] = Int16(-1)
+            cute.arch.sync_warp()
+            for i in cutlass.range_constexpr(8):
+                if hits >> i & 1 != 0:
+                    rank = total - count + Int32(cute.arch.popc(hits & (1 << i) - 1))
+                    row = rank - 8 * v
+                    if (row >= 0) & (row < 8):
+                        rows[row] = Int16(first + i)
+            cute.arch.sync_warp()
+
+    @cute.jit
+    def unit_rows_wide(self, sm, batch: Int32, word: Int32, rows):
+        """``unit_rows`` for capacity > 16: routes hold expert | rank << 10, so each
+        lane places its own pairs (8 per 256-pair pass) at row rank - 8v."""
+        lane = thread()[2]
+        expert, v = (word & 4095, word >> 12)
+        if lane < 8:
+            rows[lane] = Int16(-1)
+        cute.arch.sync_warp()
+        for p in cutlass.range_constexpr((16 * self.capacity + 255) // 256):
+            first = p * 256 + lane * 8
+            if first < batch * 16:
+                words = smem_words(sm.iterator + self.at_ids + first * 2)
+                for i in cutlass.range_constexpr(8):
+                    route = Int32(words[i // 2] >> (16 * (i % 2)) & Uint32(65535))
+                    row = (route >> 10) - 8 * v
+                    if ((route & 1023) == expert) & (row >= 0) & (row < 8):
+                        rows[row] = Int16(first + i)
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def decode(self, sm, item, middle, t0, fc1, per, distinct, experts, batch, rows):
+        """(unit word, a, b) of claimed item ``item``: FC1 tiles a = the 14-bit mask of
+        stages that close a K segment (where the static split over ``cut_grid`` CTAs
+        cuts the tile's group, ``partition``) and the unit's rows into ``rows`` (warp);
+        FC2 items (a, b) = their tile-pair jobs."""
+        tiles = self.tiles
+        word, a, b = (Int32(0), Int32(0), Int32(0))
+        if item < fc1:
+            word = Int32(experts[item // tiles])
+            local, count = (item, middle)
+            if item >= t0:
+                local, count = (item - t0, distinct - middle)
+            grid = self.cut_grid
+            size = tiles * 14 * count
+            first = 14 * local
+            cut_index = ((first + 1) * grid + size - 1) // size  # first cut past it
+            cut = size
+            if cut_index < grid:
+                cut = cut_index * size // grid
+            mask = Int32(1 << 13)
+            for ks in cutlass.range(13, unroll=1):
+                if first + ks + 1 == cut:
+                    mask |= Int32(1) << ks
+                    while (cut == first + ks + 1) & (cut_index < grid):
+                        cut_index += 1
+                        cut = size
+                        if cut_index < grid:
+                            cut = cut_index * size // grid
+            a = mask
+            self.unit_rows(sm, batch, word, rows)
+        else:
+            q = item - fc1
+            unit = q // per
+            word = Int32(experts[unit])
+            a = (q - unit * per) * self.claimed
+            b = a + self.claimed
+            if b > self.jobs:
+                b = Int32(self.jobs)
+        return word, a, b
+
+    @cute.jit
+    def claim_items(self, sm, experts, workspace, batch: Int32, distinct: Int32):
+        """Scheduler warp of the claimed list: once the producer starts item j it
+        claims item j + 1 (lookahead one, as a claim in flight), decodes it into
+        queue entry j & 1 and signals full[j & 1]; an item past the list ends the
+        producer. Every CTA with a first item claims until one claim fails: items
+        claims in all, so the grid's last claim returns items - 2 and its CTA re-arms
+        the counter (-1) for the next call (no CTA touches it again)."""
+        lane, cta = (thread()[2], thread()[3])
+        middle, t0, fc1, total, per = self.claim_plan(distinct)
+        counter = workspace.iterator + self.ws_claim + 4
+        queue = view(sm.iterator, self.off_misc + self.CLAIM_QUEUE, Int32, 16)
+        bars = view(sm.iterator, self.off_misc + self.CLAIM_BARS, Uint64, 3)
+        j, item = (Int32(0), Int32(cta))
+        while item < total:
+            if lane == 0:  # one poller; the warp parks at its barrier
+                self.sync(bars.iterator + 2, j & 1)  # the producer started item j
+            cute.arch.sync_warp()
+            value = shuffle(Int32(claim_if(counter, lane)), 0)
+            if lane == 0:
+                if value == total - 2:
+                    store_words(counter, (Uint32(4294967295),), scope="gpu")
+            item = value + 1 + self.grid
+            entry = (j & 1) * 8
+            at = self.off_misc + self.CLAIM_QUEUE + entry * 4 + 16
+            rows = view(sm.iterator, at, Int16, 8)
+            word, a, b = (Int32(0), Int32(0), Int32(0))
+            if item < total:
+                work = (middle, t0, fc1, per, distinct, experts, batch, rows)
+                word, a, b = self.decode(sm, item, *work)
+            if lane == 0:
+                queue[entry], queue[entry + 1] = (item, word)
+                queue[entry + 2], queue[entry + 3] = (a, b)
+                cute.arch.mbarrier_arrive(bars.iterator + (j & 1))
+            cute.arch.sync_warp()
+            j += 1
+
+    @cute.jit
+    def stream_claimed(
+        self, sm, maps, w13_scales, w2_scales, experts, plan, ids, workspace,
+        batch: Int32, distinct: Int32, table=None,
+    ):  # fmt: skip
+        """The ``claimed`` producer warp: lane 0 issues the weights, every lane
+        cp.asyncs the FC1 stages' x slices. CTA c's first item is c (decoded here),
+        the next ones come decoded from the scheduler warp (``claim_items``).
+        ``table``: the next weights' L2 prefetch (``prefetch_next``) once the CTA's
+        last item is issued, the list is exhausted and the end marker is queued (the
+        drain window; issued before the marker it slows the last stages: +0.4-0.7 us
+        per layer at 12 / 16 rows on GB300, against 0.0-0.2 after it)."""
+        lane, cta = (thread()[2], thread()[3])
+        barriers = view(sm.iterator, self.off_misc, Uint64, 2 * self.stages)
+        metadata = view(sm.iterator, self.off_meta, Int32, 4 * self.stages)
+        ring = (sm, barriers, metadata, w2_scales)
+        middle, t0, fc1, total, per = self.claim_plan(distinct)
+        queue = view(sm.iterator, self.off_misc + self.CLAIM_QUEUE, Int32, 16)
+        bars = view(sm.iterator, self.off_misc + self.CLAIM_BARS, Uint64, 3)
+        # Item 0's rows go to entry 1 (item j's are in entry (j - 1) & 1); the
+        # scheduler writes entry 1 once item 1 has started.
+        own = view(sm.iterator, self.off_misc + self.CLAIM_QUEUE + 48, Int16, 8)
+        item = Int32(cta)
+        # Item 0 (an FC1 tile when the list has enough): its first ring stages' bytes
+        # are requested before decoding it; their barriers expect them later.
+        early = Int32(0)
+        if item < fc1:
+            first = Int32(experts[item // self.tiles]) & 4095
+            r = item % self.tiles
+            row = first * self.w13_rows + r * 128
+            base = Int64(first) * self.w13_scale_bytes + r * 14336
+            if lane == 0:
+                for ks in cutlass.range_constexpr(min(self.stages, 14)):
+                    work = (row, Int32(2 * ks), base + ks * 1024, Int32(1024))
+                    self.fetch(
+                        sm, maps.iterator, w13_scales, barriers, Int32(ks), *work
+                    )
+            early = Int32(min(self.stages, 14))
+        word, a, b = (Int32(0), Int32(0), Int32(0))
+        if item < total:
+            work = (middle, t0, fc1, per, distinct, experts, batch, own)
+            word, a, b = self.decode(sm, item, *work)
+        slot, phase, issued = (Int32(0), Int32(0), Int32(0))
+        pushed, current, j = (Int32(0), Int32(-1), Int32(0))
+        while item < total:
+            # This lane's x rows of an FC1 tile.
+            entry = self.off_misc + self.CLAIM_QUEUE + ((j - 1) & 1) * 32 + 16
+            rows = view(sm.iterator, entry, Int16, 8)
+            sources = cute.make_rmem_tensor(5, Int32)
+            for k in cutlass.range_constexpr(5):
+                row = 2 * k + lane // 16 if k < 4 else lane & 7
+                pair = Int32(rows[row])
+                if pair < 0:
+                    pair = Int32(rows[0])
+                sources[k] = (pair >> 4) * (3584 if k < 4 else 448)
+            cute.arch.sync_warp()
+            if lane == 0:
+                cute.arch.mbarrier_arrive(bars.iterator + 2)  # started item j
+            if item < fc1:
+                slot, phase, issued = self.fc1_tile(
+                    ring, (slot, phase, issued), maps, w13_scales, plan, item,
+                    word & 4095, a, sources, early,
+                )  # fmt: skip
+                early = Int32(0)
+            else:
+                slot, phase, issued, pushed, current = self.claimed_fc2(
+                    ring, (slot, phase, issued, pushed, current), maps, w2_scales,
+                    word, (item - fc1) // per, a, b,
+                )  # fmt: skip
+            if lane == 0:
+                self.sync(bars.iterator + (j & 1), j >> 1 & 1)  # item j + 1, decoded
+            cute.arch.sync_warp()
+            entry = (j & 1) * 8
+            item, word = (queue[entry], queue[entry + 1])
+            a, b = (queue[entry + 2], queue[entry + 3])
+            j += 1
+        if lane == 0:
+            self.push_unit(sm, pushed, Int32(-1))
+            self.end_ring(barriers, metadata, slot, phase, issued)
+            if cutlass.const_expr(table is not None):
+                self.prefetch_next(table)
+
+    @cute.jit
+    def claimed_fc2(self, ring, state, maps, w2_scales, word, unit, lo, hi):
+        """Claimed FC2 item: tile-pair jobs lo..hi-1 of ``unit``, issued by lane 0
+        (the warp then takes its ring)."""
+        sm = ring[0]
+        lane = thread()[2]
+        slot, phase, issued, pushed, current = state
+        expert = word & 4095
+        if lane == 0:
+            if unit != current:
+                pushed = self.push_unit(sm, pushed, unit)
+                current = unit
+            for j in cutlass.range(lo, hi, unroll=1):
+                job = (maps.iterator, expert, unit, 2 * j)
+                slot, phase, issued = self.fc2_pair(ring, slot, phase, issued, *job)
+        slot, phase = (shuffle(slot, 0), shuffle(phase, 0))
+        issued, pushed = (shuffle(issued, 0), shuffle(pushed, 0))
+        current = shuffle(current, 0)
+        return slot, phase, issued, pushed, current
+
+    @cute.jit
+    def fc1_tile(
+        self, ring, state, maps, w13_scales, plan, item, expert, closes, sources,
+        early,
+    ):  # fmt: skip
+        """FC1 tile ``item`` (unit item // tiles, row tile item % tiles) whole: 14
+        stages; ``closes`` marks the stages that close a K segment (``decode``); the
+        walker (``consume_claimed``) reads the mask from the first stage's metadata.
+        The warp gathers each stage's x slice. ``early``: its first ``early`` stages'
+        bytes were requested already (the CTA's first item)."""
+        slot, phase, issued = state
+        r = item % self.tiles
+        row = expert * self.w13_rows + r * 128
+        base = Int64(expert) * self.w13_scale_bytes + r * 14336
+        for ks in cutlass.range(14, unroll=1):
+            tma = (maps.iterator, w13_scales, row, 2 * ks, base + ks * 1024)
+            tma += (Int32(1024),)
+            meta = (Int32(0), item, ks, closes)
+            loaded = ks < early
+            slot, phase, issued = self.issue_x(
+                ring, slot, phase, issued, meta, tma, plan, sources, ks, loaded
+            )
+        return slot, phase, issued
+
+    @cute.jit
+    def issue_x(self, ring, slot, phase, issued, meta, tma, plan, sources, ks, loaded):
+        """One grouped FC1 stage from the whole producer warp: lane 0 publishes the
+        metadata and issues the weight box and scales, every lane cp.asyncs its share
+        of the stage's 8-row x slice and scale rows (as ``gather_x``) and arrives once
+        (full: 32 + 1 arrivals and the TMA bytes)."""
+        sm, barriers, metadata = ring[:3]
+        desc, scales, row, chunk, offset, size = tma
+        lane = thread()[2]
+        if issued >= self.stages:
+            if lane == 0:  # one poller; the warp parks at its barrier
+                self.sync(barriers.iterator + self.stages + slot, phase ^ 1)
+            cute.arch.sync_warp()
+        full = barriers.iterator + slot
+        if lane == 0:
+            for i in cutlass.range_constexpr(4):
+                metadata[4 * slot + i] = meta[i]
+            cute.arch.mbarrier_arrive_and_expect_tx(full, 16384 + size)
+            if not loaded:
+                self.fetch(sm, desc, scales, barriers, slot, row, chunk, offset, size)
+        part, half = (lane & 15, lane // 16)
+        for j in cutlass.range_constexpr(4):
+            dst = self.off_x + swizzled(part, 2 * j + half) + slot * 2048
+            src = sources[j] + ks * 256 + part * 16
+            copy_g2s(sm.iterator + dst, plan.iterator + src)
+        if lane < 16:
+            dst = self.off_xsf + lane // 8 * 128 + (lane & 7) * 16 + slot * 256
+            src = PLAN_XSF + sources[4] + (2 * ks + lane // 8) * 16
+            copy_g2s(sm.iterator + dst, plan.iterator + src)
+        cute.arch.cp_async_mbarrier_arrive_noinc(full)
+        slot += 1
+        if slot == self.stages:
+            slot, phase = (Int32(0), phase ^ 1)
+        return slot, phase, issued + 1
 
     @cute.jit
     def fc2_pair(self, ring, slot, phase, issued, maps, expert, unit, tile):
@@ -1307,6 +1956,280 @@ class ExpertsKernel(ExpertsGeometry):
                 count += 1
 
     @cute.jit
+    def walk_fc1(self, bars, descs, tmem, ranges):
+        """The FC1 stages of ``ranges`` as ``stream`` issues them, consumed as
+        ``consume`` does (same MMAs, scale copies, commits and published metadata):
+        one accumulator per tile run, slot bytes the only per-stage wait. Returns
+        the ring (slot, phase) and accumulator uses after them."""
+        full, empty, accfull, accempty, xready, accmeta = bars
+        a0, asf0, x0, xsf0 = descs
+        stages, wsf = (self.stages, tmem + 128)
+        xmask, uses = (Uint32(0), Int32(0))
+        slot, phase = (Int32(0), Int32(0))
+        for group in cutlass.range_constexpr(2):
+            lo, hi = (ranges[group, 2], ranges[group, 3])
+            tile, ks = (self.tiles * ranges[group, 0] + lo // 14, lo % 14)
+            s = lo
+            while s < hi:
+                end = s + 14 - ks
+                if end > hi:
+                    end = hi
+                acc = uses % 16
+                self.acquire(accempty, acc, uses)
+                c = Int32(1) | Int32(2)
+                for t in cutlass.range(s, end, unroll=1):
+                    self.sync(full.iterator + slot, phase, True)
+                    copy_scales = Uint32(0)
+                    if xmask >> ks & 1 == 0:
+                        self.sync(xready.iterator + ks, 0, True)
+                        if cutlass.const_expr(self.planned_x):  # cp.async image
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                        xmask |= Uint32(1) << ks
+                        copy_scales = Uint32(1)
+                    completion = Uint32(0)
+                    if t == end - 1:
+                        completion = shared_address(accfull.iterator + acc)
+                    stage(
+                        (tmem + acc * 8, a0 + slot * 2048, x0 + ks * 128),
+                        (wsf + slot * 8, asf0 + slot * 64),
+                        (tmem + 256 + ks * 8, xsf0 + ks * 16, copy_scales),
+                        (Uint32(t != s), shared_address(empty.iterator + slot)),
+                        completion,
+                        kind="fc1",
+                    )
+                    slot += 1
+                    if slot == stages:
+                        slot, phase = (Int32(0), phase ^ 1)
+                    ks += 1
+                if end - s > 1:
+                    c = Int32(2)
+                cute.arch.sync_warp()
+                self.signal(accmeta, accfull, acc, (Int32(0), tile, ks - 1, c))
+                uses += 1
+                tile, ks, s = (tile + 1, Int32(0), end)
+        return slot, phase, uses
+
+    @cute.jit
+    def consume_static(self, sm, tmem, ranges):
+        """``consume`` for the streamed capacity <= 8 engine with TP8 FC2 pairs: the
+        MMA warp walks ``stream``'s FC1 runs (one accumulator per tile segment) and FC2
+        tile pairs from ``ranges`` and only waits for each slot's bytes. The MMAs, scale
+        copies, commits and published accumulator metadata are ``consume``'s, in the
+        same order (bit-identical outputs). ``dynamic``: the FC2 pairs are the ones the
+        producer claimed, read from each pair's first slot up to the end marker; else
+        the end marker slot is not read."""
+        lane = thread()[2]
+        stages = self.stages
+        bars: tuple = (self.bar_full, self.bar_empty, self.bar_accfull)
+        bars += (self.bar_accempty, self.bar_hfull, self.bar_hempty, self.bar_xready)
+        full, empty, accfull, accempty, hfull, hempty, xready = (
+            view(sm.iterator, self.off_misc + o, Uint64, n)
+            for o, n in zip(bars, (stages, stages, 16, 16, 2, 2, 14))
+        )
+        accmeta = view(sm.iterator, self.off_misc + 600, Int32, 64)
+        offsets = (0, self.off_sfa, self.off_x, self.off_xsf, self.off_h, self.off_hsf)
+        a0, asf0, x0, xsf0, h0, hsf0 = (
+            smem_desc(sm.iterator + o, i % 2 == 0) for i, o in enumerate(offsets)
+        )
+        bars = (full, empty, accfull, accempty, xready, accmeta)
+        slot, phase, uses = self.walk_fc1(bars, (a0, asf0, x0, xsf0), tmem, ranges)
+        current, ordinal, hbuffer = (Int32(-1), Int32(-1), Int32(0))
+        ctx = (full, empty, accfull, accempty, hfull, hempty, accmeta)
+        ctx += (a0, asf0, h0, hsf0, tmem)  # type: ignore[assignment]
+        if cutlass.const_expr(self.dynamic):
+            # The producer's claims: each pair's first slot carries (1, unit,
+            # tile, 0), the end marker kind 2.
+            meta = view(sm.iterator, self.off_meta, Int32, 4 * stages)
+            ended = False
+            while not ended:
+                self.sync(full.iterator + slot, phase, True)
+                kind = meta[4 * slot]
+                unit, job = (meta[4 * slot + 1], meta[4 * slot + 2] // 2)
+                ended = kind == 2
+                if not ended:
+                    state = (slot, phase, uses, current, ordinal, hbuffer)
+                    state = self.pair_job(ctx, state, unit, job)
+                    slot, phase, uses, current, ordinal, hbuffer = state
+        else:
+            for group in cutlass.range_constexpr(2):
+                lo, hi = (ranges[group, 4], ranges[group, 5])
+                unit, job = (lo // self.jobs, lo % self.jobs)
+                for _ in cutlass.range(lo, hi, unroll=1):
+                    state = (slot, phase, uses, current, ordinal, hbuffer)
+                    state = self.pair_job(ctx, state, unit, job)
+                    slot, phase, uses, current, ordinal, hbuffer = state
+                    job += 1
+                    if job == self.jobs:
+                        unit, job = (unit + 1, Int32(0))
+        if (lane == 0) & (current >= 0):
+            commit(hempty.iterator + hbuffer)
+        for _ in cutlass.range(2, unroll=1):
+            self.acquire(accempty, uses % 16, uses)
+            self.signal(accmeta, accfull, uses % 16, (Int32(2), 0, 0, 0), 2)
+            uses += 1
+
+    @cute.jit
+    def consume_claimed(self, sm, tmem):
+        """``consume`` for the claimed list (TP8 FC2 pairs): the MMA warp reads each
+        item's first slot metadata (FC1: tile, segment-close mask; FC2: unit, first
+        tile pair; end: kind 2) and walks the item's stages (``walk_tile``,
+        ``pair_job``) with no per-slot metadata: the MMAs, scale copies, commits and
+        published accumulator metadata are ``consume``'s, in the same order."""
+        lane = thread()[2]
+        stages = self.stages
+        bars: tuple = (self.bar_full, self.bar_empty, self.bar_accfull)
+        bars += (self.bar_accempty, self.bar_hfull, self.bar_hempty, self.bar_xready)
+        full, empty, accfull, accempty, hfull, hempty, xready = (
+            view(sm.iterator, self.off_misc + o, Uint64, n)
+            for o, n in zip(bars, (stages, stages, 16, 16, 2, 2, 14))
+        )
+        accmeta = view(sm.iterator, self.off_misc + 600, Int32, 64)
+        meta = view(sm.iterator, self.off_meta, Int32, 4 * stages)
+        offsets = (0, self.off_sfa, self.off_x, self.off_xsf, self.off_h, self.off_hsf)
+        a0, asf0, x0, xsf0, h0, hsf0 = (
+            smem_desc(sm.iterator + o, i % 2 == 0) for i, o in enumerate(offsets)
+        )
+        walk = ((full, empty, accfull, accempty, xready, accmeta), (a0, asf0, x0, xsf0))
+        ctx = (full, empty, accfull, accempty, hfull, hempty, accmeta)
+        ctx += (a0, asf0, h0, hsf0, tmem)  # type: ignore[assignment]
+        slot, phase, uses, xmask = (Int32(0), Int32(0), Int32(0), Uint32(0))
+        current, ordinal, hbuffer = (Int32(-1), Int32(-1), Int32(0))
+        ended = False
+        while not ended:
+            self.sync(full.iterator + slot, phase, True)
+            kind, a = (meta[4 * slot], meta[4 * slot + 1])
+            b, c = (meta[4 * slot + 2], meta[4 * slot + 3])
+            ended = kind == 2
+            if kind == 0:
+                state = (slot, phase, uses, xmask)
+                slot, phase, uses, xmask = self.walk_tile(*walk, tmem, state, a, c)
+            elif kind == 1:
+                hi = (b >> 1) + self.claimed
+                if hi > self.jobs:
+                    hi = Int32(self.jobs)
+                for job in cutlass.range(b >> 1, hi, unroll=1):
+                    state = (slot, phase, uses, current, ordinal, hbuffer)
+                    state = self.pair_job(ctx, state, a, job, self.grouped)
+                    slot, phase, uses, current, ordinal, hbuffer = state
+        if (lane == 0) & (current >= 0):
+            commit(hempty.iterator + hbuffer)
+        for _ in cutlass.range(2, unroll=1):
+            self.acquire(accempty, uses % 16, uses)
+            self.signal(accmeta, accfull, uses % 16, (Int32(2), 0, 0, 0), 2)
+            uses += 1
+
+    @cute.jit
+    def walk_tile(self, bars, descs, tmem, state, tile, closes):
+        """The MMA warp's 14 stages of claimed FC1 tile ``tile`` (its first slot's
+        bytes already waited for): ``consume``'s kind-0 handling with the stage flags
+        derived from the segment-close mask ``closes`` (bit 0 opens a segment, bit 1
+        closes it, bit 2 the tile's first segment, bit 3 its last stage), then an empty
+        accumulator use after every segment short of the tile's end, so the tile's
+        next segment reaches the same epilogue group."""
+        full, empty, accfull, accempty, xready, accmeta = bars
+        a0, asf0, x0, xsf0 = descs
+        slot, phase, uses, xmask = state
+        stages, wsf = (self.stages, tmem + 128)
+        acc = uses % 16
+        for ks in cutlass.range(14, unroll=1):
+            if ks > 0:
+                self.sync(full.iterator + slot, phase, True)
+            before = closes & ((Int32(1) << ks) - 1)
+            close = closes >> ks & 1
+            opens = Int32(ks == 0) | ((closes << 1) >> ks & 1)
+            flags = opens | close << 1 | Int32(before == 0) << 2 | Int32(ks == 13) << 3
+            if opens != 0:
+                self.acquire(accempty, acc, uses)
+            # The slot's own image (its cp.async completed full[slot]).
+            cute.arch.fence_proxy("async.shared", space="cta")
+            completion = Uint32(0)
+            if close != 0:
+                completion = shared_address(accfull.iterator + acc)
+            stage(
+                (tmem + acc * 8, a0 + slot * 2048, x0 + slot * 128),
+                (wsf + slot * 8, asf0 + slot * 64),
+                (tmem + 256 + slot * 8, xsf0 + slot * 16, Uint32(1)),
+                (Uint32(opens == 0), shared_address(empty.iterator + slot)),
+                completion,
+                kind="fc1",
+            )
+            cute.arch.sync_warp()
+            if close != 0:
+                self.signal(accmeta, accfull, acc, (Int32(0), tile, ks, flags))
+                uses += 1
+                acc = uses % 16
+                if ks < 13:  # empty use: the next segment reaches the same group
+                    self.acquire(accempty, acc, uses)
+                    self.signal(accmeta, accfull, acc, (Int32(6), tile, ks, flags), 2)
+                    uses += 1
+                    acc = uses % 16
+            slot += 1
+            if slot == stages:
+                slot, phase = (Int32(0), phase ^ 1)
+        return slot, phase, uses, xmask
+
+    @cute.jit
+    def pair_job(self, ctx, state, unit, job, tagged=False):
+        """The MMA warp's three stages of FC2 tile pair ``job`` of ``unit`` (chunks
+        0-1 of tiles 2 job and 2 job + 1, then chunk 2 of both); returns the state
+        (slot, phase, accumulator uses, current unit, hidden ordinal, buffer).
+        ``tagged``: the published metadata carries the hidden ordinal."""
+        full, empty, accfull, accempty, hfull, hempty, accmeta = ctx[:7]
+        a0, asf0, h0, hsf0, tmem = ctx[7:]
+        slot, phase, uses, current, ordinal, hbuffer = state
+        stages, wsf = (self.stages, tmem + 128)
+        copy_scales, release = (Uint32(0), Uint32(0))
+        if unit != current:
+            if current >= 0:
+                release = shared_address(hempty.iterator + hbuffer)
+            current = unit
+            ordinal += 1
+            hbuffer = ordinal & 1
+            self.sync(hfull.iterator + hbuffer, ordinal >> 1 & 1, True)
+            copy_scales = Uint32(1)
+        hd = h0 + hbuffer * (self.h_image_bytes // 16)
+        hs = hsf0 + hbuffer * (self.h_scale_bytes // 16)
+        sfbc = tmem + 128 + 8 * stages + hbuffer * self.w2_scale_columns
+        for t in cutlass.range_constexpr(2):  # chunks 0-1 of tile 2 job + t
+            self.acquire(accempty, (uses + t) % 16, uses + t)
+            self.sync(full.iterator + slot, phase, True)
+            stage(
+                (tmem + (uses + t) % 16 * 8, a0 + slot * 2048, hd),
+                (wsf + slot * 8, asf0 + slot * 64),
+                (sfbc, hs, copy_scales if t == 0 else Uint32(0)),
+                (
+                    release if t == 0 else Uint32(0),
+                    shared_address(empty.iterator + slot),
+                ),
+                0,
+                kind="fc2a",
+            )
+            slot += 1
+            if slot == stages:
+                slot, phase = (Int32(0), phase ^ 1)
+        self.sync(full.iterator + slot, phase, True)
+        released = shared_address(empty.iterator + slot)
+        for t in cutlass.range_constexpr(2):  # chunk 2 of both tiles
+            acc = (uses + t) % 16
+            stage(
+                (tmem + acc * 8, a0 + slot * 2048 + 1024 * t, hd + 128),
+                (wsf + slot * 8 + 4 * t, asf0 + slot * 64 + 32 * t),
+                (sfbc + 8, 0, 0),
+                (0, released),
+                shared_address(accfull.iterator + acc),
+                kind="fc2b" if t else "fc2p",
+            )
+            cute.arch.sync_warp()
+            tag = ordinal if tagged else 0
+            self.signal(accmeta, accfull, acc, (Int32(1), unit, 2 * job + t, tag))
+            cute.arch.sync_warp()
+        uses += 2
+        slot += 1
+        if slot == stages:
+            slot, phase = (Int32(0), phase ^ 1)
+        return slot, phase, uses, current, ordinal, hbuffer
+
+    @cute.jit
     def partials(self, workspace, values, tile, ranges, batch):
         """Publish non-owner fragments, or reduce the owner's remaining pieces."""
         ws, live = (workspace.iterator, 8 if self.grouped else batch)
@@ -1388,15 +2311,34 @@ class ExpertsKernel(ExpertsGeometry):
                 byte[self.h_image_bytes + lane * 16 + 2 * chunk + ew // 2] = value
         group_barrier(eg)
 
+    @cute.jit
+    def segment(self, sm, workspace, values, tile_sum, tile, c, parity, scalars):
+        """``claimed``: one FC1 K segment of ``tile`` (flags ``c``, bit 2 the tile's
+        first segment, bit 3 its last) into the tile's running sum, in segment order:
+        the same FP32 adds as the static owner's ``partials``; the last segment
+        stores the hidden."""
+        if c & 4 != 0:
+            for t in cutlass.range_constexpr(self.width):
+                tile_sum[t] = values[t]
+        else:
+            for t in cutlass.range_constexpr(self.width):
+                tile_sum[t] += values[t]
+        if c & 8 != 0:
+            self.store_hidden(sm, workspace, tile_sum, tile, parity, scalars)
+
     def pair(self, t, slot):
         """Expanded row of unit row ``t``: its pair (grouped), or token t's ``slot``."""
         return Int64(slot) if self.grouped else Int64(t) * 16 + slot
 
     @cute.jit
-    def fc2(self, sm, workspace, output, values, unit, tile, ranges):
-        """Rows of ``unit``: slots of tokens 0..7, or grouped pair indices."""
+    def fc2(self, sm, workspace, output, values, unit, tile, ranges, ordinal=None):
+        """Rows of ``unit``: slots of tokens 0..7, or grouped pair indices (``ordinal``:
+        the claimed engine's ring entry)."""
         _, warp, lane, _ = thread()
-        if cutlass.const_expr(self.grouped):
+        if cutlass.const_expr(ordinal is not None):
+            slots = view(sm.iterator, self.at_ring, Int16, 128)
+            unit = ordinal & 15
+        elif cutlass.const_expr(self.grouped):
             slots = self.tables(sm)[1]
             unit = self.local(ranges, unit, 1, Int32(unit >= ranges[1, 0]))
         else:
@@ -1462,9 +2404,15 @@ class ExpertsKernel(ExpertsGeometry):
         empty = view(sm.iterator, self.off_misc + self.bar_accempty, Uint64, 16)
         meta = view(sm.iterator, self.off_misc + 600, Int32, 64)
         acc, phase, ended = (eg, Int32(0), False)
+        tile_sum = None
+        if cutlass.const_expr(self.claimed):  # an FC1 tile's sum over its segments
+            tile_sum = cute.make_rmem_tensor(self.width, Float32)
         while not ended:
             self.sync(full.iterator + acc, phase, True)
             kind, a, b = (meta[4 * acc], meta[4 * acc + 1], meta[4 * acc + 2])
+            c = Int32(0)
+            if cutlass.const_expr(self.claimed):
+                c = meta[4 * acc + 3]
             if kind == 2:
                 ended = True
             else:
@@ -1480,7 +2428,13 @@ class ExpertsKernel(ExpertsGeometry):
                 if acc >= 16:
                     acc -= 16
                     phase ^= 1
-                if kind == 0:
+                if cutlass.const_expr(self.claimed):
+                    if kind == 0:
+                        work = (tile_sum, a, c, parity, scalars[:3])
+                        self.segment(sm, workspace, values, *work)
+                    elif kind == 1:  # 6: an empty use between a tile's segments
+                        self.fc2(sm, workspace, output, values, a, b, ranges, c)
+                elif kind == 0:
                     if self.partials(workspace, values, a, ranges, batch):
                         self.store_hidden(sm, workspace, values, a, parity, scalars[:3])
                 else:
@@ -1506,10 +2460,14 @@ class ExpertsKernel(ExpertsGeometry):
                 if self.grouped and i < self.stages:
                     count = 33
                 cute.arch.mbarrier_init(barriers.iterator + i, count)
-            if cutlass.const_expr(self.steal):
+            if cutlass.const_expr(self.steal or self.dynamic or bool(self.claimed)):
                 queue = view(sm.iterator, self.off_misc + self.bar_queue, Uint64, 16)
                 for i in cutlass.range_constexpr(16):
                     cute.arch.mbarrier_init(queue.iterator + i, 1)
+            if cutlass.const_expr(self.claimed):  # decoded items full [2], started
+                items = view(sm.iterator, self.off_misc + self.CLAIM_BARS, Uint64, 3)
+                for i in cutlass.range_constexpr(3):
+                    cute.arch.mbarrier_init(items.iterator + i, 1)
             cute.arch.mbarrier_init_fence()
             acquire_tensormap(maps.iterator)
             acquire_tensormap(maps.iterator + 128)
@@ -1559,6 +2517,9 @@ class ExpertsKernel(ExpertsGeometry):
     @cute.kernel
     def kernel(self, args):
         x, ids, maps, w13_scales, w2_scales, workspace, output, batch, *scalars = args
+        ahead = None  # the next weights' prefetch table (``prefetch``)
+        if cutlass.const_expr(self.prefetch):
+            ahead, scalars = scalars[-1], scalars[:-1]
         tid, warp, lane, cta = thread()
         sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         tmem_base = self.initialize(sm, maps, batch)
@@ -1577,12 +2538,33 @@ class ExpertsKernel(ExpertsGeometry):
                 parity[0] = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)[
                     cta
                 ]
+        if cutlass.const_expr(self.claimed):
+            zero = (Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+            marked: cutlass.Constexpr = self.experts * max(self.capacity, 16) // 16
+            for i in range(tid, marked, 384):  # ``claimed_units``' token marks
+                store_shared_words(sm.iterator + i * 16, zero)
+            cute.arch.sync_threads()
+            if cutlass.const_expr(self.warm):
+                # The routeless pass also runs an FC1 item's decode; its outputs are
+                # rewritten after the wait.
+                self.claimed_units(sm, ids, workspace, Int32(0))
+                if warp == 0:
+                    units = view(sm.iterator, self.at_units, Int16, self.claim_cap)
+                    at = self.off_misc + self.CLAIM_QUEUE + 16
+                    rows = view(sm.iterator, at, Int16, 8)
+                    one, tiles = (Int32(1), Int32(self.tiles))
+                    work = (one, tiles, tiles, one, one, units, Int32(0), rows)
+                    self.decode(sm, Int32(0), *work)
+        elif cutlass.const_expr(self.warm):
+            self.group(sm, ids, workspace, Int32(0))
         cute.arch.griddepcontrol_wait()
         counters = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)
         if cutlass.const_expr(self.grouped):
             # Images and rearm alternate over grouped calls; ``x`` is the plan.
             routed = view(sm.iterator, self.off_misc + 1140, Int32, 3)
-            if cutlass.const_expr(self.pregrouped):
+            if cutlass.const_expr(self.claimed):
+                self.claimed_units(sm, ids, workspace, batch)
+            elif cutlass.const_expr(self.pregrouped):
                 self.fetch_windows(sm, workspace)
             else:
                 self.group(sm, ids, workspace, batch)
@@ -1592,6 +2574,8 @@ class ExpertsKernel(ExpertsGeometry):
             cute.arch.sync_threads()
             distinct, call_count, generation = (routed[0], routed[1], routed[2])
             experts = self.tables(sm)[0]
+            if cutlass.const_expr(self.claimed):
+                experts = view(sm.iterator, self.at_units, Int16, self.claim_cap)
         else:
             distinct, call_count, experts = self.route(
                 sm, ids, counters, batch, hoisted
@@ -1612,12 +2596,15 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.griddepcontrol_launch_dependents()
         ranges = self.partition(distinct, cta)
         if warp == 0:
-            if lane == 0:
+            if cutlass.const_expr(self.claimed):
+                claims = (sm, maps, w13_scales, w2_scales, experts, x, ids, workspace)
+                self.stream_claimed(*claims, batch, distinct, ahead)
+            elif lane == 0:
                 weights = (sm, maps, w13_scales, w2_scales, ranges, experts)
-                if cutlass.const_expr(self.steal):
-                    self.stream(*weights, (workspace, generation & 1))
+                if cutlass.const_expr(self.steal or self.dynamic):
+                    self.stream(*weights, (workspace, generation & 1), ahead)
                 elif cutlass.const_expr(self.streamed):
-                    self.stream(*weights)
+                    self.stream(*weights, None, ahead)
                 else:
                     self.produce(*weights)
         else:
@@ -1627,13 +2614,21 @@ class ExpertsKernel(ExpertsGeometry):
                     if warp >= 2:
                         self.quantize_x(sm, raw_x, ready.iterator, batch)
             if warp == 1:
-                self.consume(sm, tmem)
+                if cutlass.const_expr(self.static):
+                    self.consume_static(sm, tmem, ranges)
+                elif cutlass.const_expr(self.walked):
+                    self.consume_claimed(sm, tmem)
+                else:
+                    self.consume(sm, tmem)
             elif warp == 2:
-                self.load_hidden(sm, workspace, ranges, generation & 1)
+                rows = (ids, batch) if self.claimed else ()
+                self.load_hidden(sm, workspace, ranges, generation & 1, *rows)
             elif warp == 3:
-                if cutlass.const_expr(self.grouped):
+                if cutlass.const_expr(self.grouped and not self.claimed):
                     self.gather_x(sm, x, ranges, batch)
                 self.rearm(workspace, generation)
+                if cutlass.const_expr(self.claimed):
+                    self.claim_items(sm, experts, workspace, batch, distinct)
             else:
                 self.epilogue(
                     sm, workspace, output, tmem, ranges, batch, generation & 1, scalars

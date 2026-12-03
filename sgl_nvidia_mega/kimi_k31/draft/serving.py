@@ -190,9 +190,13 @@ class DraftLayersOnChain:
         group = get_tp_group()
         self.model = model
         device = model.norm.weight.device
+        first = model.layers[0]
         shapes = DraftShapes(
             tp=group.world_size,
             rank=group.rank_in_group,
+            # the loaded shards' widths (TP16: 896 / 6; TP8: 1792 / 12)
+            inter=int(first.mlp.down_proj.weight.shape[1]),
+            heads=int(first.self_attn.o_proj.weight.shape[1]) // 128,
             eps=float(hf_config.rms_norm_eps),
             # the head box; a default of 16 against a K 32 selector raises in attach_draft_head (walk K check)
             topk=int(getattr(getattr(model, "candidate_selector", None), "top_k", 16)),

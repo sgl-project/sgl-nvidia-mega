@@ -9,6 +9,7 @@ import torch
 
 from .sm103.k3.attn_res.prepared import join_aux
 from .sm103.k3.mla.verify_overlap import VerifyMlaIndexOverlap
+from .sm103.k3.moe.prepared import join_moe
 from .verify_binding import VerifyStepView
 from .verify_contract import verify_keys
 
@@ -93,7 +94,8 @@ class K31VerifyExecutor:
                     self.indexers[layer_id].run(first, view.write_slots)
                 else:
                     overlap.run(self.indexers[layer_id], first, view.write_slots)
-            attn.projection.run(first, projected)
+            # the projection's output rows (an MLA layer's TP-sharded latent box view, dsa/latent.py, else ``projected``)
+            projected = attn.projection.run(first, projected)
             if attn.kind == "mla":
                 attn.core.run(
                     projected,
@@ -130,6 +132,7 @@ class K31VerifyExecutor:
                 first, second = second, first
         if not ready:
             res.final.run(hidden, prefix, blocks, output, aux=self._aux(view, 92))
+        join_moe(res)
         # The draft reads aux_hidden after the step.
         join_aux(torch.cuda.current_stream())
         return output, view.aux_hidden

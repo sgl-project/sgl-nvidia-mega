@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail_runtime.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and the EARLY table (TP8 5-64 rows release the next AttnRes
+# at entry).
 """Routed MoE tail: one fused kernel finalizes this rank's top-16 rows, multicasts the
 latent partial and peer-stores the shared shard (three rotating parities), all-reduces
 and RMS-normalizes per K-slice, runs the K-split up projection and multicasts the output
@@ -33,8 +39,9 @@ _TP16_B8_WAVE_LOGGED = []
 # push + experts + WaveMoeTail, max over ranks, multicast vs two-shot: multicast is faster
 # at every TP8 batch and at TP16 B16-32; two-shot wins at TP16 B64.
 TWOSHOT = {8: "", 16: "33-64:1"}
-# WaveMoeTail batches that release the next AttnRes at entry.
-EARLY = {8: "9-64:1", 16: "9-64:1"}
+# WaveMoeTail batches that release the next AttnRes at entry (every published TP8 batch: the experts wait
+# before they release this tail, so the o-proj rows the AttnRes reads before its poll are complete).
+EARLY = {8: "5-64:1", 16: "9-64:1"}
 # WaveMoeTail batches whose up projection runs on tcgen05 (B9+; 1-GPU WaveMoeTail time,
 # mma.sync vs tcgen05, B16/32/64: tcgen05 is faster at every TP8 batch; at TP16 two-shot
 # it ties at B16-32 and wins at B64).

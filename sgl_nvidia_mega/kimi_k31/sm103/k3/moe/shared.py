@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/shared.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and the QUEUED / CLAIMED_SPLITS SharedDown launch shapes.
 """Fused shared expert for B>8: gate/up, SiTU, down and the routed tail's reduce-scatter
 push in one persistent tcgen05 kernel, synchronized by DSMEM and one global-memory
 barrier instead of kernel bounds.
@@ -26,6 +31,7 @@ from cutlass import Constexpr, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import fake, tensor_maps
+from ..common.policy import batch_table
 from ..common.primitives import (
     acquire_tensormap,
     alloc,
@@ -698,22 +704,41 @@ def compile_shared(tp, batch, device, gate=False, front=None):
         return cute.compile(kernel, *args, make_fake_stream())
 
 
+# SharedDown launch shapes. Persistent: one CTA per SM the routed experts' grid leaves
+# (``sms``), each with DOWN_BUDGET of SMEM. Queued (QUEUED batches): ROWS one-tile CTAs
+# of 64/96 KB (two per SM) that run on the left SMs beside the experts and take each
+# experts SM as it frees (an experts CTA holds ~224 KB of SMEM, so none shares its SM);
+# a few persistent CTAs cannot expand after the routed grid has drained. Per TP for
+# (q = 1, verify steps). Verify 17-24 rows run SharedDown persistent on the SMs the
+# claimed routed experts leave (``front.CLAIMED_SPLITS``): released at the routing
+# kernel's entry, the experts are resident before SharedDown launches.
+DOWN_BUDGET = 200 * 1024
+QUEUED = {8: ("13-24:1", "13-16:1"), 16: ("", "")}
+
+
+def down_shape(tp, batch, sms, verify=False):
+    """(CTAs, SMEM bytes per CTA) of ``SharedDown`` for ``batch`` rows beside a routed
+    experts grid that leaves ``sms`` SMs; ``verify``: a target-verify deployment."""
+    if batch_table(QUEUED[tp][verify]).get(batch):
+        return ROWS, (64 if batch <= 16 else 96) * 1024
+    if not 1 <= sms <= ROWS:  # each CTA owns whole 64-row tiles
+        raise ValueError(f"SharedDown on {sms} SMs: needs 1..{ROWS} (one tile each)")
+    return sms, DOWN_BUDGET
+
+
 @functools.cache
-def compile_down(tp, batch, device, sms, *, ctas=None, budget=None):
+def compile_down(tp, batch, device, sms, *, ctas=None, budget=None, verify=False):
     """Arguments: h, ``weight_maps``, RS peers, parity, rank, capacity.
 
-    ``sms`` is the caller's reservation beside the routed experts; ``ctas`` and
-    ``budget`` independently select the down grid and per-CTA shared storage.
+    ``sms`` is the caller's reservation beside the routed experts (``down_shape``);
+    ``ctas`` and ``budget`` independently override the down grid and per-CTA shared
+    storage; ``verify``: a target-verify deployment (``QUEUED``).
     """
     args: tuple = (fake((batch, 6144 // tp)), fake((256,), None, c.Uint8, 64))
     args += (fake((tp,), None, Int64), Int32(0), Int32(0), Int32(0))
-    # Each output tile can leave the queue as soon as an expert SM becomes free.
-    # A few persistent CTAs cannot expand after the routed grid has drained.
-    wide = tp == 8 and 13 <= batch <= 24
-    if ctas is None:
-        ctas = ROWS if wide else sms
-    if budget is None:
-        budget = ((64 if batch <= 16 else 96) if wide else 200) * 1024
+    shape = down_shape(tp, batch, sms, verify)
+    ctas = shape[0] if ctas is None else ctas
+    budget = shape[1] if budget is None else budget
     kernel = SharedDown(tp, batch, ctas, budget)
     with torch.accelerator.device_index(device):
         return cute.compile(kernel, *args, make_fake_stream())

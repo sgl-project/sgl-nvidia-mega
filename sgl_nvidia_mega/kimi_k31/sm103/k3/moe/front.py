@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the release
+# of the routed experts at the routing kernel's entry (EARLY_ROUTE) and the gated split-K
+# shared expert (gated()). The rest follows the same module as this package's Kimi K3 base.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): per-(TP, verify) EARLY_ROUTE and GATED tables and the claimed
+# experts' split (CLAIMED_SPLITS).
 """MoE front: the weight-stationary [router shard; down shard] GEMM publishes logits
 and the latent shard into a multicast mailbox row; the routing kernel polls all 896
 logits, ranks the top16 (sigmoid + bias, renormalized) and Lamport-copies the latent."""
@@ -33,6 +43,7 @@ from ..common.primitives import (
 from ..gemm.projection import PreparedProjection
 from ..gemm.ws_gemm import WsGemm
 from .experts import PLAN_BYTES, plan_b8, plan_chunk
+from .experts_runtime import claimed_pairs
 from .projection import Fp32FrontGemm
 from .routing import router_add
 from .routing import router_sigmoid as sigmoid
@@ -484,8 +495,18 @@ FUSED, SPLIT = "9-64:1", "9-12:6,13-24:4,25-64:2"
 # Per-TP overrides of SPLIT entries, (q = 1, verify steps): on real prompts (GB300
 # SPEED-Bench 8k mixed) SharedDown on 2 SMs outlasts the experts at M32 (TP8
 # q=1 B32: 3 SMs, -5.4% step). Verify steps (q > 1) share experts among a request's q
-# tokens: TP8 DL7 M16/32/64 -5.9/-12.9/-1.1%, TP16 M32 -5.9%.
-SPLITS = {8: ("25-32:3", "13-16:6,25-32:4,33-64:3"), 16: ("", "25-32:3")}
+# tokens: TP8 DL7 M16/32/64 -5.9/-12.9/-1.1%, TP16 M32 -5.9%. TP8 verify 9-12 rows (two
+# requests at q = 5): on 6 SMs (~43 us) SharedDown outlasts the routed experts (25-61
+# us per layer) on many layers, and the MoE tail waits for it; on 8 SMs (~33 us) it
+# ends inside them.
+SPLITS = {8: ("25-32:3", "9-12:8,13-16:6,25-32:4,33-64:3"), 16: ("", "25-32:3")}
+# Per TP for (q = 1, verify steps): split batches whose routed experts run the claimed
+# work list (``experts_runtime.CLAIMED``) with SharedDown on more SMs than SPLITS gives
+# it. The work list ends ~5 us sooner, and SharedDown on 4 SMs (~65 us at 20 rows) then
+# ends after it, so the MoE tail waits; on 6 persistent SMs it ends inside the experts.
+# The experts launch on the SMs left and keep SPLITS' grid as their FC1 K split
+# (``PersistentExperts.cuts``), so their outputs do not change.
+CLAIMED_SPLITS = {8: ("", "17-24:6"), 16: ("", "")}
 # Split batches whose front GEMM rows join the gate/up kernel as extra M-tiles (one
 # kernel instead of two that slow each other ~2x side by side).
 MERGED = {8: "41-64:1", 16: "33-64:1"}
@@ -501,6 +522,40 @@ SHARED_TACTICS = {
         "1-8:128.8.1.3,9-16:64.16.1.3,17-32:64.32.1.3,33-64:64.64.1.3",
     ),
 }
+
+
+# Batches whose routing kernel releases the persistent routed experts at entry
+# (``RouteSitu.early``), per TP for (q = 1, verify steps); B<=2 always do. Their launch
+# and prologue (mbarriers, tensor maps, TMEM, a routeless pass of the grouping) overlap
+# the cross-rank logit wait and the ranking, and their dependency wait returns as the
+# routing kernel ends. Verify 9-40 rows then group the routes in the experts kernel
+# (``experts_runtime.CLAIMED``), and skip the gate/up join (``prepared.JOIN``),
+# so nothing serializes between routing and the experts. TP8 verify 5-8 rows (the
+# split-K shared chain) gain nothing: the early experts lengthen routing as much.
+EARLY_ROUTE = {8: ("", "9-40:1"), 16: ("", "")}
+# Split-K shared-expert batches (B<=8) whose chain runs on the urgent side stream and
+# whose tail does not join it (``PreparedMoE.finish``): the tail Lamport-polls the
+# shared rows the chain's last kernel pushes, so it keeps its single programmatic
+# dependency on the routed experts and launches as their CTAs exit.
+GATED = {8: ("", "5-8:1"), 16: ("", "")}
+
+
+def route_early(tp, q, batch):
+    """Whether ``batch``'s routing kernel releases the persistent experts at entry, for a
+    deployment whose steps carry ``q`` rows per request (q > 1: verify)."""
+    return batch <= 2 or bool(batch_table(EARLY_ROUTE[tp][q > 1]).get(batch))
+
+
+def shared_gated(tp, q, batch):
+    """Whether ``batch``'s split-K shared chain runs on the urgent side stream with no
+    tail join (B<=8: the fused shared expert takes every wider batch)."""
+    return batch <= 8 and bool(batch_table(GATED[tp][q > 1]).get(batch))
+
+
+def down_sms(tp, q):
+    """Per batch, the SMs a split batch's ``SharedDown`` takes from the routed experts'
+    grid, for a deployment whose steps carry ``q`` rows per request (q > 1: verify)."""
+    return batch_table(f"{SPLIT},{SPLITS[tp][q > 1]}")
 
 
 @functools.cache
@@ -542,12 +597,14 @@ def compile_route(
     deadline_ns=0,
     bounded=False,
     fp32=False,
+    early=False,
 ):
+    """``early``: release the persistent experts at entry (B<=2 always do)."""
     kernel = RouteSitu(
         batch,
         shared,
         renorm,
-        batch <= 2,
+        batch <= 2 or early,
         roles,
         polled,
         plan,
@@ -608,9 +665,14 @@ class SharedFront:
         dev, n = packed.device.index, packed.shape[0]
         fused = batch_table(FUSED)
         fused = {b for b in batches if b > 8 and counters is not None and fused.get(b)}
-        verify = q > 1
-        split = batch_table(f"{SPLIT},{SPLITS[tp][verify]}")
-        self.split = {b: split[b] for b in fused if split.get(b)}  # down SMs
+        split, verify = down_sms(tp, q), q > 1
+        # The static engine's down SMs: the claimed experts' FC1 K split keeps them.
+        self.cut = {b: split[b] for b in fused if split.get(b)}
+        wider = batch_table(CLAIMED_SPLITS[tp][verify])
+        self.split = {  # down SMs
+            b: wider.get(b, s) if claimed_pairs(tp, b, verify) else s
+            for b, s in self.cut.items()
+        }
         if fused:  # TMA maps and counters of the fused kernel
             self.maps = weight_maps(gate_up, down)
             self.fused = to_cute(self.maps, 64), to_cute(counters)
@@ -623,6 +685,11 @@ class SharedFront:
             self.merged_args = to_cute(self.merged_maps, 64), to_cute(self.unused)
             geometry = (n, n - shard, valid, box.buffer.shape[-1])
         self.plans: dict[int, tuple] = {}
+        self.verify = q > 1
+        self.released = {b for b in batches if route_early(tp, q, b)}
+        self.gated_batches = {
+            b for b in batches if shared_gated(tp, q, b) and b not in fused
+        }
         for b in batches:
             views = tuple(t[:b] for t in storage)
             logits, gate, ids, weights, h, _, latent = map(to_cute, views)
@@ -640,6 +707,7 @@ class SharedFront:
                 deadline_ns,
                 bounded=q > 1 and b in (8, 16),
                 fp32=tp == 8,
+                early=b in self.released,
             )
             situ = compile_route(
                 b,
@@ -655,10 +723,10 @@ class SharedFront:
             code = None
             if b in self.merged:
                 gate = compile_shared(tp, b, dev, True, geometry)
-                code = gate, compile_down(tp, b, dev, self.split[b])
+                code = gate, compile_down(tp, b, dev, self.split[b], verify=verify)
             elif b in self.split:
                 gate = compile_shared(tp, b, dev, gate=True)
-                code = gate, compile_down(tp, b, dev, self.split[b])
+                code = gate, compile_down(tp, b, dev, self.split[b], verify=verify)
             elif b in fused:
                 code = compile_shared(tp, b, dev)
             self.plans[b] = views, front, route, situ, args + self.scalars, extra, code
@@ -681,6 +749,11 @@ class SharedFront:
 
     def merged_batch(self, batch):
         return batch in self.merged
+
+    def gated(self, batch):
+        """``GATED`` batches: their split-K shared expert runs on the urgent side
+        stream and their tail does not join it (``PreparedMoE.finish``)."""
+        return batch in self.gated_batches
 
     def chained(self, batch):
         """Whether ``batch``'s shared expert is the split-K chain (not a fused kernel)."""

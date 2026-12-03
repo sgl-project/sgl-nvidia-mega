@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/mailbox.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and a comment on the o-projection consumer's re-arm handoff.
 """Lamport mailboxes: BF16 rows published in 16-byte fragments; a reader polls until no
 fragment holds the -0.0 sentinel, then re-arms."""
 
@@ -31,6 +36,9 @@ SENTINEL = 0x80000000
 # re-arms: Rubin TP8 c1 +1.24 %, GB300 TP16 c1 mean TPOT -0.39 %.
 # Slot reuse is not always two layers apart: layers 92 and 0 share o_proj parity 0, and AttnRes's
 # tail_box.out is a single slot.
+# The re-arm and its fence may run in another thread of the same CTA than the read, after a barrier the reader
+# arrives at once its loads have returned (the o-projection consumer's handoff to an idle group): the fence still
+# precedes that thread's exit, so the re-arm lands before the kernel completes.
 
 
 def rearm(pointer):
