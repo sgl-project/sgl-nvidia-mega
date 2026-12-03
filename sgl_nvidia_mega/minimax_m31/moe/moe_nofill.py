@@ -213,7 +213,10 @@ SGLANG_MIRRORS = {
         "af4b474cbaf33493"
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
-        "dcdefc28cf643081"
+        "dcdefc28cf643081",
+        # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1
+        # on ROCm passes)
+        "066065864dbe2a0b",
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.run_moe_core": "7791bbcf5a6441c8",
     "srt/layers/quantization/compressed_tensors/compressed_tensors.py:"
@@ -221,7 +224,11 @@ SGLANG_MIRRORS = {
     "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": (
         "022f63bb0f5b24b8"
     ),
-    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": "23230fc181ea929e",
+    # sgl-project/sglang#47588 passes a permute platform that only the SAIL backend sets.
+    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": (
+        "23230fc181ea929e",
+        "53b7c5006253cdba",
+    ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed

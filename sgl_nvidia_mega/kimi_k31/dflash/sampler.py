@@ -6,16 +6,14 @@ each replay."""
 
 from __future__ import annotations
 
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
-
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "srt/speculative/dspark_components/dspark_draft.py": ("resolve_greedy_mask",),
-    "srt/sampling/sampling_batch_info.py": ("is_all_greedy", "temperatures"),
-}
-# SGLang's helper this module copies; it stays in SGLang.
-SGLANG_MIRRORS = {
-    "srt/speculative/dflash_worker_v2.py:_is_all_greedy": "4fc30cefaa3e17c8",
+    "srt/sampling/sampling_batch_info.py": (
+        "facts",
+        "all_greedy",
+        "temperatures",
+        "top_ks",
+    ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match, so both copies run the same code.
@@ -49,9 +47,7 @@ class MegakernelSelectorDraftSampler:
             return
         self._head.stage_draft_head_sampling(
             temperatures=sampling_info.temperatures.view(-1)[:bs],
-            greedy_mask=resolve_greedy_mask(
-                bs=bs, sampling_info=sampling_info, device=self.q_out.device
-            )[:bs],
+            greedy_mask=(sampling_info.top_ks <= 1).view(-1)[:bs],
         )
         self._staged_greedy = False
 
@@ -60,4 +56,4 @@ class MegakernelSelectorDraftSampler:
 
 
 def _is_all_greedy(sampling_info) -> bool:
-    return sampling_info is None or sampling_info.is_all_greedy
+    return sampling_info is None or sampling_info.facts.all_greedy

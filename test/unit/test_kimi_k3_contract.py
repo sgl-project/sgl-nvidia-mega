@@ -106,9 +106,9 @@ class TestKimiK3Contract(unittest.TestCase):
             SPEC,
         )
 
-        self.assertEqual(REQUIRED_MEGAKERNEL_API_VERSION, 3)
-        self.assertEqual(SPEC.api_version, 3)
-        self.assertEqual(MEGAKERNEL_API_VERSION, 3)
+        self.assertEqual(REQUIRED_MEGAKERNEL_API_VERSION, 4)
+        self.assertEqual(SPEC.api_version, 4)
+        self.assertEqual(MEGAKERNEL_API_VERSION, 4)
         self.assertEqual(SPEC.requires.isas, frozenset({"sm_100", "sm_103"}))
         self.assertEqual(SPEC.requires.tp_sizes, frozenset({8}))
         self.assertEqual(SPEC.requires.dtypes, frozenset({"bfloat16"}))
@@ -199,7 +199,7 @@ class TestKimiK3Contract(unittest.TestCase):
                     for name in sys.modules
                 )
             )
-            for version in (2, 4):
+            for version in (3, 5):
                 with (
                     self.subTest(version=version),
                     patch.object(registry, "MEGAKERNEL_API_VERSION", version),
@@ -208,7 +208,7 @@ class TestKimiK3Contract(unittest.TestCase):
                         architectures=["KimiK3ForConditionalGeneration"], isa="sm_103"
                     )
                     self.assertIsNone(incompatible)
-                    self.assertIn("uses megakernel API version 3", reason)
+                    self.assertIn("uses megakernel API version 4", reason)
                     self.assertIn(f"requires version {version}", reason)
 
         self.assertIs(parent.kimi_k3, child)
