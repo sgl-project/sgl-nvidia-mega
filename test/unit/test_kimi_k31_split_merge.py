@@ -16,7 +16,8 @@ from unittest.mock import patch
 import torch
 
 ROOT = Path(__file__).resolve().parents[2] / "sgl_nvidia_mega/kimi_k31/dsa"
-# split.py imports its kernel module as ..sm103.dsa.split_merge
+# split.py takes its kernel module from the target's architecture directory
+# (targets.module("dsa.split_merge")); the fake target below resolves it here.
 KERNEL = "split_test.sm103.dsa.split_merge"
 
 
@@ -27,7 +28,10 @@ class SplitMergeCompatibility(unittest.TestCase):
             for n in ast.parse((ROOT / "split.py").read_text()).body
             if isinstance(n, ast.ClassDef) and n.name == "SplitMerge"
         )
-        scope = {"TOPK": 2048, "PAGE": 64, "__package__": "split_test.dsa"}
+        targets = types.SimpleNamespace(
+            module=lambda suffix: sys.modules[f"split_test.sm103.{suffix}"]
+        )
+        scope = {"TOPK": 2048, "PAGE": 64, "targets": targets}
         exec(
             compile(ast.Module(body=[node], type_ignores=[]), "split.py", "exec"), scope
         )
@@ -1106,3 +1110,242 @@ class K31DcpQueryGather(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state.comm_buff.item(), 0)  # the padding heads start zero
         self.assertEqual(made[-1], (_CP_MAX_ROWS, 128 * 576 // 2))
+
+
+def _methods(*names):
+    """The named methods of ``PreparedSparseVerifyMla``, as source nodes."""
+    return [
+        n
+        for c in ast.parse((ROOT / "verify.py").read_text()).body
+        if isinstance(c, ast.ClassDef) and c.name == "PreparedSparseVerifyMla"
+        for n in c.body
+        if getattr(n, "name", "") in names
+    ]
+
+
+class K31DcpQueryGatherOrder(unittest.TestCase):
+    """The direct gather keeps its entry and exit barriers. On a target that declares it
+    (``Target.selection_beside_direct_gather``) the selection does not wait for the direct gather: its first
+    reader is the sparse core main launches behind it. The group's all-gather keeps the selection's wait, and
+    so does the direct gather on every other target."""
+
+    def gather(self):
+        calls, lines = [], []
+        scope = {
+            "torch": torch,
+            "all_gather_inner": lambda state, x, **kw: calls.append((x.shape, kw)),
+            "_DIRECT_QAG_LOGGED": [],
+            "logger": types.SimpleNamespace(info=lambda text, *a: lines.append(text)),
+        }
+        body = _methods("gather_query")
+        exec(
+            compile(ast.Module(body=body, type_ignores=[]), "verify.py", "exec"), scope
+        )
+        core = types.SimpleNamespace(
+            dcp_size=8, base=types.SimpleNamespace(heads=12), direct_qag=object()
+        )
+        query = torch.zeros((5, 12 * 576), dtype=torch.uint8)
+        scope["gather_query"](core, query, 5)
+        scope["gather_query"](core, query, 5)
+        return calls, lines
+
+    def test_the_direct_gather_keeps_both_barriers(self):
+        calls, lines = self.gather()
+        shape, keywords = calls[0]
+        self.assertEqual(shape, (5, 12 * 576 // 2))
+        self.assertEqual(
+            keywords,
+            {"tp_hidden_dim": 96 * 576 // 2, "skip_entry_sync": False, "safe": False},
+        )
+        self.assertEqual(len(lines), 1)  # once per process
+        self.assertIn("entry and exit barriers retained", lines[0])
+
+    def launches(self, *, direct=True, merge=True, beside=True):
+        """The order ``run`` launches one DCP sparse layer in, and what the selection waits for. ``beside``: the
+        target's ``selection_beside_direct_gather``."""
+        order, lines = [], []
+
+        class Stream:
+            def __init__(self, name):
+                self.name = name
+
+            def wait_stream(self, other):
+                order.append(f"{self.name} waits {other.name}")
+
+        main, index, gate = Stream("main"), Stream("index"), Stream("gate")
+        event = types.SimpleNamespace(record=lambda: order.append("record"))
+        cuda = types.SimpleNamespace(
+            current_stream=lambda device: main,
+            stream=lambda stream: contextlib.nullcontext(),
+        )
+        scope = {
+            "torch": types.SimpleNamespace(cuda=cuda, uint8=torch.uint8),
+            "to_cute": lambda tensor, *a: tensor,
+            "stream": lambda device: "s",
+            "_EARLY_QAG_LOGGED": [],
+            "DCP_SHARDED": types.SimpleNamespace(
+                _TOPK_MERGE=(
+                    types.SimpleNamespace(usable=lambda rows: True) if merge else None
+                )
+            ),
+            "logger": types.SimpleNamespace(info=lambda text, *a: lines.append(text)),
+            "targets": types.SimpleNamespace(
+                current=lambda: types.SimpleNamespace(
+                    selection_beside_direct_gather=beside
+                )
+            ),
+        }
+        body = _methods("run", "early_gather", "join_at_core")
+        exec(
+            compile(ast.Module(body=body, type_ignores=[]), "verify.py", "exec"), scope
+        )
+
+        def select(iq, gates, cache, table, step, collective_after=None):
+            waits = "the gather" if collective_after is event else collective_after
+            order.append(f"select after {waits}")
+            return "rows", "counts"
+
+        rows = 5
+        base = types.SimpleNamespace(
+            kernels={(rows, 5): (lambda *a: order.append("query"), 0, "q", 0)},
+            views=(0,) * 7,
+            eps=0,
+            query_views=(),
+            device="cuda:0",
+            query_scratch=torch.zeros((rows, 4)),
+            stock_scales=(1, 1),
+            heads=12,
+        )
+        core = types.SimpleNamespace(
+            base=base,
+            step=types.SimpleNamespace(sparse=1, dcp_size=8, local_slots=0),
+            dcp_size=8,
+            index_stream=index,
+            gate_stream=gate,
+            packed_index_gate=True,
+            fused_index=True,
+            hidden=0,
+            index_cache=0,
+            index_projection=types.SimpleNamespace(run=lambda h, p: ("iq", "gates")),
+            selection=types.SimpleNamespace(run=select),
+            direct_qag=object() if direct else None,
+            _q_gathered=event,
+            gather_query=lambda query, n: order.append("gather"),
+            cp_mla=types.SimpleNamespace(
+                run_core=lambda *a: order.append("core") or ("partial", "lse")
+            ),
+            merge_heads=lambda partial, lse: order.append("merge") or 0,
+            cp_values={(rows, 5): lambda *a: order.append("value")},
+            dcp_value=None,
+        )
+        for name in ("early_gather", "join_at_core"):
+            setattr(core, name, types.MethodType(scope[name], core))
+        projected = torch.zeros((rows, 2112 + 12 * 128))
+        cache = torch.zeros(4, dtype=torch.uint8)
+        scope["run"](
+            core, projected, 0, cache=cache, slots=0, block_table=0, lengths=0, q=5
+        )
+        return order, lines
+
+    def test_the_selection_waits_for_the_groups_all_gather(self):
+        waited = [
+            "index waits main",
+            "query",
+            "gather",
+            "record",
+            "select after the gather",
+            "main waits index",
+            "core",
+            "merge",
+            "value",
+        ]
+        order, _ = self.launches(direct=False)
+        self.assertEqual(order, waited)
+        # and for the direct gather on a target that does not declare the selection beside it
+        order, _ = self.launches(beside=False)
+        self.assertEqual(order, waited)
+        order, _ = self.launches(direct=False, beside=False)
+        self.assertEqual(order, waited)
+
+    def test_the_direct_gather_is_left_to_the_core(self):
+        order, _ = self.launches()
+        self.assertEqual(
+            order,
+            [
+                "index waits main",
+                "query",
+                "gather",
+                "select after None",
+                "main waits index",
+                "core",
+                "merge",
+                "value",
+            ],
+        )
+        # without the one-shot merge the gather follows the selection on the index stream
+        order, _ = self.launches(merge=False)
+        self.assertEqual(
+            order,
+            [
+                "index waits main",
+                "query",
+                "select after None",
+                "index waits main",
+                "gather",
+                "main waits index",
+                "core",
+                "merge",
+                "value",
+            ],
+        )
+
+
+class K31DcpSparseMlaAutotune(unittest.TestCase):
+    """FlashInfer's warmup autotune profiles trtllm_batch_decode_mla on rows up to its kernel cap, past the
+    DCP core's workspace. The DCP core keeps that op out of the tuning (its trtllm-gen backend has one
+    tactic); the DCP1 core is tuned as before."""
+
+    def test_the_dcp_core_skips_the_tuning_and_dcp1_keeps_it(self):
+        try:
+            from flashinfer.autotuner import AutoTuner, autotune
+        except ImportError as error:
+            self.skipTest(f"FlashInfer is not importable: {error}")
+        from sglang.srt.layers.attention.dsa import dsa_dcp
+
+        from sgl_nvidia_mega.kimi_k31.dsa import mla
+
+        tuner, seen = AutoTuner.get(), []
+
+        def decode(*, query, **kwargs):
+            skipped = "trtllm_batch_decode_mla" in tuner._effective_skip_ops
+            seen.append((query.shape[2], tuner.is_tuning_mode, skipped))
+            return torch.zeros(*query.shape[:3], 512), None
+
+        rows, empty = 2, torch.zeros(0)
+        cp = object.__new__(mla.CpSparseMla)
+        cp.max_context, cp.counter = 4096, empty
+        cp.workspace = torch.empty(
+            mla._CP_WORKSPACE_BYTES, dtype=torch.int8, device="meta"
+        )
+        cp.query = torch.zeros(rows, 1, 128, 576, dtype=torch.float8_e4m3fn)
+        cp.query_starts = torch.arange(rows + 1, dtype=torch.int32)
+        dcp1 = object.__new__(mla.SparseMla)
+        dcp1.max_context, dcp1.counter, dcp1.workspace = 4096, empty, empty
+        dcp1.query = torch.zeros(rows, 1, 16, 576, dtype=torch.float8_e4m3fn)
+        dcp1.output = torch.zeros(rows, 1, 16, 512)
+        cache = torch.zeros(4, 64, 656, dtype=torch.uint8)
+        selected = torch.zeros(rows, 2048, dtype=torch.int32)
+        lengths = torch.ones(rows, dtype=torch.int32)
+        with (
+            patch("flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla", decode),
+            patch.object(dsa_dcp, "fixup_zero_kv_rows", lambda *args: None),
+        ):
+            with autotune(True):  # SGLang's warmup dummy forward
+                cp.run_core(cache, selected, lengths, (1.0, 1.0))
+                dcp1.run_core(cache, selected, lengths, (1.0, 1.0))
+            cp.run_core(cache, selected, lengths, (1.0, 1.0))  # serving
+        self.assertEqual(
+            seen, [(128, True, True), (16, True, False), (128, False, True)]
+        )
+        self.assertFalse(tuner.is_tuning_mode)
+        self.assertNotIn("trtllm_batch_decode_mla", tuner._effective_skip_ops)
