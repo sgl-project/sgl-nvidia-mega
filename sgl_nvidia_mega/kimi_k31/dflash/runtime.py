@@ -61,14 +61,13 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
-from sglang.srt.sampling.sampling_batch_info import adjusts_logits
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.srt.speculative.dflash_utils import apply_dflash_simulated_acceptance
-from sglang.srt.speculative.dflash_worker_v2 import (
-    _commit_accept,
-    _is_all_greedy,
-    _resolve_dflash_embedding_module,
+from sglang.srt.speculative.dflash_utils import (
+    apply_dflash_simulated_acceptance,
+    block_accept_tokens,
 )
+from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_embedding_module
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
@@ -77,7 +76,6 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_TOKEN_MODE,
     draft_tp_context,
 )
-from sglang.srt.speculative.target_verify import adjust_verify_logits
 
 from .aux_graphs import AuxGraphs
 from .commit import KdaCommit
@@ -104,6 +102,7 @@ SGLANG_READS = {
         "enable_num_token_non_padded",
     ),
     "srt/model_executor/forward_mode.py": ("CaptureHiddenMode", "ForwardMode"),
+    "srt/model_executor/model_runner.py": ("sampling_pipeline",),
     "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec"),
     "srt/environ.py": ("envs", "SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER"),
     "srt/arg_groups/fields/*.py": (
@@ -114,19 +113,14 @@ SGLANG_READS = {
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
     "srt/speculative/dflash_utils.py": (
         "apply_dflash_simulated_acceptance",
+        "apply_dflash_simulated_acceptance(num_correct_drafts)",
+        "apply_dflash_simulated_acceptance(accept_lens)",
+        "apply_dflash_simulated_acceptance(bonus_tokens)",
+        "apply_dflash_simulated_acceptance(accept_tokens)",
+        "block_accept_tokens",
         "is_domino",
     ),
-    "srt/speculative/dflash_worker_v2.py": (
-        "_commit_accept",
-        "_is_all_greedy",
-        "_resolve_dflash_embedding_module",
-    ),
-    "srt/speculative/target_verify.py": (
-        "adjust_verify_logits",
-        "adjust_verify_logits(grammar_mask)",
-        "adjust_verify_logits(draft_tokens)",
-        "adjust_verify_logits(has_custom_logit_processor)",
-    ),
+    "srt/speculative/dflash_worker_v2.py": ("_resolve_dflash_embedding_module",),
     "srt/speculative/draft_worker_common.py": ("make_draft_input_v2",),
     "srt/speculative/spec_info.py": ("SpeculativeAlgorithm",),
     "srt/speculative/spec_utils.py": (
@@ -152,15 +146,30 @@ SGLANG_READS = {
         "can_run_decode_cuda_graph",
         "out_cache_loc",
         "reqs",
-        "kv_allocated_len",
     ),
+    "srt/managers/req.py|srt/managers/schedule_batch.py": ("kv_allocated_len",),
     "srt/sampling/sampling_batch_info.py": (
-        "adjusts_logits",
+        "facts",
+        "all_greedy",
+        "edits_logits",
+        "need_top_k",
+        "need_top_p",
         "sampling_mask_batch_indices",
-        "has_custom_logit_processor",
         "temperatures",
-        "need_top_k_sampling",
-        "need_top_p_sampling",
+    ),
+    "srt/sampling/sampling_pipeline.py": (
+        "bind_verify",
+        "adjust",
+        "adjust(host_tree)",
+        "adjust(barrier)",
+    ),
+    "srt/sampling/verify_rows.py": ("VerifyRows", "block", "block(positions)"),
+    "srt/sampling/verify_accept.py": (
+        "num_correct_drafts",
+        "accept_lens",
+        "bonus_tokens",
+        "tokens",
+        "new_seq_lens",
     ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
@@ -524,12 +533,12 @@ class K31DFlashRuntime:
     # ---- the round
 
     def decode_round(
-        self, batch: ScheduleBatch, *, on_publish, grammar_barrier
+        self, batch: ScheduleBatch, *, on_publish
     ) -> Optional[GenerationBatchResult]:
         """The whole decode round, or None (nothing launched) for SGLang's."""
         sampling_info = batch.sampling_info
         bs = len(batch.seq_lens)
-        sampled = not _is_all_greedy(sampling_info)
+        sampled = sampling_info is not None and not sampling_info.facts.all_greedy
         unserved = self._unserved(batch, sampling_info, bs=bs, sampled=sampled)
         if unserved is not None:
             if unserved not in self._declined:
@@ -566,14 +575,14 @@ class K31DFlashRuntime:
             return None
         # Nor penalties, logit bias, custom processors, watermarks or sampling masks.
         if (
-            adjusts_logits(sampling_info, has_grammar=batch.has_grammar)
+            sampling_info.facts.edits_logits
             or sampling_info.sampling_mask_batch_indices is not None
         ):
             return "adjusted logits"
         # SGLang's sampled accept serves what the megakernel's does not.
         if not sampled or self._stock_sampled_accept is not None:
             return None
-        if sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling:
+        if sampling_info.facts.need_top_k or sampling_info.facts.need_top_p:
             return "top-k/top-p"
         # The megakernel sampled accept accepts per token.
         if self._block_verification:
@@ -593,10 +602,27 @@ class K31DFlashRuntime:
         )
         block = self._prepare_block(batch, bs=bs)
         selector_sample = self._draft(block, sampling_info, bs=bs, sampled=sampled)
+        verify = (
+            self._target_worker.model_runner.sampling_pipeline.bind_verify(
+                batch,
+                VerifyRows.block(
+                    block.draft_tokens,
+                    positions=block.positions.view_as(block.draft_tokens),
+                ),
+            )
+            if sampling_info is not None
+            else None
+        )
         target_out, seq_lens_pre_verify = self._verify(batch, block)
         logits_output = target_out.logits_output
         _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
-            batch, block, logits_output, sampling_info, selector_sample, bs=bs
+            batch,
+            block,
+            logits_output,
+            sampling_info,
+            selector_sample,
+            bs=bs,
+            verify=verify,
         )
         new_seq_lens = self._commit(
             batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens
@@ -824,7 +850,7 @@ class K31DFlashRuntime:
         return target_out, seq_lens_pre_verify
 
     def _accept(
-        self, batch, block, logits_output, sampling_info, selector_sample, *, bs
+        self, batch, block, logits_output, sampling_info, selector_sample, *, bs, verify
     ) -> tuple:
         """(accept_len, commit_lens, bonus, out_tokens, new_seq_lens or None) from the
         verify's logits: the kept vocab shard, or the gathered logits of a greedy batch
@@ -841,34 +867,35 @@ class K31DFlashRuntime:
                 logits_output.next_token_logits = None
             else:
                 # SGLang's round adjusts gathered logits before its greedy argmax.
-                if sampling_info is not None:
-                    adjust_verify_logits(
-                        shard,
-                        sampling_info=sampling_info,
-                        grammar_mask=None,
-                        draft_tokens=draft_tokens,
-                        has_custom_logit_processor=(
-                            sampling_info.has_custom_logit_processor
-                        ),
+                if verify is not None:
+                    shard, sampling_info = verify.adjust(
+                        logits_output, host_tree=None, barrier=None
                     )
                 target_predict = torch.argmax(shard, dim=-1)
-            return self._accept_block(
+            accept = self._accept_block(
                 candidates=draft_tokens,
-                next_token_logits=logits_output.next_token_logits,
+                next_token_logits=None if deferred else shard,
                 sampling_info=sampling_info,
                 draft_input=block.draft_input,
                 prefix_lens=prefix_lens,
                 bs=bs,
                 target_predict=target_predict,
                 cutoff_verify_lens=None,
-            )[:5]
+            )
+            return (
+                accept.num_correct_drafts,
+                accept.accept_lens,
+                accept.bonus_tokens,
+                accept.tokens,
+                accept.new_seq_lens,
+            )
         selector_candidate_ids, selector_q_rows = selector_sample
         sampled = self._megakernel_sampled
         if (
             sampled is not None
             and deferred
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_top_p_sampling
+            and not sampling_info.facts.need_top_k
+            and not sampling_info.facts.need_top_p
             and sampled.sampled_accept_fits(bs, shard)
         ):
             # The megakernel's, armed with the deferral, reads the shard and samples on
@@ -892,13 +919,10 @@ class K31DFlashRuntime:
             if deferred:
                 shard = target_lp.finish_deferred_gather(shard)
                 logits_output.next_token_logits = shard
-            adjust_verify_logits(
-                shard,
-                sampling_info=sampling_info,
-                grammar_mask=None,
-                draft_tokens=draft_tokens,
-                has_custom_logit_processor=sampling_info.has_custom_logit_processor,
-            )
+            if verify is not None:
+                shard, sampling_info = verify.adjust(
+                    logits_output, host_tree=None, barrier=None
+                )
             accept_len, bonus, _ = self._stock_sampled_accept(
                 candidates=draft_tokens,
                 next_token_logits=shard,
@@ -911,16 +935,16 @@ class K31DFlashRuntime:
             if self._broadcast is not None:
                 self._broadcast(accept_len, bonus)
             target_predict, logits = None, shard
-        out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
+        out_tokens, commit_lens = block_accept_tokens(draft_tokens, accept_len, bonus)
         new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
             new_seq_lens = apply_dflash_simulated_acceptance(
                 candidates=draft_tokens,
                 target_predict=target_predict,
-                accept_len=accept_len,
-                commit_lens=commit_lens,
-                bonus=bonus,
-                out_tokens=out_tokens,
+                num_correct_drafts=accept_len,
+                accept_lens=commit_lens,
+                bonus_tokens=bonus,
+                accept_tokens=out_tokens,
                 simulate_acc_len=SIMULATE_ACC_LEN,
                 simulate_acc_method=SIMULATE_ACC_METHOD,
                 simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
