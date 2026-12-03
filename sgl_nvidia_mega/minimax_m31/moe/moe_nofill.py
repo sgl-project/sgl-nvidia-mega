@@ -205,7 +205,11 @@ SGLANG_READS = {
 # The SGLang functions whose body the slot's chain mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": "db9f516620b93c18",
+    # sgl-project/sglang#55052 reads the a2a backend resolved for the model, the same one on the target.
+    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": (
+        "db9f516620b93c18",
+        "34ac56b81a5b2309",
+    ),
     "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": "1a64464f8e449287",
     "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_router_experts": "411b6f22751cf714",
     "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_shared_experts": "ea4847bab4f90d8a",
