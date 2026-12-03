@@ -953,6 +953,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 "bind",
                 "stage_sglang_sampler",
                 "draft_forward",
+                "bind_verify",
                 "prepare_verify",
                 "verify",
                 "is_deferred_shard",
