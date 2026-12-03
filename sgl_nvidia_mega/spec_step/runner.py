@@ -115,10 +115,8 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/cuda_utils.py": (
         "checkCudaErrors",
     ),
-    "srt/speculative/spec_utils.py": (
-        "generate_token_bitmask",
-        "sample_simulated_acc_len",
-    ),
+    "srt/speculative/spec_utils.py": ("sample_simulated_acc_len",),
+    "srt/sampling/grammar_mask.py": ("generate_token_bitmask",),
     "kernels/ops/memory/small_copy.py": ("try_small_copy",),
 }
 
@@ -495,8 +493,8 @@ class _GrammarStep:
         return GrammarMask(grammar, self.mask)
 
     def _build_mask(self) -> torch.Tensor:
-        # Same steps as spec_utils.build_grammar_vocab_mask, on the live batch.
-        from sglang.srt.speculative.spec_utils import generate_token_bitmask
+        # Same steps as grammar_mask.build_grammar_vocab_mask, on the live batch.
+        from sglang.srt.sampling.grammar_mask import generate_token_bitmask
 
         batch = self.runner._live_batch
         barrier = self.runner._live_grammar_barrier

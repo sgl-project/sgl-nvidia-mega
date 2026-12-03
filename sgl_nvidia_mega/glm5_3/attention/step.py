@@ -179,6 +179,9 @@ SGLANG_MIRRORS = {
         # Kimi-K3 prepares; ROCm and FP4 index-K branches) and #48547 (the query
         # quantization behind _quantize_query, the same act_quant)
         "c66ceb7c2d877a5f",
+        # sgl-project/sglang#46822 (the eager idle skip moved into _skips_eager_idle
+        # and extended to ROCm; CUDA unchanged)
+        "fd58b4f42917fff9",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
         "6ac8fd1c71413a93",

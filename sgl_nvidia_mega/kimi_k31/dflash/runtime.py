@@ -54,14 +54,12 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.srt.speculative.dflash_utils import apply_dflash_simulated_acceptance
-from sglang.srt.speculative.dflash_worker_v2 import (
-    _commit_accept,
-    _is_all_greedy,
-    _resolve_dflash_embedding_module,
+from sglang.srt.speculative.dflash_utils import (
+    apply_dflash_simulated_acceptance,
+    commit_accept,
 )
+from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_embedding_module
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
@@ -106,13 +104,10 @@ SGLANG_READS = {
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
     "srt/speculative/dflash_utils.py": (
         "apply_dflash_simulated_acceptance",
+        "commit_accept",
         "is_domino",
     ),
-    "srt/speculative/dflash_worker_v2.py": (
-        "_commit_accept",
-        "_is_all_greedy",
-        "_resolve_dflash_embedding_module",
-    ),
+    "srt/speculative/dflash_worker_v2.py": ("_resolve_dflash_embedding_module",),
     "srt/speculative/draft_worker_common.py": ("make_draft_input_v2",),
     "srt/speculative/spec_info.py": ("SpeculativeAlgorithm",),
     "srt/speculative/spec_utils.py": (
@@ -137,21 +132,18 @@ SGLANG_READS = {
         "can_run_decode_cuda_graph",
         "out_cache_loc",
         "reqs",
-        "kv_allocated_len",
     ),
+    "srt/managers/req.py|srt/managers/schedule_batch.py": ("kv_allocated_len",),
     "srt/sampling/sampling_batch_info.py": (
-        "watermark",
+        "facts",
+        "all_greedy",
+        "edits_logits",
+        "need_top_k",
+        "need_top_p",
         "sampling_mask_batch_indices",
         "temperatures",
-        "need_top_k_sampling",
-        "need_top_p_sampling",
     ),
     "srt/sampling/sampling_pipeline.py": (
-        "VerifyRoute",
-        "derive",
-        "derive(has_grammar)",
-        "derive(has_watermark)",
-        "adjusts_logits",
         "plan_verify",
         "plan_verify(watermark_full_mask)",
         "adjust",
@@ -436,7 +428,7 @@ class K31DFlashRuntime:
         """The whole decode round, or None (nothing launched) for SGLang's."""
         sampling_info = batch.sampling_info
         bs = len(batch.seq_lens)
-        sampled = not _is_all_greedy(sampling_info)
+        sampled = sampling_info is not None and not sampling_info.facts.all_greedy
         unserved = self._unserved(batch, sampling_info, bs=bs, sampled=sampled)
         if unserved is not None:
             if unserved not in self._declined:
@@ -470,19 +462,14 @@ class K31DFlashRuntime:
         if sampling_info is None:
             return None
         # Nor penalties, logit bias, custom processors, watermarks or sampling masks.
-        route = VerifyRoute.derive(
-            sampling_info,
-            has_grammar=batch.has_grammar,
-            has_watermark=sampling_info.watermark is not None,
-        )
         if (
-            route.adjusts_logits
+            sampling_info.facts.edits_logits
             or sampling_info.sampling_mask_batch_indices is not None
         ):
             return "adjusted logits"
         if not sampled:
             return None
-        if sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling:
+        if sampling_info.facts.need_top_k or sampling_info.facts.need_top_p:
             return "top-k/top-p"
         # The megakernel sampled accept accepts per token.
         if self._block_verification:
@@ -770,7 +757,7 @@ class K31DFlashRuntime:
             candidate_ids=selector_candidate_ids,
             q_rows=selector_q_rows,
         )
-        out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
+        out_tokens, commit_lens = commit_accept(draft_tokens, accept_len, bonus)
         new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
             new_seq_lens = apply_dflash_simulated_acceptance(

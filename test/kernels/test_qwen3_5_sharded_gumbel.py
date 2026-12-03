@@ -457,18 +457,12 @@ def test_provider_factory_draws_seeds_and_replays_from_a_cuda_graph(dtype):
     factory = hooks.build(model, binding)
     assert callable(factory)
 
-    def stock_run(io, local_keys):
-        return io, local_keys
-
     def stock_keys(view):
         raise AssertionError("sampled provider delegated to greedy stock keys")
 
-    defaults = spec.SpeculativeRuntimeHooks(
-        post_verify=spec.PostVerifyStrategy(run=stock_run, local_keys=stock_keys)
-    )
+    defaults = spec.SpeculativeRuntimeHooks(local_keys=stock_keys)
     selected = factory(defaults)
-    assert selected.post_verify.run is defaults.post_verify.run
-    local_keys = selected.post_verify.local_keys
+    local_keys = selected.local_keys
 
     # Equal logits make the internally generated per-row seed observable in the
     # winning key.  A graph replay advances PyTorch's captured RNG state.
