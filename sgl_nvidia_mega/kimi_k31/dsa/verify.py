@@ -24,8 +24,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.runtime_context import get_parallel
 
-from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import fake, layout, stream, to_cute
-from sgl_nvidia_mega.kimi_k31.sm103.k3.mla.value import MlaValue
+from sgl_nvidia_mega.kimi_k31 import targets
 
 from ..verify_binding import VerifyStepView
 from ..verify_contract import served_request_batches, verify_keys
@@ -33,6 +32,10 @@ from ..verify_spec import BuiltK31Verify
 from .indexer import IndexProjection, IndexWeights
 from .mla import _CP_MAX_ROWS, CpSparseMla, SparseMla
 from .scratch import RowScratch, row_buffer
+
+_host = targets.module("k3.common.host")
+fake, layout, stream, to_cute = _host.fake, _host.layout, _host.stream, _host.to_cute
+MlaValue = targets.module("k3.mla.value").MlaValue
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
@@ -51,8 +54,7 @@ SGLANG_READS = {
     "kernels/ops/attention/dsa/paged_mqa_logits.py": ("_restore_row_stride",),
     "kernels/ops/attention/dsv4/topk.py": ("topk_transform_paged_v2",),
     "srt/layers/attention/dsa/dsa_dcp_sharded.py": (
-        "dcp_global_topk",
-        "dcp_localize_compact",
+        "dcp_local_topk",
         "_TOPK_MERGE",
     ),
     "srt/layers/dcp/comm.py": ("dcp_a2a_lse_reduce",),
@@ -310,16 +312,15 @@ class VerifySelection:
         return self.selected
 
     def select_dcp(self, scores, table, step):
-        """Stock DCP selection: each rank's top-2048 candidates over its own keys, merged
-        across the group to the global top-2048 (``deterministic=True``, as stock DCP), then
-        this rank's slots compacted to the front: (local rows [rows, 2048], counts).
+        """Stock DCP decode selection (``dcp_local_topk``): this rank's keys of the global
+        top-2048 as local slots compacted to the front, and their counts: (local rows
+        [rows, 2048], counts). The host picks the kernels: its one-kernel select and merge
+        where it built one, else each rank's top-2048 candidates merged across the group.
         The host owns the collective and its workspace."""
-        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
-            dcp_global_topk,
-            dcp_localize_compact,
-        )
+        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import dcp_local_topk
 
-        slots = dcp_global_topk(
+        counts = torch.empty(step.row_count, dtype=torch.int32, device=scores.device)
+        local = dcp_local_topk(
             scores,
             step.local_contexts.view(-1),
             step.causal_lengths,
@@ -327,19 +328,19 @@ class VerifySelection:
             2048,
             64,
             step.topk_plan,
+            counts,
         )
-        return dcp_localize_compact(slots)
+        return local, counts
 
 
 class PreparedSparseVerifyMla:
     def __init__(self, base, weights, rows, max_context, split=None, *, scratch=None):
         self.base = base
         # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
-        # the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
+        # the layer input); it is built for 1-8 rows (the architecture directory's dsa/index_q.py), wider steps run the stock chain.
         self.fused_index = rows <= 8
         if self.fused_index:
-            from ..sm103.dsa.index_q import FusedIndexQuery
-
+            FusedIndexQuery = targets.module("dsa.index_q").FusedIndexQuery
             self.index_projection = FusedIndexQuery(weights, rows)
         else:
             self.index_projection = IndexProjection(weights, rows, scratch=scratch)

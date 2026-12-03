@@ -14,6 +14,8 @@ from functools import cache
 
 import torch
 
+from sgl_nvidia_mega.kimi_k31 import targets
+
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
     "kernels/ops/attention/dsa/paged_mqa_logits.py": ("_restore_row_stride",),
@@ -154,7 +156,7 @@ class SplitMerge:
 
     def run(self, candidates, causal_lengths, row_table, out):
         """``row_table``: [rows, pages] logical page -> KV page of each row (row stride 0 allowed)."""
-        from ..sm103.dsa.split_merge import dcp_topk_merge
+        dcp_topk_merge = targets.module("dsa.split_merge").dcp_topk_merge
 
         if self.merge is None:
             raise RuntimeError("Context-split merge is unavailable")
