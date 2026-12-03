@@ -24,15 +24,20 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.runtime_context import get_parallel
 
-from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import fake, layout, stream, to_cute
-from sgl_nvidia_mega.kimi_k31.sm103.k3.mla.value import MlaValue
+from sgl_nvidia_mega.kimi_k31 import targets
 
 from ..verify_binding import VerifyStepView
 from ..verify_contract import served_request_batches, verify_keys
 from ..verify_spec import BuiltK31Verify
+from . import dcp_value, folded_key
 from .indexer import IndexProjection, IndexWeights
 from .mla import _CP_MAX_ROWS, CpSparseMla, SparseMla
 from .scratch import RowScratch, row_buffer
+
+_host = targets.module("k3.common.host")
+fake, layout, stream, to_cute = _host.fake, _host.layout, _host.stream, _host.to_cute
+MlaValue = targets.module("k3.mla.value").MlaValue
+PreparedIndexMla = targets.module("folded_index").PreparedIndexMla
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
@@ -51,8 +56,7 @@ SGLANG_READS = {
     "kernels/ops/attention/dsa/paged_mqa_logits.py": ("_restore_row_stride",),
     "kernels/ops/attention/dsv4/topk.py": ("topk_transform_paged_v2",),
     "srt/layers/attention/dsa/dsa_dcp_sharded.py": (
-        "dcp_global_topk",
-        "dcp_localize_compact",
+        "dcp_local_topk",
         "_TOPK_MERGE",
     ),
     "srt/layers/dcp/comm.py": ("dcp_a2a_lse_reduce",),
@@ -207,8 +211,9 @@ class SparseVerifyStep(VerifyStepView):
 # DCP sparse verify whose top-k merge is the custom one-shot kernel (dsa_dcp_sharded._TOPK_MERGE usable for the
 # rows): the query all-gather and its copies run on the main stream right after the MLA query, overlapping the
 # indexer chain on the index stream, instead of on the index stream after the selection. Every rank orders its DCP
-# collectives the same way: the selection's cross-rank merge waits for the gather's event. Otherwise (no usable
-# merge: a NCCL candidate gather on the index stream) the gather follows the selection.
+# collectives the same way: the selection's cross-rank merge waits for the gather's event, except beside the direct
+# gather on a target that declares it (``Target.selection_beside_direct_gather``). Otherwise (no usable merge: a
+# NCCL candidate gather on the index stream) the gather follows the selection.
 _EARLY_QAG_LOGGED = []
 _DIRECT_QAG_LOGGED = []
 
@@ -310,16 +315,15 @@ class VerifySelection:
         return self.selected
 
     def select_dcp(self, scores, table, step):
-        """Stock DCP selection: each rank's top-2048 candidates over its own keys, merged
-        across the group to the global top-2048 (``deterministic=True``, as stock DCP), then
-        this rank's slots compacted to the front: (local rows [rows, 2048], counts).
+        """Stock DCP decode selection (``dcp_local_topk``): this rank's keys of the global
+        top-2048 as local slots compacted to the front, and their counts: (local rows
+        [rows, 2048], counts). The host picks the kernels: its one-kernel select and merge
+        where it built one, else each rank's top-2048 candidates merged across the group.
         The host owns the collective and its workspace."""
-        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
-            dcp_global_topk,
-            dcp_localize_compact,
-        )
+        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import dcp_local_topk
 
-        slots = dcp_global_topk(
+        counts = torch.empty(step.row_count, dtype=torch.int32, device=scores.device)
+        local = dcp_local_topk(
             scores,
             step.local_contexts.view(-1),
             step.causal_lengths,
@@ -327,19 +331,29 @@ class VerifySelection:
             2048,
             64,
             step.topk_plan,
+            counts,
         )
-        return dcp_localize_compact(slots)
+        return local, counts
 
 
 class PreparedSparseVerifyMla:
-    def __init__(self, base, weights, rows, max_context, split=None, *, scratch=None):
+    def __init__(
+        self,
+        base,
+        weights,
+        rows,
+        max_context,
+        split=None,
+        *,
+        scratch=None,
+        dcp_value=None,
+    ):
         self.base = base
         # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
-        # the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
+        # the layer input); it is built for 1-8 rows (the architecture directory's dsa/index_q.py), wider steps run the stock chain.
         self.fused_index = rows <= 8
         if self.fused_index:
-            from ..sm103.dsa.index_q import FusedIndexQuery
-
+            FusedIndexQuery = targets.module("dsa.index_q").FusedIndexQuery
             self.index_projection = FusedIndexQuery(weights, rows)
         else:
             self.index_projection = IndexProjection(weights, rows, scratch=scratch)
@@ -354,6 +368,9 @@ class PreparedSparseVerifyMla:
         )
         self.index_stream = _index_stream(base.device)
         self.gate_stream = _gate_stream(base.device)
+        # Index-K is the MLA query's side output where the base is the folded MLA (folded_key.py): the layer's
+        # index-key writer then launches nothing in a sparse step, and the scoring waits for the MLA query.
+        self.fold_key = isinstance(base, PreparedIndexMla)
         self.packed_index_gate = False
         self._q_gathered = (
             torch.cuda.Event()
@@ -392,6 +409,8 @@ class PreparedSparseVerifyMla:
                 )
         self.cp_values = {}
         self.cp_latent = None
+        # This layer's dcp_value.DcpValueLayer, or None (the default kernels)
+        self.dcp_value = dcp_value
 
     def __getattr__(self, name):
         return getattr(self.base, name)
@@ -428,6 +447,8 @@ class PreparedSparseVerifyMla:
                     q,
                     latent_heads=self.base.heads,
                 )
+                if self.dcp_value is not None:
+                    self.dcp_value.prepare(self, rows, q)
         return self
 
     def early_gather(self, rows):
@@ -443,6 +464,15 @@ class PreparedSparseVerifyMla:
                 "main stream after the MLA query; the selection merge waits for it)"
             )
         return True
+
+    def join_at_core(self):
+        """The gather is the direct one (its own symmetric buffer and signal pad: nothing the selection's cross-rank
+        kernel uses) on a target whose selection runs beside it: the selection runs without waiting for the early
+        gather, whose first reader is the sparse core that main launches behind it."""
+        return (
+            self.direct_qag is not None
+            and targets.current().selection_beside_direct_gather
+        )
 
     def gather_query(self, query, rows):
         """This rank's FP8 query rows [rows, heads x 576] all-gathered along the rows into
@@ -496,6 +526,11 @@ class PreparedSparseVerifyMla:
     ):
         step = self.step
         if step is None or not step.sparse:
+            if self.fold_key:
+                # the folded MLA query stores index-K at its write slots: a dense step's are not the rank's own
+                raise RuntimeError(
+                    "folded index key: a verify step under DCP must be sparse"
+                )
             return self.base.run(
                 projected,
                 out,
@@ -539,23 +574,30 @@ class PreparedSparseVerifyMla:
         if not self.packed_index_gate:
             self.index_stream.wait_stream(self.gate_stream)
         mq(*args, *b.query_views, s)
+        # The folded key: index-K is this launch's side output, and the scoring is its first reader.
+        fold_done = main.record_event() if self.fold_key else None
         early = dcp and self.early_gather(rows)
+        # Whether the selection's merge waits for the early gather.
+        ordered = early and not self.join_at_core()
         if early:  # main: right behind the MLA query it gathers; overlaps the indexer chain below
             self.gather_query(b.query_scratch[:rows], rows)
-            self._q_gathered.record()
+            if ordered:
+                self._q_gathered.record()
         with torch.cuda.stream(self.index_stream):
             if self.fused_index:
                 # Not run_copy: copying the MLA query would order MlaQuery before the indexer.
                 iq, gates = self.index_projection.run(self.hidden, projected)
             else:
                 iq, gates = self.index_projection.project_query(projected)
+            if fold_done is not None:
+                self.index_stream.wait_event(fold_done)
             selected = self.selection.run(
                 iq,
                 gates,
                 self.index_cache,
                 block_table,
                 step,
-                collective_after=self._q_gathered if early else None,
+                collective_after=self._q_gathered if ordered else None,
             )
             if dcp and not early:
                 # After the selection's candidate gather on this stream: one DCP-group
@@ -568,6 +610,11 @@ class PreparedSparseVerifyMla:
         main.wait_stream(self.index_stream)
         if dcp:
             local_rows, counts = selected
+            if self.dcp_value is not None:
+                self.dcp_value.run(
+                    self, rows, q, cache, local_rows, counts, projected, lengths, out, s
+                )
+                return out
             partial, lse = self.cp_mla.run_core(
                 cache, local_rows, counts, b.stock_scales
             )
@@ -592,7 +639,7 @@ class SparseVerifyIndexKey:
     def __init__(self, base, core):
         self.base, self.core = base, core
         self.packed_weight = None
-        if core.selection.rows == 8:
+        if core.selection.rows == 8 and not core.fold_key:
             # Preparation only. Both outputs retain the stock BF16 GEMM rounding.
             self.packed_weight = torch.cat(
                 (base.weights.projection, core.index_projection.weights.gate), dim=0
@@ -616,6 +663,14 @@ class SparseVerifyIndexKey:
         side = self.core.index_stream
         gate = self.core.gate_stream
         main = torch.cuda.current_stream(hidden.device)
+        if self.core.fold_key:
+            # Nothing writes index-K here: the MLA query of the core's ``run`` stores it. The index query follows
+            # the input projection alone.
+            self.core.hidden = hidden
+            gate.wait_stream(main)
+            with torch.cuda.stream(gate):
+                self.core.prepare_gate(hidden)
+            return
         side.wait_stream(main)
         # Read on the index stream after its wait on the projection; the executor keeps
         # ``hidden`` until the core has joined that stream.
@@ -646,14 +701,20 @@ class SparseVerifyIndexKey:
 class MultiSparseVerifyMla:
     """One fixed scratch profile per row capacity; no step-time allocation."""
 
-    def __init__(self, base, weights, widths, max_context, split=None):
+    def __init__(self, base, weights, widths, max_context, split=None, dcp_value=None):
         self.base = base
         split = split or {}
         # The widths replay one at a time: one set of widest-width buffers serves them all.
         scratch = RowScratch(base.device, max(widths))
         self.profiles = {
             rows: PreparedSparseVerifyMla(
-                base, weights, rows, max_context, split.get(rows), scratch=scratch
+                base,
+                weights,
+                rows,
+                max_context,
+                split.get(rows),
+                scratch=scratch,
+                dcp_value=dcp_value,
             )
             for rows in widths
         }
@@ -702,12 +763,18 @@ class MultiSparseVerifyIndexKey:
 
 class BuiltSparseVerify(BuiltK31Verify):
     def __init__(self, weights, deadline_s):
-        super().__init__(weights, deadline_s)
+        # Where folded_key serves the server, the provider build gets the sparse layers' weights with their key
+        # rows, the packed pitch and the folded MLA, as decode's.
+        fold = folded_key.build_options(weights, dcp_layout()[0])
+        super().__init__(weights, deadline_s, **fold)
+        self.folded = bool(fold)
         self.sparse_cores = {}
         self._fused_logged = set()
         self._dcp_logged = set()
         self.split = None  # rows -> (LocalIndexer, SplitMerge), shared by the layers
         self.split_device = None
+        # The layers' shared dcp_value.DcpValueShared, or None (the default kernels)
+        self.dcp_value = None
         for record in weights.layers:
             if record.attention_kind != 0:
                 continue
@@ -720,18 +787,44 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.split = self._build_split(
                     self.split_device, weights.context_length
                 )
+                self.dcp_value = dcp_value.build(
+                    attention.core,
+                    self.widths,
+                    self.query_width,
+                    deadline_s,
+                    dcp_layout,
+                )
             core = MultiSparseVerifyMla(
                 attention.core,
                 IndexWeights(a[10], a[11], a[1], sc[0]),
                 self.widths,
                 weights.context_length,
                 self.split,
+                (
+                    None
+                    if self.dcp_value is None
+                    else self.dcp_value.layer(len(self.sparse_cores))
+                ),
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
             self.indexers[record.layer_id] = MultiSparseVerifyIndexKey(
                 self.indexers[record.layer_id], core
             )
+        if self.dcp_value is not None:
+            self.dcp_value.seal()
+
+    def prepare(self, pools):
+        if self.folded:
+            # the folded MLA query is compiled against the index-K pages: bound before the cores are prepared
+            for layer in pools.layers:
+                if layer.mla:
+                    self.sparse_cores[layer.layer_id].base.bind_index_cache(
+                        layer.mla[1], pools.page_size
+                    )
+        super().prepare(pools)
+        if self.dcp_value is not None:
+            self.dcp_value.check_built()
 
     def _build_split(self, device, context_length):
         """The context-split indexer (a collective: every TP rank builds the merge's symmetric buffer), or {}
@@ -797,7 +890,8 @@ class BuiltSparseVerify(BuiltK31Verify):
 
     def summary(self):
         graphs = "dense/sparse/split" if self.split else "dense/sparse"
-        return f"TARGET_VERIFY Breq={self.request_batches} Q={self.query_width}; causal sparse DSA; host {graphs} graphs"
+        key = "; folded index-K" if self.folded else ""
+        return f"TARGET_VERIFY Breq={self.request_batches} Q={self.query_width}; causal sparse DSA; host {graphs} graphs{key}"
 
     def run_verify(self, embeddings, view):
         if not isinstance(view, SparseVerifyStep):

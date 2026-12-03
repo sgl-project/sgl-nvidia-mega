@@ -103,7 +103,11 @@ class BuiltK31Verify:
             return ""
         return "sgl_nvidia_mega.kimi_k31.dflash.runtime:K31DFlashRuntime"
 
-    def __init__(self, weights, deadline_s):
+    def __init__(
+        self, weights, deadline_s, projection_weights=None, **resource_options
+    ):
+        """``projection_weights``: the layers' attention projection weights where they are not the records' own;
+        ``resource_options``: further ``build_resources`` arguments."""
         from .verify_weights import WeightModel
 
         self.query_width = int(weights.query_width)
@@ -125,8 +129,9 @@ class BuiltK31Verify:
             memory_before=_cuda_memory(),
             deadline_ns=_deadline_ns(deadline_s),
             query_widths=(self.query_width,),
-            packed_projection_weights=tuple(model.packed),
+            packed_projection_weights=projection_weights or tuple(model.packed),
             batches=self.widths,
+            **resource_options,
         )
         self.indexers = {}
         for layer in self.resources.layers:
