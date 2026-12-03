@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt front's tensor-only KDA provider to the fixed K31 verify ABI."""
 
-from sgl_nvidia_mega.kimi_k31.sm103.k3.kda.verify import (
-    PreparedKdaVerify as FrontKdaVerify,
-)
+from sgl_nvidia_mega.kimi_k31 import targets
+
+FrontKdaVerify = targets.module("k3.kda.verify").PreparedKdaVerify
 
 
 class PreparedKdaVerify:
