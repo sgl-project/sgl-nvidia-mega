@@ -733,6 +733,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             with self.subTest(copy_logits=copy_logits):
                 batch = self._batch(is_all_greedy=True)
                 batch.forward_mode = ForwardMode.TARGET_VERIFY
+                block.draft_input = batch.spec_info
                 info = batch.sampling_info
                 info.facts = SamplingFacts(
                     all_greedy=True,
