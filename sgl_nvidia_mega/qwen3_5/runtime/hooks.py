@@ -18,7 +18,6 @@ import torch.distributed as dist
 from sglang.kernels.plugin_kernels.nvidia.spec import (
     HooksFactory,
     LocalKeysFn,
-    PostVerifyStrategy,
     ShardedLogitsView,
     SpeculativeRuntimeHooks,
 )
@@ -32,7 +31,6 @@ SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py": (
         "HooksFactory",
         "LocalKeysFn",
-        "PostVerifyStrategy",
         "ShardedLogitsView",
         "SpeculativeRuntimeHooks",
     ),
@@ -245,10 +243,7 @@ def build(model, binding) -> HooksFactory | None:
 
     def factory(defaults: SpeculativeRuntimeHooks) -> SpeculativeRuntimeHooks:
         return SpeculativeRuntimeHooks(
-            post_verify=PostVerifyStrategy(
-                run=defaults.post_verify.run,
-                local_keys=_LocalKeys(descriptor, defaults.post_verify.local_keys),
-            )
+            local_keys=_LocalKeys(descriptor, defaults.local_keys),
         )
 
     return factory
