@@ -9,13 +9,16 @@ query) and read the sparse core's 16-head output directly in MlaValue (no latent
 
 import torch
 
-from sgl_nvidia_mega.kimi_k31.sm103.folded_index import PreparedIndexMla
-from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import stream, to_cute
+from sgl_nvidia_mega.kimi_k31 import targets
 
 from .indexer import IndexProjection, IndexWeights, PagedSelection
 from .mla import SparseMla
 
-# FusedIndexQuery is built for 1-8 rows (sm103/dsa/index_q.py).
+PreparedIndexMla = targets.module("folded_index").PreparedIndexMla
+_host = targets.module("k3.common.host")
+layout, stream, to_cute = _host.layout, _host.stream, _host.to_cute
+
+# FusedIndexQuery is built for 1-8 rows (dsa/index_q.py of the architecture directory).
 FUSED_INDEX_Q_MAX_ROWS = 8
 
 
@@ -37,7 +40,7 @@ class PreparedSparseIndexMla(PreparedIndexMla):
         )
         self.fused_rows = {r for r in self.pitches if r <= FUSED_INDEX_Q_MAX_ROWS}
         if self.fused_rows:
-            from ..sm103.dsa.index_q import FusedIndexQuery
+            FusedIndexQuery = targets.module("dsa.index_q").FusedIndexQuery
         self.sparse_rows = {
             rows: (
                 FusedIndexQuery(weights, rows)
@@ -76,8 +79,6 @@ class PreparedSparseIndexMla(PreparedIndexMla):
     def prepare_cache(self, cache):
         out = super().prepare_cache(cache)
         if self.fused_rows:
-            from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import layout
-
             from .verify import _padded_value
 
             for rows, q in self.kernels:
