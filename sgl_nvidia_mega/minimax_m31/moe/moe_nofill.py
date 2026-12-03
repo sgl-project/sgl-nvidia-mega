@@ -213,7 +213,10 @@ SGLANG_MIRRORS = {
         "af4b474cbaf33493"
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
-        "dcdefc28cf643081"
+        "dcdefc28cf643081",
+        # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1
+        # on ROCm passes)
+        "066065864dbe2a0b",
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.run_moe_core": "7791bbcf5a6441c8",
     "srt/layers/quantization/compressed_tensors/compressed_tensors.py:"

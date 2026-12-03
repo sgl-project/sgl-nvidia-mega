@@ -423,7 +423,7 @@ class K31DFlashRuntime:
     # ---- the round
 
     def decode_round(
-        self, batch: ScheduleBatch, *, on_publish, grammar_barrier
+        self, batch: ScheduleBatch, *, on_publish
     ) -> Optional[GenerationBatchResult]:
         """The whole decode round, or None (nothing launched) for SGLang's."""
         sampling_info = batch.sampling_info

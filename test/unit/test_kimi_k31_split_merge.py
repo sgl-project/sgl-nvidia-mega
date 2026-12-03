@@ -384,7 +384,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             published.append(new_seq_lens)
 
         with patch.object(torch.Tensor, "record_stream"):
-            out = runtime.decode_round(batch, on_publish=publish, grammar_barrier=None)
+            out = runtime.decode_round(batch, on_publish=publish)
         return out, published
 
     def test_init_builds_the_sampled_accept_and_arms_the_deferral_before_capture(self):
