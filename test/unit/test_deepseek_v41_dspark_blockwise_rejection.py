@@ -304,3 +304,36 @@ def test_policy_keeps_classic_accept_when_its_requirements_differ(
         )
         is expected
     )
+
+
+def test_cpu_after_stats_runs_between_the_stats_and_rejection_launches(monkeypatch):
+    """``after_stats`` (the sampled tail forks the simulated-row bonus partials there)
+    is called right after the stats kernel's launch, before the rejection's."""
+    log = []
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: log.append(self.name)
+
+    for name in ("_stats_kernel", "_rejection_kernel", "_resample_kernel"):
+        monkeypatch.setattr(bwr, name, Kernel(name))
+    target, draft, candidates = _case(stride=4, vocab=23, device="cpu", seed=3)
+    cand, tgt, drf = _tile(target, draft, candidates, 2)
+    bwr.blockwise_rejection_before_insert(
+        candidates=cand,
+        target_logits=tgt,
+        draft_logits=drf,
+        target_temperatures=torch.ones(2),
+        draft_temperatures=torch.ones(2),
+        noise=bwr.make_rejection_noise(5, "cpu"),
+        after_stats=lambda: log.append("after_stats"),
+    )
+    assert log == [
+        "_stats_kernel",
+        "after_stats",
+        "_rejection_kernel",
+        "_resample_kernel",
+    ]

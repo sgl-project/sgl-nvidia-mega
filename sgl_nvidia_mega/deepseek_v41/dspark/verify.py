@@ -19,6 +19,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import BuildOutTokens
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
+    simulated_bonus_partials_width,
 )
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.overlap_utils import (
@@ -80,6 +81,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         simulate_fold=False,
         fused_accept_tail=True,
         deferred_draft_kv=None,
+        vocab_size=None,
     ):
         super().__init__(
             max_bs=max_bs,
@@ -113,6 +115,20 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         # The host temperatures the simulated bonus temperatures were staged for
         # (begin_sim_bonus's key), or None.
         self._sim_temperatures_key: Optional[tuple] = None
+        # Simulated acceptance: the fused sampled accept's simulated-row bonus
+        # partials run on this stream, into these buffers, beside the rejection's
+        # kernels; built here, with the epilogue (``vocab_size``: the logits' width).
+        self._sim_parts_stream: Optional[torch.cuda.Stream] = None
+        self._sim_parts_ready: Optional[torch.cuda.Event] = None
+        self._sim_parts: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        if simulated_num_correct_drafts is not None and vocab_size is not None:
+            width = simulated_bonus_partials_width(vocab_size)
+            self._sim_parts_stream = torch.cuda.Stream(device=device)
+            self._sim_parts_ready = torch.cuda.Event()
+            self._sim_parts = (
+                torch.empty((max_bs, width), dtype=torch.float32, device=device),
+                torch.empty((max_bs, width), dtype=torch.int32, device=device),
+            )
 
     def begin_sim_bonus(
         self, bs: int, temperatures: Optional[torch.Tensor], key=None
@@ -294,11 +310,28 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         region's separate accept does), the accept buffers and the folded bookkeeping;
         bit for bit the sampling accept region's separate ops (no DSPARK_ACCEPT_SAMPLE
         sync). ``draft_sampler``: the draft's static sampler buffers, as the region
-        reads them."""
+        reads them. The simulated row's bonus partials read only the verify's logits
+        and the staged temperatures, seed and length, so they run on a side stream
+        beside the rejection's kernels, joined before the tail. They depend only on
+        what came before the stats kernel, but they wait for it: their fork point is
+        recorded right after the stats kernel's launch. Forked from before it, they
+        are an independent branch of the sampling-accept graph that starts ahead of
+        it and takes the SMs while it runs."""
         bs = io.candidates.shape[0]
         params = draft_sampler.params
         # params.temperatures is the batch's, clamped at 1e-5 (resolve_draft_params).
         temperatures = params.temperatures[:bs]
+        forked = []
+        side = (
+            self.simulated_num_correct_drafts is not None and self._sim_parts is not None
+        )
+
+        def fork_sim_bonus_partials() -> None:
+            # Right after the stats kernel's launch: the fork point follows it on this
+            # stream, so the partials cannot start before it, in a graph replay too.
+            self._sim_parts_ready.record()
+            forked.extend(self._fork_sim_bonus_partials(io.logits, bs))
+
         state = blockwise_rejection_before_insert(
             candidates=io.candidates,
             target_logits=io.logits,
@@ -308,9 +341,14 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             target_temperatures=temperatures,
             draft_temperatures=temperatures,
             noise=rejection_noise,
+            after_stats=fork_sim_bonus_partials if side else None,
         )
         bonus_parts = None
-        if self.simulated_num_correct_drafts is not None:
+        if forked:
+            bonus_parts = (*forked, io.logits.shape[1])
+            torch.cuda.current_stream().wait_stream(self._sim_parts_stream)
+        elif self.simulated_num_correct_drafts is not None:
+            # no side stream (no CUDA device at build): in line, as SGLang's region
             bonus_parts = (
                 *simulated_bonus_partials_graph(**self._sim_bonus_args(io.logits, bs)),
                 io.logits.shape[1],
@@ -352,6 +390,24 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         ):
             block.copy_(self.accept_lens_buf[:bs] + self.cap_trim_lens_buf[:bs])
         return self.gated_commit_lens_buf[:bs] if gated else None
+
+    def _fork_sim_bonus_partials(
+        self, logits: torch.Tensor, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The simulated-row bonus partials on the side stream, after the fork point
+        (``_sim_parts_ready``, recorded after the stats kernel), into the buffers built
+        with the epilogue; the caller joins it. The buffers are reused only after the
+        next fork point, which follows the tail that read them."""
+        width = simulated_bonus_partials_width(logits.shape[1])
+        assert width == self._sim_parts[0].shape[1], (
+            "the logits' width is not the vocab size the partials were built for"
+        )
+        side = self._sim_parts_stream
+        side.wait_event(self._sim_parts_ready)
+        with torch.cuda.stream(side):
+            return simulated_bonus_partials_graph(
+                **self._sim_bonus_args(logits, bs), out=self._sim_parts
+            )
 
     def engram_history(self) -> Optional[torch.Tensor]:
         """The engram history the static epilogue commits into, or None."""
@@ -647,6 +703,9 @@ SGLANG_READS = {
     ),
     "kernels/ops/speculative/dspark/simulated_bonus.py": (
         "simulated_bonus_partials_graph",
+        # the side-stream launch writes the partials into the buffers built here
+        "simulated_bonus_partials_graph(out)",
+        "simulated_bonus_partials_width",
     ),
     "srt/managers/overlap_utils.py": (
         "FutureRelayBuffers",
@@ -718,4 +777,9 @@ SGLANG_READS = {
         "batch_size",
     ),
     "srt/models/inkling2_mtp.py": ("store_verify_commit",),
+}
+
+SGLANG_REQUIRES = {
+    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_graph(out)": "sglang#TBD-BDSpark",
+    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_width": "sglang#TBD-BDSpark",
 }
