@@ -836,6 +836,8 @@ def build_resources(
                     )
                     for batch in batches
                 },
+                # The KDA core launches later and runs shorter (SplitKGemm late_release).
+                late_release=True,
             ).prepare()
             core = kda_module.PreparedKda(
                 proxy,
