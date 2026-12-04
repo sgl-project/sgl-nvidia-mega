@@ -13,11 +13,6 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
-from sgl_nvidia_mega.common.cute_cache import (
-    cached_experimental_compile,
-    compile_factory,
-)
-
 from ..common.host import architecture
 from ..common.host import stream as current_stream
 from ..common.host import tensor_maps, to_cute
@@ -73,22 +68,30 @@ def _gb300_tactic(kind, batch):
 # stages change) and faster: MLA B8 (64, 8, 4, 8) 188 CTAs -> (128, 8, 4, 6) 96 CTAs; KDA B8
 # (128, 8, 2, 6) 52 CTAs -> (64, 8, 2, 12) 102 CTAs.
 # MLA rows: 3008 where the in-proj carries
-# the index-K rows (kimi_k31 spec / dsa_spec pass ``pitch``); 2880 on the K3.1 verify path (verify_spec leaves
-# build_resources' default ``packed_mla_pitch``: [qkv-a | gate], index-K is separate).
-# 2880 shares 3008's split K (bitwise by construction); its time is projected from 3008, not measured.
+# the index-K rows (kimi_k31 spec / dsa_spec pass ``pitch``); 3040 on the K3.1 verify path, whose host packs
+# [qkv-a | gate | index-K | head gate] (verify_spec passes the packed pitch; dsa/verify.py's query front); 2880 where
+# the verify projection is [qkv-a | gate] only.
+# 2880 and 3040 share 3008's split K (bitwise by construction: each output column's FP32 chain depends only on the
+# split, so 3040's first 2880 columns equal 2880's); their times are projected from 3008, not measured.
 SM103_TP16_TACTICS = {
     ("mla", 3008, 8): (128, 8, 4, 6),
     ("mla", 2880, 8): (128, 8, 4, 6),
+    ("mla", 3040, 8): (128, 8, 4, 6),
     ("kda", 3208, 8): (64, 8, 2, 12),
 }
 # GB300 (SM103) TP8 overrides keyed by (kind, per-rank rows, batch rows) for the Q8 Breq 3/5/6/7 widths, from a TP8
 # projection sweep (cold L2, the projection kernel gate): the N8 fallback rereads the weights per 8 rows
-# and was 2.2-4.2x slower. Not bitwise vs the fallback (split K differs).
+# and was 2.2-4.2x slower. Not bitwise vs the fallback (split K differs). 3808 (the verify host's
+# [qkv-a | gate | index-K | head gate]) mirrors 3648: same split K, so its first 3648 columns equal 3648's; unmeasured.
 SM103_TP8_TACTICS = {
     ("mla", 3648, 24): (64, 24, 2, 9),
     ("mla", 3648, 40): (64, 40, 2, 8),
     ("mla", 3648, 48): (64, 48, 2, 7),
     ("mla", 3648, 56): (64, 56, 2, 7),
+    ("mla", 3808, 24): (64, 24, 2, 9),
+    ("mla", 3808, 40): (64, 40, 2, 8),
+    ("mla", 3808, 48): (64, 48, 2, 7),
+    ("mla", 3808, 56): (64, 56, 2, 7),
     ("kda", 6288, 24): (64, 24, 1, 10),
     ("kda", 6288, 40): (64, 40, 1, 8),
     ("kda", 6288, 48): (64, 48, 1, 8),
@@ -134,7 +137,6 @@ def projection_tactic(kind, batch, device, rows=None):
 
 
 @cache
-@compile_factory
 def compile_projection(tactic, output_dtype, arch):
     """Code-only cache; weights, descriptors and activation pointers stay private."""
 
@@ -147,7 +149,7 @@ def compile_projection(tactic, output_dtype, arch):
     split = SplitKTactic(*tactic)
     kernel = SplitKGemm(tactic=split)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
-    return cached_experimental_compile(kernel, *args, options=f"--gpu-arch={arch}")
+    return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
 
 def weight_map(weight, rows):

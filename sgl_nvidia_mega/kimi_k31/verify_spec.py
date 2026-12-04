@@ -20,6 +20,8 @@ from .verify_indexer import IndexKeyWeights, PreparedVerifyIndexKey
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
+    # Through the host binding's MLA attention scalars (verify_weights.WeightModel's indexer).
+    "srt/layers/attention/dsa/dsa_indexer.py": ("index_topk",),
 }
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,18 @@ class BuiltK31Verify:
             self.widths,
         )
         model = WeightModel(weights)
+        # The host's packed MLA projection fixes the in-projection pitch: [q_a | kv_a | gate | wk | weights_proj]
+        # (TP16 3040, TP8 3808; dsa/verify.py's query front reads the indexer columns) or [q_a | kv_a | gate]
+        # (2880 / 3648). build_resources checks every MLA layer against it.
+        mla_rows = {
+            int(r.attention[0].shape[0])
+            for r in weights.layers
+            if r.attention_kind == 0
+        }
+        if len(mla_rows) != 1:
+            raise ValueError(
+                f"K31 verify: packed MLA projections differ in rows: {sorted(mla_rows)}"
+            )
         self.resources = build_resources(
             model,
             context_length=min(2048, weights.context_length),
@@ -128,14 +142,17 @@ class BuiltK31Verify:
             query_widths=(self.query_width,),
             packed_projection_weights=tuple(model.packed),
             batches=self.widths,
+            mla_pitch=mla_rows.pop(),
         )
         self.indexers = {}
+        index_topks = set()
         for layer in self.resources.layers:
             if not hasattr(layer.self_attn, "q_b_proj"):
                 continue
             indexer = layer.self_attn.indexer
             if not indexer.skip_rope or indexer.apply_hadamard:
                 raise ValueError("K31 verify index-K requires NoPE without Hadamard")
+            index_topks.add(int(indexer.index_topk))
             self.indexers[int(layer.layer_idx)] = PreparedVerifyIndexKey(
                 IndexKeyWeights(
                     indexer.wk.weight,
@@ -144,6 +161,13 @@ class BuiltK31Verify:
                     float(indexer.k_norm.variance_epsilon),
                 )
             )
+        if len(index_topks) != 1:
+            raise ValueError(
+                f"K31 verify: MLA indexers differ in index top-k: {sorted(index_topks)}"
+            )
+        # Keys selected per query row (the model's index_topk): sparse verify sizes its selection by it and runs a
+        # sparse core compiled for another top-k only where it equals that core's (dsa/verify.py).
+        self.index_topk = index_topks.pop()
         self.executor = K31VerifyExecutor(
             self.resources,
             self.indexers,
