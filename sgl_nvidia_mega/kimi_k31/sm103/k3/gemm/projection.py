@@ -18,6 +18,11 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
+from sgl_nvidia_mega.common.cute_cache import (
+    cached_experimental_compile,
+    compile_factory,
+)
+
 from ..common.host import architecture
 from ..common.host import stream as current_stream
 from ..common.host import tensor_maps, to_cute
@@ -134,6 +139,7 @@ def projection_tactic(kind, batch, device, rows=None):
 
 
 @cache
+@compile_factory
 def compile_projection(tactic, output_dtype, arch):
     """Code-only cache; weights, descriptors and activation pointers stay private."""
 
@@ -146,7 +152,7 @@ def compile_projection(tactic, output_dtype, arch):
     split = SplitKTactic(*tactic)
     kernel = SplitKGemm(tactic=split)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
-    return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
+    return cached_experimental_compile(kernel, *args, options=f"--gpu-arch={arch}")
 
 
 @cache

@@ -13,6 +13,8 @@ import torch
 from cutlass import Int32, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import (
     poll,
@@ -532,6 +534,7 @@ def front_geometry(batch, n, ks, kb=None, tg=None, rt=None, ch=None):
 
 
 @functools.cache
+@compile_factory
 def compile_route(
     batch,
     shared,
@@ -565,10 +568,11 @@ def compile_route(
     args += (fake((batch, shared)), *(f32(v) for v in (1, 4, 25)))
     args += (fake((PLAN_BYTES,), None, c.Uint8),) * plan + (make_fake_stream(),)
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args)
+        return cached_compile(kernel, *args)
 
 
 @functools.cache
+@compile_factory
 def compile_publish(n, split, valid, batch, device, ks, geometry=None):
     """Front GEMM that only publishes; routing then runs in the polled kernel."""
     rt, kq, staged, tg, ch = geometry or front_geometry(batch, n, ks)
@@ -579,7 +583,7 @@ def compile_publish(n, split, valid, batch, device, ks, geometry=None):
     args: tuple = (fake((batch, 7168)), fake((n, 7168)), fake((1, 64, width)))
     args += (c.Int64(0), c.Int32(0), c.Int32(0), fake((batch, 896), None, c.Float32))
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args, make_fake_stream())
+        return cached_compile(kernel, *args, make_fake_stream())
 
 
 logger = logging.getLogger(__name__)

@@ -52,6 +52,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Step,
     )
 
+from sgl_nvidia_mega.common import cute_cache
 from sgl_nvidia_mega.kimi_k31 import spec as target
 from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
 
@@ -583,7 +584,9 @@ class DraftLayersOnChain:
 
 
 def _build(model, hf_config, ctx) -> DraftLayersOnChain:
-    return DraftLayersOnChain(model, hf_config, ctx)
+    built = DraftLayersOnChain(model, hf_config, ctx)
+    cute_cache.finish_build("the draft chain build")
+    return built
 
 
 SPEC = MegakernelSpec(
