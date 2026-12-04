@@ -101,7 +101,7 @@ class SplitArming(unittest.TestCase):
 
         built = []
         split = types.ModuleType("split_test.dsa.split")
-        split.SPLIT_MIN = real.SPLIT_MIN
+        split.SPLIT_MIN, split.TOPK = real.SPLIT_MIN, real.TOPK
         split.LocalIndexer = lambda device, **kw: built.append(kw) or "local"
         merge = types.SimpleNamespace(usable=lambda rows: usable)
         split.SplitMerge = lambda group, rows: built.append(rows) or merge
@@ -117,7 +117,9 @@ class SplitArming(unittest.TestCase):
             compile(ast.Module(body=[method], type_ignores=[]), "verify.py", "exec"),
             scope,
         )
-        owner = types.SimpleNamespace(widths=(8, 16), query_width=8)
+        owner = types.SimpleNamespace(
+            widths=(8, 16), query_width=8, index_topk=real.TOPK
+        )
         modules = {
             "split_test": types.ModuleType("split_test"),
             "split_test.dsa": types.ModuleType("split_test.dsa"),
@@ -1500,7 +1502,8 @@ class K31VerifyQ5(unittest.TestCase):
 
 class K31DcpQueryGather(unittest.TestCase):
     """Under DCP the sparse verify gathers the query early wherever the one-shot merge serves the rows, and
-    multicasts it directly wherever the group has multicast; elsewhere it keeps the group's all-gather."""
+    multicasts it directly wherever the group has multicast; elsewhere it keeps the group's all-gather.
+    """
 
     def test_the_early_gather_follows_the_merge(self):
         method = next(

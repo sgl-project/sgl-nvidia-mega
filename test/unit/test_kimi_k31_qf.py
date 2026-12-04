@@ -9,6 +9,7 @@ loaded with ast."""
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import sys
 import types
@@ -17,14 +18,11 @@ from pathlib import Path
 
 import __future__  # isort: skip
 
-REPO = Path(__file__).resolve().parents[3]
-K31 = REPO / "sgl-nvidia-mega" / "sgl_nvidia_mega" / "kimi_k31"
-BINDING = (
-    REPO / "sglang/python/sglang/srt/kernel_plugins/nvidia/kimi_k31_verify_binding.py"
-)
-STOCK_STORE = (
-    REPO / "sglang/python/sglang/kernels/jit/csrc/dsa/fused_store_index_cache.cuh"
-)
+K31 = Path(__file__).resolve().parents[2] / "sgl_nvidia_mega" / "kimi_k31"
+SGLANG = Path(importlib.util.find_spec("sglang").origin).parent
+BINDING = SGLANG / "srt/kernel_plugins/nvidia/kimi_k31_verify_binding.py"
+STOCK_STORE = SGLANG / "kernels/jit/csrc/dsa/fused_store_index_cache.cuh"
+QF_BOUND = "check_mla_parts" in BINDING.read_text()
 INDEX_Q = K31 / "sm103/dsa/index_q.cuh"
 
 
@@ -111,9 +109,13 @@ class PackedLayout(unittest.TestCase):
                 key, 2112 + 128 * heads
             )  # the MLA gate stays at 2112 .. key
 
+    @unittest.skipUnless(
+        QF_BOUND, "SGLang binds no QF parts yet (sgl-project/sglang#53968)"
+    )
     def test_host_packs_mla_then_wk_then_weights_proj(self):
         """The host's part order is what qf_columns assumes: q_a + kv_a (2112), MLA gate (128 heads), wk (128),
-        weights_proj (32); and stock's merged [wk | weights_proj] alias is repointed into the packed rows."""
+        weights_proj (32); and stock's merged [wk | weights_proj] alias is repointed into the packed rows.
+        """
         tree = ast.parse(BINDING.read_text())
         parts = [
             n.value
@@ -264,9 +266,13 @@ def _part(rows, dtype="bf16", cols=7168):
     return types.SimpleNamespace(dtype=dtype, shape=(rows, cols))
 
 
+@unittest.skipUnless(
+    QF_BOUND, "SGLang binds no QF parts yet (sgl-project/sglang#53968)"
+)
 class BindingParts(unittest.TestCase):
     """The host packs [q_a + kv_a | MLA gate | wk | weights_proj] only when the indexer rows are the 128 + 32 BF16
-    rows of 7168 columns that qf_columns reads; anything else is refused at attach time."""
+    rows of 7168 columns that qf_columns reads; anything else is refused at attach time.
+    """
 
     def test_served_parts_pass(self):
         _binding_check()((_part(2112), _part(768), _part(128), _part(32)))
@@ -287,6 +293,9 @@ class BindingParts(unittest.TestCase):
                 _binding_check()(parts)
 
 
+@unittest.skipUnless(
+    QF_BOUND, "SGLang binds no QF parts yet (sgl-project/sglang#53968)"
+)
 class HostIndexTopk(unittest.TestCase):
     def test_host_passes_the_index_top_k_as_the_eighth_mla_scalar(self):
         """verify_weights.WeightModel reads it as sc[7] (BuiltK31Verify.index_topk)."""
