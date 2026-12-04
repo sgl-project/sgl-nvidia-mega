@@ -263,11 +263,8 @@ class K31DFlashRuntime:
         | (DFLASH_STOCK_BINDINGS & BINDINGS.keys())
         | (DFLASH_CORRECTOR_BINDINGS if _SERVES_CORRECTOR else frozenset())
     )
-    guards = (
-        {**DFLASH_GUARDS, "corrector": frozenset({False, True})}
-        if _SERVES_CORRECTOR
-        else DFLASH_GUARDS
-    )
+    # SGLang's guard matches one value, so corrector drafts stay on its round for now.
+    guards = DFLASH_GUARDS
 
     def __init__(self, binding: Any, built: Any) -> None:
         pull = binding.pull

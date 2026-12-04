@@ -1512,33 +1512,18 @@ class K31DFlashRuntimeGuard(unittest.TestCase):
         )
 
     def test_no_setup_declines_the_runtime(self):
-        """The runtime declares no setup guard it declines on: SGLang binds it on the
-        measured setup, at TP8 and with decode graphs [1, 2, 4] alike, with or without a
-        corrector draft (it serves both where SGLang binds the corrector's state); the
-        target build and the draft chain decide what runs (K31DFlashRuntimeRound)."""
-        serves_corrector = {
-            "corrector",
-            "corrector_context",
-        } <= self.sgl.BINDINGS.keys()
-        self.assertEqual(
-            self.runtime.guards,
-            {"corrector": frozenset({False, True})} if serves_corrector else {},
-        )
-        correctors = (None, object()) if serves_corrector else (None,)
+        """SGLang binds the runtime on the measured setup, at TP8 and with decode graphs
+        [1, 2, 4] alike; a corrector draft stays on SGLang's round (no corrector guard)."""
+        self.assertEqual(self.runtime.guards, {})
+        self.worker.corrector = None
         for tp_size, graph_bs in ((16, (1,)), (8, (1,)), (16, (1, 2, 4))):
-            for corrector in correctors:
-                with self.subTest(
-                    tp_size=tp_size, graph_bs=graph_bs, corrector=corrector
-                ):
-                    self._publish(tp_size=tp_size, graph_bs=graph_bs)
-                    self.worker.corrector = corrector
-                    # As bind_dflash_runtime: corrector drafts are declined by default.
-                    expected = {"corrector": False, **self.runtime.guards}
-                    guard = self.sgl.DFlashGuard(expected)
-                    self.assertEqual(guard.unmet(self.worker), [])
-                    self.sgl.DFlashBinding(
-                        self.worker, frozenset(self.runtime.bindings)
-                    )
+            with self.subTest(tp_size=tp_size, graph_bs=graph_bs):
+                self._publish(tp_size=tp_size, graph_bs=graph_bs)
+                # As bind_dflash_runtime: corrector drafts are declined by default.
+                expected = {"corrector": False, **self.runtime.guards}
+                guard = self.sgl.DFlashGuard(expected)
+                self.assertEqual(guard.unmet(self.worker), [])
+                self.sgl.DFlashBinding(self.worker, frozenset(self.runtime.bindings))
 
     def test_a_single_value_guard_still_declines_the_other_value(self):
         if "corrector" not in self.sgl.GUARDS:
