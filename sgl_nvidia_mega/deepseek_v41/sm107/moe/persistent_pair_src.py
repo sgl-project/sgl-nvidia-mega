@@ -1567,6 +1567,12 @@ class RoutedExpertGemm1(RoutedExpertGemm):
     route_before_wait = False
     gather_b = True
     signal_ready = True
+    # (_gemm1_skip_zero_rows) w13's TMA view ends at ``a_rows`` (TMA fills the
+    # zero rows past it). (g1view) The builds set it only where that cuts a row
+    # the items read (persistent_pair.w13_view_cuts); elsewhere the view takes all ``m``
+    # rows: with the same SASS, a view ending at the last row read measured ~3 % slower
+    # per item on Rubin. Either view is bitwise, as every row from ``a_rows`` on is zero.
+    cut_rows = True
 
     def __init__(
         self,
@@ -1649,14 +1655,15 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         self.b_dtype = b_ptr.value_type
         self.sf_dtype = sfa_ptr.value_type
         # of each expert's w13 only the first ``a_rows`` rows are read: the
-        # rest are zero, which TMA fills out of bounds (the scales keep the full shape)
+        # rest are zero, which TMA fills out of bounds (the scales keep the full shape);
+        # (g1view) with ``cut_rows`` only
         a_full = cute.make_ordered_layout((self.m, self.k, experts), order=(1, 0, 2))
-        a = cute.make_tensor(
-            a_ptr,
-            cute.make_layout(
+        a_layout = a_full
+        if cutlass.const_expr(self.cut_rows):
+            a_layout = cute.make_layout(
                 (a_rows, self.k, experts), stride=(self.k, 1, self.m * self.k)
-            ),
-        )
+            )
+        a = cute.make_tensor(a_ptr, a_layout)
         sfa = cute.make_tensor(
             sfa_ptr,
             blockscaled_utils.tile_atom_to_shape_SF(a_full.shape, self.sf_vec_size),
