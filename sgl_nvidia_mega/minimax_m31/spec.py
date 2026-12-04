@@ -87,7 +87,7 @@ SGLANG_READS = {
 }
 
 # the SGLang megakernel contract this spec is written against
-API_VERSION = 3
+API_VERSION = 4
 # MXFP8 GEMM backends that keep each linear's checkpoint-layout weight (flashinfer_trtllm
 # shuffles it in place)
 MXFP8_GEMM_BACKENDS = frozenset(

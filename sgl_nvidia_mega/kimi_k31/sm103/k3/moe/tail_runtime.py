@@ -15,10 +15,11 @@ from functools import cache
 
 import cuda.bindings.driver as cuda
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
 from ..common.policy import batch_table
@@ -128,6 +129,7 @@ class MoeTailBox:
 
 
 @cache
+@compile_factory
 def compile_tail(
     tp,
     batch,
@@ -170,17 +172,18 @@ def compile_tail(
     options = "" if m8 else "--ptxas-options=--maxrregcount=120"
     with torch.accelerator.device_index(device):
         args = (*tensors, *scalars, make_fake_stream())
-        code = cute.compile(kernel, *args, options=options)
+        code = cached_compile(kernel, *args, options=options)
         # MoE tail requests 100% shared carveout so the next large PDL kernel can
         # coexist.
         return prepare_shared_carveout(code, device, 100)
 
 
 @cache
+@compile_factory
 def compile_push(batch, device, tp=8):
     args = (fake((batch, 7168)), fake((tp,), None, Int64), Int32(0), Int32(0))
     with torch.accelerator.device_index(device):
-        return cute.compile(
+        return cached_compile(
             WaveMoeTail(batch, tp).push, *args, Int32(CAP), make_fake_stream()
         )
 
