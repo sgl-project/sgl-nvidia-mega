@@ -54,10 +54,11 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_simulated_acceptance,
-    commit_accept,
+    block_accept_tokens,
 )
 from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_embedding_module
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -104,7 +105,11 @@ SGLANG_READS = {
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
     "srt/speculative/dflash_utils.py": (
         "apply_dflash_simulated_acceptance",
-        "commit_accept",
+        "apply_dflash_simulated_acceptance(num_correct_drafts)",
+        "apply_dflash_simulated_acceptance(accept_lens)",
+        "apply_dflash_simulated_acceptance(bonus_tokens)",
+        "apply_dflash_simulated_acceptance(accept_tokens)",
+        "block_accept_tokens",
         "is_domino",
     ),
     "srt/speculative/dflash_worker_v2.py": ("_resolve_dflash_embedding_module",),
@@ -144,9 +149,18 @@ SGLANG_READS = {
         "temperatures",
     ),
     "srt/sampling/sampling_pipeline.py": (
-        "plan_verify",
-        "plan_verify(watermark_full_mask)",
+        "bind_verify",
         "adjust",
+        "adjust(host_tree)",
+        "adjust(barrier)",
+    ),
+    "srt/sampling/verify_rows.py": ("VerifyRows", "block", "block(positions)"),
+    "srt/sampling/verify_accept.py": (
+        "num_correct_drafts",
+        "accept_lens",
+        "bonus_tokens",
+        "tokens",
+        "new_seq_lens",
     ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
@@ -423,7 +437,7 @@ class K31DFlashRuntime:
     # ---- the round
 
     def decode_round(
-        self, batch: ScheduleBatch, *, on_publish, grammar_barrier
+        self, batch: ScheduleBatch, *, on_publish
     ) -> Optional[GenerationBatchResult]:
         """The whole decode round, or None (nothing launched) for SGLang's."""
         sampling_info = batch.sampling_info
@@ -489,10 +503,27 @@ class K31DFlashRuntime:
         )
         block = self._prepare_block(batch, bs=bs)
         selector_sample = self._draft(block, sampling_info, bs=bs, sampled=sampled)
+        verify = (
+            self._target_worker.model_runner.sampling_pipeline.bind_verify(
+                batch,
+                VerifyRows.block(
+                    block.draft_tokens,
+                    positions=block.positions.view_as(block.draft_tokens),
+                ),
+            )
+            if sampling_info is not None
+            else None
+        )
         target_out, seq_lens_pre_verify = self._verify(batch, block)
         logits_output = target_out.logits_output
         _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
-            batch, block, logits_output, sampling_info, selector_sample, bs=bs
+            batch,
+            block,
+            logits_output,
+            sampling_info,
+            selector_sample,
+            bs=bs,
+            verify=verify,
         )
         new_seq_lens = self._commit(
             batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens
@@ -711,7 +742,7 @@ class K31DFlashRuntime:
         return target_out, seq_lens_pre_verify
 
     def _accept(
-        self, batch, block, logits_output, sampling_info, selector_sample, *, bs
+        self, batch, block, logits_output, sampling_info, selector_sample, *, bs, verify
     ) -> tuple:
         """(accept_len, commit_lens, bonus, out_tokens, new_seq_lens or None) from the
         verify's logits: the kept vocab shard, or the gathered logits of a greedy batch
@@ -728,22 +759,28 @@ class K31DFlashRuntime:
                 logits_output.next_token_logits = None
             else:
                 # SGLang's round adjusts gathered logits before its greedy argmax.
-                if sampling_info is not None:
-                    pipeline = self._target_worker.model_runner.sampling_pipeline
-                    pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
-                        shard, draft_tokens
+                if verify is not None:
+                    shard, sampling_info = verify.adjust(
+                        logits_output, host_tree=None, barrier=None
                     )
                 target_predict = torch.argmax(shard, dim=-1)
-            return self._accept_block(
+            accept = self._accept_block(
                 candidates=draft_tokens,
-                next_token_logits=logits_output.next_token_logits,
+                next_token_logits=None if deferred else shard,
                 sampling_info=sampling_info,
                 draft_input=batch.spec_info,
                 prefix_lens=prefix_lens,
                 bs=bs,
                 target_predict=target_predict,
                 cutoff_verify_lens=None,
-            )[:5]
+            )
+            return (
+                accept.num_correct_drafts,
+                accept.accept_lens,
+                accept.bonus_tokens,
+                accept.tokens,
+                accept.new_seq_lens,
+            )
         # The sampled accept, served only with the deferral armed, reads the shard.
         if not deferred or not self._megakernel_sampled.sampled_accept_fits(bs, shard):
             raise RuntimeError(f"K3.1 DFlash runtime: a {shard.dtype} verify shard")
@@ -757,16 +794,16 @@ class K31DFlashRuntime:
             candidate_ids=selector_candidate_ids,
             q_rows=selector_q_rows,
         )
-        out_tokens, commit_lens = commit_accept(draft_tokens, accept_len, bonus)
+        out_tokens, commit_lens = block_accept_tokens(draft_tokens, accept_len, bonus)
         new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
             new_seq_lens = apply_dflash_simulated_acceptance(
                 candidates=draft_tokens,
                 target_predict=target_predict,
-                accept_len=accept_len,
-                commit_lens=commit_lens,
-                bonus=bonus,
-                out_tokens=out_tokens,
+                num_correct_drafts=accept_len,
+                accept_lens=commit_lens,
+                bonus_tokens=bonus,
+                accept_tokens=out_tokens,
                 simulate_acc_len=SIMULATE_ACC_LEN,
                 simulate_acc_method=SIMULATE_ACC_METHOD,
                 simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
