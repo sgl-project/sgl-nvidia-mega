@@ -28,10 +28,12 @@ PAGE, PAGE_BITS, TOPK = 64, 6, 2048
 # faster: the split's local logits, local top-k and merge are a fixed cost per layer, while the replicated indexer's
 # cost grows with the context; on the GB300 TP16 verify step the two cross at about this length.
 SPLIT_MIN = 250000
-# Candidates per rank in the split merge (its own symmetric buffer; SGLang's day-0 DCP merge sizes its own). The
-# 64-token page striding puts a row's top keys on few ranks, so 1.5 x the fair share (192, enough for a token
-# interleave) would leave the certificate to the rescue on a sizable share of real rows; at 384 it is rare.
-SPLIT_CAND_K = 384
+# Candidates per rank in the split merge (its own symmetric buffer; SGLang's day-0 DCP merge sizes its own). With
+# 64-token page striding a row's top keys cluster on few ranks: on real AgentX rows (5 DSA layers, 96-160K) the
+# largest per-rank share of the global top-2048 reached p99 232 / max 239 (fair share 128), so 192 would leave the
+# certificate to the rescue on ~25 % of rows and 256 on none of them; the merge's fallback counters in the step
+# watch the margin.
+SPLIT_CAND_K = 256
 # Rows longer than this run the clustered candidate top-k (one block per row below it).
 CLUSTER_FLOOR = 16384
 # The clustered top-k's coarse bin width: a row whose threshold bin overflows the 2048-entry tie buffer is redone

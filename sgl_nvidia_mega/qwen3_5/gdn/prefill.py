@@ -81,7 +81,12 @@ SGLANG_MIRRORS = {
     # extend kernel (None for others); the slot serves only the Triton kernel.
     # sgl-project/sglang#44195 takes the FP32 track snapshot only in batch-invariant
     # mode, which refuses the trtllm_mha attention this spec requires.
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "f63f14df0f27935b",
+    # sgl-project/sglang#42388 adds lossless tuple verify in the target-verify arm only.
+    # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
+        "3ea1a8e0a1b5c8c2",
+        "3934190b77b77393",
+    ),
     "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
 }
 

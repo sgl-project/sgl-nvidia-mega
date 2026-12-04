@@ -136,6 +136,11 @@ class DraftKV:
     ctx_len: int
     window_slots: torch.Tensor  # [B, ctx_len + rows] int32: context, then the block
     block_slots: torch.Tensor  # [B, rows] int32: where the block's own rows go
+    # Head-space window cache (hscore.DraftHeadCoreR): per layer [rings, R, 64 + heads x 256] BF16,
+    # one ring per request (the head row of position p at [ring, p % R]), and this batch's ring
+    # per request (int32, its req_pool_idx).
+    hpool: Optional[list] = None
+    ring_ids: Optional[torch.Tensor] = None
 
 
 def device_ranges(*roots, depth=10, skip=()):
@@ -469,7 +474,7 @@ class DraftChain:
         self.norm(*views, stream(self.device))
         return self.sums
 
-    def _attention(self, i, layer, positions, kv, slots, core, mark):
+    def _attention(self, i, layer, positions, kv, slots, core, window, mark):
         if layer.attention is None:
             layer.attention = DraftAttention(
                 layer.weights,
@@ -479,6 +484,30 @@ class DraftChain:
             )
         pool = kv.pool[i]
         cache = pool.view(-1, 1, pool.shape[-1]) if pool.dim() == 2 else pool
+        if window is not None and kv.hpool is not None:
+            return layer.attention.run_head(
+                self.x_attn,
+                positions,
+                self.cos_sin,
+                cache,
+                slots,
+                window(i),
+                kv.hpool[i],
+                kv.ring_ids,
+                self.value,
+                mark,
+            )
+        if window is not None:
+            return layer.attention.run_fused(
+                self.x_attn,
+                positions,
+                self.cos_sin,
+                cache,
+                slots,
+                window(i),
+                self.value,
+                mark,
+            )
         return layer.attention.run(
             self.x_attn,
             positions,
@@ -500,6 +529,7 @@ class DraftChain:
         *,
         attn: Optional[Callable] = None,
         core: Optional[Callable] = None,
+        window: Optional[Callable] = None,
         taps: Optional[dict] = None,
         stamp: Optional[Callable] = None,
         fine_stamps: bool = False,
@@ -510,7 +540,9 @@ class DraftChain:
         conv-prepared attention input [tokens, 7168] to the W_UV output [tokens, 768].
         M1b: ``core(layer, query_fp8 [tokens, heads, 576], latent [tokens, heads, 512])``
         is the attention core; the block rows' KV goes to ``kv.pool[layer]`` at
-        ``kv.block_slots``."""
+        ``kv.block_slots``. ``window(layer)`` (M1b): the core's SWA window list and BMM
+        scales, (indices, counts, bmm1, bmm2); given, the whole sublayer runs as one
+        DraftMlaAttention launch instead of query -> ``core`` -> value."""
         if (attn is None) == (core is None):
             raise ValueError("pass exactly one of attn (M1a) and core (M1b)")
         if core is not None:
@@ -548,7 +580,9 @@ class DraftChain:
             if core is None:
                 value = attn(i, self.x_attn)
             else:
-                value = self._attention(i, layer, positions, kv, slots, core, fine(i))
+                value = self._attention(
+                    i, layer, positions, kv, slots, core, window, fine(i)
+                )
             if value.shape != (self.shapes.tokens, self.shapes.heads * 128):
                 raise ValueError(f"attn output {tuple(value.shape)}")
             if not value.is_contiguous():

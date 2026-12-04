@@ -96,7 +96,7 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
     from sgl_nvidia_mega.minimax_m31.draft_step import DraftStep
     from sgl_nvidia_mega.minimax_m31.runtime.executor import MegakernelDecode
 
-    assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION == 3
+    assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION == 4
     assert spec.SPEC.max_rows == 128  # 8 verify rows a request, 16 requests
     assert spec.SPEC.requires.server_args["speculative_num_draft_tokens"] == {8}
     for architecture, want, cls in (
