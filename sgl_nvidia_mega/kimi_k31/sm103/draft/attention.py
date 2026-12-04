@@ -10,9 +10,10 @@ import logging
 from functools import cache
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..k3.common.host import fake, layout, prepare_shared_carveout, stream, to_cute
 from ..k3.gemm.projection import PreparedProjection
@@ -24,6 +25,7 @@ _HEAD_LOGGED: list = []
 
 
 @cache
+@compile_factory
 def compile_query(tokens, heads, specs, device_index):
     """``specs``: layouts of (q_a norm, kv_a norm, q_b, w_uk, cache, slots, q_scale_inv,
     k_scale_inv, positions, cos_sin)."""
@@ -38,7 +40,7 @@ def compile_query(tokens, heads, specs, device_index):
     args = (projected, qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv)
     args += (cutlass.Float32(1e-6), query, positions, cos_sin)
     with torch.accelerator.device_index(device_index):
-        code = cute.compile(DraftMlaQuery(heads, tokens), *args, make_fake_stream())
+        code = cached_compile(DraftMlaQuery(heads, tokens), *args, make_fake_stream())
         return prepare_shared_carveout(code, device_index, 100)
 
 
@@ -91,6 +93,7 @@ def compile_query_head(tokens, heads, specs, device_index):
 
 
 @cache
+@compile_factory
 def compile_value(tokens, heads, uv_spec, q):
     shape, stride, dtype = uv_spec
     latent = fake((tokens, heads, 512))
@@ -101,7 +104,7 @@ def compile_value(tokens, heads, uv_spec, q):
     # its residual prefetch: ConvPrepare (or the folded conv projection) upstream
     # triggers only after its own PDL wait, so the previous hop has completed.
     value = DraftMlaValue(heads, tokens, q, early_trigger=True)
-    return cute.compile(value, latent, uv, lengths, output, make_fake_stream())
+    return cached_compile(value, latent, uv, lengths, output, make_fake_stream())
 
 
 class DraftAttention:
