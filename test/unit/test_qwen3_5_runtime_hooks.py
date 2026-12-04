@@ -94,13 +94,7 @@ def _model(
 def _defaults(default_local=None):
     if default_local is None:
         default_local = lambda view: None
-
-    def run(io, local_keys):
-        return io, local_keys
-
-    return spec.SpeculativeRuntimeHooks(
-        post_verify=spec.PostVerifyStrategy(run=run, local_keys=default_local)
-    )
+    return spec.SpeculativeRuntimeHooks(local_keys=default_local)
 
 
 def _view(
@@ -129,12 +123,9 @@ def _view(
 def _local(default_local=None):
     defaults = _defaults(default_local)
     factory = lambda stock: spec.SpeculativeRuntimeHooks(
-        post_verify=spec.PostVerifyStrategy(
-            run=stock.post_verify.run,
-            local_keys=hooks._LocalKeys(_descriptor(), stock.post_verify.local_keys),
-        )
+        local_keys=hooks._LocalKeys(_descriptor(), stock.local_keys),
     )
-    return factory(defaults).post_verify.local_keys, defaults
+    return factory(defaults).local_keys, defaults
 
 
 def test_build_collects_descriptors_then_prebuilds_exact_local_shard(monkeypatch):
@@ -171,8 +162,7 @@ def test_build_collects_descriptors_then_prebuilds_exact_local_shard(monkeypatch
     ]
     defaults = _defaults()
     selected = factory(defaults)
-    assert selected.post_verify.run is defaults.post_verify.run
-    assert selected.post_verify.local_keys is not defaults.post_verify.local_keys
+    assert selected.local_keys is not defaults.local_keys
 
 
 def test_padded_columns_keep_splits_uniform_across_an_uneven_valid_tail(monkeypatch):
@@ -233,7 +223,7 @@ def test_padded_columns_keep_splits_uniform_across_an_uneven_valid_tail(monkeypa
         "gumbel_shard_keys",
         lambda *args, **kwargs: launches.append((args, kwargs)) or object(),
     )
-    local_keys = factory(_defaults()).post_verify.local_keys
+    local_keys = factory(_defaults()).local_keys
     values = _Tensor((2, columns), torch.bfloat16)
     temperatures = _Tensor((2,), torch.float32)
     local_keys(
@@ -335,7 +325,7 @@ def test_greedy_always_delegates_by_identity_even_with_seed_material():
 
     assert local(view) is sentinel
     assert calls == [view]
-    assert local.default is defaults.post_verify.local_keys
+    assert local.default is defaults.local_keys
 
 
 def test_sampled_request_seeds_decline_before_checks_or_rng(monkeypatch):
