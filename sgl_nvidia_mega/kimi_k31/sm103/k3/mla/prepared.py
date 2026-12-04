@@ -11,9 +11,10 @@ per request (rows grouped by request, causal among them)."""
 from functools import cache
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import fake, layout, prepare_shared_carveout, stream, to_cute
 from .dcp import (
@@ -31,6 +32,7 @@ _FLASHINFER: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] =
 
 
 @cache
+@compile_factory
 def compile_core(
     batch,
     heads,
@@ -68,7 +70,7 @@ def compile_core(
         fake(shape, stride, dtype, 4) for shape, stride, dtype in query_specs
     )
     with torch.accelerator.device_index(device):
-        kernels = [cute.compile(mla_query, *q_args, s)]
+        kernels = [cached_compile(mla_query, *q_args, s)]
         if batch > 1:
             kernels = [prepare_shared_carveout(kernels[0], device, 100)]
         if dcp:
@@ -79,7 +81,7 @@ def compile_core(
         else:
             v_args = (latent, uv, gate, lengths, output, s)
             value = MlaValue(heads, batch, q)
-            kernels.append(cute.compile(value, *v_args))
+            kernels.append(cached_compile(value, *v_args))
     return tuple(kernels)
 
 

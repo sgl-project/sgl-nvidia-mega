@@ -10,7 +10,6 @@ import logging
 from dataclasses import dataclass
 from functools import cache
 
-import cutlass.cute as cute
 import sglang.srt.layers.attention.dsa.dsa_dcp_sharded as DCP_SHARDED
 import torch
 from cutlass.cute.runtime import make_fake_stream
@@ -24,6 +23,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.runtime_context import get_parallel
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import fake, layout, stream, to_cute
 from sgl_nvidia_mega.kimi_k31.sm103.k3.mla.value import MlaValue
 
@@ -122,6 +122,7 @@ def _direct_query_state(group, device):
 
 
 @cache
+@compile_factory
 def _padded_value(rows, heads, pitch, weight_layout, device, q, latent_heads=16):
     """Read the real heads directly from the sparse core's ``latent_heads``-head output
     (16: the padded DCP1 core; ``heads``: the merged DCP rows). MlaValue releases its PDL
@@ -133,7 +134,7 @@ def _padded_value(rows, heads, pitch, weight_layout, device, q, latent_heads=16)
     lengths = fake((rows // q,), (1,), torch.int32, 4)
     output = fake((rows, heads * 128))
     with torch.accelerator.device_index(device):
-        return cute.compile(
+        return cached_compile(
             MlaValue(heads, rows, q, early_trigger=True),
             latent,
             weight,

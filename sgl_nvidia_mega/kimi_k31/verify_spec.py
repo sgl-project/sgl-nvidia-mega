@@ -7,6 +7,7 @@ import logging
 
 import torch
 
+from sgl_nvidia_mega.common import cute_cache
 from sgl_nvidia_mega.kimi_k31.k3.providers import _cuda_memory, build_resources
 from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
 
@@ -163,6 +164,7 @@ class BuiltK31Verify:
         # DFlash runtime calls on every rank once it knows the target's head.
         self._sampled, self._sampled_logged = None, False
         self._sampled_deadline_ns = _deadline_ns(deadline_s)
+        cute_cache.finish_build("the verify build")
 
     def summary(self):
         return f"TARGET_VERIFY Breq={self.request_batches} Q={self.query_width}; TP8|TP16/DCP1/EP1; short all-selected DSA; host commit"
