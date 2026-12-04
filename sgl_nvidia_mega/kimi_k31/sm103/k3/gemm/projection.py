@@ -21,7 +21,7 @@ from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from ..common.host import architecture
 from ..common.host import stream as current_stream
 from ..common.host import tensor_maps, to_cute
-from .splitk import SplitKGemm, SplitKPushGemm, SplitKTactic
+from .splitk import PersistentPushGemm, SplitKGemm, SplitKPushGemm, SplitKTactic
 
 
 def matrix_view(tensor, *, output=False):
@@ -150,10 +150,10 @@ def compile_projection(tactic, output_dtype, arch):
 
 
 @cache
-def compile_push_projection(tactic, arch, tp):
+def compile_push_projection(tactic, arch, tp, ctas=0):
     """``SplitKPushGemm`` (BF16 rows, also peer-stored into the MoE tail's RS mailboxes);
     args (w, x, y, a_map, peers [tp] Int64, parity, rank, capacity). Ported from vLLM
-    f4c96184."""
+    f4c96184. ``ctas`` > 0: ``PersistentPushGemm`` on that many CTAs."""
 
     def fake(stride):
         shape = tuple(cute.sym_int() for _ in range(3))
@@ -162,7 +162,11 @@ def compile_push_projection(tactic, arch, tp):
     w, x = fake((cute.sym_int(64), 1, 0)), fake((cute.sym_int(64), 1, 0))
     y = fake((1, cute.sym_int(64), 0))
     peers = make_fake_tensor(cutlass.Int64, (tp,), (1,), assumed_align=16)
-    kernel = SplitKPushGemm(tactic=SplitKTactic(*tactic), tp=tp)
+    kernel = (
+        PersistentPushGemm(tactic=SplitKTactic(*tactic), tp=tp, ctas=ctas)
+        if ctas
+        else SplitKPushGemm(tactic=SplitKTactic(*tactic), tp=tp)
+    )
     i32 = cutlass.Int32(0)
     args = (w, x, y, cutlass.Int64(0), peers, i32, i32, i32, make_fake_stream())
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
@@ -235,14 +239,23 @@ class PreparedProjection:
         """Whether ``batch``'s tactic has the peer-storing variant: split 1, BF16 rows."""
         return self.output_dtype == torch.bfloat16 and self.policies[batch][2] == 1
 
-    def push_kernel(self, batch, tp):
-        """The peer-storing variant of ``batch``'s tactic (``pushable``)."""
+    def push_kernel(self, batch, tp, sms=None):
+        """The peer-storing variant of ``batch``'s tactic (``pushable``). ``sms``: the SMs
+        free for it while it runs; when fewer than its output tiles, the tiles go to that
+        many persistent CTAs instead of running in waves (``PersistentPushGemm``)."""
         if not self.pushable(batch):
             raise ValueError(f"push projection: B{batch} tactic {self.policies[batch]}")
         tactic = self.policies[batch]
+        ctas = self.persistent_ctas(batch, sms)
         arch = architecture(self.device)
         with torch.accelerator.device_index(self.device.index):
-            return compile_push_projection(tactic, arch, tp), self.weight_map(tactic[0])
+            code = compile_push_projection(tactic, arch, tp, ctas)
+            return code, self.weight_map(tactic[0])
+
+    def persistent_ctas(self, batch, sms):
+        """``push_kernel``'s persistent CTA count for ``sms`` free SMs, 0 for one CTA per tile."""
+        tiles = -(-self.weight.shape[0] // self.policies[batch][0])
+        return sms if sms is not None and 1 <= sms < tiles else 0
 
     def run_push(self, code, x, out, peers, parity, rank, capacity):
         """``run`` whose rows are also peer-stored (contiguous [B, 7168] rows)."""

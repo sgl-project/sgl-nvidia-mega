@@ -685,7 +685,7 @@ class SharedFront:
         route(*args, *extra, s)
         return views[2], views[3], views[6]
 
-    def prepare_push(self, tail):
+    def prepare_push(self, tail, free_sms=None):
         """Batches whose split-K shared down GEMM stores its rows into the tail's RS mailboxes
         itself (``PreparedProjection.run_push``) instead of a push launch after it: the same
         bytes in the same slots. Applies where the tail takes the shared rows through RS
@@ -696,12 +696,15 @@ class SharedFront:
         written next by layer o + 3's down GEMM, whose side stream starts after that
         layer's o-proj; that o-proj's all-reduce needs every peer's o-proj of the same
         layer, which runs after griddepcontrol waits that include the re-arming tail's
-        completion. So a peer store cannot precede the re-arm it overwrites."""
+        completion. So a peer store cannot precede the re-arm it overwrites.
+        ``free_sms[b]``: the SMs the down GEMM has while it runs beside B{b}'s experts; with
+        fewer than its tiles, its tiles share that many persistent CTAs (no waves)."""
         self.pushed = {}
         tp = 6144 // self.shared
+        free_sms = free_sms or {}
         for b in self.plans:
             if b in tail.pushers and self.chained(b) and self.down.pushable(b):
-                self.pushed[b] = self.down.push_kernel(b, tp)
+                self.pushed[b] = self.down.push_kernel(b, tp, free_sms.get(b))
         if not _DPUSH_LOGGED:  # once, not per layer
             _DPUSH_LOGGED.append(True)
             # chained batches the peer-storing GEMM does not cover; fused batches store
@@ -709,11 +712,15 @@ class SharedFront:
             launched = sorted(
                 b for b in tail.pushers if b not in self.pushed and self.chained(b)
             )
+            persistent = {
+                b: self.down.persistent_ctas(b, free_sms.get(b)) for b in self.pushed
+            }
             logger.info(
                 "NVIDIA megakernel: shared down rows peer-stored into the tail RS mailboxes "
-                "B%s; push launch after the down GEMM B%s",
+                "B%s; push launch after the down GEMM B%s; persistent down CTAs %s",
                 sorted(self.pushed),
                 launched,
+                {b: n for b, n in persistent.items() if n},
             )
 
     def down_rows(self, h, rows, tail):
