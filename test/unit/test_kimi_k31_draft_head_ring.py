@@ -63,9 +63,7 @@ def test_attribute_contracts():
     assert "self.req_to_token = " in inspect.getsource(TRTLLMMLABackend.__init__)
     assert hasattr(TRTLLMMLABackend, "_window_sparse_indices")
     assert "self.sliding_window_size" in inspect.getsource(RadixAttention.__init__)
-    pool = ReqToTokenPool(
-        size=4, max_context_len=16, device="cpu", enable_memory_saver=False
-    )
+    pool = ReqToTokenPool(size=4, row_width=16, device="cpu", enable_memory_saver=False)
     assert (
         0 not in pool.free_slots
     )  # padded graph rows read / write ring 0: no request owns it
@@ -78,7 +76,7 @@ def test_allocation_and_fill():
     from sgl_nvidia_mega.kimi_k31.sm103.draft import hscore
 
     req_pool = ReqToTokenPool(
-        size=4, max_context_len=4096, device="cpu", enable_memory_saver=False
+        size=4, row_width=4096, device="cpu", enable_memory_saver=False
     )
     seen = []
 
@@ -193,7 +191,7 @@ def test_head_path_switch_on(capturing):
     from sgl_nvidia_mega.kimi_k31.draft import serving as sv
 
     req_pool = ReqToTokenPool(
-        size=4, max_context_len=16, device="cpu", enable_memory_saver=False
+        size=4, row_width=16, device="cpu", enable_memory_saver=False
     )
     obj, backend = _serving(sv, req_pool, None)
     with mock.patch(
@@ -214,7 +212,7 @@ def test_head_path_off(why):
     from sgl_nvidia_mega.kimi_k31.draft import serving as sv
 
     req_pool = ReqToTokenPool(
-        size=4, max_context_len=16, device="cpu", enable_memory_saver=False
+        size=4, row_width=16, device="cpu", enable_memory_saver=False
     )
     obj, backend = _serving(
         sv, req_pool, None, ring=NS(rows_per_req=1040) if why == "ring" else None
@@ -241,7 +239,7 @@ def test_runtime_fill_and_drop():
     from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt
 
     req_pool = ReqToTokenPool(
-        size=4, max_context_len=16, device="cpu", enable_memory_saver=False
+        size=4, row_width=16, device="cpu", enable_memory_saver=False
     )
     filled, used = [], {1: True}
     chain = NS(
