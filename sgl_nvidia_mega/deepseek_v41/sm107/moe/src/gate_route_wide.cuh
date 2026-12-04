@@ -52,7 +52,9 @@ __device__ __forceinline__ int MaxCtas(int rows, int top_k, int experts) {
 
 template <int kLevels>
 struct Scratch {
-  unsigned long long rows_of[kMaxExperts];  // the rows that chose each expert (rows < 64)
+  // the rows that chose each expert (rows < 64), rows 32 w .. 32 w + 31 in word w:
+  // (route32) 32-bit words, whose shared atomicOr is native (route_wide.cu)
+  unsigned int rows_of[2][kMaxExperts];
   unsigned int present[kLevels * kWords];   // level l: the experts chosen by more than 8 l rows
   unsigned int prefix[kWords + 1];          // word w: the tiles of the experts below it; [kWords]: all
 };
@@ -60,7 +62,10 @@ struct Scratch {
 // Clear the row masks and the bitmap; a block barrier must order it before Build.
 template <int kThreads, int kLevels>
 __device__ __forceinline__ void Clear(Scratch<kLevels>& s, int thread) {
-  for (int x = thread; x < kMaxExperts; x += kThreads) s.rows_of[x] = 0ULL;
+  for (int x = thread; x < kMaxExperts; x += kThreads) {
+    s.rows_of[0][x] = 0U;
+    s.rows_of[1][x] = 0U;
+  }
   for (int x = thread; x < kLevels * kWords; x += kThreads) s.present[x] = 0U;
 }
 
@@ -97,7 +102,7 @@ __device__ __forceinline__ void Build(const int* ids, int* __restrict__ permuted
     if (expert < 0 || expert >= experts) expert = -1;
   }
   if (expert >= 0) {
-    atomicOr(&s.rows_of[expert], 1ULL << row);
+    atomicOr(&s.rows_of[row >> 5][expert], 1U << (row & 31));
     atomicOr(&s.present[expert >> 5], 1U << (expert & 31));
   }
   __syncthreads();
@@ -132,9 +137,10 @@ __device__ __forceinline__ void Build(const int* ids, int* __restrict__ permuted
   int count = 0;
   int rank = 0;
   if (expert >= 0) {
-    const unsigned long long chosen_by = s.rows_of[expert];
-    count = __popcll(chosen_by);
-    rank = __popcll(chosen_by & ((1ULL << row) - 1ULL));
+    const unsigned int low = s.rows_of[0][expert];
+    const unsigned int high = s.rows_of[1][expert];
+    count = __popc(low) + __popc(high);
+    rank = row < 32 ? __popc(low & ((1U << row) - 1U)) : __popc(low) + __popc(high & ((1U << (row - 32)) - 1U));
     if (rank >= kTile && rank % kTile == 0) {
       atomicOr(&s.present[(rank / kTile) * kWords + (expert >> 5)], 1U << (expert & 31));
     }

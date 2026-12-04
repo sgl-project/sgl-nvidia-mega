@@ -8,7 +8,10 @@
 // expert and one row limit per CTA) serves it in several tiles. An expert's
 // first CTA is the exclusive prefix sum of the tiles of the experts below it
 // (one block scan over the expert ids); a slot's rank is the number of earlier
-// rows that chose the expert (a 64-bit row mask per expert).
+// rows that chose the expert (a row mask per expert). (route32) The
+// mask is two 32-bit words, rows 32 w .. 32 w + 31 in word w: a 32-bit shared
+// atomicOr is one native instruction, a 64-bit one a compare-and-swap loop that
+// serializes the slots of an expert.
 //
 // PDL as route.cu: dependents launch at once and read the record after their
 // own wait.
@@ -64,14 +67,16 @@ __launch_bounds__(kThreads) void dsv41_routed_expert_route_wide(
     const int *ids, int *__restrict__ permuted, int *__restrict__ record,
     int rows, int top_k, int experts, int expert_offset) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  __shared__ unsigned long long rows_of[kMaxExperts];
+  __shared__ unsigned int rows_of[2][kMaxExperts];
   __shared__ int first_cta[kMaxExperts];
   __shared__ int warp_total[kWarps];
   const int thread = static_cast<int>(threadIdx.x);
   const int lane = thread & 31;
   const int warp = thread >> 5;
-  for (int e = thread; e < kMaxExperts; e += kThreads)
-    rows_of[e] = 0ULL;
+  for (int e = thread; e < kMaxExperts; e += kThreads) {
+    rows_of[0][e] = 0U;
+    rows_of[1][e] = 0U;
+  }
   __syncthreads();
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
@@ -95,24 +100,29 @@ __launch_bounds__(kThreads) void dsv41_routed_expert_route_wide(
       expert = -1;
   }
   if (expert >= 0)
-    atomicOr(&rows_of[expert], 1ULL << row);
+    atomicOr(&rows_of[row >> 5][expert], 1U << (row & 31));
   __syncthreads();
   if (deal) {
     // the expert's deal rank among the step's distinct experts; drop the other
     // group's
-    const int present = thread < experts && rows_of[thread] != 0ULL ? 1 : 0;
+    const int present =
+        thread < experts && (rows_of[0][thread] | rows_of[1][thread]) != 0U;
     const int rank =
         BlockInclusiveScan(present, warp_total, lane, warp) - present;
-    if (present && (rank & 1) != group)
-      rows_of[thread] = 0ULL;
+    if (present && (rank & 1) != group) {
+      rows_of[0][thread] = 0U;
+      rows_of[1][thread] = 0U;
+    }
     __syncthreads();
-    if (expert >= 0 && rows_of[expert] == 0ULL)
+    if (expert >= 0 && (rows_of[0][expert] | rows_of[1][expert]) == 0U)
       expert = -1;
   }
 
   // Exclusive scan of tiles(e) = ceil(count(e) / 8) over e = thread.
-  const int tiles =
-      thread < experts ? (__popcll(rows_of[thread]) + kTile - 1) / kTile : 0;
+  const int chosen =
+      thread < experts ? __popc(rows_of[0][thread]) + __popc(rows_of[1][thread])
+                       : 0;
+  const int tiles = (chosen + kTile - 1) / kTile;
   int inclusive = tiles;
 #pragma unroll
   for (int offset = 1; offset < 32; offset <<= 1) {
@@ -150,9 +160,12 @@ __launch_bounds__(kThreads) void dsv41_routed_expert_route_wide(
     permuted[thread] = -1;
     return;
   }
-  const unsigned long long chosen_by = rows_of[expert];
-  const int count = __popcll(chosen_by);
-  const int rank = __popcll(chosen_by & ((1ULL << row) - 1ULL));
+  const unsigned int low = rows_of[0][expert];
+  const unsigned int high = rows_of[1][expert];
+  const int count = __popc(low) + __popc(high);
+  const int rank =
+      row < 32 ? __popc(low & ((1U << row) - 1U))
+               : __popc(low) + __popc(high & ((1U << (row - 32)) - 1U));
   const int base_row = first_cta[expert] * kTile;
   permuted[thread] = base_row + rank;
   record[token_offset + base_row + rank] = row;
