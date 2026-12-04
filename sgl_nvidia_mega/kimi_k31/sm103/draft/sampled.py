@@ -47,6 +47,8 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..k3.common.host import resolve_kernel, stream
 from ..k3.common.primitives import (
     alloc,
@@ -803,12 +805,13 @@ class SampledDecide:
 
 
 @cache
+@compile_factory
 def compile_sampled_stats(
     tp, width, softcap, rows, local, dtype="f32", block=BLOCK, topk=TOPK
 ):
     address, value = cutlass.Int64(0), cutlass.Int32(0)
     args = (address,) * 8 + (value,) * 4
-    return cute.compile(
+    return cached_compile(
         SampledStats(
             tp, width, softcap, rows, dtype=dtype, local=local, block=block, topk=topk
         ),
@@ -818,6 +821,7 @@ def compile_sampled_stats(
 
 
 @cache
+@compile_factory
 def compile_sampled_decide(
     tp, width, rows, local, deadline_ns, debug=False, block=BLOCK, topk=TOPK
 ):
@@ -828,7 +832,7 @@ def compile_sampled_decide(
         + (value,)
         + ((address,) if debug else ())
     )
-    return cute.compile(
+    return cached_compile(
         SampledDecide(
             tp,
             width,
