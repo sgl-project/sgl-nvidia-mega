@@ -75,6 +75,7 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
     SIMULATE_ACC_TOKEN_MODE,
     draft_tp_context,
+    prepare_mamba_track_for_verify,
 )
 
 from .aux_graphs import AuxGraphs
@@ -102,7 +103,11 @@ SGLANG_READS = {
         "enable_num_token_non_padded",
     ),
     "srt/model_executor/forward_mode.py": ("CaptureHiddenMode", "ForwardMode"),
-    "srt/model_executor/model_runner.py": ("req_to_token_pool", "sampling_pipeline"),
+    "srt/model_executor/model_runner.py": (
+        "decode_cuda_graph_runner",
+        "req_to_token_pool",
+        "sampling_pipeline",
+    ),
     "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec"),
     "srt/environ.py": ("envs", "SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER"),
     "srt/arg_groups/fields/*.py": (
@@ -111,7 +116,16 @@ SGLANG_READS = {
         "speculative_use_block_verification",
         "speculative_domino_candidate_pool_size",
     ),
-    "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": (
+        "stages_verify_metadata_early",
+        "stage_verify_metadata_early",
+        "discard_verify_metadata_early",
+    ),
+    "srt/speculative/dflash_info.py": (
+        "DFlashVerifyInput",
+        "prepare_for_verify",
+        "mamba_track_prepared",
+    ),
     "srt/speculative/dflash_utils.py": (
         "apply_dflash_simulated_acceptance",
         "apply_dflash_simulated_acceptance(num_correct_drafts)",
@@ -131,6 +145,7 @@ SGLANG_READS = {
         "SIMULATE_ACC_METHOD",
         "SIMULATE_ACC_TOKEN_MODE",
         "draft_tp_context",
+        "prepare_mamba_track_for_verify",
     ),
     "srt/layers/logits_processor.py": (
         "vocab_size",
@@ -309,6 +324,11 @@ class K31DFlashRuntime:
         self._recurrent_commit = False
         self._round_bs = frozenset()
         self._aux_rows = frozenset()
+        # The target verify runner that stages its metadata beside the draft
+        # (_verify_staging, resolved at the first round, after the graphs captured).
+        self._staging_runner = None
+        self._staging_resolved = False
+        self._verify_inputs_ready = None
         self._stock_aux = None
         self._aux_overlap = False
         self._join_aux = lambda: None
@@ -653,6 +673,24 @@ class K31DFlashRuntime:
             torch.get_device_module(self.device).current_stream()
         )
         block = self._prepare_block(batch, bs=bs)
+        staging = self._verify_staging()
+        # This verify's mamba track indices are rebuilt by the stage on its side stream
+        # (they read only committed request state) and the verify then skips it; as
+        # prepare_for_verify, an idle batch rebuilds none.
+        track_early = staging is not None and not batch.forward_mode.is_idle()
+        track_built = []  # set when the stage ran the build (it may refuse first)
+
+        def build_track():
+            # Leaves batch.mamba_track_indices None where tracking is off; the verify
+            # then skips the rebuild all the same (as prepare_for_verify would set None).
+            prepare_mamba_track_for_verify(batch)
+            track_built.append(True)
+            return batch.mamba_track_indices
+
+        if staging is not None:
+            # The block's verify inputs are final and the previous verify is done
+            # reading the buffers the stage rewrites.
+            self._verify_inputs_ready.record()
         selector_sample = self._draft(block, sampling_info, bs=bs, sampled=sampled)
         verify = (
             self._target_worker.model_runner.sampling_pipeline.bind_verify(
@@ -665,7 +703,23 @@ class K31DFlashRuntime:
             if sampling_info is not None
             else None
         )
-        target_out, seq_lens_pre_verify = self._verify(batch, block)
+        if staging is not None:
+            # The verify's metadata on a side stream beside the draft graph, from the
+            # very tensors the verify batch carries (else the runner refills it).
+            staging.stage_verify_metadata_early(
+                seq_lens=batch.seq_lens,
+                req_pool_indices=batch.req_pool_indices,
+                out_cache_loc=block.verify_out_cache_loc,
+                positions=block.positions,
+                # The longest length before the verify block, from the verify's own host
+                # lengths, picks the attention variant the verify replay will.
+                max_seq_len=self._longest_before_verify(batch),
+                after=self._verify_inputs_ready,
+                mamba_track_build=build_track if track_early else None,
+            )
+        target_out, seq_lens_pre_verify = self._verify(
+            batch, block, mamba_track_prepared=bool(track_built)
+        )
         logits_output = target_out.logits_output
         _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
             batch,
@@ -830,6 +884,36 @@ class K31DFlashRuntime:
             draft_input=draft_input,
         )
 
+    def _verify_host_lens(self, batch) -> tuple:
+        """The verify's host sequence lengths and their sum: the committed prefix plus
+        one verify block (as the draft), else the reserved lengths (a safe
+        over-estimate on a GPU-only backend); (None, None) when neither is known."""
+        if batch.seq_lens_cpu is not None:
+            lens = batch.seq_lens_cpu + int(self.block_size)
+            return lens, int(lens.sum())
+        draft_input = batch.spec_info
+        if draft_input.nxt_kv_lens_cpu is not None:
+            return draft_input.nxt_kv_lens_cpu, int(draft_input.nxt_kv_lens_sum)
+        return None, None
+
+    def _longest_before_verify(self, batch) -> Optional[int]:
+        lens, _ = self._verify_host_lens(batch)
+        return None if lens is None else int(lens.max()) - int(self.block_size)
+
+    def _verify_staging(self):
+        """The target verify runner when it stages its metadata beside the draft, else
+        None; resolved once (the same on every rank)."""
+        if not self._staging_resolved:
+            runner = self._target_worker.model_runner.decode_cuda_graph_runner
+            if runner is not None and runner.stages_verify_metadata_early:
+                self._staging_runner = runner
+                self._verify_inputs_ready = torch.cuda.Event()
+                logger.info(
+                    "DFLASH target verify metadata staged beside the draft graph"
+                )
+            self._staging_resolved = True
+        return self._staging_runner
+
     def _draft_sampler(self):
         """The draft graph's sampler: the megakernel head, or SGLang's, which the worker
         folds in once draft_sampler returns None (bound at the first round)."""
@@ -871,11 +955,13 @@ class K31DFlashRuntime:
             draft_tokens[:, 1:].copy_(draft_next)
         return selector_sample
 
-    def _verify(self, batch, block: _DraftBlock) -> tuple:
+    def _verify(
+        self, batch, block: _DraftBlock, *, mamba_track_prepared=False
+    ) -> tuple:
         """The target verify graph over the drafted block: (its output, the committed
-        lengths before it)."""
+        lengths before it). ``mamba_track_prepared``: the round already rebuilt the
+        batch's mamba track indices (for the early stage)."""
         block_size = int(self.block_size)
-        draft_input = batch.spec_info
         verify_input = DFlashVerifyInput(
             draft_token=block.draft_tokens.reshape(-1),
             positions=block.positions,
@@ -883,22 +969,23 @@ class K31DFlashRuntime:
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
             iteration_ids=block.iteration_ids,
+            mamba_track_prepared=mamba_track_prepared,
         )
         batch.out_cache_loc = block.verify_out_cache_loc
         seq_lens_pre_verify = batch.seq_lens.clone() if self._recurrent_commit else None
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
-            # Verify host bound = committed prefix + one verify block (matches draft).
-            verify_host_seq_lens = seq_lens_cpu_backup + block_size
-            batch.seq_lens_cpu = verify_host_seq_lens
-            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
-        elif draft_input.nxt_kv_lens_cpu is not None:
-            batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
-            batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
+        host_lens, host_sum = self._verify_host_lens(batch)
+        if host_lens is not None:
+            batch.seq_lens_cpu = host_lens
+            batch.seq_lens_sum = host_sum
+        verify_forward_batch, can_run_graph = verify_input.prepare_for_verify(
             batch, self._target_worker, defer_metadata_init=False
         )
+        if not can_run_graph and self._staging_runner is not None:
+            # An eager verify never takes the stage, yet reads what it built on its side
+            # stream (the track indices, mamba_track_prepared): order after it.
+            self._staging_runner.discard_verify_metadata_early()
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
         target_out = self._target_worker.forward_batch_generation(

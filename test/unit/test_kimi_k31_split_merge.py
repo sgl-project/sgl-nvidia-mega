@@ -11,6 +11,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 import torch
@@ -229,6 +230,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             req_to_token_pool=types.SimpleNamespace(req_to_token=None),
             runner_ids=types.SimpleNamespace(plan=self._plan),
             attn_backend="target attention",
+            decode_cuda_graph_runner=None,
             sampling_pipeline=types.SimpleNamespace(
                 bind_verify=lambda batch, rows: (
                     log("bind_verify")
@@ -442,6 +444,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             has_grammar=False,
             return_logprob=False,
             can_run_decode_cuda_graph=True,
+            forward_mode=types.SimpleNamespace(is_idle=lambda: False),
         )
 
     def _round(self, runtime, batch):
@@ -513,6 +516,129 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self.assertEqual([c[0] for c in accepts], ["accept_block"])
         self.assertIn("deferred_argmax", self.calls)
         self.assertNotIn("simulate", self.calls)  # SGLang's accept simulates itself
+
+    def test_the_verify_metadata_is_staged_beside_the_draft(self):
+        """A target verify runner that stages its metadata early gets the block's own
+        verify inputs right after the draft launch, before the verify, and the callable
+        that rebuilds the track indices (run by the stage on its side stream); the event
+        it waits on is recorded once the block is prepared."""
+        log = self.calls.append
+        staged = []
+        self.bindings[
+            "target_worker"
+        ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
+            stages_verify_metadata_early=True,
+            # The stage runs the track build on its side stream (here: at once).
+            discard_verify_metadata_early=lambda: log("discard"),
+            stage_verify_metadata_early=lambda **kw: (
+                log("stage")
+                or staged.append(
+                    dict(
+                        kw,
+                        mamba_track_indices=kw["mamba_track_build"]()
+                        if kw.get("mamba_track_build")
+                        else None,
+                    )
+                )
+                or True
+            ),
+        )
+
+        class _Event:
+            def record(self):
+                log("inputs_ready")
+
+        track = torch.tensor([7])
+
+        def prepare_track(batch):
+            log("track")
+            batch.mamba_track_indices = track
+
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+        ):
+            runtime = self._runtime()
+            del self.calls[:]
+            batch = self._batch(is_all_greedy=True)
+            self._round(runtime, batch)
+        names = [c for c in self.calls if isinstance(c, str)]
+        # The stage rebuilds the track indices (once), after the draft launch.
+        self.assertLess(names.index("stage"), names.index("track"))
+        self.assertEqual(names.count("track"), 1)
+        self.assertIs(staged[0]["mamba_track_indices"], track)
+        self.assertLess(names.index("inputs_ready"), names.index("draft_forward"))
+        self.assertLess(names.index("draft_forward"), names.index("stage"))
+        self.assertLess(names.index("stage"), names.index("verify"))
+        (kw,) = staged
+        self.assertIs(kw["seq_lens"], batch.seq_lens)
+        self.assertIs(kw["req_pool_indices"], batch.req_pool_indices)
+        self.assertEqual(kw["max_seq_len"], int(batch.seq_lens_cpu.max()))
+        # Without host lengths the verify (and so the stage) reads the reserved ones.
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+        ):
+            batch = self._batch(is_all_greedy=True)
+            batch.seq_lens_cpu = None
+            batch.spec_info.nxt_kv_lens_cpu = torch.tensor([21])
+            batch.spec_info.nxt_kv_lens_sum = 21
+            self._round(runtime, batch)
+        self.assertEqual(staged[-1]["max_seq_len"], 21 - self.BLOCK)
+        # An idle batch rebuilds no track indices early (as prepare_for_verify): the
+        # stage carries none and the verify input rebuilds as usual.
+        inputs, verify_input_of = [], self.rt.DFlashVerifyInput
+        del self.calls[:]
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+            mock.patch.object(
+                self.rt,
+                "DFlashVerifyInput",
+                lambda **kw: inputs.append(kw) or verify_input_of(**kw),
+            ),
+        ):
+            batch = self._batch(is_all_greedy=True)
+            batch.forward_mode = types.SimpleNamespace(is_idle=lambda: True)
+            self._round(runtime, batch)
+        self.assertNotIn("track", self.calls)
+        self.assertIsNone(staged[-1]["mamba_track_indices"])
+        self.assertFalse(inputs[-1]["mamba_track_prepared"])
+        # A staged build tells the verify input to skip its rebuild.
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+            mock.patch.object(
+                self.rt,
+                "DFlashVerifyInput",
+                lambda **kw: inputs.append(kw) or verify_input_of(**kw),
+            ),
+        ):
+            self._round(runtime, self._batch(is_all_greedy=True))
+        self.assertTrue(inputs[-1]["mamba_track_prepared"])
+        self.assertNotIn("discard", self.calls)
+        # A verify that falls back to eager after the stage never takes it: the round
+        # orders the main stream after the stage before the verify reads its track ids.
+        verify_input = self.rt.DFlashVerifyInput()
+        graph_prepare = verify_input.prepare_for_verify
+        verify_input.prepare_for_verify = lambda *a, **k: (
+            graph_prepare(*a, **k)[0],
+            False,
+        )
+        del self.calls[:]
+        try:
+            with (
+                mock.patch.object(torch.cuda, "Event", _Event),
+                mock.patch.object(
+                    self.rt, "prepare_mamba_track_for_verify", prepare_track
+                ),
+            ):
+                self._round(runtime, self._batch(is_all_greedy=True))
+        finally:
+            verify_input.prepare_for_verify = graph_prepare
+        names = [c for c in self.calls if isinstance(c, str)]
+        self.assertLess(names.index("stage"), names.index("discard"))
+        self.assertLess(names.index("discard"), names.index("verify"))
 
     def test_rounds_it_does_not_serve_go_to_sglang_before_any_launch(self):
         runtime = self._runtime()
