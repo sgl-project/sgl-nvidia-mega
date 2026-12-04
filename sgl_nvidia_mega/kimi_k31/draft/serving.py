@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-"""K3.1 DFlash2 draft layers on the megakernel chain in serving (stage 1, with M1b).
+"""K3.1 DFlash draft layers on the megakernel chain in serving (stage 1, with M1b).
+
+Any draft on SGLang's DFlash backbone (``DFlashDraftModel.forward``) with this layer stack
+is served: the selector draft (``DFlash2DraftModel``) and the Domino transformer-corrector
+draft (``DFlash2DominoDraftModel``). Stage 1 replaces only the decoder layers, so the
+proposal head after them is the draft's own; the chain's head (2a) serves only a selector
+draft and declines otherwise (``_head_serves``).
 
 The chain also builds the head (2a) and the aux (2b) for the K3.1 DFlash runtime, unless
 ``K31MK_DFLASH_RUNTIME=0`` (no runtime runs them). A stage the setup does not support declines with one INFO
@@ -542,14 +548,16 @@ class DraftLayersOnChain:
     def draft_aux(
         self, *, target_hidden, positions, slots_2d, commit_lens, kv_caches, parity
     ):
-        """The runtime's aux append: the decode aux append on MK blocks (DraftAux)."""
+        """The runtime's aux append: the decode aux append on MK blocks (DraftAux); returns
+        the rows' projected context (fc, gathered, hidden_norm), which a corrector's window
+        takes too."""
         if target_hidden.shape[0] != self.aux.rows:
             raise RuntimeError(
                 f"draft MK aux: target_hidden {tuple(target_hidden.shape)}"
             )
         # parity is the gather's one-hop mailbox slot; SGLang alternates it over every call, eager or replayed.
         pools = self._pool_table(kv_caches, torch.cuda.is_current_stream_capturing())
-        self.aux.run(
+        return self.aux.run(
             target_hidden, positions, slots_2d, commit_lens, pools, parity=parity
         )
 

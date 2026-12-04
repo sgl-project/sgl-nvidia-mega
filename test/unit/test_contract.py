@@ -152,6 +152,9 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if files == _files(DRAFT_CHECK) and not _has_draft_check():
             skipped = [n for n in names if n in DRAFT_CHECK_NAMES]
             reason = NO_DRAFT_CHECK
+        if files == _files(CORRECTOR) and not _files(CORRECTOR_FILE):
+            skipped = [n for n in names if n in CORRECTOR_NAMES]
+            reason = NO_CORRECTOR
         if skipped:
             unchecked.append(f"{reason}: {_id(path)} reads {sorted(skipped)}")
             names = [n for n in names if n not in skipped]
@@ -239,6 +242,14 @@ DRAFT_CHECK, DRAFT_CHECK_NAMES = (
     ("EAGLE_DRAFT_CAPTURE_CHECK",),
 )
 NO_DRAFT_CHECK = "this SGLang's EAGLE draft graph runners run no draft capture check"
+# What the DFlash worker offers only with the Domino corrector draft
+# (sgl-project/sglang#52165); read by the K3.1 DFlash runtime only for that draft.
+CORRECTOR, CORRECTOR_NAMES = (
+    "srt/speculative/dflash_worker_v2.py",
+    ("_append_target_hidden_decode(corrector_locs)",),
+)
+CORRECTOR_FILE = "srt/speculative/domino_corrector.py"
+NO_CORRECTOR = "this SGLang has no Domino corrector draft"
 
 
 # The Kimi K3.1 megakernel reads SGLang's K3.1 host bindings (sgl-project/sglang#48414);
