@@ -79,13 +79,10 @@ class ClusterAttnRes:
         write=-1,
         final=False,
         deadline_ns=0,
-        aux_mixture=False,
     ):
         self.nb, self.slots, self.has_delta = nb, slots, has_delta
         self.write, self.final = write, final
         self.deadline_ns = deadline_ns
-        # With saved blocks the caller runs AuxMixture for the aux rows (PreparedAttnRes.bind_aux, a side stream).
-        self.aux_mixture = aux_mixture
         self.npre = 2 * nb
         self.npost = 2 if nb else 1
         self.kpre = 1 << max(self.npre - 1, 0).bit_length()
@@ -253,16 +250,14 @@ class ClusterAttnRes:
         self.exchange(values, self.npost, self.kpost, bufs, 1, ids)
         row = (words[0], words[1], words[2], words[3])
         store_words(at(prefix, token, col), row)
-        if cutlass.const_expr(not self.aux_mixture):
-            for stream_out in aux:
-                store_words(at(stream_out, token, col), row)
+        # The aux row gets the updated prefix row; with saved blocks AuxMixture (side stream) reads
+        # it there and replaces it with the mixture (PreparedAttnRes.bind_aux).
+        for stream_out in aux:
+            store_words(at(stream_out, token, col), row)
         if cutlass.const_expr(self.write >= 0):
             store_words(block_ptr(blocks, token, self.write, col), row)
         result = cute.make_rmem_tensor((1, 8), Float32)
         if cutlass.const_expr(self.nb == 0):
-            if cutlass.const_expr(self.aux_mixture):
-                for stream_out in aux:
-                    store_words(at(stream_out, token, col), row)
             scale = rstd(total[1, 0], out_eps)
             for i in cutlass.range_constexpr(8):
                 result[0, i] = v[NEW, i] * scale * v[G, i]

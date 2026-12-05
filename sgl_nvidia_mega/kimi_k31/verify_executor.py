@@ -111,7 +111,6 @@ class K31VerifyExecutor:
                 core.run(
                     projected, local, pools=self.kda_pools[layer_id], step=view.kda
                 )
-            join_aux(torch.cuda.current_stream())  # the o-proj rewrites the prefix row
             attn.output.run(local, prefix, blocks, second)
             if attn.kind == "mla" and overlap is not None:
                 # feed.run may overwrite first, including through fused consumers.
