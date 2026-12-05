@@ -94,6 +94,10 @@ class K31VerifyExecutor:
                 else:
                     overlap.run(self.indexers[layer_id], first, view.write_slots)
             attn.projection.run(first, projected)
+            if (
+                res.prefetch is not None
+            ):  # the next layer's weights, when the plan starts them here
+                res.prefetch.fork("projection", layer_id)
             if attn.kind == "mla":
                 attn.core.run(
                     projected,
@@ -132,4 +136,8 @@ class K31VerifyExecutor:
             res.final.run(hidden, prefix, blocks, output, aux=self._aux(view, 92))
         # The draft reads aux_hidden after the step.
         join_aux(torch.cuda.current_stream())
+        if (
+            res.prefetch is not None
+        ):  # every prefetch fork joins before the step returns
+            res.prefetch.join()
         return output, view.aux_hidden
