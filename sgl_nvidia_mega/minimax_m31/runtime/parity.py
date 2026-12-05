@@ -6,7 +6,8 @@ apart they are; ``control`` runs SGLang's forward twice (the run-to-run floor).
 
 Two log lines, both starting ``NVIDIA megakernel parity``:
 
-- a step slot mega serves (``log_parity``, also the draft step's): the logits' (or the
+- a step slot mega or moe_lowbatch serves (``log_parity``, ``target logits`` or
+  ``lowbatch logits``; also the draft step's): the logits' (or the
   draft's rows') largest difference, its ratio to the largest value, the smallest row
   cosine, the fraction of rows whose argmax agrees and the largest row KL, against the
   tolerances ``spec.NUMERICS`` (``draft.NUMERICS``) states;
