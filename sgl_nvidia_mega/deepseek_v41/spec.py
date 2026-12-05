@@ -357,8 +357,11 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
 
 def _build(model, hf_config, ctx):
     from sgl_nvidia_mega.deepseek_v41 import runtime
+    from sgl_nvidia_mega.deepseek_v41.dspark.protocol import RUNTIME
 
-    return runtime.build(model, ctx)
+    built = runtime.build(model, ctx)
+    built.dspark_runtime = RUNTIME
+    return built
 
 
 SPEC = MegakernelSpec(

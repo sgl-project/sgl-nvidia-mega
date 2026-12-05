@@ -67,6 +67,9 @@ class DraftProposal:
     begin_draft_round = None
     graph_variants = None
     speculative_runtime_hooks = None
+    can_join_before_kv_write = False
+    dspark_kv_join = None
+    dspark_metadata_join = None
 
     def __init__(self, lm, *, deadline_s: float, slots: frozenset[str]):
         self.lm, self.deadline_s = lm, deadline_s

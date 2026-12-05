@@ -114,6 +114,8 @@ class MegakernelDecode:
     begin_draft_round = None
     graph_variants = None
     speculative_runtime_hooks = None
+    supports_dspark_projection = True
+    dspark_before_logits = None
 
     def __init__(
         self,
@@ -190,6 +192,10 @@ class MegakernelDecode:
             with get_attn_tp_context().maybe_input_scattered(forward_batch):
                 hidden, pre_hc_head = self._model_forward(st, input_embeds)
             aux = st.aux if lm.capture_aux_hidden_states else None
+            if self.dspark_before_logits is not None:
+                self.dspark_before_logits(
+                    None, (input_ids, hidden, None, forward_batch, aux), {}
+                )
             return logits.logits(st, hidden, pre_hc_head, aux)
 
     def _model_forward(self, st, input_embeds):
