@@ -206,6 +206,8 @@ SGLANG_MIRRORS = {
         # (Kimi-K3.1 fused Q, DCP / CP live-row planning) and the store through
         # KVWriteLoc (ported above); the single-rank TRT-LLM path is unchanged
         "55b7e463512ba3cd",
+        # sgl-project/sglang#53167: ShardQ on the Prims-TS prefill only
+        "172f32a851a7047d",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
