@@ -109,8 +109,9 @@ def why_not_quant_fold(mlp: torch.nn.Module) -> str:
 # FlashInfer releases with the dense GEMM down_proj's cute-dsl MXFP8 linear launches
 # for the folded quant, read for where it waits on its producer grid (0.7.4: the same
 # kernel sources and cute-dsl runners as 0.7.3; mm_mxfp8 adds only the opt-in
-# batch_invariant branch and a per-stream workspace)
-EARLY_RELEASE_FLASHINFER = ("0.7.2", "0.7.3", "0.7.4")
+# batch_invariant branch and a per-stream workspace; 0.7.5 and 0.7.5.post1 leave
+# flashinfer/gemm and mm_mxfp8 unchanged from 0.7.4)
+EARLY_RELEASE_FLASHINFER = ("0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.5.post1")
 
 
 def why_not_early_release(mlp: torch.nn.Module) -> str:
