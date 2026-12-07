@@ -42,6 +42,7 @@ DEFAULT_ON_SLOTS = (
     "draft_stage0_table",
     "engram_publish",
     "attn_indexer_logits_q6",
+    "gemm2_k128_3cta",
     "gemm2_reg_pool",
     "hop_b_quad_trigger",
     "markov_shard_logits",
@@ -470,6 +471,7 @@ def slot_reasons() -> list[str]:
         ("engram_publish", "engram"),
         ("moe_balanced", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
+        ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
     ):
@@ -594,6 +596,11 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot gate_route_early: a layer's router GEMM built to release the top-k early
         "gate_route_early": any(
             getattr(slot, "router", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic routed GEMM2
+        "gemm2_k128_3cta": any(
+            getattr(slot.gemm, "gemm2_k128", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build

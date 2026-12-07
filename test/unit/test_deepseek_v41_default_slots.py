@@ -29,8 +29,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 42
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 82
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 44
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 84
     assert runtime.TP8_DEFAULT_SLOTS <= on
 
 
@@ -52,6 +52,7 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "attn_indexer_logits_q6",
         "gemm2_reg_pool",
         "hop_b_quad_trigger",
+        "gemm2_k128_3cta",
         "markov_shard_logits",
         "target_lm_head_xload",
         "shared_down_ll",
