@@ -19,6 +19,7 @@ NUMERICS_DEFAULT_ON = {
     "wo_b_publish_split",
     "moe_balanced",
     "attn_core_lean",
+    "attn_core_lean_window_split",
 }
 
 
@@ -91,12 +92,23 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
     needed_by = {
         "target_lm_head": {"target_lm_head_mxfp8", "target_lm_head_xload"},
         "target_lm_head_mxfp8": {"target_lm_head_xload"},
-        "swapab_h8": {"attn_core_lean"},
-        "wo_a_g1": {"attn_core_lean"},
+        "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},
+        "wo_a_g1": {"attn_core_lean", "attn_core_lean_window_split"},
+        "attn_core_lean": {"attn_core_lean_window_split"},
     }
     rest = set(runtime.SHIPPED_SLOTS) - {slot} - needed_by.get(slot, set())
     monkeypatch.setattr(runtime, "SLOTS", frozenset(rest))
     assert runtime.slot_reasons() == []
+
+
+def test_window_split_requires_core_lean(monkeypatch):
+    monkeypatch.setattr(
+        runtime, "SLOTS", frozenset({"attn", "attn_core_lean_window_split"})
+    )
+    assert any(
+        "'attn_core_lean_window_split' needs slot 'attn_core_lean'" in r
+        for r in runtime.slot_reasons()
+    )
 
 
 @pytest.mark.parametrize(

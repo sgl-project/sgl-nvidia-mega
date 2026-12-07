@@ -63,6 +63,7 @@ DEFAULT_ON_SLOTS = (
     "wo_b_publish_split",
     "moe_balanced",
     "attn_core_lean",
+    "attn_core_lean_window_split",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -98,6 +99,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "draft_shared_ll",
         "wo_b_publish_split",
         "attn_core_lean",
+        "attn_core_lean_window_split",
         "hop_final_collapse",
         "moe_balanced",
     }
@@ -459,6 +461,7 @@ def slot_reasons() -> list[str]:
         ("attn_core_lean", "attn"),
         ("attn_core_lean", "swapab_h8"),
         ("attn_core_lean", "wo_a_g1"),
+        ("attn_core_lean_window_split", "attn_core_lean"),
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
         ("moe_balanced", "moe"),
@@ -755,6 +758,10 @@ def build(model, ctx):
         and any(
             a.chain is not None and a.chain[1].q_cluster
             for a in bound["attention"].values()
+        ),
+        "attn_core_lean_window_split": (
+            "attn_core_lean_window_split" in SLOTS
+            and any(a.core_lean for a in bound["attention"].values())
         ),
         "attn_index_q_first": any(
             a.chain is not None
