@@ -168,6 +168,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#46784: the eh projection moved into
         # _project_with_target_hidden (same code)
         "c779de58258cf814",
+        # sgl-project/sglang#55787: target_model_quantization replaces the
+        # launch-context read inside the NPU-only branch; CUDA is unchanged
+        "70970885594d0d0e",
     ),
     # before and after sgl-project/sglang#43449, whose lines run only with
     # --enable-return-aux-hidden-states, which turns speculative decoding off

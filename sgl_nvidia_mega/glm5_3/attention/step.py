@@ -157,6 +157,9 @@ SGLANG_MIRRORS = {
         # dsa_decode_absorb_under_indexer, a Kimi-K3 class flag) and #49943 (a DCP-only
         # extend gather): the same verify step
         "b5725ae563f87c3f",
+        # sgl-project/sglang#47271: a hook for attention without q_lora (the
+        # spec requires q_lora_rank=2048, so that branch is not taken)
+        "72ff587846d2c81c",
     ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
@@ -169,6 +172,9 @@ SGLANG_MIRRORS = {
         # moved into _finish_absorb_output, same steps) and #48414 (the KV store skipped
         # after the Kimi-K3 early store)
         "bfc8a005b3dd63a9",
+        # sgl-project/sglang#47271: save_kv_cache defaults to True; only the
+        # Mistral KV-sharing attention disables it, not GLM's attention
+        "f220f879bab1b38f",
     ),
     # before and after sgl-project/sglang#46890 (a prefill-CP condition on the
     # split-op prefill surface; verify unchanged)
@@ -185,6 +191,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#34394 (the indexer fusion and its graph head-gate scale
         # gated on CUDA for ROCm; CUDA unchanged)
         "4c7b80c1cccbcb50",
+        # sgl-project/sglang#49161: K-only short prefill with prefill CP;
+        # the served verify and draft steps have prefill CP off
+        "2aca10d9002ec2d2",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
         "6ac8fd1c71413a93",
@@ -192,6 +201,9 @@ SGLANG_MIRRORS = {
         # _fused_k_weights / _fused_q_quant; with the fused projections and an
         # interleaved indexer RoPE (refused otherwise) the same calls
         "7d65bb3d06e2b7ca",
+        # sgl-project/sglang#47271: SSMax head-gate scaling is an identity
+        # when ssmax_scaling_s is None, as it is for GLM
+        "8f44aa993c42edd8",
     ),
     # before and after sgl-project/sglang#46990, which stores and reads the KV through
     # the pool's layer router: on the DSA pool, the same set_mla_kv_buffer and

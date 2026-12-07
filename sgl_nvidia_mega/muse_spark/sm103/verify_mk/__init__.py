@@ -121,7 +121,12 @@ SGLANG_MIRRORS = {
     ),
     # the verify graph's page tables, KV lengths and SWA write locations, as the kernel reads them
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._build_cuda_graph_metadata": "b540ff4de3925ba4",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": "d95fbc8a808ed9d5",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": (
+        "d95fbc8a808ed9d5",
+        # sgl-project/sglang#53257 changes only the ENCODER_ONLY draft's expanded page table;
+        # verify_mk reads the target's base full/SWA page tables and KV lengths, unchanged.
+        "e890a1f7ad39e087",
+    ),
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fill_page_table_device": "e6551636b235cb8c",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_page_table": "2a2d3e0c63990341",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_cache_loc": "9253a58925623e0c",
