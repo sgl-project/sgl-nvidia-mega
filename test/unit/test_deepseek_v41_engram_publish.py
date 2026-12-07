@@ -20,6 +20,14 @@ def test_the_slot_runs_by_default_and_needs_engram(monkeypatch):
         assert any("needs slot 'engram'" in r for r in runtime.slot_reasons())
         monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram", slot}))
         assert runtime.slot_reasons() == []
+    assert "engram_gate_fuse" in runtime.DEFAULT_ON_SLOTS
+    assert "engram_gate_fuse" in runtime.NUMERICS_CHANGE_SLOTS
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram", "engram_gate_fuse"}))
+    assert any("needs slot 'engram_publish'" in r for r in runtime.slot_reasons())
+    monkeypatch.setattr(
+        runtime, "SLOTS", frozenset({"engram", "engram_publish", "engram_gate_fuse"})
+    )
+    assert runtime.slot_reasons() == []
 
 
 def _built(prefetch):
@@ -36,16 +44,30 @@ def _built(prefetch):
 def test_built_only_with_the_exchange():
     assert _built(None)["engram_publish"] is False
     assert _built(None)["engram_wkv_ll"] is False
+    assert _built(None)["engram_gate_fuse"] is False
     assert (
-        _built(SimpleNamespace(exchange=None, wkv_ll=False))["engram_publish"] is False
+        _built(SimpleNamespace(exchange=None, wkv_ll=False, fused_gate=False))[
+            "engram_publish"
+        ]
+        is False
     )
     assert (
-        _built(SimpleNamespace(exchange=None, wkv_ll=False))["engram_wkv_ll"] is False
+        _built(SimpleNamespace(exchange=None, wkv_ll=False, fused_gate=False))[
+            "engram_wkv_ll"
+        ]
+        is False
     )
-    built = _built(SimpleNamespace(exchange=object(), wkv_ll=True))
+    assert (
+        _built(SimpleNamespace(exchange=None, wkv_ll=False, fused_gate=False))[
+            "engram_gate_fuse"
+        ]
+        is False
+    )
+    built = _built(SimpleNamespace(exchange=object(), wkv_ll=True, fused_gate=True))
     assert (
         built["engram_publish"] is True
         and built["engram_wkv_ll"] is True
+        and built["engram_gate_fuse"] is True
         and built["engram"] is True
     )
 

@@ -186,6 +186,24 @@ def set_residual(st, residual) -> None:
     st.state = bs.hc
 
 
+def set_residual_quantized(st, residual, normed, q, sf) -> None:
+    """Replace the streams and stash the fused attention input (slot engram_gate_fuse)."""
+    bs = _state(st)
+    st.bound["boundary"].with_residual_quantized(bs, residual, normed, q, sf)
+    st.state = bs.hc
+
+
+def engram_input_norm(layer, st):
+    """(weight, eps) of ``layer``'s attention input norm for slot engram_gate_fuse, or None."""
+    return st.bound["boundary"].engram_input_norm(layer)
+
+
+def open_stats_stream(st):
+    """The stats stream of the currently open sublayer, or None."""
+    opened = _state(st).open
+    return None if opened is None else opened.stats_stream
+
+
 def pre(layer, sublayer: str, st, aux=None, need_input: bool = True):
     """The input of ``layer``'s ``sublayer`` ("attn"); sets ``st.x_quant``. With
     ``aux``, appends the streams' mean (a DSpark capture layer). Without ``need_input``,

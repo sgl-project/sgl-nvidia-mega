@@ -338,7 +338,13 @@ class DraftDecode(DraftProposal):
                                 )
                                 if side is not None:
                                     x.record_stream(main)
-                                    main.wait_stream(side)
+                                    # When boundary.pre opened a stats_stream on side,
+                                    # boundary.post joins side transitively via
+                                    # side -> stats_stream -> main; a second
+                                    # main.wait_stream(side) here breaks the PDL edge
+                                    # between wo_b_split and LamportMHC on stage 0.
+                                    if boundary.open_stats_stream(st) is None:
+                                        main.wait_stream(side)
                             else:
                                 a_in = boundary.pre(stage, "attn", st)
                                 part = attention_step(stage, a_in, st, self._attn, view)

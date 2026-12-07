@@ -22,6 +22,7 @@ NUMERICS_DEFAULT_ON = {
     "attn_core_lean_window_split",
     "hop_final_collapse",
     "attn_compressor_fast",
+    "engram_gate_fuse",
 }
 
 

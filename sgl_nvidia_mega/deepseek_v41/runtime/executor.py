@@ -235,7 +235,7 @@ class MegakernelDecode:
         for i in range(m.start_layer, m.end_layer):
             layer = m.layers[i]
             st.layer_id = i
-            engram.before_layer(i, st)
+            engram.before_layer(i, st, layer)
             if layer.engram is not None or i in capture:
                 boundary.materialize(layer, st)
             if layer.engram is not None:

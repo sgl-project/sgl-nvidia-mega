@@ -67,8 +67,16 @@ def build(model, ctx, group):
     else:
         publish = "engram_publish" in runtime.SLOTS
         wkv_ll = "engram_wkv_ll" in runtime.SLOTS
+        fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS
         bound = Bound(
-            *prefetch.build(model, ctx, group, publish=publish, wkv_ll=wkv_ll)
+            *prefetch.build(
+                model,
+                ctx,
+                group,
+                publish=publish,
+                wkv_ll=wkv_ll,
+                fused_gate=fused_gate,
+            )
         )
     if "prologue_fork" in runtime.SLOTS and model.model.engram_hasher is not None:
         stream = bound.prefetch.stream if bound.prefetch else torch.cuda.Stream()
@@ -80,6 +88,10 @@ _FORKED = "engram.forked"  # st.scratch: the hashes were forked at the step star
 # st.scratch: the forked hashes' event until the stock apply joins it (the prefetch
 # joins its own later events instead)
 _HASHED = "engram.hashed"
+# st.scratch: layer id whose mailbox collect + gate + hc_combine_norm_mxfp8 are fused
+_FUSED_LAYER = "engram.fused_layer"
+# st.scratch: layer id whose side-stream published event joins at before_moe
+_FUSED_JOIN = "engram.fused_join"
 
 
 def fork(st) -> None:
@@ -124,21 +136,79 @@ def _join_hashes(st) -> None:
         torch.cuda.current_stream().wait_event(hashed)
 
 
+def _can_fuse_gate(layer, st) -> bool:
+    """Whether layer ``layer``'s Engram collect, gate, and attention mHC pre-norm +
+    MXFP8 quantize run in one fused PDL cluster kernel (slot engram_gate_fuse)."""
+    from sgl_nvidia_mega.deepseek_v41.engram.exchange import FUSED_HC, FUSED_HIDDEN
+
+    prefetch = st.bound["engram"].prefetch
+    if (
+        not getattr(prefetch, "fused_gate", False)
+        or prefetch.exchange is None
+        or layer is None
+        or layer.engram is None
+        or st.layer_id not in prefetch.layers
+    ):
+        return False
+    config = st.model.config
+    if (
+        config.model_type == "deepseek_v41"
+        and config.vision_n_layers > 0
+        and st.fb.contains_mm_inputs()
+    ):
+        return False
+    if boundary.engram_input_norm(layer, st) is None:
+        return False
+    state = boundary.materialize(layer, st)
+    x, pre = state.residual, state.pre
+    if (
+        pre is None
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.shape[1:] != (FUSED_HC, FUSED_HIDDEN)
+        or not 0 < x.shape[0] <= prefetch.exchange.max_rows
+        or pre.dtype != torch.float32
+        or not pre.is_contiguous()
+        or pre.shape != (x.shape[0], FUSED_HC)
+    ):
+        return False
+    e = layer.engram
+    return (
+        e.q_weight.is_contiguous()
+        and e.k_weight.is_contiguous()
+        and e.q_weight.shape == (FUSED_HC, FUSED_HIDDEN)
+        and e.k_weight.shape == (FUSED_HC, FUSED_HIDDEN)
+        and e.q_weight.dtype in (torch.bfloat16, torch.float32)
+        and e.k_weight.dtype in (torch.bfloat16, torch.float32)
+    )
+
+
 def before_moe(i: int, st) -> None:
-    """Layer ``i`` between its attention and its MoE: the prefetch's lookup reduce."""
+    """Layer ``i`` between its attention and its MoE: the prefetch's lookup reduce,
+    and joining a fused Engram layer's side-stream publish event."""
     if st.slots.engram_prefetch and st.hash_ids is not None:
         prefetch = st.bound["engram"].prefetch
+        if (
+            getattr(st, "scratch", None) is not None
+            and st.scratch.get(_FUSED_JOIN) == i
+        ):
+            st.scratch.pop(_FUSED_JOIN, None)
+            prefetch.join_published(i)
         if i == prefetch.reduce_at:
             prefetch.reduce()
 
 
-def before_layer(i: int, st) -> None:
+def before_layer(i: int, st, layer=None) -> None:
     """Layer ``i`` before its Engram: the prefetch's WKV gather (with slot
     engram_publish: a later layer's WKV columns, and an Engram layer's collect)."""
     if st.slots.engram_prefetch and st.hash_ids is not None:
         prefetch = st.bound["engram"].prefetch
         if prefetch.exchange is not None:
-            prefetch.at_layer(i)
+            if layer is not None and _can_fuse_gate(layer, st):
+                prefetch.start_late_project(i)
+                st.scratch[_FUSED_LAYER] = i
+            else:
+                prefetch.at_layer(i)
         elif i == prefetch.gather_at:
             prefetch.gather()
 
@@ -146,6 +216,20 @@ def before_layer(i: int, st) -> None:
 def apply(layer, st) -> None:
     """``layer.engram`` on ``st.state.residual`` (materialized by the runtime)."""
     from sglang.srt.layers.engram import engram_gate
+
+    if st.scratch.pop(_FUSED_LAYER, None) == st.layer_id:
+        prefetch = st.bound["engram"].prefetch
+        norm_weight, norm_eps = boundary.engram_input_norm(layer, st)
+        o, y, q, s = prefetch.collect_gate_combine_norm_mxfp8(
+            st.layer_id,
+            st.state.residual,
+            st.state.pre,
+            norm_weight,
+            norm_eps,
+        )
+        boundary.set_residual_quantized(st, o, y, q, s)
+        st.scratch[_FUSED_JOIN] = st.layer_id
+        return
 
     engram, config = layer.engram, st.model.config
     x = st.state.residual

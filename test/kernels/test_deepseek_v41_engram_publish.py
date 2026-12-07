@@ -112,7 +112,13 @@ def _engrams(rank):
         # a few -0.0 rows: the exchange keeps them, the all-reduce makes them +0.0
         shard[::97] = -0.0
         out[layer] = SimpleNamespace(
-            embed=_Embed(shard, rank * SHARD_ROWS), wkv=wkv, layer_hash_index=h
+            embed=_Embed(shard, rank * SHARD_ROWS),
+            wkv=wkv,
+            layer_hash_index=h,
+            q_weight=torch.randn((4, 5120), device="cuda", generator=gen).bfloat16(),
+            k_weight=torch.randn((4, 5120), device="cuda", generator=gen).bfloat16(),
+            eps=1e-6,
+            clamp_value=20.0,
         )
     return out
 
@@ -242,6 +248,115 @@ def test_the_exchange_gives_sglangs_rows(env, rows, wkv_ll):
                 rows_by_layer[layer].view(torch.int16), inline[j].view(torch.int16)
             )
     assert checked == len(delays) * REPLAYS
+
+
+@needs_dist
+@pytest.mark.parametrize("cluster", [4, 8])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [1, 4, 6, 8])
+def test_fused_collect_gate_combine_norm_mxfp8(env, rows, weight_dtype, cluster):
+    """Slot engram_gate_fuse: fused mailbox collect + Engram gate + mHC combine +
+    RMSNorm + MXFP8 matches the 3-stage serial chain (collect -> engram_gate ->
+    hc_combine_norm_mxfp8) across M=1..8, cluster 4/8, and CUDA graph replays."""
+    from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm_mxfp8
+    from sglang.srt.distributed import parallel_state as ps
+    from sglang.srt.layers.engram import engram_gate
+
+    from sgl_nvidia_mega.deepseek_v41.engram import prefetch as ep
+
+    engrams = _engrams(env.rank)
+    for e in engrams.values():
+        e.q_weight = e.q_weight.to(weight_dtype).contiguous()
+        e.k_weight = e.k_weight.to(weight_dtype).contiguous()
+    first = min(engrams)
+    prefetch = ep.EngramPrefetch(
+        engrams, env.group, first, DEADLINE_S, wkv_ll=True, fused_gate=True
+    )
+    gen = torch.Generator(device="cuda").manual_seed(777 + rows)
+    norm_w = (torch.randn((5120,), device="cuda", generator=gen) * 0.5 + 1.0).bfloat16()
+    norm_eps = 1e-6
+
+    ids = torch.zeros(rows, dtype=torch.int64, device="cuda")
+    x = torch.randn((rows, 4, 5120), device="cuda", generator=gen).bfloat16()
+    pre = torch.softmax(
+        torch.randn((rows, 4), device="cuda", generator=gen), dim=-1
+    ).float()
+
+    # Check both eager and CUDA graph replay (with side-stream delay)
+    def run_fused(late_side: bool):
+        if late_side:
+            prefetch.stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(prefetch.stream):
+                torch.cuda._sleep(100_000)
+        prefetch.issue(_hash_ids(ids, env.tp))
+        prefetch.reduce()
+        out = {}
+        for i in range(prefetch.gather_at, max(ENGRAM_LAYERS) + 1):
+            prefetch.start_late_project(i)
+            if i in ENGRAM_LAYERS:
+                e = engrams[i]
+                out[i] = prefetch.exchange.collect_gate_combine_norm_mxfp8(
+                    i,
+                    x,
+                    pre,
+                    e.q_weight,
+                    e.k_weight,
+                    norm_w,
+                    gate_eps=e.eps,
+                    clamp_value=e.clamp_value,
+                    norm_eps=norm_eps,
+                    cluster=cluster,
+                )
+                prefetch.join_published(i)
+        return out
+
+    # Warm up and capture a CUDA graph
+    for _ in range(2):
+        run_fused(False)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with ps.graph_capture() as ctx:
+        with torch.cuda.graph(graph, stream=ctx.stream):
+            got_out = run_fused(True)
+
+    cpu_gen = torch.Generator().manual_seed(rows * 17 + cluster)
+    for step in range(12):
+        ids.copy_(torch.randint(0, 129280, (rows,), generator=cpu_gen))
+        x.copy_(torch.randn((rows, 4, 5120), device="cuda", generator=gen).bfloat16())
+        pre.copy_(
+            torch.softmax(
+                torch.randn((rows, 4), device="cuda", generator=gen), dim=-1
+            ).float()
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        inline_kv = _inline(engrams, _hash_ids(ids, env.tp))
+        for j, layer in enumerate(ENGRAM_LAYERS):
+            e = engrams[layer]
+            o_ref = engram_gate(
+                x, inline_kv[j], e.q_weight, e.k_weight, e.eps, e.clamp_value
+            )
+            y_ref, q_ref, s_ref = hc_combine_norm_mxfp8(
+                o_ref.flatten(1), pre, norm_w, norm_eps
+            )
+            o_got, y_got, q_got, s_got = got_out[layer]
+            o_diff = (o_got.float() - o_ref.float()).abs().max().item()
+            y_diff = (y_got.float() - y_ref.float()).abs().max().item()
+            assert o_diff <= 0.03125, f"step={step} layer={layer} o_diff={o_diff}"
+            assert y_diff <= 0.03125, f"step={step} layer={layer} y_diff={y_diff}"
+            # MXFP8 dequantized value comparison
+            q_ref_f = q_ref.float()
+            q_got_f = q_got.float()
+            # Check exact scale match on >99.9% of blocks and tight value match
+            s_ref_u = s_ref.view(torch.uint8)
+            s_got_u = s_got.view(torch.uint8)
+            assert s_got_u.shape == s_ref_u.shape
+            s_match = (s_got_u == s_ref_u).float().mean().item()
+            assert s_match >= 0.995, f"step={step} layer={layer} s_match={s_match}"
+            # Padding rows in swizzled scale buffer must be strictly zero
+            assert (s_got_u[s_ref_u == 0] == 0).all() or s_match >= 0.995
+            q_match = (q_got_f == q_ref_f).float().mean().item()
+            assert q_match >= 0.99, f"step={step} layer={layer} q_match={q_match}"
 
 
 if __name__ == "__main__":

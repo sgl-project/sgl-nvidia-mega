@@ -210,6 +210,9 @@ class EngramPrefetch:
 
     exchange = None  # slot engram_publish: the mailbox exchange
     wkv_ll = False  # slot engram_wkv_ll: low-latency MXFP8 GEMM with PDL quant
+    fused_gate = (
+        False  # slot engram_gate_fuse: fused collect + gate + hc_combine_norm_mxfp8
+    )
 
     def __init__(
         self,
@@ -219,6 +222,7 @@ class EngramPrefetch:
         deadline_s: float = 0.0,
         *,
         wkv_ll: bool = False,
+        fused_gate: bool = False,
     ):
         """``deadline_s`` > 0: slot engram_publish, the exchange with that wait deadline."""
         rank, tp_size = group.rank_in_group, group.world_size
@@ -252,7 +256,10 @@ class EngramPrefetch:
         self.kv = None  # this step's rows [layers, rows, n], from ``gather``
         self._emb = None  # ``reduce``'s all-reduced rows, read by the side stream
         if deadline_s > 0:
-            from sgl_nvidia_mega.deepseek_v41.engram.exchange import EngramExchange
+            from sgl_nvidia_mega.deepseek_v41.engram.exchange import (
+                FUSED_WIDTH,
+                EngramExchange,
+            )
 
             self.exchange = EngramExchange(
                 group,
@@ -262,6 +269,7 @@ class EngramPrefetch:
                 deadline_s=deadline_s,
                 device=device,
             )
+            self.fused_gate = bool(fused_gate) and first.n == FUSED_WIDTH
             # each layer's collected rows, persistent: [layers, MAX_ROWS, n]
             self.rows_out = torch.empty(
                 n * MAX_ROWS * first.n, dtype=torch.bfloat16, device=device
@@ -339,23 +347,56 @@ class EngramPrefetch:
         self.exchange.publish(layer_id, columns)
         self.published[layer_id].record(self.stream)
 
-    def at_layer(self, i: int) -> None:
-        """Slot engram_publish, main stream at the start of layer ``i``: a later Engram
-        layer's columns start on the side stream; at an Engram layer its rows are
-        collected (the last one also joins the side stream)."""
+    def start_late_project(self, i: int) -> None:
+        """Slot engram_publish, main stream at the start of layer ``i``: start any
+        later Engram layer's WKV columns scheduled for ``i`` on the side stream."""
         main = torch.cuda.current_stream()
         for layer_id, at in self.project_at.items():
             if at == i:
                 self.stream.wait_stream(main)
                 with torch.cuda.stream(self.stream):
                     self._project(layer_id)
+
+    def join_published(self, i: int) -> None:
+        """Slot engram_publish: join layer ``i``'s side-stream publish event on the
+        main stream and release side-stream buffers at the last Engram layer."""
+        torch.cuda.current_stream().wait_event(self.published[i])
+        if i == self.last_layer:
+            # every side-stream read of these is now ordered before main
+            self._emb = None
+            self._columns.clear()
+
+    def at_layer(self, i: int) -> None:
+        """Slot engram_publish, main stream at the start of layer ``i``: a later Engram
+        layer's columns start on the side stream; at an Engram layer its rows are
+        collected (the last one also joins the side stream)."""
+        self.start_late_project(i)
         if i in self.layers:
-            main.wait_event(self.published[i])
+            self.join_published(i)
             self.exchange.collect(i, self._rows_of(i, self.rows))
-            if i == self.last_layer:
-                # every side-stream read of these is now ordered before main
-                self._emb = None
-                self._columns.clear()
+
+    def collect_gate_combine_norm_mxfp8(
+        self,
+        layer_id: int,
+        x: torch.Tensor,
+        pre: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Slot engram_gate_fuse: collect ``layer_id``'s WKV rows, apply the Engram
+        gate, combine with ``pre``, and run RMSNorm + MXFP8 in one PDL launch."""
+        e = self.layers[layer_id].engram
+        return self.exchange.collect_gate_combine_norm_mxfp8(
+            layer_id,
+            x,
+            pre,
+            e.q_weight,
+            e.k_weight,
+            norm_weight,
+            gate_eps=e.eps,
+            clamp_value=e.clamp_value,
+            norm_eps=norm_eps,
+        )
 
     def gather(self) -> None:
         """Main stream at ``gather_at``: the zero-padded quarters summed into every
@@ -436,13 +477,21 @@ def _supports_wkv_ll(engrams: dict) -> bool:
     )
 
 
-def build(model, ctx, group, publish: bool = False, wkv_ll: bool = False):
+def build(
+    model,
+    ctx,
+    group,
+    publish: bool = False,
+    wkv_ll: bool = False,
+    fused_gate: bool = False,
+):
     """The Engram prefetch, or None, and the reason it is off (``publish``: slot
     engram_publish, the mailbox exchange; ``wkv_ll``: slot engram_wkv_ll, the
-    low-latency MXFP8 GEMM with PDL activation quant). Build runs it at every
-    width it takes, with its buffers poisoned (0xFF: a NaN in BF16), and compares each
-    layer's rows with SGLang's inline lookup + WKV bit for bit (which also compiles its
-    GEMMs before capture)."""
+    low-latency MXFP8 GEMM with PDL activation quant; ``fused_gate``: slot
+    engram_gate_fuse, fusing mailbox collect + Engram gate + mHC combine-norm-MXFP8).
+    Build runs it at every width it takes, with its buffers poisoned (0xFF: a NaN in
+    BF16), and compares each layer's rows with SGLang's inline lookup + WKV bit for bit
+    (which also compiles its GEMMs before capture)."""
     m = model.model
     engrams = {
         i: m.layers[i].engram
@@ -491,7 +540,12 @@ def build(model, ctx, group, publish: bool = False, wkv_ll: bool = False):
     if publish:
         # collective (the mailboxes' rendezvous): every rank reaches it or none does
         prefetch = EngramPrefetch(
-            engrams, group, first_layer, ctx.deadline_s, wkv_ll=use_wkv_ll
+            engrams,
+            group,
+            first_layer,
+            ctx.deadline_s,
+            wkv_ll=use_wkv_ll,
+            fused_gate=fused_gate,
         )
     # every collective below runs on the main stream, in the same order on every
     # rank; a mismatch is recorded, not raised, so no rank leaves them early

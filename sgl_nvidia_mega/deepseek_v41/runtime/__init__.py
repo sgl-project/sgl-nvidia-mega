@@ -70,6 +70,7 @@ DEFAULT_ON_SLOTS = (
     "attn_core_lean_window_split",
     "hop_final_collapse",
     "attn_compressor_fast",
+    "engram_gate_fuse",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -110,6 +111,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "hop_tp8_cluster",
         "moe_balanced",
         "attn_compressor_fast",
+        "engram_gate_fuse",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -488,6 +490,7 @@ def slot_reasons() -> list[str]:
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
         ("engram_wkv_ll", "engram"),
+        ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
         ("gemm1_2cta", "moe"),
@@ -600,6 +603,10 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         is not None,
         # slot engram_wkv_ll: the prefetch's WKV quarters on the low-latency MXFP8 GEMM
         "engram_wkv_ll": bool(getattr(bound["engram"].prefetch, "wkv_ll", False)),
+        # slot engram_gate_fuse: fused mailbox collect + Engram gate + mHC combine-norm-MXFP8
+        "engram_gate_fuse": bool(
+            getattr(bound["engram"].prefetch, "fused_gate", False)
+        ),
         # slot moe_balanced: a layer's pair built to deal the step's experts
         "moe_balanced": any(
             getattr(slot.gemm, "deal_group", -1) >= 0

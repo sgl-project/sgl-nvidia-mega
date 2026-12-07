@@ -656,6 +656,35 @@ class Boundaries:
         """Replace the streams (an Engram injection); the pre-mix survives."""
         st.hc = st.hc.with_residual(streams)
 
+    def with_residual_quantized(
+        self,
+        st: BoundaryState,
+        streams: torch.Tensor,
+        normed: torch.Tensor,
+        q: torch.Tensor,
+        sf: torch.Tensor,
+    ) -> None:
+        """Replace the streams and stash the fused attention input (slot engram_gate_fuse)."""
+        st.hc = self._mhc.HcState(streams, st.hc.pre, _quantized(normed, q, sf))
+
+    def engram_input_norm(self, layer):
+        """(weight, eps) of ``layer``'s attention input norm when it takes swizzled
+        MXFP8 rows and fits the fused Engram collect+gate+norm kernel, else None."""
+        if not self._attn_mxfp8.get(layer.layer_id, False):
+            return None
+        norm = layer.input_layernorm
+        w = getattr(norm, "weight", None)
+        eps = getattr(norm, "variance_epsilon", None)
+        if (
+            not isinstance(w, torch.Tensor)
+            or eps is None
+            or w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or w.shape != (5120,)
+        ):
+            return None
+        return w, float(eps)
+
 
 # SGLang's fused MoE post quantizes the next input up to one 128-row scale tile
 SGLANG_QUANT_MAX_ROWS = 128
