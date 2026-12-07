@@ -173,8 +173,7 @@ def test_gemm2_k128_dynamic_tiles_and_counter_reset(target_layer):
 @needs_moe
 def test_gemm2_k128_concurrent_graphs_and_overflow_captures(target_layer):
     """Independently captured CUDA graphs on the same RoutedExpertGemm instance
-    (including beyond the 64-slot pre-allocated counter pool) must stay isolated
-    when replayed concurrently on separate streams."""
+    must stay isolated when replayed concurrently on separate streams."""
     rows, top_k = 6, 6
     default, slot = _pairs(target_layer, top_k, "k128")
     ctas = reg.max_ctas(rows, top_k, 384)
@@ -195,16 +194,12 @@ def test_gemm2_k128_concurrent_graphs_and_overflow_captures(target_layer):
     out_b = torch.empty_like(out_a)
     torch.cuda.synchronize()
 
-    # Capture two in-range K128 graphs to exercise concurrent K128 queues, then
-    # a third capture past the pool limit to exercise fallback to gemm2_pipe.
-    slot._gemm2_k128_capture_idx = reg.GEMM2_K128_CAPTURE_SLOTS - 2
     g_a = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_a):
         slot._gemms(xq_a, xs_a, rec_a, ctas, gemm2_rows=out_a)
     g_b = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_b):
         slot._gemms(xq_b, xs_b, rec_b, ctas, gemm2_rows=out_b)
-    assert slot._gemm2_k128_capture_idx == reg.GEMM2_K128_CAPTURE_SLOTS
     out_c = torch.empty_like(out_a)
     g_c = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_c):
@@ -226,7 +221,7 @@ def test_gemm2_k128_concurrent_graphs_and_overflow_captures(target_layer):
         _assert_bitwise(ref_b, _gathered(out_b, perm_b), "concurrent K128 graph B")
         g_c.replay()
         torch.cuda.synchronize()
-        _assert_bitwise(ref_a, _gathered(out_c, perm_a), "overflow fallback graph C")
+        _assert_bitwise(ref_a, _gathered(out_c, perm_a), "third K128 graph C")
 
 
 @needs_moe

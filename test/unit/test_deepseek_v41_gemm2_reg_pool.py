@@ -72,3 +72,9 @@ def test_gemm1_2cta_smem_budget():
     # Two gemm1_2cta CTAs co-reside on one SM.
     assert reg.GEMM1_2CTA_SMEM_BYTES == 111616
     assert 2 * reg.GEMM1_2CTA_SMEM_BYTES <= 227 * 1024
+
+
+def test_gemm2_k128_smem_budget():
+    # Two 6-stage gemm2_k128 CTAs co-reside on one GB300 (SM103) SM.
+    assert reg.GEMM2_K128_SMEM_BYTES == 111616
+    assert 2 * reg.GEMM2_K128_SMEM_BYTES <= 227 * 1024
