@@ -43,6 +43,7 @@ DEFAULT_ON_SLOTS = (
     "engram_publish",
     "attn_indexer_logits_q6",
     "gemm2_reg_pool",
+    "hop_b_quad_trigger",
     "markov_shard_logits",
     "target_lm_head_xload",
     # measured in the full batch-1 stack at attention TP8 (TP8_DEFAULT_SLOTS)
@@ -64,6 +65,8 @@ DEFAULT_ON_SLOTS = (
     "moe_balanced",
     "attn_core_lean",
     "attn_core_lean_window_split",
+    "hop_final_collapse",
+    "hop_tp8_cluster",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -78,6 +81,7 @@ TP8_DEFAULT_SLOTS = frozenset(
         "draft_stage0_first",
         "draft_embed",
         "draft_final_collapse",
+        "hop_tp8_cluster",
     }
 )
 TP8_LOCAL_HEADS = 8
@@ -101,6 +105,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "attn_core_lean",
         "attn_core_lean_window_split",
         "hop_final_collapse",
+        "hop_tp8_cluster",
         "moe_balanced",
     }
 )
@@ -317,9 +322,7 @@ DRAFT_SLOTS = frozenset(
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
 OPT_IN_SLOTS = (
     "hop_b_cap16",
-    "hop_b_quad_trigger",
     "lm_head_pinned_tactic",
-    "hop_final_collapse",
     "draft_lm_head_mxfp8",
 )
 # Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
@@ -419,6 +422,7 @@ def slot_reasons() -> list[str]:
         ("hop_b_cap16", "hop_b_wide"),
         ("hop_b_quad_trigger", "hop_b"),
         ("hop_mbar", "hop_a"),
+        ("hop_tp8_cluster", "hop_a"),
         ("hop_final_collapse", "hop_b"),
         ("draft_lm_head", "markov"),
         ("target_lm_head_mxfp8", "target_lm_head"),
@@ -706,6 +710,7 @@ def build(model, ctx):
         and all(w in hop.rows for w in hop.hop_b_rows),
         "hop_b_quad_trigger": bound["boundary"].hop_b,
         "hop_mbar": facts.hop_a,
+        "hop_tp8_cluster": bool(hop is not None and hop.tp8_cluster_tuned),
         "hop_final_collapse": bound["boundary"].final_collapse,
         # step-head work that needs no build: on when requested
         "sched_ahead": "sched_ahead" in SLOTS,
