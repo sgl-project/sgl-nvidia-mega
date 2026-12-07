@@ -31,6 +31,7 @@ DEFAULT_ON_SLOTS = (
     "shared_fold",
     "shared_fold_quant",
     "shared_fold_early_release",
+    "shared_down_ll",
     "prologue_fork",
     "hc_coeff_fused",
     "markov_lowlat",
@@ -396,6 +397,7 @@ def slot_reasons() -> list[str]:
         ("shared_fold", "shared_ll"),
         ("shared_fold_quant", "shared_fold"),
         ("shared_fold_early_release", "shared_fold_quant"),
+        ("shared_down_ll", "shared_fold_quant"),
         ("gate_wide", "gate"),
         ("gate_route", "gate"),
         ("gate_route_quant", "gate_route"),
@@ -557,6 +559,10 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         "embed": bound["embedding"] is not None,
         "shared_ll": any(
             slot.shared is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        "shared_down_ll": any(
+            slot.shared is not None and slot.shared.down_ll_weight is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         "engram": bound["engram"].prefetch is not None,

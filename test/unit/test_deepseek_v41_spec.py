@@ -273,3 +273,124 @@ def test_sm148_lowers_the_targets_sm_floor_by_name(monkeypatch):
     assert _refusal() == ""
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"sm184"}))
     assert "unknown slot 'sm184'" in _refusal()
+
+
+def test_shared_down_ll_pad_weight_k_128_preserves_values():
+    """Zero-padding an MXFP8 weight along K to a multiple of 128 keeps all original
+    codes and 128x4 swizzled scales intact and fills padding columns with zeros."""
+    import torch
+
+    from sgl_nvidia_mega.deepseek_v41.sm103.mxfp8_ll import pad_weight_k_128
+
+    n, k = 128, 288
+    w = torch.arange(n * k, dtype=torch.int32).fmod(120).to(torch.uint8).view(n, k)
+    s_linear = (
+        torch.arange(n * (k // 32), dtype=torch.int32)
+        .fmod(200)
+        .add(1)
+        .to(torch.uint8)
+        .view(n, k // 32)
+    )
+    # 128x4 swizzle: [n//128, kb//4, 32, 4, 4] (pad kb to mult of 4 = 12)
+    kb_swiz = -(-(k // 32) // 4) * 4
+    s_pad = torch.zeros((n, kb_swiz), dtype=torch.uint8)
+    s_pad[:, : k // 32] = s_linear
+    s_swiz = (
+        s_pad.view(n // 128, 4, 32, kb_swiz // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(-1)
+    )
+    wp, sp = pad_weight_k_128(w, s_swiz)
+    assert wp.shape == (n, 384)
+    assert torch.equal(wp[:, :k], w)
+    assert torch.count_nonzero(wp[:, k:]) == 0
+    sp_un = (
+        sp.view(n // 128, 384 // 128, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(n, 384 // 32)
+    )
+    assert torch.equal(sp_un[:, : k // 32], s_linear)
+    assert torch.count_nonzero(sp_un[:, k // 32 :]) == 0
+
+
+def test_shared_down_ll_built_slots_and_width_gating(monkeypatch):
+    """built_slots() inspects slot.shared.down_ll_weight, and SharedLL skips weight
+    padding when no covered width is within mxfp8_ll.MAX_ROWS."""
+    from types import SimpleNamespace
+
+    from sgl_nvidia_mega.deepseek_v41 import runtime
+    from sgl_nvidia_mega.deepseek_v41.moe import shared_ll
+
+    facts = SimpleNamespace(routed=True)
+    bound_on = {
+        "moe": SimpleNamespace(
+            slots={
+                0: SimpleNamespace(
+                    shared=SimpleNamespace(fold=None, down_ll_weight=object()),
+                    gate=False,
+                    gemm=SimpleNamespace(),
+                    router=None,
+                )
+            }
+        ),
+        "attention": {},
+        "embedding": None,
+        "engram": SimpleNamespace(prefetch=None),
+    }
+    assert runtime.built_slots({}, bound_on, facts)["shared_down_ll"] is True
+    bound_off = {
+        "moe": SimpleNamespace(
+            slots={
+                0: SimpleNamespace(
+                    shared=SimpleNamespace(fold=None, down_ll_weight=None),
+                    gate=False,
+                    gemm=SimpleNamespace(),
+                    router=None,
+                )
+            }
+        ),
+        "attention": {},
+        "embedding": None,
+        "engram": SimpleNamespace(prefetch=None),
+    }
+    assert runtime.built_slots({}, bound_off, facts)["shared_down_ll"] is False
+
+    pad_calls = []
+    monkeypatch.setattr(
+        runtime,
+        "SLOTS",
+        frozenset({"shared_fold", "shared_fold_quant", "shared_down_ll"}),
+    )
+    monkeypatch.setattr(shared_ll, "why_not_quant_fold", lambda mlp: "")
+    monkeypatch.setattr(shared_ll.mxfp8_ll, "supported", lambda: True)
+    monkeypatch.setattr(
+        shared_ll.mxfp8_ll,
+        "pad_weight_k_128",
+        lambda w, s: pad_calls.append(1) or (w, s),
+    )
+    monkeypatch.setattr(
+        shared_ll,
+        "SwigluFold",
+        lambda *a, **kw: SimpleNamespace(q_stride_ll=kw.get("q_stride_ll", 0)),
+    )
+
+    import torch
+
+    mlp = SimpleNamespace(
+        shared_experts=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(
+                weight=torch.zeros((576, 5120), dtype=torch.uint8),
+                weight_scale_inv_swizzled=torch.zeros(16, dtype=torch.uint8),
+            ),
+            down_proj=SimpleNamespace(
+                weight=torch.zeros((5120, 288), dtype=torch.uint8),
+                weight_scale_inv_swizzled=torch.zeros(16, dtype=torch.uint8),
+                bias=None,
+            ),
+            swiglu_limit=7.0,
+        )
+    )
+    inst = shared_ll.SharedLL(mlp, 48, widths=(16, 32, 48))
+    assert inst.down_ll_weight is None
+    assert pad_calls == []

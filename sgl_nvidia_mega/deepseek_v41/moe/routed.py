@@ -493,7 +493,7 @@ def _bind_shared(slots: dict, widths) -> str:
             if why:
                 skipped[i] = why
                 continue
-            slot.shared = shared_ll.SharedLL(slot.mlp, ROUTED_MAX_ROWS)
+            slot.shared = shared_ll.SharedLL(slot.mlp, ROUTED_MAX_ROWS, widths=widths)
             slot.shared.precompile(widths)
     except Exception as e:
         for slot in slots.values():

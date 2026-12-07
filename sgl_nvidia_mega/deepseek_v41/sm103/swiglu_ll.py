@@ -97,28 +97,14 @@ from sgl_nvidia_mega.common.sync import _asm
 
 TILE_M = 128  # weight rows per CTA: 64 gate + 64 up
 HALF = TILE_M // 2
-SF_VEC = 32  # MXFP8 block
-# the 128x4 scale atom: 128 rows x 4 scale columns
-SF_ATOM_ROWS, SF_ATOM_COLS = 128, 4
-
-
-# --------------------------------------------------------------------- weight layout
-
-
-def _unswizzle_128x4(scale: torch.Tensor, n: int, k_sf: int) -> torch.Tensor:
-    """FlashInfer's 128x4-swizzled UE8M0 bytes as [n, k_sf] rows (n % 128 == 0)."""
-    s = scale.reshape(-1).view(torch.uint8)
-    if s.numel() < n * k_sf:
-        raise ValueError(f"{s.numel()} scale bytes, the 128x4 layout needs {n * k_sf}")
-    s = s[: n * k_sf]
-    s = s.view(n // 128, k_sf // 4, 32, 4, 4)  # (row block, col block, r32, r4, c4)
-    return s.permute(0, 3, 2, 1, 4).reshape(n, k_sf)
-
-
-def _swizzle_128x4(linear: torch.Tensor) -> torch.Tensor:
-    n, k_sf = linear.shape
-    s = linear.view(n // 128, 4, 32, k_sf // 4, 4)
-    return s.permute(0, 3, 2, 1, 4).reshape(-1).contiguous()
+from sgl_nvidia_mega.deepseek_v41.sm103.mxfp8_ll import (
+    SF_ATOM_COLS,
+    SF_ATOM_ROWS,
+    SF_VEC,
+    _swizzle_128x4,
+    _unswizzle_128x4,
+    scale_layout,
+)
 
 
 def _tiles(n: int) -> int:
@@ -171,14 +157,6 @@ def limit_bits(limit: float) -> int:
             .item()
         )
         & 0xFFFF
-    )
-
-
-def scale_layout(rows: int, inter: int) -> tuple[int, int]:
-    """(padded rows, padded scale columns) of FlashInfer's 128x4 scales for [rows, I]."""
-    return (
-        -(-rows // SF_ATOM_ROWS) * SF_ATOM_ROWS,
-        -(-(inter // SF_VEC) // SF_ATOM_COLS) * SF_ATOM_COLS,
     )
 
 
@@ -317,6 +295,7 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
         limit: int,
         quant: bool = False,
         inter: int = 0,
+        q_stride: int = 0,
         q_address: int = 0,
         sf_address: int = 0,
         early_release: bool = False,
@@ -329,12 +308,16 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
             raise ValueError("no bias or output scale with the fold")
         if inter <= 0 or inter % SF_VEC:
             raise ValueError("the fold takes I % 32 == 0")
+        q_stride = q_stride or inter
+        if q_stride < inter or q_stride % 16:
+            raise ValueError("q_stride must be >= inter and 16-byte aligned")
         if quant and (q_address % 16 or sf_address % 16):
             raise ValueError("quant: 16-byte aligned buffers")
         self.limit = limit
         self.early_release = early_release
         self.quant = quant
         self.inter = inter
+        self.q_stride = q_stride
         self.q_address = q_address
         self.sf_address = sf_address
         self.last_m = -(-inter // HALF) - 1
@@ -567,7 +550,7 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
                 first_of_block = (epi_tid % 8) == 0
                 if token < rows:
                     _st_global_u32(
-                        Int64(self.q_address) + Int64(token * self.inter + h_col),
+                        Int64(self.q_address) + Int64(token * self.q_stride + h_col),
                         (fp8_lo & Uint32(0xFFFF))
                         | ((fp8_hi & Uint32(0xFFFF)) << Uint32(16)),
                     )
