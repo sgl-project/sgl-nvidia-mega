@@ -182,6 +182,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#46822 (the eager idle skip moved into _skips_eager_idle
         # and extended to ROCm; CUDA unchanged)
         "fd58b4f42917fff9",
+        # sgl-project/sglang#34394 (the indexer fusion and its graph head-gate scale
+        # gated on CUDA for ROCm; CUDA unchanged)
+        "4c7b80c1cccbcb50",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
         "6ac8fd1c71413a93",
@@ -203,6 +206,8 @@ SGLANG_MIRRORS = {
         # (Kimi-K3.1 fused Q, DCP / CP live-row planning) and the store through
         # KVWriteLoc (ported above); the single-rank TRT-LLM path is unchanged
         "55b7e463512ba3cd",
+        # sgl-project/sglang#53167: ShardQ on the Prims-TS prefill only
+        "172f32a851a7047d",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
