@@ -217,7 +217,8 @@ def apply(layer, st) -> None:
     """``layer.engram`` on ``st.state.residual`` (materialized by the runtime)."""
     from sglang.srt.layers.engram import engram_gate
 
-    if st.scratch.pop(_FUSED_LAYER, None) == st.layer_id:
+    scratch = getattr(st, "scratch", None)
+    if scratch is not None and scratch.pop(_FUSED_LAYER, None) == st.layer_id:
         prefetch = st.bound["engram"].prefetch
         norm_weight, norm_eps = boundary.engram_input_norm(layer, st)
         o, y, q, s = prefetch.collect_gate_combine_norm_mxfp8(
@@ -228,7 +229,7 @@ def apply(layer, st) -> None:
             norm_eps,
         )
         boundary.set_residual_quantized(st, o, y, q, s)
-        st.scratch[_FUSED_JOIN] = st.layer_id
+        scratch[_FUSED_JOIN] = st.layer_id
         return
 
     engram, config = layer.engram, st.model.config
