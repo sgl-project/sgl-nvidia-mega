@@ -52,6 +52,7 @@ SGLANG_READS = {
         "should_apply_lm_head_quant_method",
         "_project_candidate_logits",
         "radix_topk",
+        "_fused_candidate_all_gather",
     ),
     "kernels/ops/sampling/topk.py": ("_flashinfer_top_k",),
     "srt/layers/vocab_parallel_embedding.py": ("tp_group",),
@@ -77,16 +78,25 @@ _CUH = Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh"
 # sha256 of the SGLang sources (relative to the directory holding the ``sglang`` package) this component relies on: the
 # draft model (candidate_topk, its projection and shard top-k, the unary transform), the push plane and its
 # communicator header, and the gather kernel whose protocol the exchange follows.
+# SGLang daba845f and 11249fb5 (the files that differ between them change only ROCm gfx1250 / Gemma-4 nn.Embedding
+# head / Domino paths this call does not take): the kernel follows their push-plane protocol (one EpochCounter per
+# plane, any grid width), which older revisions do not share.
 PINS = {
     "sglang/srt/models/dflash.py": (
-        "59ae9eab87fd3416828604018c36ad6a57be07c4ff6d17f699bb9c0be8c719ff",
-        "b7b541368cbbb072a679d08ba5bf0f952f4a43f02b6c078562b2ea7a9ddfd01b",
+        "34caa778612fb687c067a3bcdd0d80c5fbef988a9057ddeb133ddd5b5d35fed6",
+        "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
     ),
+    "sglang/kernels/ops/sampling/topk.py": "db7f592541574d211e4fa94622ddc6c653ffb24235aa8c2d4ea63260f4d63d3a",
     "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "277da88e2837e585f3ebdf4122906d29ea7a96cc30b981f7a028f6f63b6cf001",
-        "f7b23a55019734be7b2f1958e20cc1f78a31251a035f2d75885911aa4a46e6b5",
+        "2a599c86cec5dd5eb0e4d443ce9192a8db980b131f5014df66590519017f5cf0",
+        "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
     ),
-    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "30d5c75e86e86da7ce99cd6eab85212fdbc71f83a8e3c715c4e9f2c6c1d8986f",
+    "sglang/srt/distributed/device_communicators/symm_workspace.py": "96aa3a649b0539d87847aabaa541ce804925a25df70cf58c760f3dd56e0f7e58",
+    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": (
+        "fc38106be27066e0c691ce93e3b42435fb9b23f41830dd748104442d79c4915b",
+        "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
+    ),
+    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
 }
 # PyTorch builds whose torch.topk tie order on the gathered entries the bitwise test matched (torch.version.git_version),
 # with the order each one uses (measured with tests/test_draft_candidates.py at every row count up to 8192):
@@ -299,6 +309,9 @@ def _eligible(model, hidden: torch.Tensor):
         CustomAllReduceV2,
     )
 
+    # the ROCm merged-candidates path (always off on CUDA) is not the one this component reproduces
+    if getattr(model, "merge_candidates_fused", False):
+        return "merged candidates path", None
     lm_head = getattr(model, "lm_head", None)
     selector = getattr(model, "candidate_selector", None)
     if lm_head is None or selector is None or int(selector.top_k) != TOP_K:
@@ -315,9 +328,14 @@ def _eligible(model, hidden: torch.Tensor):
     if not d.is_dense_head_weight(weight):
         return "head weight", None
     # the same lookups the stock path makes: tensor-parallel size as candidate_topk reads it, group as its gather does
-    tp = int(d.get_parallel().tp_size)
-    group = lm_head.tp_group
-    if tp not in (2, 4, 8) or group.world_size != tp:
+    tp = int(getattr(lm_head, "tp_size", 1))
+    group = getattr(lm_head, "tp_group", None)
+    if (
+        tp not in (2, 4, 8)
+        or group is None
+        or int(getattr(group, "world_size", 0)) != tp
+        or tp != int(d.get_parallel().tp_size)
+    ):
         return "tensor-parallel size", None
     comm = getattr(group, "ca_comm", None)
     if (
@@ -329,7 +347,9 @@ def _eligible(model, hidden: torch.Tensor):
     n = hidden.shape[0]
     if n == 0:
         return "no rows", None
-    if n * TOP_K * 8 > int(comm.max_push_size):
+    from .ops.draft_ar_norm import max_push_bytes
+
+    if n * TOP_K * 8 > max_push_bytes(comm):
         return "rows above push slot", None
     key = (tp, _use_pdl(), hidden.device.index)
     if torch.cuda.is_current_stream_capturing():
@@ -344,9 +364,15 @@ def _eligible(model, hidden: torch.Tensor):
 
 def _stock_tail(model, lm_head, vals, ids):
     """The rest of ``candidate_topk`` (tensor-parallel branch, pinned revision) and ``_transform_unary_logits``."""
+    import sglang.srt.models.dflash as d
+
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-    gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+    gathered = d._fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
+    if gathered is not None:
+        gathered_vals, gathered_ids = gathered
+    else:
+        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
+        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, TOP_K, dim=-1)
     return torch.gather(gathered_ids, -1, sel).long(), model._transform_unary_logits(
         top_vals

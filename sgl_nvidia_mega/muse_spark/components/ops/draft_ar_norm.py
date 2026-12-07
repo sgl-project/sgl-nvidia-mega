@@ -27,9 +27,15 @@ _CSRC = Path(__file__).resolve().parent.parent / "csrc" / "draft_ar_norm.cuh"
 BLOCK = 8  # tokens per request block
 CLUSTER = 16  # CTAs per request block (columns split this many ways); tunable (tests/test_draft_ar_norm.py --bench)
 # above SMALL_ROWS rows, fewer CTAs per request block so that every request block gets a cluster of its own within the
-# plane's block counters; tunable (tests/dist_draft_boundary.py --bench)
+# plane's default width; tunable (tests/dist_draft_boundary.py --bench)
 SMALL_ROWS = 64
 LARGE_CLUSTER = 8
+
+
+def max_push_bytes(comm) -> int:
+    """Bytes one push slot holds (SGLang daba845f: ``CustomAllReduceV2._max_push_size``)."""
+    v = getattr(comm, "_max_push_size", None)
+    return int(v if v is not None else comm.max_push_size)
 
 
 def cluster_for(rows: int) -> int:
