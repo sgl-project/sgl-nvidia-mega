@@ -56,6 +56,7 @@ def warn_declined(table: dict[str, tuple[str, str]]) -> None:
 _PROPOSAL = (
     "markov",
     "draft_lm_head",
+    "draft_lm_head_bf16",
     "markov_lowlat",
     "markov_tail",
     "markov_shard_logits",
@@ -63,7 +64,7 @@ _PROPOSAL = (
 
 
 def _proposal(built, name):
-    if name in _PROPOSAL and name != "draft_lm_head":
+    if name in _PROPOSAL and name not in ("draft_lm_head", "draft_lm_head_bf16"):
         if built.draft_sampler is None:
             return DECLINED, "SGLang's proposal"
         if name == "markov_lowlat":
@@ -83,6 +84,11 @@ def _proposal(built, name):
         return BUILT, "Markov chain in one kernel, built with the proposal's buffers"
     if not built.low_m:
         return DECLINED, "LM head SGLang's"
+    if name == "draft_lm_head_bf16":
+        return (
+            BUILT,
+            "pure-BF16 fused RMSNorm + tail-split LM head at 1-8 rows, built with the proposal's buffers",
+        )
     return BUILT, "low-M LM head, built with the proposal's buffers"
 
 

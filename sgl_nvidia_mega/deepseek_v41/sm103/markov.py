@@ -77,6 +77,7 @@ STAMP_SLOTS = 80
 
 SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
 SUPPORTED_WORLDS = (1, 2, 4, MAX_RANKS)
+DIRECT_WARP_CANDIDATES = (8, 10, 12, 14, WARPS)
 # Measured on GB300 TP4: the direct exchange wins at 1 row, the rank-local fold at 2-8.
 DIRECT_MAX_ROWS = 1
 # With slot markov_lowlat (converged pollers), measured on GB300: the direct exchange wins
@@ -120,6 +121,47 @@ def _shard_noise_kernel(
     gumbel = -tl.log(exp_noise)
     cols = part * BLOCK + tl.arange(0, BLOCK)
     tl.store(NOISE + sample * VOCAB_LOCAL + cols, gumbel, mask=cols < VOCAB_LOCAL)
+
+
+@triton.jit
+def _shard_noise_chunked_kernel(
+    NOISE,
+    OFFSET,
+    KEY,
+    VOCAB_START,
+    VOCAB_LOCAL,
+    STEPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PARTS_PER_CTA: tl.constexpr,
+):
+    """Bit-identical chunked Gumbel noise kernel whose smaller grid fits inside the
+    free occupancy slots of a concurrent 1-wave LM head without starving."""
+    sample = tl.program_id(0)
+    row = sample // STEPS
+    step = sample % STEPS
+    chunk = tl.program_id(1)
+    off_u32 = (tl.load(OFFSET) & 0xFFFFFFFF).to(tl.uint32)
+    lane = tl.zeros([BLOCK // 4], tl.int64)
+    row_u32 = (lane + row).to(tl.uint32)
+    step_u32 = (lane + step).to(tl.uint32)
+    off_vec = lane.to(tl.uint32) + off_u32
+    base_part = chunk * PARTS_PER_CTA
+    for p in range(PARTS_PER_CTA):
+        part = base_part + p
+        col0 = part * BLOCK
+        if col0 < VOCAB_LOCAL:
+            quad = (col0 + VOCAB_START) // 4 + tl.arange(0, BLOCK // 4)
+            w0, w1, w2, w3 = tl.philox(
+                KEY, quad.to(tl.uint32), row_u32, step_u32, off_vec, _PHILOX_ROUNDS
+            )
+            bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+            uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            exp_noise = -libdevice.log1p(-uniform)
+            gumbel = -tl.log(exp_noise)
+            cols = col0 + tl.arange(0, BLOCK)
+            tl.store(
+                NOISE + sample * VOCAB_LOCAL + cols, gumbel, mask=cols < VOCAB_LOCAL
+            )
 
 
 def unsupported_reason(
@@ -169,6 +211,16 @@ def direct_row_limit(*, world: int, lowlat: bool) -> int:
     return DIRECT_MAX_ROWS_LOWLAT if world <= 4 else DIRECT_MAX_ROWS_LOWLAT_WORLD8
 
 
+def direct_warps(*, tiles: int, world: int, sms: int) -> int:
+    """Smallest warps-per-CTA for ``narrow-direct`` that keeps every warp at one head
+    tile and polls all ``world * ctas`` mailbox blocks in a single pass."""
+    for warps in DIRECT_WARP_CANDIDATES:
+        ctas = min(sms, -(-tiles // warps))
+        if ctas <= MAX_CTAS and ctas * warps >= tiles and world * ctas <= warps * 32:
+            return warps
+    return WARPS
+
+
 def direct_mailbox_bytes(*, steps: int, world: int, ctas: int, max_rows: int) -> int:
     """Direct-exchange records u64 [parity 2][step][source rank][cta][row]."""
     return 2 * steps * world * ctas * max_rows * 8
@@ -182,6 +234,7 @@ def nvrtc_defines(
     direct: bool,
     stamps: bool = False,
     lowlat: bool = False,
+    warps: int = WARPS,
     extra: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     defines = (
@@ -191,6 +244,7 @@ def nvrtc_defines(
         f"-DSTEPS={steps}",
     )
     defines += ("-DMARKOV_LOWLAT=1",) if lowlat else ()
+    defines += (f"-DMARKOV_WARPS={warps}",) if warps != WARPS else ()
     return defines + (("-DMARKOV_STAMPS=1",) if stamps else ()) + tuple(extra)
 
 
@@ -203,6 +257,7 @@ def compile_cubin(
     arch: str,
     stamps: bool = False,
     lowlat: bool = False,
+    warps: int = WARPS,
     extra: tuple[str, ...] = (),
 ) -> bytes:
     """The module of one exchange: the narrow kernel, plus the wide kernel with the fold."""
@@ -213,6 +268,7 @@ def compile_cubin(
         direct=direct,
         stamps=stamps,
         lowlat=lowlat,
+        warps=warps,
         extra=extra,
     )
     return _compile_source(SOURCE.read_text(), "markov", arch, options)
@@ -232,6 +288,7 @@ def load_kernels(
     direct: bool,
     stamps: bool = False,
     lowlat: bool = False,
+    warps: int = WARPS,
     extra: tuple[str, ...] = (),
 ) -> dict[str, _Kernel]:
     """Compile (or read from the cache) and load one exchange's kernels."""
@@ -246,9 +303,11 @@ def load_kernels(
         arch=f"sm_{major}{minor}a",
         stamps=stamps,
         lowlat=lowlat,
+        warps=warps,
         extra=extra,
     )
     sms = torch.cuda.get_device_properties(device).multi_processor_count
+    threads = warps * 32
     symbols = {"narrow": NARROW_SYMBOL}
     if not direct:
         symbols["wide"] = WIDE_SYMBOL
@@ -260,8 +319,11 @@ def load_kernels(
             (function,) = _check(
                 cu.cuModuleGetFunction(module, symbol.encode()), symbol
             )
+            block_threads = THREADS if name == "wide" else threads
             (per_sm,) = _check(
-                cu.cuOccupancyMaxActiveBlocksPerMultiprocessor(function, THREADS, 0),
+                cu.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                    function, block_threads, 0
+                ),
                 "cuOccupancyMaxActiveBlocksPerMultiprocessor",
             )
             kernels[name] = _Kernel(function, int(per_sm) * sms)
@@ -269,22 +331,36 @@ def load_kernels(
 
 
 def _launch_cooperative(
-    kernel: _Kernel, ctas: int, arguments: list, stream: int
+    kernel: _Kernel,
+    ctas: int,
+    threads: int,
+    arguments: list,
+    stream: int,
+    *,
+    pdl: bool = False,
 ) -> None:
-    """Cooperative launch (co-resident grid); graph-capturable."""
+    """Cooperative launch (co-resident grid) with optional PDL; graph-capturable."""
     cu = _driver()
     addresses = [ctypes.addressof(argument) for argument in arguments]
     pointer_array = (ctypes.c_void_p * len(addresses))(*addresses)
     config = cu.CUlaunchConfig()
     config.gridDimX, config.gridDimY, config.gridDimZ = ctas, 1, 1
-    config.blockDimX, config.blockDimY, config.blockDimZ = THREADS, 1, 1
+    config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
     config.sharedMemBytes = 0
     config.hStream = cu.CUstream(stream)
-    attribute = cu.CUlaunchAttribute()
-    attribute.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
-    attribute.value.cooperative = 1
-    config.attrs = [attribute]
-    config.numAttrs = 1
+    coop = cu.CUlaunchAttribute()
+    coop.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+    coop.value.cooperative = 1
+    attributes = [coop]
+    if pdl:
+        pdl_attr = cu.CUlaunchAttribute()
+        pdl_attr.id = (
+            cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        )
+        pdl_attr.value.programmaticStreamSerializationAllowed = 1
+        attributes.append(pdl_attr)
+    config.attrs = attributes
+    config.numAttrs = len(attributes)
     _check(
         cu.cuLaunchKernelEx(
             config, kernel.function, ctypes.addressof(pointer_array), 0
@@ -379,9 +455,14 @@ class ShardedMarkov:
         tiles = self.vocab_local // 16
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.ctas = min(sms, -(-tiles // WARPS))
-        if self.ctas > MAX_CTAS:
+        self.direct_warps = (
+            direct_warps(tiles=tiles, world=world, sms=sms) if lowlat else WARPS
+        )
+        self.direct_ctas = min(sms, -(-tiles // self.direct_warps))
+        if max(self.ctas, self.direct_ctas) > MAX_CTAS:
             raise ValueError(
-                f"the Markov chain counts launches for up to {MAX_CTAS} CTAs, not {self.ctas}"
+                f"the Markov chain counts launches for up to {MAX_CTAS} CTAs, not "
+                f"{max(self.ctas, self.direct_ctas)}"
             )
         if self.ctas * WARPS >= tiles:
             self.extra_defines = self.extra_defines + ("-DMARKOV_SINGLE_TILE=1",)
@@ -405,7 +486,12 @@ class ShardedMarkov:
         # [launch % STAMP_RING, cta, STAMP_SLOTS, (globaltimer ns, clock64)]
         self.stamps = (
             torch.zeros(
-                STAMP_RING, self.ctas, STAMP_SLOTS, 2, dtype=torch.int64, device=device
+                STAMP_RING,
+                max(self.ctas, self.direct_ctas),
+                STAMP_SLOTS,
+                2,
+                dtype=torch.int64,
+                device=device,
             )
             if stamps
             else None
@@ -450,7 +536,7 @@ class ShardedMarkov:
         size += direct_mailbox_bytes(
             steps=self.num_steps,
             world=self.world,
-            ctas=self.ctas,
+            ctas=self.direct_ctas,
             max_rows=self.narrow_rows,
         )
         self.wide_offset = -(-size // 16) * 16
@@ -476,20 +562,24 @@ class ShardedMarkov:
             index = torch.cuda.current_device()
         for base_dtype in LOGIT_DTYPES:
             for name in self._kernel_names():
+                is_direct = name == "narrow-direct"
+                warps = self.direct_warps if is_direct else WARPS
+                ctas = self.direct_ctas if is_direct else self.ctas
                 module = load_kernels(
                     index,
                     self.num_steps,
                     base_dtype,
                     self.cache_dtype,
-                    name == "narrow-direct",
+                    is_direct,
                     self.stamp_phases,
                     self.lowlat,
+                    warps,
                     self.extra_defines,
                 )
                 kernel = module["wide" if name == "wide" else "narrow"]
-                if self.ctas > kernel.max_ctas:
+                if ctas > kernel.max_ctas:
                     raise RuntimeError(
-                        f"sharded Markov sampling needs {self.ctas} co-resident CTAs; "
+                        f"sharded Markov sampling needs {ctas} co-resident CTAs; "
                         f"the device holds {kernel.max_ctas}"
                     )
                 self._kernels[base_dtype, name] = kernel
@@ -528,7 +618,21 @@ class ShardedMarkov:
     def launch_noise(self, *, rows: int, key: int, offset: torch.Tensor) -> None:
         """The Gumbel noise of ``rows`` rows on the current stream; ``offset`` is SGLang's
         int64 draft-noise counter (read on the device)."""
-        grid = (rows * self.num_steps, triton.cdiv(self.vocab_local, NOISE_BLOCK))
+        parts = triton.cdiv(self.vocab_local, NOISE_BLOCK)
+        if rows == 1 and self.vocab_local <= 16384 and parts >= 2:
+            grid = (rows * self.num_steps, triton.cdiv(parts, 2))
+            _shard_noise_chunked_kernel[grid](
+                self.noise,
+                offset,
+                key,
+                self.vocab_offset,
+                self.vocab_local,
+                STEPS=self.num_steps,
+                BLOCK=NOISE_BLOCK,
+                PARTS_PER_CTA=2,
+            )
+            return
+        grid = (rows * self.num_steps, parts)
         _shard_noise_kernel[grid](
             self.noise,
             offset,
@@ -653,9 +757,12 @@ class ShardedMarkov:
         if self.stamp_phases and not wide:
             arguments.append(_pointer(self.stamps))
         stream = torch.cuda.current_stream(self.device).cuda_stream
+        is_direct = name == "narrow-direct"
         _launch_cooperative(
             self._kernels[base_logits.dtype, name],
-            self.ctas,
+            self.direct_ctas if is_direct else self.ctas,
+            self.direct_warps * 32 if is_direct else THREADS,
             arguments,
             stream,
+            pdl=self.lowlat and not wide,
         )

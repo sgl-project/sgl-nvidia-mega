@@ -71,6 +71,7 @@ DEFAULT_ON_SLOTS = (
     "hop_final_collapse",
     "attn_compressor_fast",
     "engram_gate_fuse",
+    "draft_lm_head_bf16",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -101,6 +102,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "wo_a_g1",
         "target_lm_head",
         "target_lm_head_mxfp8",
+        "draft_lm_head_bf16",
         "draft_lm_head_mxfp8",
         "attn_q_cluster",
         "draft_shared_ll",
@@ -185,6 +187,7 @@ DRAFT_SLOTS = frozenset(
     {
         "markov",
         "draft_lm_head",
+        "draft_lm_head_bf16",
         "draft",
         "draft_moe",
         "draft_gate",
@@ -446,6 +449,7 @@ def slot_reasons() -> list[str]:
         ("hop_final_collapse", "hop_b"),
         ("draft_lm_head", "markov"),
         ("target_lm_head_mxfp8", "target_lm_head"),
+        ("draft_lm_head_bf16", "draft_lm_head"),
         ("draft_lm_head_mxfp8", "draft_lm_head"),
         ("markov_lowlat", "markov"),
         ("markov_tail", "markov"),
