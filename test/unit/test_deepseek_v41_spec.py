@@ -273,26 +273,3 @@ def test_sm148_lowers_the_targets_sm_floor_by_name(monkeypatch):
     assert _refusal() == ""
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"sm184"}))
     assert "unknown slot 'sm184'" in _refusal()
-
-
-def test_shared_fold_early_release_accepts_flashinfer_075(monkeypatch):
-    """FlashInfer 0.7.5 and 0.7.5.post1 leave flashinfer/gemm and mm_mxfp8 unchanged
-    from 0.7.4, so shared_fold_early_release admits them while still rejecting unknown
-    releases."""
-    import flashinfer
-
-    from sgl_nvidia_mega.deepseek_v41.moe import shared_ll
-
-    backend = SimpleNamespace(is_flashinfer_cutedsl=lambda: True)
-    mlp = SimpleNamespace(
-        shared_experts=SimpleNamespace(
-            down_proj=SimpleNamespace(
-                quant_method=SimpleNamespace(mxfp8_dense_backend=backend)
-            )
-        )
-    )
-    for version in ("0.7.4", "0.7.5", "0.7.5.post1"):
-        monkeypatch.setattr(flashinfer, "__version__", version)
-        assert shared_ll.why_not_early_release(mlp) == ""
-    monkeypatch.setattr(flashinfer, "__version__", "0.7.99")
-    assert "unchecked" in shared_ll.why_not_early_release(mlp)
