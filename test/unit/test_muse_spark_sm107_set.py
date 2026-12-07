@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Muse Spark's two component sets: the Rubin set lives in muse_spark/sm107, the GB300 set in muse_spark/components, and
-the loader registers the Rubin set only on an architecture spec.COMPONENT_ISAS lists for it."""
+"""Muse Spark's two component sets: the Rubin set lives in muse_spark/sm107, the GB300 set in muse_spark/components and
+muse_spark/sm103, and the loader registers the Rubin set only on an architecture spec.COMPONENT_ISAS lists for it."""
 
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ def test_rubin_set_lives_in_sm107():
     for name in components.SM107:
         assert (MUSE_SPARK / "sm107" / f"{name}.py").is_file(), name
         assert not (MUSE_SPARK / "components" / f"{name}.py").exists(), name
+
+
+def test_names_in_both_sets_have_their_own_copy_in_each_folder():
+    for name in components.SM103 & components.SM107:
+        for folder in ("sm103", "sm107"):
+            assert (MUSE_SPARK / folder / f"{name}.py").is_file(), (folder, name)
+    for path in (MUSE_SPARK / "sm103").rglob("*.py"):
+        assert "muse_spark.sm107" not in path.read_text(), path
 
 
 def test_gb300_set_stays_in_components():

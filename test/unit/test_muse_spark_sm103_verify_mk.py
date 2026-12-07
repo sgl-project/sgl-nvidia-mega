@@ -1019,7 +1019,9 @@ def test_vendored_files_name_their_origin():
 
 def test_verify_mk_is_the_sm103_set():
     components = importlib.import_module(COMPONENTS)
-    assert components.SM103 == frozenset({"verify_mk"})
+    assert components.SM103 == frozenset(
+        {"verify_mk", "ctx_kv_counter", "draft_attn", "draft_topk"}
+    )
     assert "verify_mk" in components.COMPONENTS
     assert COMPONENT_ISAS["sm103"] == frozenset({"sm_103"})
     assert components.ARCH_SETS["sm103"][1] == "sgl_nvidia_mega.muse_spark.sm103"
