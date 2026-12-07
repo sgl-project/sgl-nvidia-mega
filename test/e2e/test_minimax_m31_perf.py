@@ -16,9 +16,10 @@ The workload is the static decode table, benchmark/static_table.py run as a subp
 (the tool behind a PR's speed numbers, not a copy of it): unique 8K-token prompts, 1K
 new tokens, streamed, greedy, closed loop; per point 2 x C warm-up requests, then 5 x C
 timed ones, and the point's number is the median tokens per second per user. The points:
-concurrency 1, the fused path (slot mega, the draft's Markov chain), and the fallback
-widths 2 and 16, the two ends of what the bitwise executor serves (slots moe_nofill and
-moe_swap) and the boundary of one server. Each arm, once it is up (launch, weight copies
+concurrency 1, the fused path (slot mega, the draft's Markov chain), and the stock
+executor's widths 2, 4 and 16: the two ends of what slot moe_lowbatch serves (16 and
+32 rows) and the bitwise slots' top (moe_nofill and moe_swap), the boundary of one
+server. Each arm, once it is up (launch, weight copies
 and kernel builds are over), runs one untimed pass over the points and then R timed
 passes, each on fresh prompt seeds (--salt, the same seeds on both arms), alternate
 passes in reverse point order.
@@ -39,7 +40,7 @@ point list without concurrency 1 or without a fallback width (unavailable covera
 One launch per arm; the 3% floor is about the launch-to-launch difference of this
 configuration.
 
-SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_CONCURRENCY sets the points (default 1,2,16; 1 to 16),
+SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_CONCURRENCY sets the points (default 1,2,4,16; 1 to 16),
 SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_PASSES sets R (default 3, the least the rules take)
 and SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_ACC_LEN the accepted length; the other variables
 are minimax_m31_server.py's. Two launches (about 6 and 12 minutes) and four passes an
@@ -71,7 +72,7 @@ ISL, OSL = 8192, 1024
 CONCURRENCY = [
     int(c)
     for c in os.environ.get(
-        "SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_CONCURRENCY", "1,2,16"
+        "SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_CONCURRENCY", "1,2,4,16"
     ).split(",")
 ]
 PASSES = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_PASSES", "3"))

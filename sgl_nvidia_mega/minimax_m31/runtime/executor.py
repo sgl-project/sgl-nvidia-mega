@@ -22,12 +22,13 @@ switch). ``MegakernelDecode.forward`` takes and returns what
      ``x = boundary.attn_input(layer, x, st, captured)``,
      ``x = attention.step(layer, x, st)``, ``x = boundary.ffn_input(layer, x, st)``,
      then inside ``layer.ffn_boundary.exit`` ``x = moe.step(layer, x, st)`` (slots
-     moe_nofill and moe_swap) and ``x = ffn_exit.finish(x)``;
+     moe_lowbatch, moe_nofill and moe_swap) and ``x = ffn_exit.finish(x)``;
   3. ``boundary.final`` (the final norm and the last DSpark capture),
      ``logits.logits``.
 
   With every slot off this is SGLang's forward call for call, so bit for bit;
-  moe_nofill and moe_swap keep it so (their kernels and arguments are SGLang's).
+  moe_nofill and moe_swap keep it so (their kernels and arguments are SGLang's);
+  moe_lowbatch does not (``spec.LOWBATCH_TOLERANCES``).
   ``SGLANG_MIRRORS`` pins the SGLang code the executor follows.
 
 ``SGLANG_NVIDIA_MEGAKERNEL_PARITY`` (test only, eager covered steps) runs SGLang's own
@@ -212,7 +213,7 @@ class MegakernelDecode:
         return self._stock(step, slots, input_ids, positions, forward_batch)
 
     def _stock(self, step: Step, slots, input_ids, positions, forward_batch):
-        """The stock executor with the width's bitwise slots."""
+        """The stock executor with the width's MoE slots."""
         from sglang.srt.eplb.expert_distribution import (
             get_global_expert_distribution_recorder,
         )
@@ -280,10 +281,12 @@ class MegakernelDecode:
             got = original(input_ids, positions, forward_batch)
             parity.log_bitwise(step, want, got, control=True)
             return got
-        if self.slot_plan[step.rows].mega:
+        slots = self.slot_plan[step.rows]
+        if slots.mega or slots.moe_lowbatch:
             want = want.next_token_logits.clone()
             got = self._forward(step, input_ids, positions, forward_batch)
-            parity.log_parity("target logits", want, got.next_token_logits)
+            what = "target logits" if slots.mega else "lowbatch logits"
+            parity.log_parity(what, want, got.next_token_logits)
             return got
         want = (parity.clone(want.next_token_logits), parity.clone(want.hidden_states))
         got = self._forward(step, input_ids, positions, forward_batch)
