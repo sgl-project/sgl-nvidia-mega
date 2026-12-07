@@ -51,7 +51,7 @@ GROUP_K = 4096
 ROPE_DIM = 64
 SCALE_BYTES = 8192  # one UE8M0 byte per 32-column block, for 128 padded rows (2 groups)
 MAX_ROWS = 48
-TILE_ROWS = (16, 32, 48)
+TILE_ROWS = (8, 16, 32, 48)
 N_TILE = 64
 BLOCK_K = 64
 SPLIT_K = 8  # CTAs per cluster, __cluster_dims__ in the kernel
@@ -69,7 +69,7 @@ def grid(groups: int) -> int:
 
 THREADS = 256
 # sizeof(WoATrait<tile>::Smem); the kernel static_asserts the value it is given.
-SHARED_BYTES = {16: 87040, 32: 107520, 48: 115712}
+SHARED_BYTES = {8: 76800, 16: 87040, 32: 107520, 48: 115712}
 # cudaSharedmemCarveoutMaxShared: two CTAs per SM need the full carveout.
 SHARED_CARVEOUT = 100
 # SGLang builds the kernel with -std=c++20 -O3 --expt-relaxed-constexpr and no fast

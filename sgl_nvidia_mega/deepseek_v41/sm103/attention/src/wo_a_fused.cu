@@ -317,6 +317,15 @@ SGL_DEVICE void tcgen05_wait_ld() {
 }
 
 // 32 lanes x 16 TMEM columns -> 16 b32 per lane (one per token).
+SGL_DEVICE void tcgen05_ld_32x32b_x8(uint32_t taddr, void* dst) {
+  auto const d = static_cast<uint32_t*>(dst);
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7])
+      : "r"(taddr));
+}
+
 SGL_DEVICE void tcgen05_ld_32x32b_x16(uint32_t taddr, void* dst) {
   const auto d = static_cast<uint32_t*>(dst);
   asm volatile(
@@ -444,7 +453,9 @@ namespace sglang::wo_a_fused {
  */
 template <int kMaxTokens, int kGroups = 2>
 struct WoATrait {
-  static_assert(kMaxTokens == 16 || kMaxTokens == 32 || kMaxTokens == 48, "only x16/x32/x32+x16 TMEM loads are wired up");
+  static_assert(
+      kMaxTokens == 8 || kMaxTokens == 16 || kMaxTokens == 32 || kMaxTokens == 48,
+      "only x8/x16/x32/x32+x16 TMEM loads are wired up");
   static_assert(kGroups == 1 || kGroups == 2, "TP8 (1 local group) and TP4 (2) only");
 
   static constexpr int kMMax = kMaxTokens;
@@ -874,7 +885,9 @@ SGL_DEVICE void wo_a_fused_kernel(
   if (warp_id < kDrainWarps) {
     const uint32_t col = warp_id * kBandCols + lane_id;
     const uint32_t band = taddr + ((warp_id * 32) << 16);
-    if constexpr (kMMax == 16) {
+    if constexpr (kMMax == 8) {
+      ptx::tcgen05_ld_32x32b_x8(band, acc);
+    } else if constexpr (kMMax == 16) {
       ptx::tcgen05_ld_32x32b_x16(band, acc);
     } else if constexpr (kMMax == 32) {
       ptx::tcgen05_ld_32x32b_x32(band, acc);

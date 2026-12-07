@@ -41,7 +41,9 @@
 // per-peer stores. The weight is SGLang's MXFP8 wo_b in muLLM's fragment-major order
 // (../wo_b_split.py). The arithmetic and the order of every sum are the original's.
 //
-// Entry: dsv41_wo_b_split (grid (S, N/64), cluster (S, 1, 1), 256 threads).
+// Entries:
+// - dsv41_wo_b_split (grid (S, N/64), cluster (S, 1, 1), 256 threads)
+// - dsv41_wo_b_split_s1_n48 (grid (1, ceil(N/48)), no cluster, 768 threads, K = 1024)
 
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -495,6 +497,116 @@ __device__ __forceinline__ void BatchedFxProjPublish(
   }
 }
 
+// Single-wave clusterless path for K = 1024 (attention TP8): 3 N-tiles (48 cols) x 8 K-warps
+// (2 spans/warp) = 768 threads per CTA, grid (1, ceil(N/48)), leaving SM headroom for concurrent
+// hc_coeff and the PDL-launched hop consumer. Sums the 8 K-warps as ((w0+w1)+(w2+w3))+(w4+w5)+
+// (w6+w7), bitwise identical to the 4-split cluster path.
+constexpr int32_t kS1Tiles = 3;
+constexpr int32_t kS1KWarps = 8;
+constexpr int32_t kS1Warps = kS1Tiles * kS1KWarps;
+constexpr int32_t kS1Threads = kS1Warps * 32;
+constexpr int32_t kS1CtaRows = kS1Tiles * d41::kTileRows;
+constexpr int32_t kS1WarpSpans = 2;
+
+struct alignas(16) ProjSharedS1N48 {
+  float warp_partial[kS1Warps * wo_b_proj::kPartialWarpStride];
+};
+
+__device__ __forceinline__ void BatchedFxProjPublishS1N48(
+    uint8_t const* codes, uint8_t const* scale_bytes, uint8_t const* __restrict__ weight,
+    uint8_t const* __restrict__ weight_scales, __nv_bfloat16* __restrict__ y, int32_t rows,
+    int32_t n, int32_t k, uint64_t multicast, uint32_t* stage_state, int32_t rank, int32_t tp,
+    int32_t capacity) {
+  __shared__ ProjSharedS1N48 smem;
+  int32_t const tid = static_cast<int32_t>(threadIdx.x);
+  int32_t const warp = tid >> 5;
+  int32_t const lane = tid & 31;
+  int32_t const group = static_cast<int32_t>(blockIdx.y);
+  int32_t const tile_local = warp % kS1Tiles;
+  int32_t const k_warp = warp / kS1Tiles;
+  int32_t const tile = group * kS1Tiles + tile_local;
+  int32_t const total_tiles = n / d41::kTileRows;
+  bool const tile_valid = tile < total_tiles;
+  int32_t const spans = k / d41::kSpanValues;
+  int32_t const first_span = k_warp * kS1WarpSpans;
+
+  WarpWeights<kS1WarpSpans> w;
+#pragma unroll
+  for (int32_t i = 0; i < kS1WarpSpans; ++i) {
+    w.block_scales[i] = 0U;
+  }
+  if (tile_valid) {
+    uint8_t const* tile_weight =
+        weight + (static_cast<int64_t>(tile) * spans + first_span) * 1024 + lane * 32;
+    uint8_t const* tile_scales =
+        weight_scales + static_cast<int64_t>(tile / 2) * (k / d41::kBlockValues) + 2 * first_span;
+#pragma unroll
+    for (int32_t i = 0; i < kS1WarpSpans; ++i) {
+      w.low[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024);
+      w.high[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024 + 16);
+      w.block_scales[i] = *reinterpret_cast<uint16_t const*>(tile_scales + 2 * i);
+    }
+  }
+  d41::LaunchDependents();
+  d41::GridDependencyWait();
+  uint32_t const stage = LoadVolatile(stage_state);
+
+  float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (tile_valid) {
+    WarpMmaGlobal(codes, scale_bytes, k, rows, w, first_span, kS1WarpSpans, acc);
+  }
+#pragma unroll
+  for (int32_t index = 0; index < 4; ++index) {
+    smem.warp_partial[wo_b_proj::PartialIndex(warp, lane, index)] = acc[index];
+  }
+  __syncthreads();
+
+  int32_t const row_base = group * kS1CtaRows;
+  constexpr int32_t kTotalOutputs = kGroupRows * kS1CtaRows;  // 384 (12 warps)
+  if (tid < kTotalOutputs) {
+    int32_t const query = tid / kS1CtaRows;
+    int32_t const row = tid % kS1CtaRows;
+    int32_t const column = row_base + row;
+    float value = 0.0F;
+    if (query < rows && column < n) {
+      int32_t const tile_id = row / d41::kTileRows;
+      int32_t const within = row % d41::kTileRows;
+      int32_t const source_lane = (within % 8) * 4 + query / 2;
+      int32_t const source_index = (within / 8) * 2 + (query & 1);
+      float p[kS1KWarps];
+#pragma unroll
+      for (int32_t kw = 0; kw < kS1KWarps; ++kw) {
+        p[kw] = smem.warp_partial[wo_b_proj::PartialIndex(
+            kw * kS1Tiles + tile_id, source_lane, source_index)];
+      }
+      float const c0 = p[0] + p[1];
+      float const c1 = p[2] + p[3];
+      float const c2 = p[4] + p[5];
+      float const c3 = p[6] + p[7];
+      value = ((c0 + c1) + c2) + c3;
+    }
+    uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16_rn(value));
+    uint32_t const word = bits | (__shfl_down_sync(0xffffffffU, bits, 1) << 16);
+    uint4 pack;
+    pack.x = word;
+    pack.y = __shfl_down_sync(0xffffffffU, word, 2);
+    pack.z = __shfl_down_sync(0xffffffffU, word, 4);
+    pack.w = __shfl_down_sync(0xffffffffU, word, 6);
+    if ((lane & 7) == 0 && query < rows && column < n) {
+      *reinterpret_cast<uint4*>(y + static_cast<int64_t>(query) * n + column) = pack;
+      uint4 const clean =
+          make_uint4(SanitizeNegativeZero(pack.x), SanitizeNegativeZero(pack.y),
+                     SanitizeNegativeZero(pack.z), SanitizeNegativeZero(pack.w));
+      uint64_t const element =
+          ((static_cast<uint64_t>(stage) * tp + rank) * capacity + query) * n + column;
+      StoreMulticast(multicast + element * 2, clean);
+    }
+  }
+  if (blockIdx.y == 0 && threadIdx.x == 0) {
+    asm volatile("st.global.u32 [%0], %1;" ::"l"(stage_state + 1), "r"(stage) : "memory");
+  }
+}
+
 }  // namespace
 
 // Activation and control pointers are not __restrict__ (muLLM: a const __restrict__
@@ -506,4 +618,13 @@ extern "C" __global__ __launch_bounds__(kThreads, kFxMinBlocksPerSm) void dsv41_
     int k, uint64_t multicast, uint32_t* stage_state, int rank, int tp, int capacity) {
   BatchedFxProjPublish(codes, scale_bytes, weight, weight_scales, y, rows, n, k, multicast,
                        stage_state, rank, tp, capacity);
+}
+
+extern "C" __global__ __launch_bounds__(kS1Threads, 1) void dsv41_wo_b_split_s1_n48(
+    uint8_t const* codes, uint8_t const* scale_bytes, uint8_t const* __restrict__ weight,
+    uint8_t const* __restrict__ weight_scales, __nv_bfloat16* __restrict__ y, int32_t rows,
+    int32_t n, int32_t k, uint64_t multicast, uint32_t* stage_state, int32_t rank, int32_t tp,
+    int32_t capacity) {
+  BatchedFxProjPublishS1N48(codes, scale_bytes, weight, weight_scales, y, rows, n, k, multicast,
+                            stage_state, rank, tp, capacity);
 }

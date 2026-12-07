@@ -257,13 +257,16 @@ class SplitPublisher:
         )
         if rows not in self._served:
             self._served.add(rows)
+            ctas, cluster_size = wo_b_split.launch_geometry(
+                out.shape[1], codes.shape[1]
+            )
             logger.info(
                 "NVIDIA megakernel: slot wo_b_publish_split (%s) serves wo_b at %d rows "
                 "(%d CTAs in clusters of %d)",
                 self.name,
                 rows,
-                wo_b_split.splits(codes.shape[1]) * out.shape[1] // wo_b_split.TILE_N,
-                wo_b_split.splits(codes.shape[1]),
+                ctas,
+                cluster_size,
             )
         hop.mark_published(out)
         return out
