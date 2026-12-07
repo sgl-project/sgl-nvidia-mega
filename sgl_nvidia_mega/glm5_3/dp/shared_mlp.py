@@ -93,8 +93,12 @@ SGLANG_MIRRORS = {
 }
 
 # FlashInfer versions whose bf16_gemm_sm100 picks as low_m_warp_splitk_tactic replays
-# and whose warp split-K GEMM the fused kernel reproduces
-VALIDATED_FLASHINFER = ("0.7.4",)
+# and whose warp split-K GEMM the fused kernel reproduces (0.7.5 adds only an opt-in
+# peer-store epilogue to that kernel)
+VALIDATED_FLASHINFER = ("0.7.4", "0.7.5", "0.7.5.post1")
+# The validated versions that tune pdl=True calls under their own op and whose CuTe DSL
+# runner factories take no auto_pdl (flashinfer-ai/flashinfer#8414)
+PDL_OP_FLASHINFER = ("0.7.5", "0.7.5.post1")
 # PDL as SGLang's low-M mm_bf16 call launches the GEMM (pdl=True)
 PDL = True
 
@@ -226,7 +230,9 @@ def low_m_warp_splitk_tactic(
     ``_bf16_gemm_dispatch_impl``, which first tries ``_bf16_low_m_autotune``: outside
     FlashInfer autotuning it takes the calls below and runs FlashInfer's
     ``mm_bf16(..., pdl=True, backend="cute-dsl")``, whose ``bf16_gemm_sm100`` picks the
-    runner and tactic as below. ``out``: an [m, n] BF16 operand of the pick, unwritten."""
+    runner and tactic as below; ``PDL_OP_FLASHINFER`` versions look the pick up under
+    ``"bf16_gemm_pdl"`` unless ``"bf16_gemm"`` is skipped. ``out``: an [m, n] BF16
+    operand of the pick, unwritten."""
     from sglang.srt.layers.quantization.unquant import (
         _BF16_LOW_M_AUTOTUNE_MAX_M,
         _CUTE_DSL_BF16_CTA_K,
@@ -263,22 +269,28 @@ def low_m_warp_splitk_tactic(
     from flashinfer.gemm import gemm_base
     from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import default_tactic
 
+    pdl_op = _flashinfer_version() in PDL_OP_FLASHINFER
     a = x.view(-1, x.shape[-1])
     b = weight.T
     workspace = gemm_base._get_stream_cache_buf(
         "mm_bf16_workspace", gemm_base.DEFAULT_WORKSPACE_SIZE, a.device
     )
-    inputs = [a, b, None, True, out, workspace]
+    inputs = [a, b, None, PDL, out, workspace]
     runners = gemm_base._cute_dsl_bf16_runners(inputs)
+    op = "bf16_gemm"
+    if pdl_op and op not in _flashinfer_autotuner._effective_skip_ops:
+        op = "bf16_gemm_pdl"
     runner, tactic = _flashinfer_autotuner.choose_one(
-        "bf16_gemm", runners, gemm_base._BF16_GEMM_SM100_TUNING_CONFIG, inputs
+        op, runners, gemm_base._BF16_GEMM_SM100_TUNING_CONFIG, inputs
     )
     if isinstance(runner, gemm_base._CuteDSLBf16Runner) and not (
         runner.supports_inputs(inputs) and runner.is_tactic_compatible(inputs, tactic)
     ):
         runner, tactic = runners[0], -1
     major, minor = torch.cuda.get_device_capability(a.device)
-    warp = gemm_base._cute_dsl_warp_splitk_bf16_gemm_runner(major * 10 + minor, False)
+    # the cached instance _cute_dsl_bf16_runners holds (0.7.4: the one without auto PDL)
+    factory_args = (major * 10 + minor,) if pdl_op else (major * 10 + minor, False)
+    warp = gemm_base._cute_dsl_warp_splitk_bf16_gemm_runner(*factory_args)
     if runner is not warp:
         return None
     if tactic == -1:

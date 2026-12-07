@@ -5,7 +5,8 @@
 
 - each setup the fused launch cannot reproduce is refused, by name and layer;
 - the tactic lookup replays SGLang's low-M take and FlashInfer's pick: it names the
-  warp split-K tactic exactly when SGLang's GEMM would run that kernel;
+  warp split-K tactic exactly when SGLang's GEMM would run that kernel, under the
+  autotune op and with the runner factory of each validated FlashInfer;
 - a call runs the fused launch, then down_proj, when the lookup names warp split-K and
   the widened tactic was compiled; else gate_up, the activation and down_proj;
 - the widened tactic keeps k_tile and takes the deepest legal ring;
@@ -150,6 +151,7 @@ def sg(monkeypatch):
 
     class Tuner:
         is_tuning_mode = False
+        _effective_skip_ops = frozenset()
         pick = (warp, (16, 8, 256, 16, 2))
 
         def choose_one(self, op, runners, config, inputs):
@@ -253,6 +255,7 @@ def sg(monkeypatch):
         cached.cache_clear()
 
     state.unquant, state.tuner, state.flashinfer = unquant, tuner, flashinfer
+    state.gemm_base = gemm_base
     state.moe, state.linear, state.act_cls = moe, MergedColumnParallelLinear, SiluAndMul
     state.moe_cls = DeepseekV2MoE
     yield state
@@ -387,6 +390,53 @@ def test_the_lookup_names_flashinfers_cached_warp_splitk_pick(sg):
     assert workspace == f"mm_bf16_workspace[{40 << 20}]"
     # FlashInfer's warp runner for SM103 without auto PDL, as _cute_dsl_bf16_runners
     assert _calls(sg, "warp_runner") == [("warp_runner", 103, False)]
+
+
+def _flashinfer_0_7_5(sg, monkeypatch, version="0.7.5.post1"):
+    """FlashInfer 0.7.5: pdl=True picks under their own op, and runner factories that
+    take no auto_pdl (a call passing one fails)."""
+    monkeypatch.setattr(sg.flashinfer, "__version__", f"{version}+cu130")
+
+    def warp_runner(compute_capability):
+        sg.log.append(("warp_runner", compute_capability))
+        return sg.warp
+
+    monkeypatch.setattr(
+        sg.gemm_base, "_cute_dsl_warp_splitk_bf16_gemm_runner", warp_runner
+    )
+
+
+@pytest.mark.parametrize("version", ["0.7.5", "0.7.5.post1"])
+def test_on_flashinfer_0_7_5_the_lookup_reads_the_pdl_op(sg, monkeypatch, version):
+    _flashinfer_0_7_5(sg, monkeypatch, version)
+    assert shared_mlp.refusal(sg.moe()) is None
+    assert _lookup(sg)[0] == (16, 8, 256, 16, 2)
+    [(_, op, runners, config, inputs)] = _calls(sg, "choose_one")
+    assert (op, runners, config) == (
+        "bf16_gemm_pdl",
+        (sg.warp, sg.direct),
+        "bf16_config",
+    )
+    assert inputs[3] is True
+    assert _calls(sg, "warp_runner") == [("warp_runner", 103)]
+
+
+def test_on_flashinfer_0_7_5_a_skipped_bf16_gemm_keeps_its_op(sg, monkeypatch):
+    # bf16_gemm_sm100 keeps "bf16_gemm" for pdl=True calls when that op is skipped
+    _flashinfer_0_7_5(sg, monkeypatch)
+    monkeypatch.setattr(sg.tuner, "_effective_skip_ops", frozenset({"bf16_gemm"}))
+    assert _lookup(sg)[0] == (16, 8, 256, 16, 2)
+    assert [c[1] for c in _calls(sg, "choose_one")] == ["bf16_gemm"]
+
+
+def test_on_flashinfer_0_7_5_a_pick_on_another_runner_is_not_warp_splitk(
+    sg, monkeypatch
+):
+    _flashinfer_0_7_5(sg, monkeypatch)
+    sg.tuner.pick = (sg.direct, (64, 1, 1))
+    assert _lookup(sg)[0] is None
+    sg.tuner.pick = (sg.warp, -1)
+    assert _lookup(sg, rows=12)[0] == (32, 16, 256, 9, 2)
 
 
 def test_the_lookup_reads_the_default_tactic_without_a_cached_pick(sg):
