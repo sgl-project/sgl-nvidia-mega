@@ -156,6 +156,7 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
                 q_norm_gemm_on=ops0.q_norm_gemm and attn.indexer is None,
                 q_cluster_on=ops0.q_cluster,
                 wo_a_fp8_on=step_.wo_a_fp8_weight is not None,
+                core_lean_on=step_.core_lean,
             )
             if step_.core_lean:
                 from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean

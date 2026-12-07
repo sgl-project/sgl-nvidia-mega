@@ -95,8 +95,8 @@ class RowTileMxfp8(NamedTuple):
 # wqkv_a's 16 / 32 / 64 rows are unused while slot attn_qkv_a serves 1-8 rows only.
 BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (103, 1792, 5120, 1): (128, 8, 1, 4),
-    (103, 1792, 5120, 2): (128, 9, 1, 2),
-    (103, 1792, 5120, 4): (256, 1, 1, 8),
+    (103, 1792, 5120, 2): (128, 10, 1, 4),
+    (103, 1792, 5120, 4): (128, 10, 1, 4),
     (103, 1792, 5120, 16): (128, 10, 1, 4),
     (103, 1792, 5120, 32): (128, 11, 1, 2),
     (103, 1792, 5120, 64): (128, 6, 1, 2),
@@ -106,8 +106,14 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (103, 8192, 1280, 16): (128, 6, 1, 1),
     (103, 8192, 1280, 32): (128, 5, 1, 1),
     (103, 8192, 1280, 64): (128, 4, 1, 1),
-    # the shared expert's gate_up (slot shared_ll): best of 84-92 at 6 / 12 / 24 / 48
-    # rows in a cold 40-layer chain; 1 / 2 / 4 take FlashInfer's default
+    # the shared expert's gate_up (slot shared_ll): TP8 N=576 keeps 5 CTAs (split_k=1)
+    # so gemm1 (135 CTAs at n_exp=15) + hc_coeff (12) + shared_gu (5) stays <= 152 SMs;
+    # cta_k=256 halves K-loop iterations (-34 us/40L standalone, -5.3..-6.1 us/40L concurrent)
+    (103, 576, 5120, 1): (256, 6, 1, 1),
+    (103, 576, 5120, 2): (256, 6, 1, 1),
+    (103, 576, 5120, 4): (256, 6, 1, 1),
+    (103, 576, 5120, 8): (256, 6, 1, 1),
+    # TP4 N=1152: best of 84-92 at 6 / 12 / 24 / 48 rows in a cold 40-layer chain
     (103, 1152, 5120, 8): (128, 8, 1, 8),
     (103, 1152, 5120, 16): (128, 12, 1, 4),
     (103, 1152, 5120, 32): (128, 8, 1, 4),

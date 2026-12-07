@@ -701,14 +701,15 @@ def wo_a(
     fused=None,
     fp8_weight=None,
     rope=None,
+    skip_rope: bool = False,
 ):
     """The fused inverse RoPE + wo_a + MXFP8 with the early trigger, where SGLang's
     own step fuses them (``fused``: the build's ``fused_wo_a_applies``, default
     SGLang's choice); SGLang's arm otherwise. ``row_tiles`` (past 8 rows, for hop A's
     publishing wo_b only) writes the scales per 8-row tile: a ``RowTileMxfp8``.
     ``fp8_weight`` (slot attn_wo_a_fp8): the kernel reads that form of wo_a. ``rope``
-    (slot attn_core_lean): the (freqs, positions) the fused kernel rotates by in place of
-    the layer's (an identity for an already inverse-roped ``o``; no SGLang fallback)."""
+    or ``skip_rope`` (slot attn_core_lean): custom (freqs, positions) or bypassing the
+    RoPE pass completely for an already inverse-roped ``o`` (no SGLang fallback)."""
     from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
     from sglang.srt.runtime_context import get_forward
 
@@ -720,20 +721,25 @@ def wo_a(
         and not get_forward().sp_active
         and 0 < o.shape[0] <= WO_A_MAX_ROWS
     ):
-        if rope is not None:
+        if rope is not None or skip_rope:
             raise RuntimeError("slot attn_core_lean needs the fused wo_a")
         return ops.wo_a(attn, o, positions, fb)
     o = o.view(o.shape[0], attn.n_local_groups, -1)
-    if rope is None:
-        rope = (torch.view_as_real(attn.freqs_cis).flatten(1), positions)
+    if skip_rope:
+        freqs_arg, pos_arg = None, None
+    else:
+        if rope is None:
+            rope = (torch.view_as_real(attn.freqs_cis).flatten(1), positions)
+        freqs_arg, pos_arg = rope[0], rope[1]
     codes, scales = wo_a_kernel.fused_rope_wo_a(
         o,
         attn.wo_a.weight.view(attn.n_local_groups, attn.o_lora_rank, -1),
-        rope[0],
-        rope[1],
+        freqs_arg,
+        pos_arg,
         early_trigger=True,
         row_tile_scales=row_tiles,
         fp8=fp8_weight,
+        skip_rope=skip_rope,
     )
     if row_tiles:
         return mxfp8_ll.RowTileMxfp8(codes, scales)
@@ -749,6 +755,7 @@ def precompile(
     q_norm_gemm_on: bool = False,
     q_cluster_on: bool = False,
     wo_a_fp8_on: bool = False,
+    core_lean_on: bool = False,
 ) -> None:
     """Compile the chain's kernels that do not depend on the KV pool, for these widths:
     the low-latency wq_b GEMM, the fused wo_a, and the norm + quant (its row count and
@@ -795,10 +802,15 @@ def precompile(
             )
     if fused_wo_a_applies(attn, wo_a_one_group):
         groups = attn.n_local_groups
+        lean_rows = [w for w in rows if w <= core_lean_kernel.MAX_ROWS]
         for fp8 in (False, True) if wo_a_fp8_on else (False,):
             wo_a_kernel.precompile(
                 min(max(rows), WO_A_MAX_ROWS), groups=groups, fp8=fp8
             )
+            if core_lean_on and lean_rows:
+                wo_a_kernel.precompile(
+                    max(lean_rows), groups=groups, fp8=fp8, skip_rope=True
+                )
             # hop A's publishing wo_b past 8 rows reads row-tile scales
             tiled = [
                 w for w in rows if mxfp8_ll.MAX_ROWS < w <= slot_plan.HOP_A_MAX_ROWS

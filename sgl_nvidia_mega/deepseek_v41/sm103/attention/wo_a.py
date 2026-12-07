@@ -97,11 +97,13 @@ def _variant_name(
     row_tile_scales: bool,
     groups: int = GROUPS,
     fp8: bool = False,
+    skip_rope: bool = False,
 ) -> str:
     return (
         f"wo_a_fused_m{tile}_{'i64' if int64_positions else 'i32'}"
         f"{'_et' if early_trigger else ''}{'_rt' if row_tile_scales else ''}"
         f"{'' if groups == GROUPS else f'_g{groups}'}{'_f8' if fp8 else ''}"
+        f"{'_sr' if skip_rope else ''}"
     )
 
 
@@ -141,6 +143,7 @@ def load_kernel(
     row_tile_scales: bool = False,
     groups: int = GROUPS,
     fp8: bool = False,
+    skip_rope: bool = False,
 ) -> _Kernel:
     """Compile (or read from the cache) and load one variant on ``device_index``."""
     if tile not in SHARED_BYTES:
@@ -159,11 +162,18 @@ def load_kernel(
             f"-DWO_A_SMEM_BYTES={SHARED_BYTES[tile]}",
             f"-DWO_A_GROUPS={groups}",
             f"-DWO_A_FP8={int(fp8)}",
+            f"-DWO_A_SKIP_ROPE={int(skip_rope)}",
         )
         cubin = _compile_source(
             SOURCE.read_text(),
             _variant_name(
-                tile, int64_positions, early_trigger, row_tile_scales, groups, fp8
+                tile,
+                int64_positions,
+                early_trigger,
+                row_tile_scales,
+                groups,
+                fp8,
+                skip_rope,
             ),
             f"sm_{major}{minor}a",
             options,
@@ -189,14 +199,16 @@ def precompile(
     row_tile_scales: bool = False,
     groups: int = GROUPS,
     fp8: bool = False,
+    skip_rope: bool = False,
 ) -> None:
     """Build every variant that serves 1..``rows`` rows, for int32 and int64 positions."""
     if device_index is None:
         device_index = torch.cuda.current_device()
+    pos_dtypes = (False,) if skip_rope else (False, True)
     for tile in TILE_ROWS:
         if tile > tile_rows(rows):
             break
-        for int64_positions in (False, True):
+        for int64_positions in pos_dtypes:
             load_kernel(
                 device_index,
                 tile,
@@ -205,6 +217,7 @@ def precompile(
                 row_tile_scales,
                 groups,
                 fp8,
+                skip_rope,
             )
 
 
@@ -290,7 +303,7 @@ def _x_map(x: torch.Tensor, rows: int):
     return tensor_map
 
 
-def _check_inputs(x, weight, freqs, positions) -> None:
+def _check_inputs(x, weight, freqs, positions, *, skip_rope: bool = False) -> None:
     rows = x.size(0) if x.dim() == 3 else -1
     groups = x.size(1) if x.dim() == 3 else -1
     if not (
@@ -319,15 +332,21 @@ def _check_inputs(x, weight, freqs, positions) -> None:
             f"weight must be a contiguous bf16 [{groups}, {RANK}, {GROUP_K}], got "
             f"{tuple(weight.shape)} {weight.dtype}"
         )
+    if skip_rope:
+        if x.device != weight.device or x.device.type != "cuda":
+            raise ValueError("x and weight must share one CUDA device")
+        return
     if (
-        freqs.dtype != torch.float32
+        freqs is None
+        or freqs.dtype != torch.float32
         or freqs.dim() != 2
         or freqs.size(1) != ROPE_DIM
         or not freqs.is_contiguous()
     ):
         raise ValueError(f"freqs must be a contiguous fp32 [S, {ROPE_DIM}]")
     if (
-        positions.dtype not in (torch.int32, torch.int64)
+        positions is None
+        or positions.dtype not in (torch.int32, torch.int64)
         or tuple(positions.shape) != (rows,)
         or not positions.is_contiguous()
     ):
@@ -341,12 +360,13 @@ def _check_inputs(x, weight, freqs, positions) -> None:
 def fused_rope_wo_a(
     x: torch.Tensor,
     weight: torch.Tensor,
-    freqs: torch.Tensor,
-    positions: torch.Tensor,
+    freqs: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
     *,
     early_trigger: bool = True,
     row_tile_scales: bool = False,
     fp8: Fp8Weight | None = None,
+    skip_rope: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Inverse RoPE of each head's last 64 lanes, then ``x @ weight^T`` per group,
     quantized to MXFP8.
@@ -356,19 +376,22 @@ def fused_rope_wo_a(
     (cos0, sin0, cos1, ...), ``positions`` [T] int32 or int64, 1 <= T <= 48.
     ``early_trigger`` lets the PDL dependent launch at this kernel's start. ``fp8`` (slot
     attn_wo_a_fp8): :func:`fp8_weight` of ``weight``, which the kernel reads instead.
+    ``skip_rope`` bypasses inverse RoPE (when ``x`` is already inverse-roped by
+    ``core_lean``); ``freqs`` and ``positions`` are ignored.
     Returns (codes [T, G * 1024] e4m3, scales).
     """
-    _check_inputs(x, weight, freqs, positions)
+    _check_inputs(x, weight, freqs, positions, skip_rope=skip_rope)
     rows, groups = x.size(0), x.size(1)
     device = x.device
     kernel = load_kernel(
         device.index,
         tile_rows(rows),
-        positions.dtype == torch.int64,
+        False if skip_rope else positions.dtype == torch.int64,
         early_trigger,
         row_tile_scales,
         groups,
         fp8 is not None,
+        skip_rope,
     )
     if fp8 is not None and tuple(fp8.codes.shape) != (groups * RANK, GROUP_K):
         raise ValueError(f"fp8 wo_a codes {tuple(fp8.codes.shape)} for {groups} groups")
@@ -382,8 +405,8 @@ def fused_rope_wo_a(
         [
             _weight_map(weight) if fp8 is None else _fp8_weight_map(fp8.codes),
             _x_map(x, rows),
-            _pointer(freqs),
-            _pointer(positions),
+            ctypes.c_void_p(0) if skip_rope else _pointer(freqs),
+            ctypes.c_void_p(0) if skip_rope else _pointer(positions),
             _pointer(codes),
             _pointer(scales),
             ctypes.c_void_p(0),  # the bf16 output, unused

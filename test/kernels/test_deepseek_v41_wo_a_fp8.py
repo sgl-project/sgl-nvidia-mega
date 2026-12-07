@@ -114,3 +114,29 @@ def test_graph_replay():
         ref_c, ref_s = wo_a.fused_rope_wo_a(src.clone(), weight, freqs, pos)
         assert torch.equal(outs[0].view(torch.uint8), ref_c.view(torch.uint8)), seed
         assert torch.equal(outs[1], ref_s), seed
+
+
+@needs_gpu
+def test_skip_rope_is_identity_rope_bit_for_bit():
+    from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean
+
+    weight, _, _ = _checkpoint_wo_a(1, 23)
+    fp8 = wo_a.fp8_weight(weight)
+    x, _, _ = _inputs(6, 1, False)
+    # Include -0.0 in the RoPE slice to verify sign-preserving bitwise parity.
+    x[:, :, 512 - 64 : 512] = -0.0
+    id_freqs, id_pos = core_lean.identity_rope(6, x.device)
+    for w_fp8 in (None, fp8):
+        poison()
+        ref_c, ref_s = wo_a.fused_rope_wo_a(
+            x, weight, id_freqs, id_pos, early_trigger=True, fp8=w_fp8
+        )
+        poison()
+        got_c, got_s = wo_a.fused_rope_wo_a(
+            x, weight, early_trigger=True, fp8=w_fp8, skip_rope=True
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got_c.view(torch.uint8), ref_c.view(torch.uint8)), (
+            w_fp8 is not None
+        )
+        assert torch.equal(got_s, ref_s), w_fp8 is not None
