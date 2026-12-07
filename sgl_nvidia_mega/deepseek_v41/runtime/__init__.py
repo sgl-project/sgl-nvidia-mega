@@ -38,6 +38,7 @@ DEFAULT_ON_SLOTS = (
     "attn_q_norm_gemm",
     "attn_compressor_priority",
     "gate_route_early",
+    "router_2stage_quant",
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
@@ -422,6 +423,8 @@ def slot_reasons() -> list[str]:
         ("gate_route", "gate"),
         ("gate_route_quant", "gate_route"),
         ("gate_route_early", "gate_route"),
+        ("router_2stage_quant", "gate_route_early"),
+        ("router_2stage_quant", "gate_route_quant"),
         ("hop_a_batch2", "hop_a"),
         ("attn_qkv_a", "attn"),
         ("attn_indexer", "attn"),
@@ -615,6 +618,11 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot gate_route_early: a layer's router GEMM built to release the top-k early
         "gate_route_early": any(
             getattr(slot, "router", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot router_2stage_quant: 2-stage PDL router+quant + 1-CTA clusterless route
+        "router_2stage_quant": any(
+            getattr(slot.gemm, "router_2stage_spec", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm1_2cta: 256-thread 2-CTA/SM K=256 routed GEMM1 (107.5 KB SMEM)

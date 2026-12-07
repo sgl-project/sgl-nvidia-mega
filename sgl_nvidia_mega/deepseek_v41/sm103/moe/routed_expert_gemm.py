@@ -179,6 +179,9 @@ GEMM2_K128_MIN_CTAS = 15
 GEMM2_K128_MAX_CTAS = 64
 GEMM2_K128_SMEM_BYTES = 111616
 
+ROUTER_2STAGE_EAGER_SLOTS = 16
+ROUTER_2STAGE_CAPTURE_SLOTS = 64
+
 
 def gemm1_2cta_applies(ctas: int) -> bool:
     """Whether ``ctas`` token tiles can reach the 152-SM Wave-2 cliff (ctas >= 16)."""
@@ -738,6 +741,8 @@ class RoutedExpertGemm:
         # slot gate_route_early: the builds above with GEMM1's release moved
         # (bind_early_release), keyed by quant; empty without the slot
         self.gate_route_early_kernels: dict = {}
+        # slot router_2stage_quant: fused 2-stage PDL router MMA + quant + 1-CTA route
+        self.router_2stage_spec: Optional[tuple] = None
         # route.cu flips bit 31 of this word on every launch.
         self.barrier = torch.zeros(1, dtype=torch.int32, device=w13.device)
         self._tensors = (
@@ -1042,6 +1047,173 @@ class RoutedExpertGemm:
                 device, self.router_experts, self.top_k, quant=True, release=release
             )
         self.gate_route_early_kernels = kernels
+
+    def bind_router_2stage(self, router, release: int = 3) -> None:
+        """Slot router_2stage_quant: compile and bind 2-stage PDL router+quant+route.
+
+        Pre-allocates dedicated per-layer record pools (2-slot ping-pong per eager
+        stream, exclusive per-capture slots for CUDA graphs) so Stage 2 can safely
+        zero `record` before `griddepcontrol.wait` without ever aliasing a live
+        tensor from an earlier kernel or PyTorch's caching allocator. Falls back to
+        zero-after-wait (`stage2_safe`) if a pool is ever exhausted.
+        """
+        from sgl_nvidia_mega.deepseek_v41.sm103.moe import router_mma
+
+        if self.gate_route_quant_kernel is None:
+            raise ValueError("slot router_2stage_quant needs gate_route_quant")
+        if router.weight.data_ptr() % 32 != 0:
+            raise ValueError(
+                "slot router_2stage_quant needs 32-byte aligned router weight"
+            )
+        device = self.clamp.device.index
+        stage1_kernel, stage2_zbw_kernel = router_mma.load_router_2stage_quant(
+            device,
+            router.n,
+            router.k,
+            self.top_k,
+            router.warps,
+            router.cluster,
+            stage2_release=release,
+            zero_before_wait=True,
+        )
+        _, stage2_safe_kernel = router_mma.load_router_2stage_quant(
+            device,
+            router.n,
+            router.k,
+            self.top_k,
+            router.warps,
+            router.cluster,
+            stage2_release=release,
+            zero_before_wait=False,
+        )
+        ws_cand = router_mma.router_2stage_workspace(device)
+        max_rec_words = route_words(max_ctas(MAX_ROWS, self.top_k, self.experts))
+        eager_pool = torch.zeros(
+            (ROUTER_2STAGE_EAGER_SLOTS, 2, max_rec_words),
+            dtype=torch.int32,
+            device=self.clamp.device,
+        )
+        capture_pool = torch.zeros(
+            (ROUTER_2STAGE_CAPTURE_SLOTS, max_rec_words),
+            dtype=torch.int32,
+            device=self.clamp.device,
+        )
+        self._router_2stage_rec_eager_pool = eager_pool
+        self._router_2stage_rec_eager_streams: dict[int, tuple[int, int]] = {}
+        self._router_2stage_rec_capture_pool = capture_pool
+        self._router_2stage_rec_capture_idx = 0
+        self.router_2stage_spec = (
+            stage1_kernel,
+            stage2_zbw_kernel,
+            stage2_safe_kernel,
+            router.ctas,
+            router.cluster,
+            ws_cand,
+        )
+
+    def _router_2stage_record(self, stream: int, words: int) -> Optional[torch.Tensor]:
+        device = self._router_2stage_rec_capture_pool.device
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                idx = self._router_2stage_rec_capture_idx
+                if idx < self._router_2stage_rec_capture_pool.size(0):
+                    self._router_2stage_rec_capture_idx = idx + 1
+                    return self._router_2stage_rec_capture_pool[idx, :words]
+                return None
+        entry = self._router_2stage_rec_eager_streams.get(stream)
+        if entry is None:
+            slot = len(self._router_2stage_rec_eager_streams)
+            if slot >= self._router_2stage_rec_eager_pool.size(0):
+                return None
+            phase = 0
+        else:
+            slot, phase = entry
+        self._router_2stage_rec_eager_streams[stream] = (slot, phase ^ 1)
+        return self._router_2stage_rec_eager_pool[slot, phase, :words]
+
+    def router_2stage_quant_and_gemms(
+        self,
+        x: torch.Tensor,
+        router,
+        bias: torch.Tensor,
+        routed_scaling_factor: float,
+        num_valid: Optional[torch.Tensor],
+        alt: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
+        renormalize_epsilon: float = 0.0,
+        ids_out: Optional[torch.Tensor] = None,
+    ):
+        """Slot router_2stage_quant: 2-stage PDL router MMA + MXFP8 quant -> 1-CTA
+        clusterless top-k + route, then GEMM1 + GEMM2."""
+        rows = x.size(0)
+        device = x.device
+        stream = torch.cuda.current_stream(device).cuda_stream
+        (
+            stage1_kernel,
+            stage2_zbw_kernel,
+            stage2_safe_kernel,
+            grid_ctas,
+            launch_cluster,
+            ws_cand,
+        ) = self.router_2stage_spec
+        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+        if ids_out is not None:
+            ids = ids_out[:rows]
+        else:
+            ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        ctas = max_ctas(rows, self.top_k, self.experts)
+        permuted = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        rec_words = route_words(ctas)
+        dedicated_record = self._router_2stage_record(stream, rec_words)
+        if dedicated_record is not None:
+            record = dedicated_record
+            stage2_kernel = stage2_zbw_kernel
+        else:
+            record = torch.empty(rec_words, dtype=torch.int32, device=device)
+            stage2_kernel = stage2_safe_kernel
+        x_quant = torch.empty((rows, HIDDEN), dtype=torch.uint8, device=device)
+        x_scale = torch.empty((rows, HIDDEN // 32), dtype=torch.uint8, device=device)
+        bias_alt, input_ids, alt_token_id = alt if alt is not None else (None, None, -1)
+        _launch(
+            stage1_kernel,
+            (grid_ctas, 1, 1),
+            [
+                _pointer(x),
+                _pointer(router.weight),
+                ctypes.c_int64(x.stride(0)),
+                ctypes.c_uint32(rows),
+                _pointer(bias),
+                _null_or_pointer(bias_alt),
+                _null_or_pointer(input_ids),
+                ctypes.c_int32(
+                    input_ids is not None and input_ids.dtype == torch.int64
+                ),
+                ctypes.c_int64(alt_token_id),
+                _pointer(x_quant),
+                _pointer(x_scale),
+                _pointer(ws_cand),
+            ],
+            stream,
+            cluster=(launch_cluster, 1, 1) if launch_cluster > 1 else None,
+        )
+        _launch(
+            stage2_kernel,
+            (1, 1, 1),
+            [
+                _pointer(ws_cand),
+                ctypes.c_uint32(rows),
+                _null_or_pointer(num_valid),
+                _pointer(weights),
+                _pointer(ids),
+                ctypes.c_float(routed_scaling_factor),
+                ctypes.c_float(renormalize_epsilon),
+                _pointer(permuted),
+                _pointer(record),
+                ctypes.c_int32(self.experts),
+                ctypes.c_int32(self.route_offset),
+            ],
+            stream,
+        )
+        return self._gemms(x_quant, x_scale, record, ctas), weights, permuted, ids
 
     def serves_gate_route(self, rows: int, input_ids=None) -> bool:
         """Slot gate_route takes this call: 1-8 rows, and every launched row has a token
