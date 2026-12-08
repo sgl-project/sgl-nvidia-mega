@@ -23,7 +23,9 @@ bit-identical to ``mxfp8_quantize`` of the BF16 output, without its launch.
 
 from __future__ import annotations
 
+import ctypes
 import math
+from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -47,13 +49,13 @@ from flashinfer.quantization.quantization_cute_dsl_utils import (
     ue8m0_to_inv_scale_fast,
 )
 
+from sgl_nvidia_mega.common import jit
 from sgl_nvidia_mega.common.sync import (
     NEGATIVE_ZERO_BF16_BITS,
     NEGATIVE_ZERO_BF16_PAIR,
     QUAD_BF16,
     VEC_BF16,
     WARP_SIZE,
-    bf16x4_to_packed_u32x2,
     bf16x8_to_packed_u32x4,
     current_cu_stream,
     f32_to_bf16_bits,
@@ -66,7 +68,6 @@ from sgl_nvidia_mega.common.sync import (
     load_volatile_u32,
     make_fake_dynamic_compact_tensor,
     map_shared_to_peer,
-    packed_u32x2_to_bf16x4,
     packed_u32x4_to_bf16x8,
     sanitize_negative_zero_u32x2,
     sanitize_negative_zero_u32x4,
@@ -400,273 +401,54 @@ class _SharedOnlyPublishDeviceKernel:
                 cute.arch.griddepcontrol_launch_dependents()
 
 
-class _QuadFinalizePublishDeviceKernel:
-    def __init__(
-        self,
-        *,
-        hidden: int,
-        top_k: int,
-        tp: int,
-        rank: int,
-        capacity_m: int,
-        threads: int,
-        routed_scaling_factor: float,
-        include_shared_expert: bool,
-        load_shared_expert_before_pdl: bool,
-        enable_pdl: bool,
-        prefetch_group: int,
-        fp32_weights: bool = False,
-        round_routed: bool = False,
-        trigger_after_wait: bool = False,
-    ) -> None:
-        if hidden <= 0 or hidden % QUAD_BF16:
-            raise ValueError("hidden must be a positive multiple of 4")
-        self.hidden = hidden
-        self.top_k = top_k
-        self.tp = tp
-        self.rank = rank
-        self.capacity_m = capacity_m
-        self.threads = threads
-        self.routed_scaling_factor = routed_scaling_factor
-        self.fragments = hidden // QUAD_BF16
-        self.ctas_per_token = math.ceil(self.fragments / threads)
-        self.include_shared_expert = include_shared_expert
-        self.load_shared_expert_before_pdl = load_shared_expert_before_pdl
-        self.enable_pdl = enable_pdl
-        self.prefetch_group = prefetch_group
-        self.prefetch_groups = (top_k + prefetch_group - 1) // prefetch_group
-        self.fp32_weights = fp32_weights
-        self.round_routed = round_routed
-        # the consumer's prologue overlaps this kernel; its griddepcontrol.wait
-        # still waits for this whole grid, so what it reads is unchanged
-        self.trigger_after_wait = trigger_after_wait
+_FINALIZE_PUBLISH_SOURCE = (
+    Path(__file__).resolve().parent / "src" / "finalize_publish.cu"
+)
+_FINALIZE_PUBLISH_THREADS = 128
+_FINALIZE_PUBLISH_NVRTC_OPTIONS = ("-std=c++17",)
+_FINALIZE_PUBLISH_CACHE: dict[tuple[int, int, int, bool], jit.Kernel] = {}
 
-    def smem_size_in_bytes(self) -> int:
-        return self.top_k * 8 + 16
 
-    @cute.jit
-    def __call__(
-        self,
-        routed_output: cute.Tensor,
-        expert_weights: cute.Tensor,
-        permuted_indices: cute.Tensor,
-        shared_output: cute.Tensor,
-        stage_state: cute.Tensor,
-        contribution_mailbox_multicast_address: Int64,
-        m: Int32,
-        stream: cuda.CUstream,
-    ) -> None:
-        self.kernel(
-            routed_output,
-            expert_weights,
-            permuted_indices,
-            shared_output,
-            stage_state,
-            contribution_mailbox_multicast_address,
-        ).launch(
-            grid=(m * self.ctas_per_token, 1, 1),
-            block=(self.threads, 1, 1),
-            smem=self.smem_size_in_bytes(),
-            stream=stream,
-            use_pdl=self.enable_pdl,
+def _load_finalize_publish(
+    device: torch.device,
+    hidden: int,
+    top_k: int,
+    trigger_after_wait: bool,
+) -> jit.Kernel:
+    """Compile (cached) and load the 128-bit SM100-family MoE finalize-publish kernel."""
+    if hidden <= 0 or hidden % VEC_BF16:
+        raise ValueError("hidden must be a positive multiple of 8")
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, hidden, top_k, trigger_after_wait)
+    cached = _FINALIZE_PUBLISH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.cuda.device(dev_idx):
+        torch.zeros(1, device=device)  # ensure primary context is active
+        major, minor = torch.cuda.get_device_capability(dev_idx)
+        arch = f"sm_{major}{minor}a"
+        options = _FINALIZE_PUBLISH_NVRTC_OPTIONS + (
+            f"-DFP_HIDDEN={hidden}",
+            f"-DFP_TOP_K={top_k}",
+            f"-DFP_THREADS={_FINALIZE_PUBLISH_THREADS}",
+            f"-DFP_TRIGGER_AFTER_WAIT={int(trigger_after_wait)}",
         )
-
-    @cute.kernel
-    def kernel(
-        self,
-        routed_output: cute.Tensor,
-        expert_weights: cute.Tensor,
-        permuted_indices: cute.Tensor,
-        shared_output: cute.Tensor,
-        stage_state: cute.Tensor,
-        contribution_mailbox_multicast_address: Int64,
-    ) -> None:
-        block, _, _ = cute.arch.block_idx()
-        tidx, _, _ = cute.arch.thread_idx()
-        token = block // self.ctas_per_token
-        cta_in_token = block % self.ctas_per_token
-        fragment = cta_in_token * self.threads + tidx
-
-        smem = cutlass.utils.SmemAllocator()
-        staged_indices = smem.allocate_array(Int32, self.top_k)
-        staged_weights = smem.allocate_array(Float32, self.top_k)
-        staged_stage = smem.allocate_array(Uint32, 1)
-        if cutlass.const_expr(self.enable_pdl):
-            # the routing metadata comes from the kernels this one depends on
-            cute.arch.griddepcontrol_wait()
-            if cutlass.const_expr(self.trigger_after_wait):
-                cute.arch.griddepcontrol_launch_dependents()
-        if tidx == 0:
-            cute.arch.store(
-                staged_stage.llvm_ptr,
-                load_volatile_u32(stage_state.iterator + NEXT_STAGE),
-            )
-        metadata_index = Int32(tidx)
-        while metadata_index < Int32(self.top_k):
-            element = Int64(token) * self.top_k + Int64(metadata_index)
-            row = cute.arch.load(
-                (permuted_indices.iterator + element).llvm_ptr,
-                Int32,
-            )
-            if cutlass.const_expr(self.fp32_weights):
-                weight = cute.arch.load(
-                    (expert_weights.iterator + element).llvm_ptr,
-                    Float32,
-                )
-            else:
-                weight = load_global_bf16_as_f32(
-                    Int64((expert_weights.iterator + element).toint())
-                )
-            if cutlass.const_expr(self.routed_scaling_factor != 1.0):
-                weight = weight * Float32(self.routed_scaling_factor)
-            if row == Int32(-1):
-                weight = Float32(0.0)
-            cute.arch.store(
-                (staged_indices + metadata_index).llvm_ptr,
-                row,
-            )
-            cute.arch.store(
-                (staged_weights + metadata_index).llvm_ptr,
-                weight,
-            )
-            metadata_index = metadata_index + self.threads
-        cute.arch.barrier()
-
-        if cutlass.const_expr(self.include_shared_expert):
-            shared_values = cute.make_rmem_tensor(
-                cute.make_layout((QUAD_BF16,)), BFloat16
-            )
-            shared_values.fill(BFloat16(0.0))
-            if cutlass.const_expr(self.load_shared_expert_before_pdl):  # noqa: SIM102
-                if fragment < self.fragments:
-                    shared_element = (
-                        Int64(token) * self.hidden + Int64(fragment) * QUAD_BF16
-                    )
-                    shared_pointer = cute.make_ptr(
-                        BFloat16,
-                        (shared_output.iterator + shared_element).llvm_ptr,
-                        cute.AddressSpace.gmem,
-                        assumed_align=8,
-                    )
-                    shared_values.store(
-                        packed_u32x2_to_bf16x4(load_global_u32x2(shared_pointer))
-                    )
-
-        if cutlass.const_expr(  # noqa: SIM102
-            self.include_shared_expert and not self.load_shared_expert_before_pdl
-        ):
-            if fragment < self.fragments:
-                shared_element = (
-                    Int64(token) * self.hidden + Int64(fragment) * QUAD_BF16
-                )
-                shared_pointer = cute.make_ptr(
-                    BFloat16,
-                    (shared_output.iterator + shared_element).llvm_ptr,
-                    cute.AddressSpace.gmem,
-                    assumed_align=8,
-                )
-                shared_values.store(
-                    packed_u32x2_to_bf16x4(load_global_u32x2(shared_pointer))
-                )
-
-        stage = cute.arch.load(staged_stage.llvm_ptr, Uint32)
-        if fragment < self.fragments:
-            accumulator = cute.make_rmem_tensor(cute.make_layout((QUAD_BF16,)), Float32)
-            accumulator.fill(Float32(0.0))
-            if cutlass.const_expr(self.prefetch_group == 1):
-                for k in cutlass.range_constexpr(self.top_k):
-                    row = cute.arch.load((staged_indices + k).llvm_ptr, Int32)
-                    weight = cute.arch.load(
-                        (staged_weights + k).llvm_ptr,
-                        Float32,
-                    )
-                    if row != Int32(-1):
-                        source_element = (
-                            Int64(row) * self.hidden + Int64(fragment) * QUAD_BF16
-                        )
-                        source_pointer = cute.make_ptr(
-                            BFloat16,
-                            (routed_output.iterator + source_element).llvm_ptr,
-                            cute.AddressSpace.gmem,
-                            assumed_align=8,
-                        )
-                        accumulator.store(
-                            accumulator.load()
-                            + packed_u32x2_to_bf16x4(
-                                load_global_u32x2(source_pointer)
-                            ).to(Float32)
-                            * weight
-                        )
-            else:
-                inputs = cute.make_rmem_tensor(
-                    cute.make_layout((self.prefetch_group, 2)),
-                    Uint32,
-                )
-                inputs.fill(Uint32(0))
-                for group in cutlass.range_constexpr(self.prefetch_groups):
-                    for item in cutlass.range_constexpr(self.prefetch_group):
-                        k = group * self.prefetch_group + item
-                        if cutlass.const_expr(k < self.top_k):
-                            row = cute.arch.load(
-                                (staged_indices + k).llvm_ptr,
-                                Int32,
-                            )
-                            for word in cutlass.range_constexpr(2):
-                                inputs[item, word] = Uint32(0)
-                            if row != Int32(-1):
-                                source_element = (
-                                    Int64(row) * self.hidden
-                                    + Int64(fragment) * QUAD_BF16
-                                )
-                                source_pointer = cute.make_ptr(
-                                    BFloat16,
-                                    (routed_output.iterator + source_element).llvm_ptr,
-                                    cute.AddressSpace.gmem,
-                                    assumed_align=8,
-                                )
-                                source = load_global_u32x2(source_pointer)
-                                for word in cutlass.range_constexpr(2):
-                                    inputs[item, word] = source[word]
-                    for item in cutlass.range_constexpr(self.prefetch_group):
-                        k = group * self.prefetch_group + item
-                        if cutlass.const_expr(k < self.top_k):
-                            source = cute.make_rmem_tensor(
-                                cute.make_layout((2,)),
-                                Uint32,
-                            )
-                            for word in cutlass.range_constexpr(2):
-                                source[word] = inputs[item, word]
-                            accumulator.store(
-                                accumulator.load()
-                                + packed_u32x2_to_bf16x4(source.load()).to(Float32)
-                                * cute.arch.load(
-                                    (staged_weights + k).llvm_ptr,
-                                    Float32,
-                                )
-                            )
-            result = accumulator.load()
-            if cutlass.const_expr(self.round_routed):
-                result = result.to(BFloat16).to(Float32)
-            if cutlass.const_expr(self.include_shared_expert):
-                result = result + shared_values.load().to(Float32)
-            result_packed = bf16x4_to_packed_u32x2(result.to(BFloat16))
-            packed = sanitize_negative_zero_u32x2(result_packed)
-            mailbox_element = (
-                (Int64(stage) * self.tp + self.rank) * self.capacity_m + Int64(token)
-            ) * self.hidden + Int64(fragment) * QUAD_BF16
-            stmc_bf16x4(
-                contribution_mailbox_multicast_address + mailbox_element * 2,
-                packed,
-            )
-
-        if block == 0 and tidx == 0:
-            store_global_u32(
-                stage_state.iterator + ACTIVE_STAGE,
-                stage,
-            )
-        if cutlass.const_expr(self.enable_pdl and not self.trigger_after_wait):
-            cute.arch.barrier()
-            cute.arch.griddepcontrol_launch_dependents()
+        cubin = jit.compile_source(
+            _FINALIZE_PUBLISH_SOURCE.read_text(),
+            "finalize_publish",
+            arch,
+            options,
+        )
+        kernel = jit.load(
+            cubin,
+            "dsv41_finalize_publish_v4",
+            (_FINALIZE_PUBLISH_THREADS, 1, 1),
+            0,
+        )
+    _FINALIZE_PUBLISH_CACHE[key] = kernel
+    return kernel
 
 
 class _LamportMHCDeviceKernel:
@@ -1300,6 +1082,10 @@ class AllReduceMHC:
         # ``mark_published``); the next ``__call__`` then only collects.
         self._published: torch.Tensor | None = None
         device = torch.device(device)
+        self._device = device
+        self._finalize_ctas_per_token = math.ceil(
+            (hidden // VEC_BF16) / _FINALIZE_PUBLISH_THREADS
+        )
 
         # FlashInfer's LL_ALL_REDUCE_GB300_TP{4,8}_H5120 and
         # LL_FINALIZE_..._H5120_K* presets: a cluster of 5 x 128 threads covers
@@ -1326,51 +1112,16 @@ class AllReduceMHC:
                 current_cu_stream(),
             )
 
-            def compile_finalize_publish(trigger_after_wait: bool):
-                return cute.compile(
-                    _QuadFinalizePublishDeviceKernel(
-                        hidden=hidden,
-                        top_k=top_k,
-                        tp=tp,
-                        rank=rank,
-                        capacity_m=capacity,
-                        threads=128,
-                        # DSV4.1's router folds the scale into the weights.
-                        routed_scaling_factor=1.0,
-                        include_shared_expert=True,
-                        load_shared_expert_before_pdl=False,
-                        enable_pdl=True,
-                        prefetch_group=top_k,
-                        fp32_weights=True,
-                        # SGLang's order: the routed sum rounds to BF16 before the
-                        # shared-expert add, as its unfused finalize returns it.
-                        round_routed=True,
-                        trigger_after_wait=trigger_after_wait,
-                    ),
-                    make_fake_dynamic_compact_tensor(
-                        BFloat16, alignment=16, divisibility=hidden
-                    ),
-                    make_fake_dynamic_compact_tensor(
-                        Float32, alignment=4, divisibility=top_k
-                    ),
-                    make_fake_dynamic_compact_tensor(
-                        Int32, alignment=4, divisibility=top_k
-                    ),
-                    make_fake_dynamic_compact_tensor(
-                        BFloat16, alignment=16, divisibility=hidden
-                    ),
-                    make_fake_compact_tensor(Int32, (2,), assumed_align=4),
-                    Int64(0),
-                    Int32(capacity),
-                    current_cu_stream(),
-                )
-
-            self._finalize_publish = compile_finalize_publish(False)
+            self._finalize_publish = _load_finalize_publish(
+                device, hidden, top_k, trigger_after_wait=False
+            )
             # slot hop_b_quad_trigger: the trigger-after-wait variant at up to
             # publish_trigger_max_rows rows only; wider rows keep the end trigger
             self._publish_trigger_max_rows = publish_trigger_max_rows
             self._finalize_publish_early = (
-                compile_finalize_publish(True) if publish_trigger_max_rows > 0 else None
+                _load_finalize_publish(device, hidden, top_k, trigger_after_wait=True)
+                if publish_trigger_max_rows > 0
+                else None
             )
             # Stand-ins for the MXFP8 outputs of the unquantized variant,
             # which never touches them.
@@ -1510,6 +1261,13 @@ class AllReduceMHC:
             # Every slot starts as the Lamport sentinel, BF16 negative zero.
             self._mailbox.view(torch.int16).fill_(-32768)
             self._stage_state = torch.zeros(2, dtype=torch.int32, device=device)
+            self._fp_static_args = (
+                jit.pointer(self._stage_state),
+                ctypes.c_uint64(self._multicast),
+                ctypes.c_int32(self.rank),
+                ctypes.c_int32(self.tp),
+                ctypes.c_int32(self.capacity),
+            )
             torch.accelerator.synchronize()
         dist.barrier(group=group)
 
@@ -1620,17 +1378,25 @@ class AllReduceMHC:
             if m <= self._publish_trigger_max_rows
             else self._finalize_publish
         )
-        finalize_publish(
-            to_cute_dynamic(gemm2_permuted.flatten(), 16, divisibility=hidden),
-            to_cute_dynamic(expert_weights.flatten(), 4, divisibility=top_k),
-            to_cute_dynamic(
-                expanded_idx_to_permuted_idx.flatten(), 4, divisibility=top_k
-            ),
-            to_cute_dynamic(shared_output.flatten(), 16, divisibility=hidden),
-            to_cute(self._stage_state, 4),
-            Int64(self._multicast),
-            Int32(m),
-            current_cu_stream(),
+        if not gemm2_permuted.is_contiguous():
+            gemm2_permuted = gemm2_permuted.contiguous()
+        if not expert_weights.is_contiguous():
+            expert_weights = expert_weights.contiguous()
+        if not expanded_idx_to_permuted_idx.is_contiguous():
+            expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.contiguous()
+        if not shared_output.is_contiguous():
+            shared_output = shared_output.contiguous()
+        jit.launch(
+            finalize_publish,
+            (m * self._finalize_ctas_per_token, 1, 1),
+            [
+                jit.pointer(gemm2_permuted),
+                jit.pointer(expert_weights),
+                jit.pointer(expanded_idx_to_permuted_idx),
+                jit.pointer(shared_output),
+                *self._fp_static_args,
+            ],
+            torch.cuda.current_stream(self._device).cuda_stream,
         )
         if collapse:
             return self._collect_collapse(residual, post, comb, pre, m)
