@@ -85,6 +85,16 @@ __device__ __forceinline__ uint64_t EvictFirstPolicy() {
   return policy;
 }
 
+// Streaming 32-byte weight load covering both k-block fragment halves of a lane's span.
+__device__ __forceinline__ void LoadWeight32(uint8_t const* address, uint4& lo, uint4& hi) {
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v8.u32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+      : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+        "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+      : "l"(address), "l"(EvictFirstPolicy()));
+}
+
 // Streaming 16-byte weight load: bypass L1 allocation, ask L2 to fetch the
 // surrounding 256 bytes, which the next unrolled span of the same warp reads, and
 // mark the lines first to be evicted.
@@ -244,8 +254,7 @@ __device__ __forceinline__ void LoadWarpWeights(WarpWeights<kSpans>& w,
 #pragma unroll
   for (int i = 0; i < kSpans; ++i) {
     if (i < warp_spans) {
-      w.low[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024);
-      w.high[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024 + 16);
+      d41::LoadWeight32(tile_weight + static_cast<int64_t>(i) * 1024, w.low[i], w.high[i]);
       w.block_scales[i] = *reinterpret_cast<const uint16_t*>(tile_scales + 2 * i);
     }
   }
@@ -542,8 +551,7 @@ __device__ __forceinline__ void BatchedFxProjPublishS1N48(
         weight_scales + static_cast<int64_t>(tile / 2) * (k / d41::kBlockValues) + 2 * first_span;
 #pragma unroll
     for (int32_t i = 0; i < kS1WarpSpans; ++i) {
-      w.low[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024);
-      w.high[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024 + 16);
+      d41::LoadWeight32(tile_weight + static_cast<int64_t>(i) * 1024, w.low[i], w.high[i]);
       w.block_scales[i] = *reinterpret_cast<uint16_t const*>(tile_scales + 2 * i);
     }
   }
