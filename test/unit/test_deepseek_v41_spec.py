@@ -87,11 +87,8 @@ def test_the_documented_setup_is_accepted():
 
 @pytest.mark.parametrize(
     "digest",
-    [
-        "118744bf9553da5fcbf6504739d499ec208dcf2034d473799ec11661e1313280",
-        "c9d16930cc99c98d2de57e10882f52611a784268ba497b2b10d613a935a5596c",
-    ],
-    ids=["flashinfer-0.7.0-0.7.2", "flashinfer-0.7.3"],
+    ["340e7ddc73a755b0a013e049a57e992e16a7d3d1f51bdeb45d0ceb9f86c502c2"],
+    ids=["flashinfer-0.7.6.post1"],
 )
 def test_known_flashinfer_gemm_sources_are_accepted(digest):
     with (
@@ -101,7 +98,15 @@ def test_known_flashinfer_gemm_sources_are_accepted(digest):
         assert spec.toolchain_reasons() == []
 
 
-@pytest.mark.parametrize("digest", ["0" * 64, "missing"])
+@pytest.mark.parametrize(
+    "digest",
+    [
+        "0" * 64,
+        "missing",
+        # 0.7.3-0.7.5.post1: the epilogues wait on barriers only 0.7.6's base warps arm
+        "c9d16930cc99c98d2de57e10882f52611a784268ba497b2b10d613a935a5596c",
+    ],
+)
 def test_unknown_or_missing_flashinfer_gemm_source_is_refused(digest):
     with (
         patch.object(spec, "flashinfer_ll_gemm_digest", return_value=digest),
