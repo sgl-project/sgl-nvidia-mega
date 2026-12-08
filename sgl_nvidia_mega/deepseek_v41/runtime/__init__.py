@@ -65,12 +65,12 @@ DEFAULT_ON_SLOTS = (
     # poll, so their prologues and weight loads overlap the poll (bitwise; attention TP8)
     "hop_a_start_trigger",
     # draft_moe_front (dsv41_moe_front): the DSpark draft stages' router GEMM,
-    # top-k, route record and routed-input quant in one launch (bitwise; the TP4 decode
-    # shape on Rubin)
+    # top-k, route record and routed-input quant in one launch (bitwise; on Rubin at the
+    # TP4 decode shape and at attention TP8 with the MoE at TP8)
     "draft_moe_front",
     # moe_front (dsv41_moe_front): the target MoE layers' router GEMM, top-k,
-    # route record and routed-input quant in one launch (bitwise; the TP4 decode shape on
-    # Rubin)
+    # route record and routed-input quant in one launch (bitwise; on Rubin at the TP4
+    # decode shape and at attention TP8 with the MoE at TP8)
     "moe_front",
     # measured in the TP4 decode stack on Rubin (TP4_DECODE_DEFAULT_SLOTS), and at
     # attention TP8 with the routed experts at MoE TP8 (TP8_MOE_TP8_DEFAULT_SLOTS)
@@ -122,9 +122,8 @@ TP8_LOCAL_HEADS = 8
 # mode. Served together there, at 1-8 requests of 6 rows (6-48 rows), as the tuned slot
 # list: moe_persistent 1-6 % per step faster, moe_seam on it a further 0.5-1.6 %, and
 # moe_front with draft_moe_front about 4 % at batch 1; all bitwise. At attention TP8 a
-# default start leaves moe_front and draft_moe_front off and takes moe_persistent and
-# moe_seam only with the routed experts at MoE TP8 (TP8_MOE_TP8_DEFAULT_SLOTS; listed,
-# all four run at any shape they build at). All four are
+# default start takes all four only with the routed experts at MoE TP8
+# (TP8_MOE_TP8_DEFAULT_SLOTS; listed, all four run at any shape they build at). All four are
 # SM107_ONLY_SLOTS, so off Rubin a default start declines them. Wider calls never reach
 # them: the pair serves 1-48 rows, the seam hop B's widths, the fronts 1-8 rows.
 TP4_DECODE_DEFAULT_SLOTS = frozenset(
@@ -136,9 +135,18 @@ TP4_DECODE_MOE_PADDED = 640
 # with the routed experts at MoE TP8 (FlashInfer's padded intermediate width 384), keyed
 # by that shape as the TP4 decode shape is: in the batch-1 stack at attention TP8 the
 # persistent pair with its K64 MMA measured 4.3 % per step faster, and moe_seam on it a
-# further 0.7 % (n=2); both bitwise. At attention TP8 with the MoE at TP4 x EP2 (padded
-# 640), or a MoE shape not known, a default start leaves them off. SM107_ONLY_SLOTS.
-TP8_MOE_TP8_DEFAULT_SLOTS = frozenset({"moe_persistent", "moe_seam"})
+# further 0.7 % (n=2); both bitwise. moe_front and draft_moe_front (bitwise) launch
+# each MoE layer's router chain once instead of twice, target and draft: in the same
+# stack with DSpark at one request, an A/B that added them with two other changes was
+# 2.6 % per step faster (n=4), and its step profile puts about 1.9 % of the step on
+# the fronts' router-chain kernels. The target's verify (6 rows at one request) and
+# the draft's stages (5 rows) are within the 1-8 rows the fronts serve, and their
+# routers ((384, 6) and (128, 3)) have front builds at any padded width. At attention
+# TP8 with the MoE at TP4 x EP2 (padded 640), or a MoE shape not known, a default
+# start leaves all four off. SM107_ONLY_SLOTS.
+TP8_MOE_TP8_DEFAULT_SLOTS = frozenset(
+    {"moe_persistent", "moe_seam", "moe_front", "draft_moe_front"}
+)
 TP8_MOE_TP8_PADDED = 384
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
 # attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a

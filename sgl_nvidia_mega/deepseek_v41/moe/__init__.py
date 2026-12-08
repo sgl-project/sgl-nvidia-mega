@@ -66,7 +66,8 @@ def build(model, ctx, group) -> routed.Bound:
         return routed.Bound(reason="stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     # slot moe_front: the target layers' router, top-k, route record and
     # routed-input quant in one launch (default_takes: a default start takes it on Rubin
-    # at the TP4 decode shape only, TP4_DECODE_DEFAULT_SLOTS)
+    # at the TP4 decode shape and at attention TP8 with the MoE at TP8,
+    # TP4_DECODE_DEFAULT_SLOTS and TP8_MOE_TP8_DEFAULT_SLOTS)
     front = "moe_front" in SLOTS and default_takes(
         "moe_front", *decode_shape(target_layers(model))
     )
