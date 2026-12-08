@@ -215,6 +215,8 @@ class StepCompressor:
             lid = fused_compress_index_k.layout_id(kv_layout)
             use_fused_compress_ik = (
                 ik_page_bytes % fused_index_k.SLOT_BYTES == 0
+                and kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+                and kv_cache.is_contiguous()
                 and indexer.wk.bias is None
                 and indexer.wk.weight.dtype == torch.bfloat16
                 and fused_compress_index_k.supports(

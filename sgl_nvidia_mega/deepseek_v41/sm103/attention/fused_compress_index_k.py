@@ -168,7 +168,10 @@ def fused_compress_index_k(
         raw_out_loc.dtype in (torch.int32, torch.int64) and raw_out_loc.is_contiguous()
     )
     assert ik_loc.dtype == torch.int64 and ik_loc.is_contiguous()
-    assert kv_cache.dtype == torch.uint8 and kv_cache.is_contiguous()
+    assert (
+        kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and kv_cache.is_contiguous()
+    )
     assert ik_cache.dtype == torch.uint8 and ik_cache.is_contiguous()
     ik_page_bytes = ik_cache.shape[1]
     assert ik_page_bytes % IK_SLOT_BYTES == 0
