@@ -60,6 +60,8 @@ PINS = {
         # SGLang 11249fb5: the forwards add the Hopper-only paths (rows / glue.*, all off on other GPUs); sgl_shims splits
         # this revision with the *_rows functions
         "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 51d9f3de: only post_load_weights changes (layer 0's input-norm weight kept in FP32 off Hopper)
+        "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
     ),
     "sglang/srt/layers/muse_spark_layers.py": (
         "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",

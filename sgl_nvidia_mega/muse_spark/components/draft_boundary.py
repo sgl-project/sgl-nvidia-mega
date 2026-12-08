@@ -66,7 +66,13 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("DFlashAttention", "_is_npu", "_muse_gfx95_like"),
+    # muse_gfx95_like: dflash.py imports it from speculative/dflash_candidate_topk.py (sgl-project/sglang#55936);
+    # _muse_gfx95_like before that
+    "srt/models/dflash.py": (
+        "DFlashAttention",
+        "_is_npu",
+        "muse_gfx95_like|_muse_gfx95_like",
+    ),
     "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
     "srt/layers/linear.py": ("ReplicatedLinear",),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
@@ -100,11 +106,19 @@ PINS = {
     "sglang/srt/models/dflash.py": (
         "34caa778612fb687c067a3bcdd0d80c5fbef988a9057ddeb133ddd5b5d35fed6",
         "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
+        # SGLang 51d9f3de: Q roped into its own buffer (same values handed to the backend); candidate top-k moved out
+        "4bb8aec43b17d702116a82f981c6f90c6ee1101330dfed85d125db6c17766d6f",
     ),
-    "sglang/srt/layers/linear.py": "8e8cc216c3153d05ac719f63c31ee9ddb19a82636172e1f650c6183440c5ca9e",
+    "sglang/srt/layers/linear.py": (
+        "8e8cc216c3153d05ac719f63c31ee9ddb19a82636172e1f650c6183440c5ca9e",
+        # SGLang 51d9f3de: in symmetric memory a bias is added after the GEMM; the boundary runs that same forward
+        "e5d12b1b59266db015f6a8db41a0caa34b3d58365f0a24412c182e424bd16268",
+    ),
     "sglang/srt/distributed/parallel_state.py": (
         "621a6deea93926dfec467d35c8cd555438a68dc945ced0457b47190eb733a11e",
         "86d9a936f9e6b19defbae695a16ce55be54e9f7486d596b133c8bf265d045ff0",
+        # SGLang 51d9f3de: XPU all-reduce record and a push-comm reset at teardown only
+        "e1985d046a0c69bbf24a90745a4f627b350e8f1a64a2c1782d4d734083722933",
     ),
     "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": (
         "2a599c86cec5dd5eb0e4d443ce9192a8db980b131f5014df66590519017f5cf0",
@@ -118,11 +132,19 @@ PINS = {
     "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
     "sglang/kernels/jit/include/sgl_kernel/vec.cuh": "d8a34fa6bdf7bce6c3d68345aa5cda97fa793187365a57767ce29a5625ecf7f1",
     "sglang/kernels/jit/include/sgl_kernel/warp.cuh": "264e64c3f386a70de938ed831f05f7a5f3c4b3ed9cfea58e1fbad433a8f860db",
-    "sglang/srt/layers/layernorm.py": "83a1ffb2cfbbc9bbf12e32f73358114cb031a4678394fc04957a42c5015a8d34",
+    "sglang/srt/layers/layernorm.py": (
+        "83a1ffb2cfbbc9bbf12e32f73358114cb031a4678394fc04957a42c5015a8d34",
+        # SGLang 51d9f3de: AITER flags read through use_aiter() (ROCm only)
+        "8a82b8c82696f6aee8d24db5ecc7536b6dc666b92e2d84b57f573efce0416ad9",
+    ),
     "sglang/kernels/ops/layernorm/norm.py": "69f1aa9fa8cf9cd085f68953ce39949e40dd213963fc25210a1a778b507b50fa",
     "sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh": "7258cf021d9a9cfb2384bdeba20e01f254fd9d0b111a24c3d5828aaec8d2e9ac",
     "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
-    "sglang/kernels/ops/attention/table_qk_norm_rope.py": "73f54e915e4acb814d447a4d4cba3288aa94e8925904e1ad7e4e1aa20a1eddb2",
+    "sglang/kernels/ops/attention/table_qk_norm_rope.py": (
+        "73f54e915e4acb814d447a4d4cba3288aa94e8925904e1ad7e4e1aa20a1eddb2",
+        # SGLang 51d9f3de: optional q_out (Q stored to its own rows); same arithmetic
+        "4ddfcb4fedf04af4c15d700b68fcc1b56964df866411e553e288ad8c805551d9",
+    ),
     "sglang/srt/layers/moe/utils.py": (
         "6b38a0a23acbba4df2b12a58757209b6c50bebec59b42909c908134a0263cea8",
         "8f99d433a91690a59aeab976e2727cd1d1b0e7c0a794efdf0d0f4c72aaf31442",
@@ -130,11 +152,15 @@ PINS = {
     "sglang/srt/speculative/dflash_utils.py": (
         "3f8f2b53947447792f44eaa8f93f73ab21638457cc44fd165bc3d10956a1bb24",
         "a60b899a620cc649fbcae6a7521c28f982e2261b8fca3a4773340fa77cddd355",
+        # SGLang 51d9f3de: the verify mask policy resolves the backend with resolve() (not used here)
+        "f0c8ead6c08ff3b8b9440a123ee1d1de17ae4afa1d11e651cbc19b843d8ad5e3",
     ),
     "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
     "sglang/srt/layers/quantization/unquant.py": (
         "49a49b25c42438d47d9ec58dd2944b0bade0dc5e45c45912eb48897e846dd84f",
         "28fb838441bc80bdbaffe33e320ae7a5b53a382b0ff54ef0b6c6652d42a52447",
+        # SGLang 51d9f3de: AITER flag read through use_aiter() (ROCm only)
+        "69ceecffc0584079a8f00edccb0726e71f56c5ede11ab4939c1032e4cb1a0884",
     ),
 }
 
@@ -434,7 +460,9 @@ def _qk_eligible(model, flag_name: str = "draft_qk") -> bool:
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     # the ROCm Muse path writes K / V into rows of their own (kv_out), which this query/key call does not
-    if d._is_npu or d._muse_gfx95_like:
+    if d._is_npu or getattr(
+        d, "muse_gfx95_like", getattr(d, "_muse_gfx95_like", False)
+    ):
         return False
     for ly in model.layers:
         a = ly.self_attn

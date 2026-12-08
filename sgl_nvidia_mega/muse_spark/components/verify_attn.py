@@ -147,18 +147,24 @@ PINS = {
         # SGLang 11249fb5: the forwards add the Hopper-only paths (rows / glue.*, all off on other GPUs); sgl_shims splits
         # this revision with the *_rows functions
         "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 51d9f3de: only post_load_weights changes (layer 0's input-norm weight kept in FP32 off Hopper)
+        "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
     ),
     "sglang/srt/layers/attention/trtllm_mha_backend.py": (
         "566d1031d644f71a8adb84d1e2a1581d3a6d1c3cac1e507451ac4cf034c39da4",
         "07223cbf82ab5ac14fcbaa9a47a8351132991016bae66c122bf09762ed8ed646",
         # SGLang daba845f: same verify metadata, page tables and bmm scales; full-attention KV split scope off by default
         "2a9cb7fa228274a2d72f2d0c2d521c729235ddbfc220cba20c7665825b4c4039",
+        # SGLang 51d9f3de: ENCODER_ONLY verify rows of a fused draft may read the window page table (no such layer here)
+        "a8f47c0d9bf015271169a9fd591c9fb31139f9c3335e240de8fa459f34fa43e2",
     ),
     "sglang/srt/layers/radix_attention.py": (
         "df6e94b67b61feb4f8e3a7b1fdb0c0444cc56e4bf9d90a622e028bddff31619e",
         "56a6acb0aaeb78c7c9bb8d1d78e5a23ac51fa35436b993aeb5a630cc9f285ff0",
         # SGLang daba845f: same eager-attention diversion rule
         "f68835660cdf5a7852fde037b706278619b05fcb2d738e5abf69f1f4b275d54b",
+        # SGLang 51d9f3de: forward takes optional positions for RoPE (this model passes none); same diversion rule
+        "ebb5a505ff3ac10433a360511c64bfaba2b8efb0dfdfa381bec4b71c96515ce5",
     ),
     "sglang/srt/layers/attention/base_attn_backend.py": (
         "66803e0026f90cdeced7471ca3e28ca1949229f06e6e627450f5a2598f4b1de8",
@@ -167,6 +173,8 @@ PINS = {
         "774e5b5ce6592d2f09e24dceebd14b1ec66a9c40f8bd2e553202922f2e255efd",
         # SGLang 11249fb5: adds low_ratio_decode_index_positions only (indexer models); AttentionBackend.forward unchanged
         "dbdf7dc015eb04d853ad9bdfeefcfd2d454f0eec9f2435bd0c4947f80adda002",
+        # SGLang 51d9f3de: adds resolve() and stage_draft_extend_metadata() only; AttentionBackend.forward unchanged
+        "95bb8a6516a1ff769284b9a338d11c106570b39bafc50f4f33fd8580b930019c",
     ),
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": (
         "99ed08f1f35bbd4174c4a40becfc7978b7a5ba0a055818e79470254e5c8a2b67",

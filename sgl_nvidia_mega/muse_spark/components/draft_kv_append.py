@@ -57,6 +57,8 @@ PINS = {
         # SGLang 11249fb5: _append_target_hidden_fused unchanged; the append helpers run in draft_model_scope(); Domino-
         # corrector additions only, behind draft_model.corrector
         "188d567e5f709733f83b102c974b09d68ec924aa0abe2d67d95c970e239d12ee",
+        # SGLang 51d9f3de: verify / projection / fused KV append unchanged; adds the DFlash2 fused selection (draft step)
+        "337482adadd8af0693957f400c48e2a8b7e47d0694aa8123a39956933f347913",
     ),
     "sglang/srt/mem_cache/memory_pool.py": (
         "b439441448d1112952876cd5f814ea47fcd561ece1a9aa0e7d2080d5f4874106",
@@ -64,6 +66,8 @@ PINS = {
         "4e21fa5fd06be889748476d70d39e94ee4adf2cac8e8bf3907aae635b3ca3c75",
         # SGLang 11249fb5: adds no-op KVCache.reset_request_rows / prepare_backup only
         "1ca8bae4cc2898279be2482520d8bfdc5d95ad18c34c6609fa8f9eb8fcba2f1e",
+        # SGLang 51d9f3de: an FP8 pool without scales takes the fused writer on SM89+ (bf16 pools, served here, unchanged)
+        "8654e9c05ba3413ec816de19c01006f442f3090a736f230439f4b40ab37b3fea",
     ),
     "sglang/kernels/ops/speculative/fused_kv_materialize.py": (
         "b8dd985b7764d3212e9e3045b2daa5be0c481215346ab28f2513f8201e9cbfeb",

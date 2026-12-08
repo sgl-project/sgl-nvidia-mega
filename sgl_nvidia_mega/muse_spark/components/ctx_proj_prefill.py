@@ -80,7 +80,9 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("DFlashDraftModel",),
+    # muse_gfx95_like: dflash.py imports it from speculative/dflash_candidate_topk.py (sgl-project/sglang#55936);
+    # _muse_gfx95_like before that
+    "srt/models/dflash.py": ("DFlashDraftModel", "muse_gfx95_like|_muse_gfx95_like"),
     "srt/runtime_context.py": ("get_parallel", "get_exec"),
     "srt/model_executor/forward_batch_info.py": ("CaptureHiddenMode",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
@@ -109,6 +111,8 @@ PINS = {
         # SGLang 11249fb5: Domino-corrector and Gemma-4 additions only, all behind draft_model.corrector (None for a
         # DFlash2 draft); the append helpers run in draft_model_scope() (no read of this path depends on it)
         "188d567e5f709733f83b102c974b09d68ec924aa0abe2d67d95c970e239d12ee",
+        # SGLang 51d9f3de: verify / projection / fused KV append unchanged; adds the DFlash2 fused selection (draft step)
+        "337482adadd8af0693957f400c48e2a8b7e47d0694aa8123a39956933f347913",
     ),
     "sglang/srt/managers/tp_worker.py": (
         "3668a19cd3f6d5e923cd4620dd32e880dc9006411402b3c95c648566a8a377e3",
@@ -123,6 +127,8 @@ PINS = {
         # SGLang 11249fb5: wrapper unchanged off Hopper (pack, then sp_exit_gather); the taps packer, prefill tail and
         # rows_out run only with the Hopper kernels
         "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 51d9f3de: wrapper unchanged; post_load_weights keeps layer 0's input-norm weight in FP32 off Hopper
+        "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
     ),
     "sglang/srt/layers/layernorm_sp.py": (
         "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
@@ -136,6 +142,8 @@ PINS = {
         "d3ca1941caae5bba5894a05c10e2a7a9ca0d635686f7321b6fa8e9549a541ccc",
         # SGLang 11249fb5: forward and the full-capture store unchanged; deferred_argmax gains a Hopper-only row gather
         "340225e9a61aa4b3d230d65bd509854280b9d394c67556dc0a4aa7b1d49dc5d1",
+        # SGLang 51d9f3de: the aiter lm_head flag reads use_aiter() (ROCm only)
+        "f1a09f447ffe3917834fd41870ca6316eb692365a100a2641abee1e878e83556",
     ),
     "sglang/srt/layers/aux_hidden_states.py": (
         "1c0b2055a5bfef2b06096ffac1fdea073cf471f0c48ccd3b4ab577118facae92",
@@ -147,6 +155,8 @@ PINS = {
         # SGLang 11249fb5: project_target_hidden unchanged; adds the Domino corrector, DFlash2DominoDraftModel and a
         # replicated (Gemma-4) head in candidate_topk
         "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
+        # SGLang 51d9f3de: replicated-fc projection unchanged (a TP-split fc steps aside); candidate top-k moved out
+        "4bb8aec43b17d702116a82f981c6f90c6ee1101330dfed85d125db6c17766d6f",
     ),
 }
 
@@ -197,7 +207,9 @@ def _eligible_draft(dm) -> bool:
         or getattr(dm, "fc_tp_columns", None) is not None
         or (
             getattr(dm, "shards_context_fc", False)
-            and getattr(dflash, "_muse_gfx95_like", False)
+            and getattr(
+                dflash, "muse_gfx95_like", getattr(dflash, "_muse_gfx95_like", False)
+            )
         )
     ):
         return False

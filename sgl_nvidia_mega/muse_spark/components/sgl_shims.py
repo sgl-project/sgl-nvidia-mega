@@ -47,10 +47,14 @@ MUSE_SPARK_MAIN: tuple = (
     # take ``rows`` (the logits rows of the Hopper prefill tail) and try the Hopper fused attention first; the splits for
     # this revision are the ``*_rows`` functions below.
     "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+    # SGLang 51d9f3de: differs from 11249fb5 only in post_load_weights; the split forwards are unchanged
+    "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
 )
 # Revisions whose forwards have the ``rows`` argument (and glue.run_attention / _sp_ag_next); install the *_rows splits.
 MUSE_SPARK_ROWS: tuple = (
     "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+    # SGLang 51d9f3de: differs from 11249fb5 only in post_load_weights; the split forwards are unchanged
+    "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
 )
 
 _installed: list = []

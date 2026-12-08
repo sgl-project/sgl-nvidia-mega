@@ -96,7 +96,9 @@ SGLANG_READS = {
     ),
     "srt/speculative/spec_utils.py": ("draft_tp_context",),
     "kernels/ops/speculative/fused_kv_materialize.py": ("_fused_norm_rope_stacked",),
-    "srt/models/dflash.py": ("DFlashDraftModel",),
+    # muse_gfx95_like: dflash.py imports it from speculative/dflash_candidate_topk.py (sgl-project/sglang#55936);
+    # _muse_gfx95_like before that
+    "srt/models/dflash.py": ("DFlashDraftModel", "muse_gfx95_like|_muse_gfx95_like"),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 # The side gather's own workspace where SGLang leases symmetric workspaces (_side_plane); absent before that revision
@@ -131,6 +133,8 @@ PINS = {
         # SGLang 11249fb5: Domino-corrector and Gemma-4 additions only, all behind draft_model.corrector (None for a
         # DFlash2 draft); the append helpers run in draft_model_scope() (no read of this path depends on it)
         "188d567e5f709733f83b102c974b09d68ec924aa0abe2d67d95c970e239d12ee",
+        # SGLang 51d9f3de: verify / projection / fused KV append unchanged; adds the DFlash2 fused selection (draft step)
+        "337482adadd8af0693957f400c48e2a8b7e47d0694aa8123a39956933f347913",
     ),
     "sglang/srt/managers/tp_worker.py": (
         "73b69f16193de495b4536b8e80a540de4dbd5d2c7f2f1f1696b8ebdf8f70d44d",
@@ -147,6 +151,8 @@ PINS = {
         # SGLang 11249fb5: project_target_hidden unchanged; adds the Domino corrector, DFlash2DominoDraftModel and a
         # replicated (Gemma-4) head in candidate_topk
         "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
+        # SGLang 51d9f3de: replicated-fc projection unchanged (a TP-split fc steps aside); candidate top-k moved out
+        "4bb8aec43b17d702116a82f981c6f90c6ee1101330dfed85d125db6c17766d6f",
     ),
 }
 
@@ -918,7 +924,9 @@ def _eligible_draft(dm) -> bool:
         and getattr(dm, "fc_tp_columns", None) is None
         and not (
             getattr(dm, "shards_context_fc", False)
-            and getattr(dflash, "_muse_gfx95_like", False)
+            and getattr(
+                dflash, "muse_gfx95_like", getattr(dflash, "_muse_gfx95_like", False)
+            )
         )
     )
 
