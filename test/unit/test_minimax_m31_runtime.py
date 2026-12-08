@@ -3,9 +3,10 @@
 """CPU checks of the MiniMax M3.1 megakernel's runtime: the covered-step plan, the
 stock executor's step against SGLang's own forward (MiniMaxM3SparseForConditionalGeneration,
 MiniMaxM3Model and MiniMaxM3DecoderLayer forwards over recording fakes), the parity
-switch, the per-width slot plan, the slot list, and the build: slot mega at one
-request, moe_nofill and moe_swap at 2-16, the ranks' agreement on the plan and the
-refusal of a requested slot that serves no width."""
+switch, the per-width slot plan, the slot list and the slots of a TP size, and the
+build: slot mega at one request, moe_nofill and moe_swap at 2-16 (at TP8 the MoE slots
+alone, at every width), the ranks' agreement on the plan and the refusal of a requested
+slot that serves no width."""
 
 import contextlib
 import unittest
@@ -158,6 +159,47 @@ class TestSlotList(CustomTestCase):
             self.assertNotIn(slot, m31_plan.Slots.__struct_fields__)
         self.assertEqual(m31_runtime.slot_reasons(shipped), [])
         self.assertEqual(m31_runtime.slot_reasons(frozenset()), [])
+
+    def test_the_slots_of_a_tp_size(self):
+        """Slot mega and the draft's markov are built for four ranks; the MoE slots
+        run at every TP size the spec admits."""
+        shipped = frozenset(m31_runtime.SHIPPED_SLOTS)
+        moe = frozenset({"moe_nofill", "moe_swap"})
+        self.assertEqual(m31_spec.SPEC.requires.tp_sizes, {4, 8})
+        self.assertEqual(m31_runtime.slots_at(4, shipped), shipped)
+        self.assertEqual(m31_runtime.slots_at(8, shipped), moe)
+        self.assertEqual(m31_runtime.slots_at(8, frozenset()), frozenset())
+        # every slot bound to a TP size is a shipped one, at a size the spec admits
+        for slot, sizes in m31_runtime.SLOT_TP_SIZES.items():
+            self.assertIn(slot, m31_runtime.SHIPPED_SLOTS)
+            self.assertLessEqual(sizes, m31_spec.SPEC.requires.tp_sizes)
+        # the slots that still run are self-contained: none needs a slot left off
+        self.assertEqual(m31_runtime.slot_reasons(m31_runtime.slots_at(8, shipped)), [])
+        self.assertEqual(m31_runtime.off_at(4, shipped), "")
+        self.assertEqual(
+            m31_runtime.off_at(8, shipped),
+            "slots ['markov', 'mega'] off at TP8 (built for TP4)",
+        )
+        self.assertEqual(m31_runtime.off_at(8, moe), "")
+
+    def test_a_listed_slot_is_refused_where_it_does_not_run(self):
+        """The shipped list ships each slot where it runs; a slot the environment
+        variable lists for another TP size is a refusal that names the slot, its TP
+        size and the slots that do run."""
+        shipped = frozenset(m31_runtime.SHIPPED_SLOTS)
+        self.assertEqual(m31_runtime.tp_reasons(8, shipped, listed=False), [])
+        self.assertEqual(m31_runtime.tp_reasons(4, shipped, listed=True), [])
+        self.assertEqual(
+            m31_runtime.tp_reasons(8, frozenset({"mega", "moe_nofill"}), listed=True),
+            [
+                f"{m31_runtime.SLOTS_ENV}: slot 'mega' runs at TP4 only, and tp_size "
+                "is 8 (the slots that run there: moe_nofill, moe_swap)"
+            ],
+        )
+        (why,) = m31_runtime.tp_reasons(8, frozenset({"markov"}), listed=True)
+        self.assertIn("slot 'markov' runs at TP4 only", why)
+        moe = frozenset({"moe_nofill", "moe_swap"})
+        self.assertEqual(m31_runtime.tp_reasons(8, moe, listed=True), [])
 
     def test_the_targets_numerics(self):
         from sglang.kernels.plugin_kernels.nvidia.spec import NumericsKind
@@ -488,14 +530,15 @@ class TestParity(CustomTestCase):
 
 
 @contextlib.contextmanager
-def _builds(slots, *, moe=None, swap=None, agree=None, mega=None):
-    """``runtime.build`` with ``slots`` requested, moe_nofill's build returning ``moe``
-    and moe_swap's ``swap``, slot mega's step ``mega`` and the ranks' agreement
-    ``agree`` (one rank: nothing to disagree with)."""
+def _builds(slots, *, moe=None, swap=None, agree=None, mega=None, tp=4):
+    """``runtime.build`` with ``slots`` requested on a TP``tp`` server, moe_nofill's
+    build returning ``moe`` and moe_swap's ``swap``, slot mega's step ``mega`` and the
+    ranks' agreement ``agree`` (one rank: nothing to disagree with)."""
     from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
 
     with (
         patch.object(m31_runtime, "SLOTS", frozenset(slots)),
+        patch.object(m31_runtime, "_tp_size", return_value=tp),
         patch.object(m31_moe, "build", return_value=moe),
         patch.object(moe_swap, "build", return_value=swap),
         patch.object(m31_agree, "agree_tp", agree or (lambda value, what: None)),
@@ -548,6 +591,39 @@ class TestBuild(CustomTestCase):
         mega.assert_not_called()
         self.assertIsNone(built.mega)
         self.assertEqual(built.slot_plan[8], NOFILL_SWAP)
+
+    def test_tp8_builds_the_moe_slots_alone(self):
+        """At TP8 the shipped list builds the slots that run there: no MegaStep (its
+        arenas are four ranks'), the MoE slots at every width, 8 rows included, and no
+        engagement check for a draft slot the TP4 draft spec will not build. The
+        summary names the slots left off."""
+        mega = Mock()
+        nofill = mn.Bound(widths=VERIFY_WIDTHS)
+        swap = moe_swap.Bound(widths=VERIFY_WIDTHS)
+        with (
+            _builds(m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega, tp=8),
+            patch.object(m31_moe, "build", return_value=nofill) as moe_build,
+        ):
+            built = m31_runtime.build("model", "hf", VERIFY)
+        mega.assert_not_called()
+        self.assertIsNone(built.mega)
+        moe_build.assert_called_once_with(
+            "model", VERIFY_WIDTHS, frozenset({"moe_nofill", "moe_swap"})
+        )
+        self.assertTrue(all(built.slot_plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS))
+        self.assertIn("slots by width 8-128: moe_nofill, moe_swap", built.summary())
+        self.assertTrue(
+            built.summary().endswith(
+                "slots ['markov', 'mega'] off at TP8 (built for TP4)"
+            )
+        )
+        self.assertNotIn("draft slots", built.summary())
+        self.assertIsNone(built._draft_check)
+        # the same list at TP4 leaves nothing off
+        with _builds(m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega):
+            self.assertNotIn(
+                " off at TP", m31_runtime.build("m", "hf", VERIFY).summary()
+            )
 
     def test_mega_needs_one_requests_width(self):
         ctx = SimpleNamespace(widths=(16, 24))
@@ -664,6 +740,16 @@ class TestModelChecks(CustomTestCase):
                 m31_runtime.model_disable_reasons(model(), None, frozenset({"mega"})),
                 ["mega why"],
             )
+            # with the shipped list, only at the TP size the slot runs at
+            shipped = frozenset(m31_runtime.SHIPPED_SLOTS)
+            for tp, want in ((4, ["mega why"]), (8, [])):
+                with (
+                    patch.object(m31_runtime, "SLOTS", shipped),
+                    patch.object(m31_runtime, "_tp_size", return_value=tp),
+                ):
+                    self.assertEqual(
+                        m31_runtime.model_disable_reasons(model(), None), want
+                    )
 
 
 if __name__ == "__main__":
