@@ -120,10 +120,12 @@ class HcCoeff:
         rms_eps: float,
         max_rows: int,
         device,
+        stages: int = STAGES,
     ) -> None:
         if max_rows > BLOCK_M:
             raise ValueError(f"at most {BLOCK_M} rows")
         self.hc, self.k, self.slices, self.max_rows = hc, k, slices, max_rows
+        self.stages = stages
         self.mix = (2 + hc) * hc
         if self.mix > BLOCK_N or k % BLOCK_K:
             raise ValueError(f"unsupported mix {self.mix} or K {k}")
@@ -138,11 +140,13 @@ class HcCoeff:
                 f"-DHC_HC={hc}",
                 f"-DHC_K={k}",
                 f"-DHC_SPLITS={slices}",
-                f"-DHC_STAGES={STAGES}",
+                f"-DHC_STAGES={stages}",
                 f"-DHC_ITERS={iters}",
             )
             cubin = compile_nvcc(SOURCE, f"sm_{major}{minor}a", options)
-            self._kernel = load(cubin, "dsv41_hc_coeff", (THREADS, 1, 1), smem_bytes())
+            self._kernel = load(
+                cubin, "dsv41_hc_coeff", (THREADS, 1, 1), smem_bytes(stages)
+            )
             self._tickets = torch.zeros(TICKETS, dtype=torch.int32, device=device)
         self._next = 0
         self._fn_maps: dict[int, object] = {}

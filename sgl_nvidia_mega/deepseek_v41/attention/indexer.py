@@ -330,8 +330,17 @@ class StepIndexer:
                 from sglang.srt.model_executor.forward_context import get_attn_backend
 
                 # SGLang's full_topk_indexer.topk_decode, on its --dsa-topk-backend
-                selector = get_attn_backend().full_topk_indexer.selector
-                selector.paged_from_metadata(logits, paged, out)
+                selector = getattr(
+                    get_attn_backend().full_topk_indexer, "selector", None
+                )
+                if selector is not None:
+                    selector.paged_from_metadata(logits, paged, out)
+                else:
+                    from sglang.srt.layers.attention.dsv4.indexer import (
+                        topk_transform_paged_from_metadata,
+                    )
+
+                    topk_transform_paged_from_metadata(logits, paged, out, None)
         self._log_served(data.q_fp4.shape[0])
 
     @staticmethod

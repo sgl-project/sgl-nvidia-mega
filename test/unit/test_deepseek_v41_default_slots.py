@@ -21,7 +21,7 @@ NUMERICS_DEFAULT_ON = {
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
-    "hop_tp8_cluster",
+    "attn_compressor_fast",
 }
 
 
@@ -29,8 +29,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 44
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 84
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 45
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 85
     assert runtime.TP8_DEFAULT_SLOTS <= on
 
 
@@ -48,6 +48,7 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "markov_tail",
         "draft_stage0_table",
         "engram_publish",
+        "engram_wkv_ll",
         "gemm2_pipe",
         "attn_indexer_logits_q6",
         "gemm2_reg_pool",
@@ -71,6 +72,8 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "draft_lm_head_mxfp8",
         # no served gain shown
         "hop_b_cap16",
+        "hop_tp8_cluster",
+        "gemm1_2cta",
     ],
 )
 def test_the_remaining_slots_stay_opt_in(slot):
@@ -112,6 +115,15 @@ def test_window_split_requires_core_lean(monkeypatch):
     )
 
 
+def test_gemm1_2cta_requires_moe(monkeypatch):
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"gemm1_2cta"}))
+    assert any("'gemm1_2cta' needs slot 'moe'" in r for r in runtime.slot_reasons())
+    monkeypatch.setattr(
+        runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS) - {"gemm1_2cta"}
+    )
+    assert runtime.slot_reasons() == []
+
+
 @pytest.mark.parametrize(
     "listed, slot, heads, layout, takes",
     [
@@ -149,3 +161,13 @@ def test_where_a_default_start_takes_a_slot(
     monkeypatch.setattr(runtime, "kv_layout", lambda: layout)
     assert runtime.default_takes(slot, heads) is takes
     assert (slot in runtime.slots_here(heads)) is takes
+
+
+def test_disabled_slots_env_subtracts_from_default(monkeypatch):
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setenv(runtime.DISABLED_SLOTS_ENV, "hop_final_collapse, engram_wkv_ll")
+    slots = runtime._requested_slots()
+    assert "hop_final_collapse" not in slots
+    assert "engram_wkv_ll" not in slots
+    assert "attn_compressor_fast" in slots
+    assert runtime.default_start() is True

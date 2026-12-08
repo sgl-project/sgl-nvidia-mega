@@ -49,6 +49,7 @@ from flashinfer.quantization.quantization_cute_dsl_utils import (
 
 from sgl_nvidia_mega.common.sync import (
     NEGATIVE_ZERO_BF16_BITS,
+    NEGATIVE_ZERO_BF16_PAIR,
     QUAD_BF16,
     VEC_BF16,
     WARP_SIZE,
@@ -57,7 +58,7 @@ from sgl_nvidia_mega.common.sync import (
     current_cu_stream,
     f32_to_bf16_bits,
     fault_at_null,
-    fragment_has_negative_zero,
+    fragment_neg_zero_mask,
     global_timer_ns,
     load_global_bf16_as_f32,
     load_global_u32x2,
@@ -441,7 +442,7 @@ class _QuadFinalizePublishDeviceKernel:
         self.trigger_after_wait = trigger_after_wait
 
     def smem_size_in_bytes(self) -> int:
-        return self.top_k * 8
+        return self.top_k * 8 + 16
 
     @cute.jit
     def __call__(
@@ -489,11 +490,17 @@ class _QuadFinalizePublishDeviceKernel:
         smem = cutlass.utils.SmemAllocator()
         staged_indices = smem.allocate_array(Int32, self.top_k)
         staged_weights = smem.allocate_array(Float32, self.top_k)
+        staged_stage = smem.allocate_array(Uint32, 1)
         if cutlass.const_expr(self.enable_pdl):
             # the routing metadata comes from the kernels this one depends on
             cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.trigger_after_wait):
                 cute.arch.griddepcontrol_launch_dependents()
+        if tidx == 0:
+            cute.arch.store(
+                staged_stage.llvm_ptr,
+                load_volatile_u32(stage_state.iterator + NEXT_STAGE),
+            )
         metadata_index = Int32(tidx)
         while metadata_index < Int32(self.top_k):
             element = Int64(token) * self.top_k + Int64(metadata_index)
@@ -562,7 +569,7 @@ class _QuadFinalizePublishDeviceKernel:
                     packed_u32x2_to_bf16x4(load_global_u32x2(shared_pointer))
                 )
 
-        stage = load_volatile_u32(stage_state.iterator + NEXT_STAGE)
+        stage = cute.arch.load(staged_stage.llvm_ptr, Uint32)
         if fragment < self.fragments:
             accumulator = cute.make_rmem_tensor(cute.make_layout((QUAD_BF16,)), Float32)
             accumulator.fill(Float32(0.0))
@@ -657,8 +664,8 @@ class _QuadFinalizePublishDeviceKernel:
                 stage_state.iterator + ACTIVE_STAGE,
                 stage,
             )
-        cute.arch.barrier()
         if cutlass.const_expr(self.enable_pdl and not self.trigger_after_wait):
+            cute.arch.barrier()
             cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -742,7 +749,7 @@ class _LamportMHCDeviceKernel:
 
     def smem_size_in_bytes(self) -> int:
         if self.mbarrier_exchange:
-            return 8 + (self.warps + self.cluster_size) * 4
+            return 8 + self.cluster_size * self.warps * 4
         return (self.warps + self.cluster_size) * 4
 
     @cute.jit
@@ -815,13 +822,12 @@ class _LamportMHCDeviceKernel:
         if cutlass.const_expr(self.mbarrier_exchange):
             smem = cutlass.utils.SmemAllocator()
             exchange_barrier = smem.allocate_array(Int64, 1)
-            warp_sums = smem.allocate_array(Float32, self.warps)
-            cluster_sums = smem.allocate_array(Float32, self.cluster_size)
+            cluster_sums = smem.allocate_array(Float32, self.cluster_size * self.warps)
             if tidx == 0:
                 cute.arch.mbarrier_init(exchange_barrier, 1)
                 cute.arch.mbarrier_init_fence()
                 cute.arch.mbarrier_arrive_and_expect_tx(
-                    exchange_barrier, self.cluster_size * 4
+                    exchange_barrier, self.cluster_size * self.warps * 4
                 )
             # peers may st.async into this CTA once every CTA passed this arrive
             cute.arch.cluster_arrive_relaxed()
@@ -898,6 +904,9 @@ class _LamportMHCDeviceKernel:
                     (comb.iterator + comb_index).llvm_ptr, Float32
                 )
 
+        if cutlass.const_expr(self.mbarrier_exchange):
+            cute.arch.cluster_wait()
+
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
 
@@ -922,6 +931,7 @@ class _LamportMHCDeviceKernel:
                             started = now
                         if now - started > Int64(self.deadline_ns):
                             fault_at_null()
+                mask = Uint32(0)
                 for wave in cutlass.range_constexpr(self.rank_waves):
                     source_rank = wave * self.rank_lanes + rank_lane
                     if fragment < self.fragments:
@@ -938,11 +948,13 @@ class _LamportMHCDeviceKernel:
                         )
                         packed = load_global_u32x4(
                             source_pointer,
-                            volatile=True,
+                            relaxed_sys=True,
                         )
-                        dirty = dirty | fragment_has_negative_zero(packed)
+                        mask = mask | fragment_neg_zero_mask(packed)
                         for word in cutlass.range_constexpr(4):
                             lane_packed[wave, word] = packed[word]
+                if fragment < self.fragments:
+                    dirty = (mask & Uint32(NEGATIVE_ZERO_BF16_PAIR)) != Uint32(0)
             # Dependents only start their prologues: their griddepcontrol.wait
             # still waits for this whole grid, epilogue and sentinels included.
             if cutlass.const_expr(
@@ -1056,24 +1068,26 @@ class _LamportMHCDeviceKernel:
                         reduction_profile=0,
                     )
 
-            if cutlass.const_expr(not self.mbarrier_exchange):
-                smem = cutlass.utils.SmemAllocator()
-                warp_sums = smem.allocate_array(Float32, self.warps)
-                cluster_sums = smem.allocate_array(Float32, self.cluster_size)
-            cta_sum = _group_leader_block_sum(
-                thread_sum,
-                warp_sums,
-                self.warps,
-                self.rank_lanes,
-            )
             if cutlass.const_expr(self.mbarrier_exchange):
-                cute.arch.cluster_wait()
-                if tidx < self.cluster_size:
+                lane = tidx % WARP_SIZE
+                warp = tidx // WARP_SIZE
+                warp_sum = thread_sum
+                for offset in cutlass.range_constexpr(1, WARP_SIZE):
+                    if cutlass.const_expr(
+                        offset >= self.rank_lanes and (offset & (offset - 1)) == 0
+                    ):
+                        warp_sum = warp_sum + cute.arch.shuffle_sync_bfly(
+                            warp_sum,
+                            offset=offset,
+                            mask=-1,
+                            mask_and_clamp=31,
+                        )
+                if lane < self.cluster_size:
                     _st_async_peer_f32(
-                        cluster_sums + cluster_rank,
-                        cta_sum,
+                        cluster_sums + (cluster_rank * self.warps + warp),
+                        warp_sum,
                         exchange_barrier,
-                        Int32(tidx),
+                        Int32(lane),
                     )
                 received = _mbarrier_try_wait_cluster(exchange_barrier)
                 polls = Int32(0)
@@ -1088,19 +1102,60 @@ class _LamportMHCDeviceKernel:
                             if now - started > Int64(self.deadline_ns):
                                 fault_at_null()
                     received = _mbarrier_try_wait_cluster(exchange_barrier)
+                full_sum = Float32(0.0)
+                for peer in cutlass.range_constexpr(self.cluster_size):
+                    if cutlass.const_expr(self.warps == 4):
+                        s0 = cute.arch.load(
+                            (cluster_sums + (peer * 4 + 0)).llvm_ptr, Float32
+                        )
+                        s1 = cute.arch.load(
+                            (cluster_sums + (peer * 4 + 1)).llvm_ptr, Float32
+                        )
+                        s2 = cute.arch.load(
+                            (cluster_sums + (peer * 4 + 2)).llvm_ptr, Float32
+                        )
+                        s3 = cute.arch.load(
+                            (cluster_sums + (peer * 4 + 3)).llvm_ptr, Float32
+                        )
+                        peer_sum = (s0 + s2) + (s1 + s3)
+                    elif cutlass.const_expr(self.warps == 2):
+                        s0 = cute.arch.load(
+                            (cluster_sums + (peer * 2 + 0)).llvm_ptr, Float32
+                        )
+                        s1 = cute.arch.load(
+                            (cluster_sums + (peer * 2 + 1)).llvm_ptr, Float32
+                        )
+                        peer_sum = s0 + s1
+                    else:
+                        peer_sum = Float32(0.0)
+                        for w in cutlass.range_constexpr(self.warps):
+                            peer_sum = peer_sum + cute.arch.load(
+                                (cluster_sums + (peer * self.warps + w)).llvm_ptr,
+                                Float32,
+                            )
+                    full_sum = full_sum + peer_sum
             else:
+                smem = cutlass.utils.SmemAllocator()
+                warp_sums = smem.allocate_array(Float32, self.warps)
+                cluster_sums = smem.allocate_array(Float32, self.cluster_size)
+                cta_sum = _group_leader_block_sum(
+                    thread_sum,
+                    warp_sums,
+                    self.warps,
+                    self.rank_lanes,
+                )
                 if tidx < self.cluster_size:
                     local_slot = cluster_sums + cluster_rank
                     remote_slot = map_shared_to_peer(local_slot, Int32(tidx))
                     store_shared_cluster_f32(remote_slot, cta_sum)
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
-            full_sum = Float32(0.0)
-            for peer in cutlass.range_constexpr(self.cluster_size):
-                full_sum = full_sum + cute.arch.load(
-                    (cluster_sums + peer).llvm_ptr,
-                    Float32,
-                )
+                full_sum = Float32(0.0)
+                for peer in cutlass.range_constexpr(self.cluster_size):
+                    full_sum = full_sum + cute.arch.load(
+                        (cluster_sums + peer).llvm_ptr,
+                        Float32,
+                    )
             inv_rms = cute.math.rsqrt(
                 full_sum / Float32(self.hidden) + eps,
                 fastmath=True,
@@ -1230,6 +1285,7 @@ class AllReduceMHC:
         mbarrier_exchange: bool = False,
         final_collapse: bool = False,
         tp8_cluster_tuning: bool = False,
+        cluster_geometry: tuple[int, int] | None = None,
     ) -> None:
         self.hidden_size = hidden = hidden_size
         self.hc_mult = hc = hc_mult
@@ -1342,6 +1398,13 @@ class AllReduceMHC:
                         make_fake_compact_tensor(Uint8, (16,), assumed_align=16),
                     ) * 2
                 if (
+                    cluster_geometry is not None
+                    and not residual_only
+                    and not collapse_only
+                    and not row_tiles
+                ):
+                    hop_cluster, hop_threads = cluster_geometry
+                elif (
                     tp8_cluster_tuning
                     and hidden == 5120
                     and tp == 8

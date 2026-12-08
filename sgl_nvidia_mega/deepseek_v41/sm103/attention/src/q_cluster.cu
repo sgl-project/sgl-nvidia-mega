@@ -527,17 +527,28 @@ __device__ __forceinline__ void PushSumStoreB(Shared& smem, uint64_t* inbox,
   }
   WaitInboxB(inbox);
   const float* const slots = &smem.cta_partial[0][0];
+  int32_t const lane = static_cast<int32_t>(threadIdx.x) & 31;
   for (int local = static_cast<int>(threadIdx.x); local < share; local += kThreads) {
     const int output = owner * share + local;
     const int query = output / kCtaRows;
     const int row = output % kCtaRows;
+    float sum = 0.0F;
     if (query < rows) {
-      float sum = 0.0F;
 #pragma unroll
       for (int source = 0; source < kMaxClusterRanks; ++source) {
         if (source < sources) sum += slots[source * share + local];
       }
-      y[static_cast<int64_t>(query) * y_stride + row_base + row] = __float2bfloat16_rn(sum);
+    }
+    uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16_rn(sum));
+    uint32_t const word = bits | (__shfl_down_sync(0xffffffffU, bits, 1) << 16);
+    uint4 pack;
+    pack.x = word;
+    pack.y = __shfl_down_sync(0xffffffffU, word, 2);
+    pack.z = __shfl_down_sync(0xffffffffU, word, 4);
+    pack.w = __shfl_down_sync(0xffffffffU, word, 6);
+    if ((lane & 7) == 0 && query < rows) {
+      *reinterpret_cast<uint4*>(y + static_cast<int64_t>(query) * y_stride + row_base + row) =
+          pack;
     }
   }
 }
@@ -988,9 +999,10 @@ __device__ __forceinline__ void QClusterProjection(const __nv_bfloat16* qkv,
         const int exponent = (sub & 1) != 0 ? exponents[1] : exponents[0];
         const uint32_t scale_bits = static_cast<uint32_t>(exponent + 127) << 23;
 #pragma unroll
-        for (int target = 0; target < kClusterTiles; ++target) {
-          const uint32_t rank = static_cast<uint32_t>(half + kQSplits * target);
-          const uint32_t barrier = MapShared(received, rank);
+        for (int32_t i = 0; i < kClusterTiles; ++i) {
+          int32_t const target = (tile + i) % kClusterTiles;
+          uint32_t const rank = static_cast<uint32_t>(half + kQSplits * target);
+          uint32_t const barrier = MapShared(received, rank);
           StoreAsync16(MapShared(fragment, rank), pack, barrier);
           if (sub < 2) StoreAsync4(MapShared(scale_slot, rank), scale_bits, barrier);
         }
@@ -998,13 +1010,13 @@ __device__ __forceinline__ void QClusterProjection(const __nv_bfloat16* qkv,
     }
   }
   WaitReceived(received);
-#if Q_EARLY_TRIGGER
+#if Q_EARLY_TRIGGER == 1
   // The early-trigger build: before the MMAs.
   d41::LaunchDependents();
 #endif
   float acc[1][4];
   if (!fit_warp || carries) WarpMmaB<1>(smem, w, local_first, kWarpSpans, acc);
-#if !Q_EARLY_TRIGGER
+#if Q_EARLY_TRIGGER == 0
   // After the MMAs.
   d41::LaunchDependents();
 #endif

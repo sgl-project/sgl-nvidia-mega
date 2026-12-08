@@ -214,10 +214,11 @@ class MegakernelDecode:
                     delattr(st.fb, attr)
             residual, pre = self._layers(st, x)
             collapsed = boundary.final_collapse(st)
+            final_normed = boundary.final_normed(st)
         finally:
             boundary.clear(st)
         if collapsed is not None:
-            return boundary.head(st, residual, collapsed)
+            return boundary.head(st, residual, collapsed, normed=final_normed)
         return logits.head(st, residual, pre)
 
     def _layers(self, st, x):

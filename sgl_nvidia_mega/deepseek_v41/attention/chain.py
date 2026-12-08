@@ -425,6 +425,9 @@ class ChainOps:
         # slot attn_compressor_priority: the high-priority stream the low-ratio prepare
         # runs this layer's compressor on (set by the attention build), else None
         self.compressor_stream = None
+        # slot attn_compressor_fast: fast low-ratio compressor + fused index-K cache
+        # writer (set by the attention build), else None
+        self.compressor = None
         self.kv_to_cache = ops.kv_to_cache
 
     def index_q_input(self, attn, q_lora, q_for_wqb):

@@ -62,6 +62,7 @@ def build(model, ctx, group) -> routed.Bound:
         gate_topk="gate" in SLOTS,
         shared_ll="shared_ll" in SLOTS,
         widths=ctx.widths,
+        gemm1_2cta="gemm1_2cta" in SLOTS,
         **gemm2_options(SLOTS),
     )
     logger.info(

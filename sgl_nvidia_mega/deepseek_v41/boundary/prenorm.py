@@ -17,6 +17,8 @@ the pair: its build checks that on the model's own weights.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 # The SGLang names this module reads, by file under the sglang package;
@@ -53,6 +55,28 @@ MAX_ROWS = 48
 # warp of one CTA, is slower than the pair's CTA per row)
 _FUSED: dict = {}
 FUSED_ROWS = 8
+
+
+def fused_slices() -> int:
+    raw = os.environ.get("SGL_MEGA_HC_COEFF_SLICES")
+    if not raw:
+        return SLICES
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"SGL_MEGA_HC_COEFF_SLICES must be positive, got {val}")
+    return val
+
+
+def fused_stages() -> int:
+    from sgl_nvidia_mega.deepseek_v41.sm103.hc_coeff import STAGES
+
+    raw = os.environ.get("SGL_MEGA_HC_COEFF_STAGES")
+    if not raw:
+        return STAGES
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"SGL_MEGA_HC_COEFF_STAGES must be positive, got {val}")
+    return val
 
 
 def reason() -> str:
@@ -110,6 +134,8 @@ def build_fused(subs, device, group) -> str:
 
     kernels, error = {}, ""
     try:
+        slices = fused_slices()
+        stages = fused_stages()
         gen = torch.Generator(device=device).manual_seed(0)
         for hc in subs:
             cfg, k = hc.cfg, hc.fn.shape[1]
@@ -118,22 +144,34 @@ def build_fused(subs, device, group) -> str:
                 kernels[key] = HcCoeff(
                     hc=cfg.mult,
                     k=k,
-                    slices=SLICES,
+                    slices=slices,
                     iters=cfg.sinkhorn_iters,
                     eps=cfg.eps,
                     rms_eps=cfg.rms_eps,
                     max_rows=FUSED_ROWS,
                     device=device,
+                    stages=stages,
                 )
             for rows in range(1, FUSED_ROWS + 1):
                 x = torch.randn((rows, k), device=device, generator=gen).bfloat16()
                 want = _pair(hc, x)
                 got = kernels[key](x, hc.fn, *_scale_base(hc))
-                if any(
-                    not torch.equal(g.view(torch.int32), w.view(torch.int32))
-                    for g, w in zip(got, want)
-                ):
-                    raise RuntimeError(f"differs from the pair at {rows} rows")
+                if slices == SLICES:
+                    if any(
+                        not torch.equal(g.view(torch.int32), w.view(torch.int32))
+                        for g, w in zip(got, want)
+                    ):
+                        raise RuntimeError(f"differs from the pair at {rows} rows")
+                else:
+                    if any(
+                        not torch.isfinite(g).all()
+                        or not torch.allclose(g, w, rtol=1e-4, atol=1e-5)
+                        for g, w in zip(got, want)
+                    ):
+                        raise RuntimeError(
+                            f"exceeds tolerance vs 16-slice pair at {rows} rows "
+                            f"(slices={slices}, stages={stages})"
+                        )
         torch.cuda.synchronize(device)
     except Exception as e:  # gathered, then the same verdict on every rank
         error = f"{type(e).__name__}: {e}"

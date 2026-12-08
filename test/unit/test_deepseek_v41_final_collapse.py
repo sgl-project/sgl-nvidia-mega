@@ -62,6 +62,36 @@ def test_the_head_norms_the_collapse_as_logits_head_norms_the_combine():
     hidden, pre_hc_head = boundary.head(st, residual, collapsed)
     assert torch.equal(hidden, collapsed * 2)
     assert torch.equal(pre_hc_head, residual.flatten(1))
+    # When L39 hop B already folded the final RMSNorm, boundary.head skips st.model.norm.
+    st_no_norm = SimpleNamespace(
+        model=SimpleNamespace(
+            norm=lambda _x: (_ for _ in ()).throw(AssertionError("should not run"))
+        )
+    )
+    hidden2, pre_hc_head2 = boundary.head(st_no_norm, residual, collapsed, normed=True)
+    assert torch.equal(hidden2, collapsed)
+    assert torch.equal(pre_hc_head2, residual.flatten(1))
+
+
+def test_last_layer_folds_head_norm_when_provided():
+    b, calls = _boundaries(True)
+    weight = torch.ones(8, dtype=torch.bfloat16)
+    b._head_norm = SimpleNamespace(weight=weight, variance_epsilon=1e-6)
+    calls.clear()
+
+    def finalize(*args, rows, mxfp8_out=None, collapse=False):
+        calls.append((args[-3:], collapse))
+        return "streams", ("normed" if args[-2] is not None else "collapsed")
+
+    b.hop_a = SimpleNamespace(finalize=finalize)
+    st = boundaries.BoundaryState(hc=None)
+    layer = SimpleNamespace(layer_id=39, ffn_hc="hc")
+    opened = SimpleNamespace(streams="streams_in")
+    state = b._hop_b_moe(layer, _moe(), opened, None, st, b.hop_a)
+    assert calls == [(("pre", weight, 1e-6), False)]
+    assert state == ("streams", "pre")
+    assert st.final_collapse == "normed"
+    assert st.final_normed is True
 
 
 def test_the_slot_is_default_on_and_needs_hop_b():
@@ -77,7 +107,7 @@ def test_the_slot_is_default_on_and_needs_hop_b():
         "hop_mbar" in runtime.DEFAULT_ON_SLOTS and "hop_mbar" in runtime.SHIPPED_SLOTS
     )
     assert "hop_mbar" not in runtime.OPT_IN_SLOTS
-    assert "hop_tp8_cluster" in runtime.TP8_DEFAULT_SLOTS
+    assert "hop_tp8_cluster" in runtime.OPT_IN_SLOTS
     assert "hop_tp8_cluster" in runtime.NUMERICS_CHANGE_SLOTS
 
 

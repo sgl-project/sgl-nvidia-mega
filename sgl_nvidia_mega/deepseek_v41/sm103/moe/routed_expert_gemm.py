@@ -163,10 +163,18 @@ def load_kernels(device_index: int) -> dict[str, _Kernel]:
         return kernels
 
 
-GEMM2_K128_MIN_CTAS = 18
+GEMM1_2CTA_MIN_CTAS = 16
+GEMM1_2CTA_SMEM_BYTES = 111616
+
+GEMM2_K128_MIN_CTAS = 15
 GEMM2_K128_MAX_CTAS = 64
 GEMM2_K128_EAGER_SLOTS = 16
 GEMM2_K128_CAPTURE_SLOTS = 64
+
+
+def gemm1_2cta_applies(ctas: int) -> bool:
+    """Whether ``ctas`` token tiles can reach the 152-SM Wave-2 cliff (ctas >= 16)."""
+    return ctas >= GEMM1_2CTA_MIN_CTAS
 
 
 def gemm2_k128_applies(ctas: int) -> bool:
@@ -509,6 +517,40 @@ def _make_gemm2_k128_source(base_src: str, stages: int = 4) -> tuple[str, int]:
 
 
 @cache
+def load_gemm1_2cta(device_index: int) -> _Kernel:
+    """Slot gemm1_2cta: 256-thread 2-CTA/SM K=128 6-stage GEMM1 (109.0 KB SMEM, bitwise)."""
+    device = torch.device("cuda", device_index)
+    cu = _driver()
+    with torch.cuda.device(device):
+        torch.zeros(1, device=device)
+        major, minor = torch.cuda.get_device_capability(device)
+        source = (SOURCE_DIR / "gemm1_2cta.cu").read_text()
+        k = _load(
+            compile_source(source, "gemm1_2cta_k128_s6", f"sm_{major}{minor}a"),
+            "dsv41_routed_expert_gemm1_2cta",
+            (256, 1, 1),
+            GEMM1_2CTA_SMEM_BYTES,
+        )
+        _check(
+            cu.cuFuncSetAttribute(
+                k.function,
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            ),
+            "gemm1_2cta carveout",
+        )
+        _check(
+            cu.cuFuncSetAttribute(
+                k.function,
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                227 * 1024,
+            ),
+            "gemm1_2cta maxsmem",
+        )
+        return k
+
+
+@cache
 def load_gemm2_k128(device_index: int) -> tuple[_Kernel, int]:
     """Slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic GEMM2 (bitwise)."""
     device = torch.device("cuda", device_index)
@@ -787,7 +829,13 @@ def load_gate_route(
             options,
             headers=headers,
         )
-        return _load(cubin, symbol, (experts, 1, 1), 0)
+        block_threads = (
+            256
+            if quant
+            and (experts, top_k) == (DRAFT_GATE_TOPK_EXPERTS, DRAFT_GATE_TOPK_TOP_K)
+            else experts
+        )
+        return _load(cubin, symbol, (block_threads, 1, 1), 0)
 
 
 def _weight_map(weights: torch.Tensor, m: int, k: int, chunks: int):
@@ -922,6 +970,7 @@ class RoutedExpertGemm:
         gate_topk: bool = False,
         router_experts: Optional[int] = None,
         expert_offset: int = 0,
+        gemm1_2cta: bool = False,
         gemm2_pipe: bool = False,
         gemm2_registers: int = 0,
         gemm2_k128: bool = False,
@@ -1022,6 +1071,12 @@ class RoutedExpertGemm:
             _weight_map(w13, 2 * PADDED, HIDDEN, 2),
             _scale_map(w13_scale, 4),
         )
+        self.gemm1_2cta = load_gemm1_2cta(w13.device.index) if gemm1_2cta else None
+        self._gemm1_2cta_maps = (
+            (_weight_map(w13, 2 * PADDED, HIDDEN, 1), _scale_map(w13_scale, 1))
+            if self.gemm1_2cta is not None
+            else None
+        )
         self.gemm2_maps = (_weight_map(w2, HIDDEN, PADDED, 2), _scale_map(w2_scale, 1))
         if gemm2_registers and not gemm2_pipe:
             raise ValueError("the GEMM2 register pool is a build of the pipeline GEMM2")
@@ -1101,6 +1156,29 @@ class RoutedExpertGemm:
             (self.gemm2_pipe or self.kernels["gemm2"], (GEMM2_UNITS, ctas, 1)),
         )
 
+    def _launch_gemm1(
+        self, gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
+    ):
+        if self.gemm1_2cta is not None and gemm1_2cta_applies(grid1[1]):
+            kernel, maps = self.gemm1_2cta, self._gemm1_2cta_maps
+        else:
+            kernel, maps = gemm1, self.gemm1_maps
+        _launch(
+            kernel,
+            grid1,
+            [
+                *maps,
+                _pointer(x_quant),
+                _pointer(x_scale),
+                _pointer(record),
+                _pointer(self.clamp),
+                _pointer(h_values),
+                _pointer(h_scales),
+                words,
+            ],
+            stream,
+        )
+
     def _launch_gemm2(
         self, gemm2, grid2, h_values, h_scales, record, gemm2_rows, words, stream
     ):
@@ -1114,9 +1192,13 @@ class RoutedExpertGemm:
             wc = self._gemm2_k128_counter(stream)
             if wc is not None:
                 k128, g128 = self.gemm2_k128
+                max_active_ctas = (
+                    (grid2[1] + 1) // 2 if self.deal_group >= 0 else grid2[1]
+                )
+                grid_x = min(g128, max_active_ctas * GEMM2_UNITS)
                 _launch(
                     k128,
-                    (g128, 1, 1),
+                    (grid_x, 1, 1),
                     [
                         self._gemm2_k128_map,
                         self.gemm2_maps[1],
@@ -1214,20 +1296,8 @@ class RoutedExpertGemm:
         )
         words = ctypes.c_int32(cta_words(ctas))
         (gemm1, grid1), (gemm2, grid2) = self._gemm_launches(ctas)
-        _launch(
-            gemm1,
-            grid1,
-            [
-                *self.gemm1_maps,
-                _pointer(x_quant),
-                _pointer(x_scale),
-                _pointer(record),
-                _pointer(self.clamp),
-                _pointer(h_values),
-                _pointer(h_scales),
-                words,
-            ],
-            stream,
+        self._launch_gemm1(
+            gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
         )
         self._launch_gemm2(
             gemm2, grid2, h_values, h_scales, record, gemm2_rows, words, stream
@@ -1440,20 +1510,8 @@ class RoutedExpertGemm:
             )
         words = ctypes.c_int32(cta_words(ctas))
         (gemm1, grid1), (gemm2, grid2) = self._gemm_launches(ctas)
-        _launch(
-            gemm1,
-            grid1,
-            [
-                *self.gemm1_maps,
-                _pointer(x_quant),
-                _pointer(x_scale),
-                _pointer(record),
-                _pointer(self.clamp),
-                _pointer(h_values),
-                _pointer(h_scales),
-                words,
-            ],
-            stream,
+        self._launch_gemm1(
+            gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
         )
         self._launch_gemm2(
             gemm2, grid2, h_values, h_scales, record, gemm2_rows, words, stream

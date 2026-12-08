@@ -128,8 +128,10 @@ class BoundaryState(msgspec.Struct):
     open: Optional[Open] = None
     # slot aux_mean_stats: the capture means issued on a stats stream, joined in final
     aux_done: list = []
-    # slot hop_final_collapse: the head's collapse, written by the last layer's hop B
+    # slot hop_final_collapse: the head's collapse (or folded final RMSNorm), written by
+    # the last layer's hop B
     final_collapse: Optional[torch.Tensor] = None
+    final_normed: bool = False
 
 
 class Boundaries:
@@ -149,6 +151,7 @@ class Boundaries:
         mhc_fusions: Optional[bool] = None,
         prenorm: bool = False,
         final_collapse: bool = False,
+        head_norm=None,
         draft_hop=None,
     ):
         from sglang.srt.models import deepseek_v4_mhc as mhc
@@ -171,7 +174,16 @@ class Boundaries:
         # slot draft_hop: both posts of the draft's stages on the draft's own mailbox
         self.draft_hop = draft_hop  # draft_hop.DraftHop, or None
         # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
+        # (and folds the model's final RMSNorm when head_norm is a BF16 RMSNorm)
         self.final_collapse = final_collapse and self.hop_b
+        self._head_norm = (
+            head_norm
+            if head_norm is not None
+            and isinstance(getattr(head_norm, "weight", None), torch.Tensor)
+            and head_norm.weight.dtype == torch.bfloat16
+            and hasattr(head_norm, "variance_epsilon")
+            else None
+        )
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
@@ -462,7 +474,10 @@ class Boundaries:
 
         if not self.prenorm:
             return "SGLang's"
-        return f"DeepGEMM TF32 at 1-{prenorm.MAX_ROWS} rows ({prenorm.SLICES} slices)"
+        fs = prenorm.fused_slices()
+        st = prenorm.fused_stages()
+        extra = f", fused {fs} slices/{st} stages" if prenorm.fused() else ""
+        return f"DeepGEMM TF32 at 1-{prenorm.MAX_ROWS} rows ({prenorm.SLICES} slices{extra})"
 
     def _aux_mean(self, streams, stream, st: BoundaryState) -> torch.Tensor:
         """The draft head's capture of a layer's attention input: on the stats stream
@@ -581,15 +596,28 @@ class Boundaries:
             )
             and layer.layer_id == self._last_layer
         ):
-            self._log_served(
-                "hop B final collapse"
-                if hop is self.hop_a
-                else "draft hop final collapse",
-                rows,
-            )
-            updated, st.final_collapse = hop.finalize(
-                *args, pre, None, 0.0, rows=rows, collapse=True
-            )
+            head_norm = getattr(self, "_head_norm", None) if hop is self.hop_a else None
+            if head_norm is not None:
+                self._log_served("hop B final norm", rows)
+                updated, st.final_collapse = hop.finalize(
+                    *args,
+                    pre,
+                    head_norm.weight,
+                    head_norm.variance_epsilon,
+                    rows=rows,
+                )
+                st.final_normed = True
+            else:
+                self._log_served(
+                    "hop B final collapse"
+                    if hop is self.hop_a
+                    else "draft hop final collapse",
+                    rows,
+                )
+                updated, st.final_collapse = hop.finalize(
+                    *args, pre, None, 0.0, rows=rows, collapse=True
+                )
+                st.final_normed = False
             return mhc.HcState(updated, pre)
         if not (nxt is not None and _quantizes(nxt, rows)):
             updated, _ = hop.finalize(*args, None, None, 0.0, rows=rows)

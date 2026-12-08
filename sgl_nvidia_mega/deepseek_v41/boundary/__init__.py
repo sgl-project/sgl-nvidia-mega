@@ -30,6 +30,7 @@ SGLANG_READS = {
         "end_layer",
         "attn_hc",
         "ffn_hc",
+        "norm",
     ),
     "srt/models/deepseek_v4_mhc.py": ("materialized", "residual", "pre"),
     "srt/runtime_context.py": (
@@ -115,6 +116,7 @@ def build(model, ctx, group) -> Boundaries:
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
         final_collapse="hop_final_collapse" in runtime.SLOTS,
+        head_norm=getattr(m, "norm", None),
     )
 
 
@@ -231,15 +233,21 @@ def final(st):
 
 
 def final_collapse(st):
-    """The head's mHC collapse the last layer's hop B wrote (slot hop_final_collapse),
-    or None: the head then combines the final streams itself."""
+    """The head's mHC collapse (or folded final RMSNorm) the last layer's hop B wrote
+    (slot hop_final_collapse), or None: the head then combines the final streams itself."""
     return _state(st).final_collapse
 
 
-def head(st, residual, collapsed):
-    """``logits.head`` on the collapse hop B wrote: (hidden, pre_hc_head), SGLang's
-    final RMSNorm on the same BF16 rows its mhc_combine would give."""
-    return st.model.norm(collapsed), residual.flatten(1)
+def final_normed(st) -> bool:
+    """Whether ``final_collapse(st)`` already folded the model's final RMSNorm."""
+    return _state(st).final_normed
+
+
+def head(st, residual, collapsed, *, normed: bool = False):
+    """``logits.head`` on the collapse hop B wrote: (hidden, pre_hc_head). When
+    ``normed``, the last layer's hop B already folded ``st.model.norm``."""
+    hidden = collapsed if normed else st.model.norm(collapsed)
+    return hidden, residual.flatten(1)
 
 
 def clear(st) -> None:

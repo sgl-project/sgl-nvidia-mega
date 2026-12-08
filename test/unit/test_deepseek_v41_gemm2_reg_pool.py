@@ -50,6 +50,25 @@ def test_gemm2_k128_dispatch_boundaries():
     assert reg.gemm2_k128_applies(reg.GEMM2_K128_MIN_CTAS)
     assert reg.gemm2_k128_applies(reg.GEMM2_K128_MAX_CTAS)
     assert not reg.gemm2_k128_applies(reg.GEMM2_K128_MAX_CTAS + 1)
-    # 1-row decode (top_k=6 -> 6 CTAs) is outside K128; 6-row verify (36 CTAs) is inside.
+    # 1-row decode (top_k=6 -> 6 CTAs) is outside K128; 5-row draft (15 CTAs) and
+    # 6-row verify (36 CTAs) are inside.
     assert not reg.gemm2_k128_applies(reg.max_ctas(1, 6, 192))
+    assert reg.gemm2_k128_applies(reg.max_ctas(5, 3, 128))
     assert reg.gemm2_k128_applies(reg.max_ctas(6, 6, 192))
+
+
+def test_gemm1_2cta_dispatch_boundaries():
+    assert not reg.gemm1_2cta_applies(reg.GEMM1_2CTA_MIN_CTAS - 1)
+    assert reg.gemm1_2cta_applies(reg.GEMM1_2CTA_MIN_CTAS)
+    assert not reg.gemm1_2cta_applies(reg.max_ctas(1, 6, 192))
+    assert not reg.gemm1_2cta_applies(reg.max_ctas(2, 6, 192))
+    assert reg.gemm1_2cta_applies(reg.max_ctas(3, 6, 192))
+    assert reg.gemm1_2cta_applies(reg.max_ctas(6, 6, 192))
+    assert reg.gemm1_2cta_applies(reg.max_ctas(48, 6, 192))
+
+
+def test_gemm1_2cta_smem_budget():
+    # GB300 (SM103) max dynamic SMEM per SM is 227 KiB (232,448 B).
+    # Two gemm1_2cta CTAs co-reside on one SM.
+    assert reg.GEMM1_2CTA_SMEM_BYTES == 111616
+    assert 2 * reg.GEMM1_2CTA_SMEM_BYTES <= 227 * 1024

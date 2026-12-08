@@ -349,6 +349,7 @@ def build(
     gate_topk: bool,
     shared_ll=False,
     widths=(),
+    gemm1_2cta: bool = False,
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
@@ -362,6 +363,7 @@ def build(
         gate_topk=gate_topk,
         shared_ll=shared_ll,
         widths=widths,
+        gemm1_2cta=gemm1_2cta,
         gemm2_pipe=gemm2_pipe,
         gemm2_registers=gemm2_registers,
         gemm2_k128=gemm2_k128,
@@ -375,6 +377,7 @@ def build_layers(
     gate_topk: bool,
     shared_ll: bool = False,
     widths=(),
+    gemm1_2cta: bool = False,
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
@@ -399,6 +402,7 @@ def build_layers(
     from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
         SERVED_MAX_ROWS,
         RoutedExpertGemm,
+        gemm1_2cta_applies,
         gemm2_k128_applies,
         max_ctas,
     )
@@ -415,6 +419,13 @@ def build_layers(
             if mlp.alt_stream is None or mlp.num_fused_shared_experts:
                 continue  # SGLang's dual-stream order does not apply
             weights, clamp, offset, deal_group = layer_weights(experts, method, deal)
+            use_g1_2cta = gemm1_2cta and (
+                not widths
+                or any(
+                    gemm1_2cta_applies(max_ctas(w, experts.top_k, weights[0].size(0)))
+                    for w in widths
+                )
+            )
             use_k128 = gemm2_k128 and (
                 not widths
                 or any(
@@ -433,6 +444,7 @@ def build_layers(
                 deal_group=deal_group,
                 gate_route=gate_route,
                 gate_route_quant=gate_route_quant,
+                gemm1_2cta=use_g1_2cta,
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
                 gemm2_k128=use_k128,

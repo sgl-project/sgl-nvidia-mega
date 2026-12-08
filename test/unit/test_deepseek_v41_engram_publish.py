@@ -12,12 +12,14 @@ from sgl_nvidia_mega.deepseek_v41.engram import prefetch as ep
 
 
 def test_the_slot_runs_by_default_and_needs_engram(monkeypatch):
-    assert "engram_publish" in runtime.DEFAULT_ON_SLOTS
-    assert "engram_publish" not in runtime.OPT_IN_SLOTS
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram_publish"}))
-    assert any("needs slot 'engram'" in r for r in runtime.slot_reasons())
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram", "engram_publish"}))
-    assert runtime.slot_reasons() == []
+    for slot in ("engram_publish", "engram_wkv_ll"):
+        assert slot in runtime.DEFAULT_ON_SLOTS
+        assert slot not in runtime.OPT_IN_SLOTS
+        assert slot not in runtime.NUMERICS_CHANGE_SLOTS
+        monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
+        assert any("needs slot 'engram'" in r for r in runtime.slot_reasons())
+        monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram", slot}))
+        assert runtime.slot_reasons() == []
 
 
 def _built(prefetch):
@@ -33,9 +35,19 @@ def _built(prefetch):
 
 def test_built_only_with_the_exchange():
     assert _built(None)["engram_publish"] is False
-    assert _built(SimpleNamespace(exchange=None))["engram_publish"] is False
-    built = _built(SimpleNamespace(exchange=object()))
-    assert built["engram_publish"] is True and built["engram"] is True
+    assert _built(None)["engram_wkv_ll"] is False
+    assert (
+        _built(SimpleNamespace(exchange=None, wkv_ll=False))["engram_publish"] is False
+    )
+    assert (
+        _built(SimpleNamespace(exchange=None, wkv_ll=False))["engram_wkv_ll"] is False
+    )
+    built = _built(SimpleNamespace(exchange=object(), wkv_ll=True))
+    assert (
+        built["engram_publish"] is True
+        and built["engram_wkv_ll"] is True
+        and built["engram"] is True
+    )
 
 
 def test_the_later_layers_start_their_columns_late():

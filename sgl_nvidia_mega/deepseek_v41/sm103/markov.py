@@ -383,6 +383,8 @@ class ShardedMarkov:
             raise ValueError(
                 f"the Markov chain counts launches for up to {MAX_CTAS} CTAs, not {self.ctas}"
             )
+        if self.ctas * WARPS >= tiles:
+            self.extra_defines = self.extra_defines + ("-DMARKOV_SINGLE_TILE=1",)
         self.narrow_rows = narrow_row_limit(world=world, max_bs=max_bs, lowlat=lowlat)
         # The wide kernel takes more rows when every warp owns one head tile.
         wide = max_bs > self.narrow_rows and self.ctas * WARPS >= tiles
@@ -571,7 +573,21 @@ class ShardedMarkov:
         assert temperatures.dtype == torch.float32
         assert draft_tokens.dtype == torch.int64 and draft_tokens.stride(1) == 1
         wide = rows > self.narrow_rows
-        self.anchor[:rows].copy_(anchor_tokens)
+        if (
+            anchor_tokens.dim() == 1
+            and anchor_tokens.dtype in (torch.int32, torch.int64)
+            and anchor_tokens.stride(0) > 0
+        ):
+            anchor_buf = anchor_tokens
+            anchor_stride = (
+                -anchor_tokens.stride(0)
+                if anchor_tokens.dtype == torch.int64
+                else anchor_tokens.stride(0)
+            )
+        else:
+            self.anchor[:rows].copy_(anchor_tokens)
+            anchor_buf = self.anchor
+            anchor_stride = 1
         if logits_cache is None:
             idx_mapping, cache, stride0, stride1 = self.inert_rows, self.noise, 0, 0
         else:
@@ -598,8 +614,8 @@ class ShardedMarkov:
             ctypes.c_int64(base_column),
             _pointer(self.embed_weight),
             _pointer(self.head_shard),
-            _pointer(self.anchor),
-            ctypes.c_int32(1),
+            _pointer(anchor_buf),
+            ctypes.c_int32(anchor_stride),
             _pointer(idx_mapping),
             _pointer(temperatures),
             _pointer(self.noise),

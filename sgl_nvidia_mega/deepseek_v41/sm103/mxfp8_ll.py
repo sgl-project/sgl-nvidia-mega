@@ -118,6 +118,17 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (103, 5120, 384, 2): (128, 3, 1, 1),
     (103, 5120, 384, 4): (128, 3, 1, 1),
     (103, 5120, 384, 8): (128, 3, 1, 1),
+    # Engram WKV quarters (slot engram_wkv_ll, TP8 N=3200 and TP4 N=6400, K=6144):
+    # split_k=1 stays bitwise with FlashInfer's cute-dsl GEMM; cta_k=256 halves TMA/K-loop
+    # iterations, reducing SM/L2 contention with layer 0 MoE and layer 10 attention.
+    (103, 3200, 6144, 1): (256, 6, 1, 1),
+    (103, 3200, 6144, 2): (256, 6, 1, 1),
+    (103, 3200, 6144, 4): (256, 6, 1, 1),
+    (103, 3200, 6144, 8): (256, 6, 1, 1),
+    (103, 6400, 6144, 1): (256, 6, 1, 1),
+    (103, 6400, 6144, 2): (256, 6, 1, 1),
+    (103, 6400, 6144, 4): (256, 6, 1, 1),
+    (103, 6400, 6144, 8): (256, 6, 1, 1),
 }
 # Attention TP8's wq_b (N 4096, K 1280): the indexer wq_b's shape, whose bucket-8 pin
 # above it keeps (TP4 serves it); the chain asks for these by consumer instead. Best of

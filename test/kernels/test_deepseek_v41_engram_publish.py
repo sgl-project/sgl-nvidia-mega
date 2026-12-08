@@ -191,14 +191,15 @@ def _inline(engrams, hash_ids):
 
 
 @needs_dist
+@pytest.mark.parametrize("wkv_ll", [False, True], ids=["cute_dsl", "wkv_ll"])
 @pytest.mark.parametrize("rows", [1, 6, 8])
-def test_the_exchange_gives_sglangs_rows(env, rows):
+def test_the_exchange_gives_sglangs_rows(env, rows, wkv_ll):
     from sgl_nvidia_mega.deepseek_v41.engram import prefetch as ep
 
     engrams = _engrams(env.rank)
     first = min(engrams)
     stock = ep.EngramPrefetch(engrams, env.group, first)
-    publish = ep.EngramPrefetch(engrams, env.group, first, DEADLINE_S)
+    publish = ep.EngramPrefetch(engrams, env.group, first, DEADLINE_S, wkv_ll=wkv_ll)
     assert publish.project_at == {1: None, 14: 10}
     ids = torch.zeros(rows, dtype=torch.int64, device="cuda")
     shape = (len(ENGRAM_LAYERS), rows, N)

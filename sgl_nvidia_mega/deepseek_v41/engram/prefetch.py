@@ -155,7 +155,7 @@ def reason(engram, tp_size: int, table) -> str:
 class _Layer:
     """One Engram layer's WKV quarter: this rank's output columns."""
 
-    def __init__(self, engram, rank: int, tp_size: int):
+    def __init__(self, engram, rank: int, tp_size: int, *, wkv_ll: bool = False):
         wkv = engram.wkv
         # detached: CuTe DSL's DLPack import refuses tensors that require grad
         weight = wkv.weight.detach()
@@ -170,9 +170,27 @@ class _Layer:
         ].reshape(-1)
         self.cols = slice(start, start + cols)
         self.n = n
+        self.wkv_ll = bool(wkv_ll)
+        self._out = (
+            torch.empty((MAX_ROWS, cols), dtype=torch.bfloat16, device=weight.device)
+            if self.wkv_ll
+            else None
+        )
 
     def quarter(self, emb: torch.Tensor) -> torch.Tensor:
         """This rank's columns of SGLang's ``wkv(emb)`` [rows, n / tp]."""
+        if self.wkv_ll:
+            from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+            from sgl_nvidia_mega.deepseek_v41.sm103.attention.q_norm_quant import (
+                mxfp8_row_tiles,
+            )
+
+            x = emb.flatten(-2)
+            q, sf = mxfp8_row_tiles(x)
+            return mxfp8_ll.linear(
+                q, sf, self.weight, self.scale, out=self._out[: x.size(0)]
+            )
+
         from sglang.srt.layers.quantization.fp8_utils import (
             flashinfer_mxfp8_blockscaled_linear,
         )
@@ -191,13 +209,26 @@ class EngramPrefetch:
     """The side stream, its persistent buffers and the two main-stream points."""
 
     exchange = None  # slot engram_publish: the mailbox exchange
+    wkv_ll = False  # slot engram_wkv_ll: low-latency MXFP8 GEMM with PDL quant
 
-    def __init__(self, engrams: dict, group, first_layer: int, deadline_s: float = 0.0):
+    def __init__(
+        self,
+        engrams: dict,
+        group,
+        first_layer: int,
+        deadline_s: float = 0.0,
+        *,
+        wkv_ll: bool = False,
+    ):
         """``deadline_s`` > 0: slot engram_publish, the exchange with that wait deadline."""
         rank, tp_size = group.rank_in_group, group.world_size
         self.group = group
         self.stream = torch.cuda.Stream()
-        self.layers = {i: _Layer(e, rank, tp_size) for i, e in sorted(engrams.items())}
+        self.wkv_ll = bool(wkv_ll)
+        self.layers = {
+            i: _Layer(e, rank, tp_size, wkv_ll=self.wkv_ll)
+            for i, e in sorted(engrams.items())
+        }
         self.index = {i: j for j, i in enumerate(self.layers)}
         self.reduce_at, self.gather_at = first_layer - 1, first_layer
         first = next(iter(self.layers.values()))
@@ -350,6 +381,9 @@ class EngramPrefetch:
         self.parts.view(torch.uint8).fill_(byte)
         if self.exchange is not None:
             self.rows_out.view(torch.uint8).fill_(byte)
+        for layer in self.layers.values():
+            if layer._out is not None:
+                layer._out.view(torch.uint8).fill_(byte)
 
     def run(self, hash_ids: torch.Tensor) -> dict:
         """A whole step's prefetch in layer order (build's check, tests): every Engram
@@ -388,9 +422,24 @@ def _hash_ids(w: int, cols: int, ranges: list) -> torch.Tensor:
     return out
 
 
-def build(model, ctx, group, publish: bool = False):
+def _supports_wkv_ll(engrams: dict) -> bool:
+    """Whether slot engram_wkv_ll can serve these Engram WKV weights."""
+    from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+
+    return (
+        MAX_ROWS <= mxfp8_ll.MAX_ROWS
+        and mxfp8_ll.supported()
+        and all(
+            e.wkv.weight.size(1) % 128 == 0 and e.wkv.weight.is_contiguous()
+            for e in engrams.values()
+        )
+    )
+
+
+def build(model, ctx, group, publish: bool = False, wkv_ll: bool = False):
     """The Engram prefetch, or None, and the reason it is off (``publish``: slot
-    engram_publish, the mailbox exchange). Build runs it at every
+    engram_publish, the mailbox exchange; ``wkv_ll``: slot engram_wkv_ll, the
+    low-latency MXFP8 GEMM with PDL activation quant). Build runs it at every
     width it takes, with its buffers poisoned (0xFF: a NaN in BF16), and compares each
     layer's rows with SGLang's inline lookup + WKV bit for bit (which also compiles its
     GEMMs before capture)."""
@@ -416,6 +465,7 @@ def build(model, ctx, group, publish: bool = False):
     error = _any_error(group, next((r for r in reasons if r), ""))
     if error:
         return None, error
+    use_wkv_ll = bool(wkv_ll) and _supports_wkv_ll(engrams)
     # the same hash ids on every rank, inside every rank's own rows of each table
     # (SGLang shards the rows on hash-column boundaries, so the ranges differ)
     ranges = [None] * group.world_size
@@ -429,7 +479,7 @@ def build(model, ctx, group, publish: bool = False):
     )
     # rank-local setup only: a failure here is gathered before any collective runs
     try:
-        prefetch = EngramPrefetch(engrams, group, first_layer)
+        prefetch = EngramPrefetch(engrams, group, first_layer, wkv_ll=use_wkv_ll)
         device = prefetch.looked.device
         ids = {w: _hash_ids(w, prefetch.hash_cols, ranges).to(device) for w in widths}
         error = ""
@@ -440,7 +490,9 @@ def build(model, ctx, group, publish: bool = False):
         return None, error
     if publish:
         # collective (the mailboxes' rendezvous): every rank reaches it or none does
-        prefetch = EngramPrefetch(engrams, group, first_layer, ctx.deadline_s)
+        prefetch = EngramPrefetch(
+            engrams, group, first_layer, ctx.deadline_s, wkv_ll=use_wkv_ll
+        )
     # every collective below runs on the main stream, in the same order on every
     # rank; a mismatch is recorded, not raised, so no rank leaves them early
     mismatch = ""
