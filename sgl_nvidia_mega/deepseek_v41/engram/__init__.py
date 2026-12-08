@@ -90,8 +90,10 @@ _FORKED = "engram.forked"  # st.scratch: the hashes were forked at the step star
 _HASHED = "engram.hashed"
 # st.scratch: layer id whose mailbox collect + gate + hc_combine_norm_mxfp8 are fused
 _FUSED_LAYER = "engram.fused_layer"
-# st.scratch: layer id whose side-stream published event joins at before_moe
-_FUSED_JOIN = "engram.fused_join"
+# st.scratch: list of fused Engram layer ids whose publish events join at finish()
+_FUSED_JOINS = "engram.fused_joins"
+# st.scratch: layer id where prefetch.reduce() already launched early on the side stream
+_REDUCED = "engram.reduced"
 
 
 def fork(st) -> None:
@@ -183,26 +185,61 @@ def _can_fuse_gate(layer, st) -> bool:
     )
 
 
-def before_moe(i: int, st) -> None:
-    """Layer ``i`` between its attention and its MoE: the prefetch's lookup reduce,
-    and joining a fused Engram layer's side-stream publish event."""
+def _layer_attn_private_hop(layer, st, rows: int) -> bool:
+    """Whether ``layer``'s attention post is guaranteed to run on a private hop."""
+    if not boundary.uses_private_hop(layer, "attn", rows, st):
+        return False
+    b = st.bound.get("boundary")
+    if b._two_shot_fits(rows, layer, "attn"):
+        return True
+    return bool(
+        getattr(st.slots, "hop_a", False)
+    ) and layer.self_attn.layer_id in st.bound.get("attention", {})
+
+
+def _layer_moe_private_hop(layer, st, rows: int) -> bool:
+    """Whether ``layer``'s MoE post is guaranteed to run on a private hop."""
+    if not boundary.uses_private_hop(layer, "ffn", rows, st):
+        return False
+    moe_bound = st.bound.get("moe") if getattr(st.slots, "routed", False) else None
+    return moe_bound is not None and layer.layer_id in moe_bound.slots
+
+
+def before_moe(i: int, st, layer=None) -> None:
+    """Layer ``i`` between its attention and its MoE: the prefetch's lookup reduce."""
     if st.slots.engram_prefetch and st.hash_ids is not None:
         prefetch = st.bound["engram"].prefetch
-        if (
-            getattr(st, "scratch", None) is not None
-            and st.scratch.get(_FUSED_JOIN) == i
-        ):
-            st.scratch.pop(_FUSED_JOIN, None)
-            prefetch.join_published(i)
         if i == prefetch.reduce_at:
-            prefetch.reduce()
+            scratch = getattr(st, "scratch", None)
+            if scratch is not None and scratch.pop(_REDUCED, None) == i:
+                return
+            on_side = (
+                layer is not None
+                and getattr(prefetch, "exchange", None) is not None
+                and _layer_moe_private_hop(layer, st, prefetch.rows)
+            )
+            if on_side:
+                prefetch.reduce(on_side_stream=True)
+            else:
+                prefetch.reduce()
 
 
 def before_layer(i: int, st, layer=None) -> None:
-    """Layer ``i`` before its Engram: the prefetch's WKV gather (with slot
-    engram_publish: a later layer's WKV columns, and an Engram layer's collect)."""
+    """Layer ``i`` before its Engram: early side-stream lookup reduce at ``reduce_at``
+    when the layer runs on private hops, and the prefetch's WKV gather / schedule."""
     if st.slots.engram_prefetch and st.hash_ids is not None:
         prefetch = st.bound["engram"].prefetch
+        if (
+            layer is not None
+            and i == getattr(prefetch, "reduce_at", None)
+            and getattr(prefetch, "exchange", None) is not None
+            and _layer_attn_private_hop(layer, st, prefetch.rows)
+            and _layer_moe_private_hop(layer, st, prefetch.rows)
+        ):
+            prefetch.reduce(on_side_stream=True)
+            scratch = getattr(st, "scratch", None)
+            if scratch is not None:
+                scratch[_REDUCED] = i
         if prefetch.exchange is not None:
             if layer is not None and _can_fuse_gate(layer, st):
                 prefetch.start_late_project(i)
@@ -211,6 +248,23 @@ def before_layer(i: int, st, layer=None) -> None:
                 prefetch.at_layer(i)
         elif i == prefetch.gather_at:
             prefetch.gather()
+
+
+def finish(st) -> None:
+    """Join any deferred fused Engram publish events back to the main stream at the
+    end of the layer loop (avoiding mid-layer DAG join nodes that break PDL)."""
+    scratch = getattr(st, "scratch", None)
+    if scratch is None:
+        return
+    joins = scratch.pop(_FUSED_JOINS, None)
+    if not joins:
+        return
+    bound = st.bound.get("engram")
+    prefetch = bound.prefetch if bound is not None else None
+    if prefetch is None:
+        return
+    for layer_id in joins:
+        prefetch.join_published(layer_id)
 
 
 def apply(layer, st) -> None:
@@ -229,7 +283,7 @@ def apply(layer, st) -> None:
             norm_eps,
         )
         boundary.set_residual_quantized(st, o, y, q, s)
-        scratch[_FUSED_JOIN] = st.layer_id
+        scratch.setdefault(_FUSED_JOINS, []).append(st.layer_id)
         return
 
     engram, config = layer.engram, st.model.config

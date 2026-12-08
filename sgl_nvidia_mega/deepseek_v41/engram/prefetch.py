@@ -311,12 +311,33 @@ class EngramPrefetch:
                 looked[j].copy_(e.embed._owned_rows(hash_ids[:, e.layer_hash_index]))
             self.looked_up.record(self.stream)
 
-    def reduce(self) -> None:
-        """Main stream at ``reduce_at``: SGLang's reduction of every layer's rows in one
-        all-reduce; then the WKV quarters on the side stream."""
+    def reduce(self, *, on_side_stream: bool = False) -> None:
+        """Reduce every Engram layer's rows in one all-reduce, then run the WKV
+        quarters on the side stream.
+
+        When ``on_side_stream`` is True (caller guarantees no overlapping TP
+        collective on the main stream), the all-reduce runs on ``self.stream`` after
+        a fan-out wait on ``main`` so the main stream keeps its PDL edge."""
         main = torch.cuda.current_stream()
-        main.wait_event(self.looked_up)
         first = next(iter(self.layers.values())).engram
+        if on_side_stream:
+            self.stream.wait_stream(main)
+            with torch.cuda.stream(self.stream):
+                emb = first.embed._reduce_owned_rows(self._looked(self.rows))
+                emb.record_stream(self.stream)
+                self._emb = emb
+                if self.exchange is not None:
+                    for i, at in self.project_at.items():
+                        if at is None:
+                            self._project(i)
+                    return
+                parts = self._parts(self.rows)
+                parts.zero_()
+                for j, layer in enumerate(self.layers.values()):
+                    parts[j, :, layer.cols] = layer.quarter(emb[j])
+                self.wkv_done.record(self.stream)
+            return
+        main.wait_event(self.looked_up)
         emb = first.embed._reduce_owned_rows(self._looked(self.rows))
         # An out-of-place all-reduce returns a DLPack tensor, whose record_stream the
         # caching allocator ignores: hold it until ``gather`` joins the side stream.

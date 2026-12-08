@@ -411,6 +411,21 @@ class Boundaries:
             or can_fuse_all_reduce(rows, layer.hc_cfg.hidden)
         )
 
+    def uses_private_hop(self, layer, kind: str, rows: int) -> bool:
+        """Whether ``layer``'s ``kind`` post runs on a plugin-private collective
+        buffer (hop A / hop B / two-shot) rather than SGLang's TP all-reduce."""
+        if not _fusable(layer, kind, self._fuses(layer)):
+            return False
+        if _attention(kind):
+            return (
+                self.hop_a is not None and rows in self.hop_a.rows
+            ) or self._two_shot_fits(rows, layer, kind)
+        if layer.mlp._shared_expert_tp1 or layer.mlp.num_fused_shared_experts != 0:
+            return False
+        return (self.hop_b and rows in self.hop_a.hop_b_rows) or self._two_shot_fits(
+            rows, layer, kind
+        )
+
     def _draft_hop_fits(self, rows: int, layer, kind: str) -> bool:
         return (
             self.draft_hop is not None

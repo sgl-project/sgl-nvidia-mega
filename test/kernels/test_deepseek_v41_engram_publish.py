@@ -282,15 +282,17 @@ def test_fused_collect_gate_combine_norm_mxfp8(env, rows, weight_dtype, cluster)
         torch.randn((rows, 4), device="cuda", generator=gen), dim=-1
     ).float()
 
-    # Check both eager and CUDA graph replay (with side-stream delay)
+    # Check both eager and CUDA graph replay (with side-stream delay, side-stream
+    # reduce, and deferred end-of-loop publish joins matching executor._layers)
     def run_fused(late_side: bool):
         if late_side:
             prefetch.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(prefetch.stream):
                 torch.cuda._sleep(100_000)
         prefetch.issue(_hash_ids(ids, env.tp))
-        prefetch.reduce()
+        prefetch.reduce(on_side_stream=True)
         out = {}
+        fused_joins = []
         for i in range(prefetch.gather_at, max(ENGRAM_LAYERS) + 1):
             prefetch.start_late_project(i)
             if i in ENGRAM_LAYERS:
@@ -307,7 +309,9 @@ def test_fused_collect_gate_combine_norm_mxfp8(env, rows, weight_dtype, cluster)
                     norm_eps=norm_eps,
                     cluster=cluster,
                 )
-                prefetch.join_published(i)
+                fused_joins.append(i)
+        for i in fused_joins:
+            prefetch.join_published(i)
         return out
 
     # Warm up and capture a CUDA graph

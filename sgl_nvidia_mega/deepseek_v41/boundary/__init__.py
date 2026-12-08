@@ -198,6 +198,12 @@ def engram_input_norm(layer, st):
     return st.bound["boundary"].engram_input_norm(layer)
 
 
+def uses_private_hop(layer, kind: str, rows: int, st) -> bool:
+    """Whether ``layer``'s ``kind`` post uses a private hop buffer (no TP all-reduce)."""
+    b = st.bound.get("boundary")
+    return b is not None and b.uses_private_hop(layer, kind, rows)
+
+
 def open_stats_stream(st):
     """The stats stream of the currently open sublayer, or None."""
     opened = _state(st).open
