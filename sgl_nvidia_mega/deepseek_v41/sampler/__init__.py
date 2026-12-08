@@ -439,7 +439,11 @@ class _Step:
         self.is_logged = False
 
     def __call__(self, hidden_states: torch.Tensor, anchor_tokens: torch.Tensor):
-        if not self.is_logged and torch.cuda.is_current_stream_capturing():
+        if (
+            not self.is_logged
+            and hidden_states.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
             # engagement, through the model's dispatch, once per captured graph
             logger.info(
                 "NVIDIA megakernel: draft proposal engaged: batch %d, %d LM-head "
