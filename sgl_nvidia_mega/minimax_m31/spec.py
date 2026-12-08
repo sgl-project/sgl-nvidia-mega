@@ -3,9 +3,10 @@
 """The MiniMax-M3.1 megakernel's spec: the setups it serves and its build.
 
 One spec serves DSpark verify steps of 1-16 requests (8 rows a request, 8-128 rows) in
-one server: slot mega at one request, SGLang's step code with the bitwise MoE slots
-moe_nofill and moe_swap at 2-16 (``plan``, ``runtime``). That is TP4 on one node; at
-TP8, on one node or two, the MoE slots serve every width and the slots built for four
+one server: slot mega at one request, SGLang's step code with the low-batch routed MoE
+(slot moe_lowbatch) at 2-4 and the bitwise MoE slots moe_nofill and moe_swap at 5-16
+(``plan``, ``runtime``). That is TP4 on one node; at TP8, on one node or two, the MoE
+slots serve every width (moe_lowbatch one request's too) and the slots built for four
 ranks are off (``layout_reasons``, ``runtime.SLOT_TP_SIZES``). SGLang checks the
 requirements at argument resolution and the model at load
 (``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
@@ -173,18 +174,39 @@ MEGA_TOLERANCES = {
 }
 
 
+# Slot moe_lowbatch against SGLang's routed chain on the same layer input, both
+# finalized (each row's top-4 expert rows summed by their routing weights), under the
+# parity switch (SGLANG_NVIDIA_MEGAKERNEL_PARITY=1: one ``lowbatch moe`` line a MoE
+# layer of an eager step): the cosine of the two outputs over all rows of the step, a
+# lower bound. Measured on 4 x GB300 at 768 intermediate columns a rank over 800 layer
+# calls of 7-32 rows, smallest 0.999997. The kernels at 384 columns (TP8) pass the same
+# kernel-level comparison against FlashInfer's routed MoE (per-row cosine above 0.995
+# at 1-32 rows) but have no served measurement of this quantity yet, and the slot's
+# whole-step logits statistics (as MEGA_TOLERANCES states them) are not measured at
+# either width: test/e2e/test_minimax_m31_parity.py logs them without a bound
+LOWBATCH_TOLERANCES = {
+    "lowbatch.moe.cosine.min": 0.9999,
+}
+
+
 def _numerics(slots: frozenset = SLOTS) -> Numerics:
-    """TOLERANCE with slot mega (its steps' tolerances above), else BITWISE: the stock
-    executor runs SGLang's modules in SGLang's order, and the other slots
-    (runtime.BITWISE_SLOTS) run SGLang's kernels with SGLang's arguments. These are the
-    target's verify steps against SGLang's on the same inputs; the DSpark draft's slots
-    change the draft tokens those steps verify, and state their tolerances in the draft
-    spec's numerics (draft.NUMERICS). SGLang reads one declaration for every TP size:
-    it is slot mega's wherever the slot is requested, though a TP8 server, where it is
-    off, runs only the bitwise slots."""
-    if target_slots(slots) <= BITWISE_SLOTS:
+    """TOLERANCE with slot mega or moe_lowbatch (their tolerances above), else
+    BITWISE: the stock executor runs SGLang's modules in SGLang's order, and the other
+    slots (runtime.BITWISE_SLOTS) run SGLang's kernels with SGLang's arguments. These
+    are the target's verify steps against SGLang's on the same inputs; the DSpark
+    draft's slots change the draft tokens those steps verify, and state their
+    tolerances in the draft spec's numerics (draft.NUMERICS). SGLang reads one
+    declaration for every TP size: it includes slot mega's wherever the slot is
+    requested, though a TP8 server, where it is off, does not run it."""
+    target = target_slots(slots)
+    if target <= BITWISE_SLOTS:
         return Numerics(kind=NumericsKind.BITWISE)
-    return Numerics(kind=NumericsKind.TOLERANCE, tolerances=MEGA_TOLERANCES)
+    tolerances = {}
+    if "mega" in target:
+        tolerances.update(MEGA_TOLERANCES)
+    if "moe_lowbatch" in target:
+        tolerances.update(LOWBATCH_TOLERANCES)
+    return Numerics(kind=NumericsKind.TOLERANCE, tolerances=tolerances)
 
 
 NUMERICS = _numerics()
@@ -211,7 +233,8 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
     """The requested slots' toolchains, by import spec only: slot mega's kernels build
     with the CUDA Python bindings and nvcc 13.4 or newer (13.5 on SM107); slot markov's
     chain with the bindings and any nvcc, its noise kernel with Triton; slot moe_nofill
-    launches FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL)."""
+    launches FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL); slot moe_lowbatch's
+    kernels are CuTe DSL, launched through the CUDA Python bindings."""
     reasons = []
     if slots & {"mega", "markov"}:
         if not _has_module("cuda.bindings"):
@@ -225,6 +248,15 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
             reasons += [reason] if reason else []
     if "markov" in slots and not _has_module("triton"):
         reasons.append("slot markov needs Triton")
+    if "moe_lowbatch" in slots:
+        reasons += [
+            f"slot moe_lowbatch needs {what}"
+            for module, what in (
+                ("cutlass", "CuTe DSL (nvidia-cutlass-dsl)"),
+                ("cuda.bindings", "the CUDA Python bindings"),
+            )
+            if not _has_module(module)
+        ]
     if "moe_nofill" in slots:
         reasons += [
             f"slot moe_nofill needs {what}"

@@ -52,7 +52,15 @@ SGLANG_READS = {
 #   MoE (runtime/mega.py, sm103/), every MoE layer two persistent launches, with a
 #   copy of the routed experts in the kernels' layout (about 1 GiB a layer, built only
 #   with this slot). Not bitwise: spec.NUMERICS states its tolerances
-# - moe_nofill: at 2-16 requests (16-128 rows; at 8 rows too where mega is off) the
+# - moe_lowbatch: at 2-4 requests (16-32 rows; at 8 rows too where mega is off) every
+#   MoE layer's routed experts on three CuTe DSL launches (moe/moe_lowbatch.py,
+#   sm103/low_batch_ffn/): after SGLang's router GEMM, one front launch (the top-4, the
+#   routed input's per-token NVFP4, the routing record), then FC1 and FC2 as persistent
+#   NVFP4 GEMMs chained by PDL, into SGLang's deferred-finalize handoff. SGLang's
+#   shared expert is unchanged. Not bitwise (BF16 routing weights, per-tile
+#   quantization of FC1's rows): spec.LOWBATCH_TOLERANCES
+# - moe_nofill: at 2-16 requests (16-128 rows; at 8 rows too where mega is off; not
+#   where moe_lowbatch serves) the
 #   routed experts' per-token NVFP4 input quantized into buffers built once, without
 #   the chain's fill launch (its global scale's torch.full) and allocations per MoE
 #   layer (moe/moe_nofill.py). Bitwise: SGLang's kernels with SGLang's arguments, the
@@ -62,7 +70,13 @@ SGLANG_READS = {
 #   on the alternate stream, swapping SGLang's two streams (moe/moe_swap.py). The same
 #   kernels on the same inputs: bitwise
 # - markov: a slot of the DSpark draft (DRAFT_SLOTS below)
-SHIPPED_SLOTS: tuple[str, ...] = ("mega", "moe_nofill", "moe_swap", "markov")
+SHIPPED_SLOTS: tuple[str, ...] = (
+    "mega",
+    "moe_lowbatch",
+    "moe_nofill",
+    "moe_swap",
+    "markov",
+)
 # The DSpark draft's slots: the draft spec builds them (draft.SPEC, draft_step), not
 # the target's plan, and they replace SGLang's folded proposal, the tail of the draft's
 # CUDA graph, at 1-16 requests. Not bitwise (DRAFT_TOLERANCES, in draft.NUMERICS):
@@ -82,8 +96,8 @@ NEEDS: dict[str, tuple[str, ...]] = {
     # it swaps the streams of moe_nofill's MoE
     "moe_swap": ("moe_nofill",),
 }
-# The slots whose kernels agree with SGLang's bit for bit; slot mega makes the spec's
-# numerics TOLERANCE (spec.NUMERICS)
+# The slots whose kernels agree with SGLang's bit for bit; slots mega and moe_lowbatch
+# make the spec's numerics TOLERANCE (spec.NUMERICS)
 BITWISE_SLOTS: frozenset[str] = frozenset({"moe_nofill", "moe_swap"})
 # draft slot -> {quantity: its largest difference against SGLang's proposal}
 DRAFT_TOLERANCES: dict[str, dict[str, float]] = {
@@ -116,6 +130,13 @@ SLOT_TP_SIZES: dict[str, frozenset[int]] = {
     "markov": frozenset({TP}),
 }
 
+# slot -> the kernel directories (kernels.DIRECTORIES) that hold its kernels; a slot
+# not named here has them in every directory, or launches SGLang's and FlashInfer's.
+# Slot moe_lowbatch's kernels exist for SM103 alone: they have not been built for SM107
+SLOT_DIRECTORIES: dict[str, frozenset[str]] = {
+    "moe_lowbatch": frozenset({"sm103"}),
+}
+
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 
 
@@ -130,51 +151,92 @@ def requested_slots(environ=None) -> frozenset[str]:
 
 
 SLOTS = requested_slots()
-# Whether SLOTS_ENV listed the slots (a listed slot is refused at a TP size it does
-# not run at; the shipped list ships each slot where it runs)
+# Whether SLOTS_ENV listed the slots (a listed slot is refused at a TP size or on a
+# GPU it does not run on; the shipped list ships each slot where it runs)
 LISTED = SLOTS_ENV in os.environ
 
 
-def slots_at(tp_size: int, slots: frozenset[str] | None = None) -> frozenset[str]:
-    """The requested slots whose kernels run at this TP size (``SLOT_TP_SIZES``)."""
+def _directory() -> str:
+    """This process's kernel directory (``kernels.directory``)."""
+    from sgl_nvidia_mega.minimax_m31 import kernels
+
+    return kernels.directory()
+
+
+def slots_at(
+    tp_size: int, slots: frozenset[str] | None = None, directory: str | None = None
+) -> frozenset[str]:
+    """The requested slots whose kernels run at this TP size (``SLOT_TP_SIZES``) on
+    this GPU's kernel directory (``SLOT_DIRECTORIES``)."""
     slots = SLOTS if slots is None else slots
+    directory = _directory() if directory is None else directory
     return frozenset(
-        name for name in slots if tp_size in SLOT_TP_SIZES.get(name, (tp_size,))
+        name
+        for name in slots
+        if tp_size in SLOT_TP_SIZES.get(name, (tp_size,))
+        and directory in SLOT_DIRECTORIES.get(name, (directory,))
     )
 
 
 def tp_reasons(
-    tp_size: int, slots: frozenset[str] | None = None, listed: bool | None = None
+    tp_size: int,
+    slots: frozenset[str] | None = None,
+    listed: bool | None = None,
+    directory: str | None = None,
 ) -> list[str]:
-    """Why ``SLOTS_ENV``'s list cannot be served at this TP size ([] when it can, and
-    with the shipped list, of which ``slots_at`` keeps the slots that run here)."""
+    """Why ``SLOTS_ENV``'s list cannot be served at this TP size on this GPU ([] when
+    it can, and with the shipped list, of which ``slots_at`` keeps the slots that run
+    here)."""
     slots = SLOTS if slots is None else slots
     if not (LISTED if listed is None else listed):
         return []
-    return [
+    directory = _directory() if directory is None else directory
+    runs = ", ".join(_shipped_at(tp_size, directory)) or "none"
+    reasons = [
         f"{SLOTS_ENV}: slot {name!r} runs at TP"
         f"{'/'.join(map(str, sorted(SLOT_TP_SIZES[name])))} only, and tp_size is "
-        f"{tp_size} (the slots that run there: "
-        f"{', '.join(_shipped_at(tp_size)) or 'none'})"
-        for name in sorted(slots - slots_at(tp_size, slots))
-        if name in SLOT_TP_SIZES
+        f"{tp_size} (the slots that run there: {runs})"
+        for name in sorted(slots)
+        if tp_size not in SLOT_TP_SIZES.get(name, (tp_size,))
     ]
+    reasons += [
+        f"{SLOTS_ENV}: slot {name!r} has kernels in "
+        f"{'/, '.join(sorted(SLOT_DIRECTORIES[name]))}/ only, and this GPU runs "
+        f"{directory}/ (the slots that run there: {runs})"
+        for name in sorted(slots)
+        if directory not in SLOT_DIRECTORIES.get(name, (directory,))
+    ]
+    return reasons
 
 
-def _shipped_at(tp_size: int) -> tuple[str, ...]:
-    """The shipped slots that run at this TP size, in ``SHIPPED_SLOTS``' order."""
-    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS))
+def _shipped_at(tp_size: int, directory: str) -> tuple[str, ...]:
+    """The shipped slots that run at this TP size on this kernel directory, in
+    ``SHIPPED_SLOTS``' order."""
+    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS), directory)
     return tuple(name for name in SHIPPED_SLOTS if name in at)
 
 
-def off_at(tp_size: int, slots: frozenset[str] | None = None) -> str:
-    """For the startup line: the requested slots that do not run at this TP size, or
-    ""."""
+def off_at(
+    tp_size: int, slots: frozenset[str] | None = None, directory: str | None = None
+) -> str:
+    """For the startup line: the requested slots that do not run at this TP size or on
+    this GPU's kernel directory, or ""."""
     slots = SLOTS if slots is None else slots
-    off = sorted(slots - slots_at(tp_size, slots))
-    if not off:
-        return ""
-    return f"slots {off} off at TP{tp_size} (built for TP{TP})"
+    directory = _directory() if directory is None else directory
+    by_tp = sorted(
+        name for name in slots if tp_size not in SLOT_TP_SIZES.get(name, (tp_size,))
+    )
+    by_directory = sorted(
+        name
+        for name in slots
+        if directory not in SLOT_DIRECTORIES.get(name, (directory,))
+    )
+    parts = []
+    if by_tp:
+        parts.append(f"slots {by_tp} off at TP{tp_size} (built for TP{TP})")
+    if by_directory:
+        parts.append(f"slots {by_directory} off on {directory}/ (no kernels there)")
+    return "; ".join(parts)
 
 
 def _tp_size() -> int:
@@ -287,10 +349,16 @@ def build(model: Any, hf_config: Any, ctx: Any):
 
         mega = MegaStep(model, hf_config, ctx)
     # each slot's build result (None with its slot off) and the widths it serves
-    bound: dict[str, Any] = {"moe": moe.build(model, widths, slots)}
+    bound: dict[str, Any] = {
+        "moe_lowbatch": moe.build_lowbatch(model, widths, slots),
+        "moe": moe.build(model, widths, slots),
+    }
     bound["moe_swap"] = moe.build_swap(model, widths, slots, bound["moe"])
     facts = Facts(
         mega=frozenset({ROWS}) if mega is not None else frozenset(),
+        moe_lowbatch=frozenset(
+            w for w in widths if moe.serves(bound["moe_lowbatch"], w)
+        ),
         moe_nofill=frozenset(w for w in widths if moe.serves(bound["moe"], w)),
         moe_swap=frozenset(w for w in widths if moe.serves(bound["moe_swap"], w)),
     )
@@ -305,6 +373,7 @@ def build(model: Any, hf_config: Any, ctx: Any):
     if missing:
         why = {
             "mega": "built" if mega is not None else "not requested",
+            "moe_lowbatch": _reason(bound["moe_lowbatch"]),
             "moe_nofill": _reason(bound["moe"]),
             "moe_swap": _reason(bound["moe_swap"]),
         }

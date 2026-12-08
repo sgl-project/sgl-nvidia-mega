@@ -21,6 +21,7 @@ class StepState:
         input_ids: Any,
         slots: Any,
         bound: dict,
+        compare: bool = False,
     ):
         self.lm = lm  # MiniMaxM3SparseForConditionalGeneration
         self.model = lm.model  # MiniMaxM3Model: embedding, layers, final norm
@@ -29,3 +30,6 @@ class StepState:
         self.input_ids = input_ids
         self.slots = slots  # plan.Slots: the kernels that fill this width's steps
         self.bound = bound  # package -> its build result
+        # the parity switch's eager step: a tolerance slot also runs SGLang's code for
+        # what it replaces and logs the difference (moe_lowbatch.log_compare)
+        self.compare = compare

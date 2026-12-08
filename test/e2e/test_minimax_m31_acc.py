@@ -13,8 +13,10 @@ the candidate launches on the same GPUs and runs the same workload.
 The workload, greedy, through the chat API:
 - GSM8K, the first N test questions one at a time: every decode step is a one-request
   step, the fused path (slot mega's 8-row verify step, the draft's Markov chain);
-- GSM8K, the first N16 questions 16 at a time: the 16-128-row verify steps (slots
-  moe_nofill and moe_swap);
+- GSM8K, the first N4 questions 4 at a time: the 16-32-row verify steps (slot
+  moe_lowbatch);
+- GSM8K, the first N16 questions 16 at a time: the 16-128-row verify steps (mostly
+  slots moe_nofill and moe_swap, above 32 rows);
 - three pass keys, each retrieved from about 13K tokens, where the sparse attention
   selects 16 pages of 103.
 
@@ -32,8 +34,9 @@ The rules, chosen before the numbers (minimax_m31_verdict.py states why):
 A launch or a request that fails fails the file. The eager composition check against
 SGLang's forward supplements this test and has its own file, test_minimax_m31_parity.py.
 
-SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS sets N (default 200) and
-SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS_16 sets N16 (default N); the other
+SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS sets N (default 200),
+SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS_4 N4 and
+SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS_16 N16 (both default N); the other
 variables are minimax_m31_server.py's. Two launches (about 6 and 12 minutes) and the
 default workload take about 30 minutes."""
 
@@ -57,8 +60,15 @@ QUESTIONS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS", "
 QUESTIONS_16 = int(
     os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS_16", QUESTIONS)
 )
+QUESTIONS_4 = int(
+    os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_GSM8K_QUESTIONS_4", QUESTIONS)
+)
 # case -> (questions, how many at a time)
-GSM8K = {"1 at a time": (QUESTIONS, 1), "16 at a time": (QUESTIONS_16, 16)}
+GSM8K = {
+    "1 at a time": (QUESTIONS, 1),
+    "4 at a time": (QUESTIONS_4, 4),
+    "16 at a time": (QUESTIONS_16, 16),
+}
 
 
 class TestAccuracyAgainstNativeSGLang(CustomTestCase):
@@ -94,6 +104,9 @@ class TestAccuracyAgainstNativeSGLang(CustomTestCase):
 
     def test_gsm8k_one_request_at_a_time(self):
         self._gsm8k("1 at a time")
+
+    def test_gsm8k_4_requests_at_a_time(self):
+        self._gsm8k("4 at a time")
 
     def test_gsm8k_16_requests_at_a_time(self):
         self._gsm8k("16 at a time")

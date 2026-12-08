@@ -193,7 +193,7 @@ def test_tp8_asks_only_for_the_toolchains_of_the_slots_that_run_there():
     hf = SimpleNamespace(text_config=SimpleNamespace(**TEXT))
     for tp, want in (
         (4, frozenset(spec.SLOTS)),
-        (8, frozenset({"moe_nofill", "moe_swap"})),
+        (8, frozenset({"moe_lowbatch", "moe_nofill", "moe_swap"})),
     ):
         cfg = ServerArgs(**{**DOCUMENTED, "tp_size": tp})
         with (
@@ -212,6 +212,7 @@ def test_tp8_asks_only_for_the_toolchains_of_the_slots_that_run_there():
         ({"mega", "moe_nofill", "moe_swap"}, "slot 'mega' runs at TP4 only"),
         ({"moe_nofill", "markov"}, "slot 'markov' runs at TP4 only"),
         ({"moe_nofill", "moe_swap"}, ""),
+        ({"moe_lowbatch"}, ""),
         (set(), ""),
     ],
 )
@@ -230,7 +231,7 @@ def test_a_slot_listed_for_tp8_that_runs_at_tp4_is_refused(slots, want):
         assert _refusal() == ""
     if want:
         assert want in refusal
-        assert "the slots that run there: moe_nofill, moe_swap" in refusal
+        assert "the slots that run there: moe_lowbatch, moe_nofill, moe_swap" in refusal
     else:
         assert refusal == ""
 
@@ -261,6 +262,15 @@ def _toolchain(slots, missing=()):
     [
         ({"mega"}, ("cuda.bindings",), ["needs the CUDA Python bindings"]),
         ({"markov"}, ("triton",), ["slot markov needs Triton"]),
+        (
+            {"moe_lowbatch"},
+            ("cutlass", "cuda.bindings"),
+            [
+                "slot moe_lowbatch needs CuTe DSL (nvidia-cutlass-dsl)",
+                "slot moe_lowbatch needs the CUDA Python bindings",
+            ],
+        ),
+        ({"moe_lowbatch"}, ("flashinfer", "triton"), []),
         (
             {"moe_nofill"},
             ("flashinfer", "cutlass"),
