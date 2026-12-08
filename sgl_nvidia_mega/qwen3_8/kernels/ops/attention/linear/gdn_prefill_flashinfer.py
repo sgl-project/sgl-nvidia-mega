@@ -7,7 +7,7 @@ written back in one launch each.
 
 Byte-identical to the source's ``FlashInferGDNKernel.extend`` body.
 Changed: it is a function of the stock kernel object (``self`` is ``kernel``: its
-``_prefill_fn``, ``use_state_pool`` and ``_prefill_needs_fp32_state``), the
+``_prefill_fn`` and ``_prefill_needs_fp32_state``), the
 environment reads are arguments (SGLANG_OPT_GDN_PREFILL_FUSED_STATE_COPY is
 ``fused_rows``, decided by the caller with ``gdn_state_rows_supported``; the l2norm
 switches are ``l2norm_retile`` and ``qk_one_launch``), and the q / k / v preparation is
@@ -52,7 +52,6 @@ SGLANG_READS = {
     ),
     "srt/layers/attention/linear/kernels/gdn_flashinfer.py": (
         "_prefill_fn",
-        "use_state_pool",
         "_prefill_needs_fp32_state",
     ),
 }
@@ -126,7 +125,7 @@ def extend(
         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
             ssm_states, cache_indices
         )
-    if not kernel.use_state_pool or kernel._prefill_needs_fp32_state:
+    if kernel._prefill_needs_fp32_state:
         initial_state_fi = initial_state_fi.to(torch.float32)
     cu_seqlens = query_start_loc.to(torch.int64)
 

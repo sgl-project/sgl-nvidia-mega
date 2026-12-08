@@ -53,7 +53,6 @@ class _Mode(enum.Enum):
 
 
 class _FlashInferKernel:  # the fake FlashInferGDNKernel
-    use_state_pool = True
     _prefill_needs_fp32_state = False
 
 
