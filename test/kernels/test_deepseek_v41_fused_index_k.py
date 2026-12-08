@@ -227,3 +227,133 @@ def test_c2_and_c1_fast_chain_parity():
     )
     torch.cuda.synchronize()
     assert torch.equal(ik_ref, ik_opt)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("layout_name", ["V41_NEW", "V41_FP4_NEW"])
+@pytest.mark.parametrize("rows,start_pos", [(1, 100), (6, 100), (6, 101), (12, 100)])
+def test_fused_compress_index_k_matches_separate_bitwise(
+    ratio, layout_name, rows, start_pos
+):
+    from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
+        KVLayout,
+        c1_decode_norm_rope_store,
+        c2_decode_norm_rope_store,
+    )
+
+    from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
+        fused_compress_index_k as fci,
+    )
+
+    torch.manual_seed(ratio * 100 + rows * 7 + start_pos)
+    dev = "cuda"
+    kv_layout = getattr(KVLayout, layout_name)
+    kv_bytes = 288 if kv_layout == KVLayout.V41_FP4_NEW else 528
+    kv_page_size = 128 if ratio == 2 else 256
+    ik_page_size = 128
+    draft_len = rows if ratio == 2 else 1
+    ring_size = max(8, draft_len + 2)
+
+    norm_w = (1.0 + 0.1 * torch.randn(512, device=dev)).bfloat16()
+    knorm_w = (1.0 + 0.1 * torch.randn(128, device=dev)).bfloat16()
+    wk = torch.randn(128, 512, dtype=torch.bfloat16, device=dev) * 0.1
+    freqs = torch.randn(4096, 64, dtype=torch.float32, device=dev)
+    pos = torch.arange(start_pos, start_pos + rows, dtype=torch.int64, device=dev)
+    req = torch.zeros(rows, dtype=torch.int64, device=dev)
+
+    if ratio == 2:
+        proj = torch.randn(rows, 1024, dtype=torch.float32, device=dev) * 0.3
+        raw_list, ik_list = [], []
+        for i in range(rows):
+            p = start_pos + i
+            if i == rows - 1 and rows >= 6:
+                raw_list.append(0)
+                ik_list.append(0)
+            elif (p & 1) == 0:
+                raw_list.append(-1)
+                ik_list.append(-1)
+            else:
+                raw_list.append(200 + 2 * i)
+                ik_list.append(100 + i)
+        raw_loc = torch.tensor(raw_list, dtype=torch.int32, device=dev)
+        ik_loc = torch.tensor(ik_list, dtype=torch.int64, device=dev)
+    else:
+        proj = torch.randn(rows, 512, dtype=torch.bfloat16, device=dev) * 0.3
+        raw_list = [0 if (i == rows - 1 and rows >= 6) else 20 + i for i in range(rows)]
+        raw_loc = torch.tensor(raw_list, dtype=torch.int32, device=dev)
+        ik_loc = torch.tensor(raw_list, dtype=torch.int64, device=dev)
+
+    st_init = torch.randn((4 * ring_size, 1024), dtype=torch.float32, device=dev) * 0.2
+    st_ref, st_opt = st_init.clone(), st_init.clone()
+    kv_ref = torch.full(
+        (4, kv_page_size * kv_bytes), 0x5A, dtype=torch.uint8, device=dev
+    )
+    kv_opt = kv_ref.clone()
+    ik_ref = torch.full((4, ik_page_size * 68), 0xA5, dtype=torch.uint8, device=dev)
+    ik_opt = ik_ref.clone()
+
+    if ratio == 1:
+        lat_ref = c1_decode_norm_rope_store(
+            proj,
+            norm_w,
+            pos,
+            raw_loc.to(torch.int64),
+            1e-6,
+            freqs,
+            kv_ref,
+            page_size=kv_page_size,
+            layout=kv_layout,
+        )
+    else:
+        lat_ref = c2_decode_norm_rope_store(
+            proj,
+            st_ref,
+            norm_w,
+            pos,
+            req,
+            raw_loc.to(torch.int64),
+            1e-6,
+            freqs,
+            kv_ref,
+            page_size=kv_page_size,
+            ring_size=ring_size,
+            draft_len=draft_len,
+            layout=kv_layout,
+        )
+    fused_index_k.fused_index_k(
+        lat_ref, wk, knorm_w, 1e-6, freqs, pos, ik_loc, ik_ref, ratio=ratio
+    )
+
+    fci.precompile(torch.cuda.current_device(), ratios=(ratio,))
+    assert fci.is_loaded(torch.cuda.current_device(), ratio, fci.layout_id(kv_layout))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fci.fused_compress_index_k(
+            proj,
+            norm_w,
+            1e-6,
+            freqs,
+            pos,
+            raw_loc,
+            kv_opt,
+            wk,
+            knorm_w,
+            1e-6,
+            ik_loc,
+            ik_opt,
+            ratio=ratio,
+            kv_page_size=kv_page_size,
+            kv_layout=kv_layout,
+            kv_state=st_opt if ratio == 2 else None,
+            req=req if ratio == 2 else None,
+            ring_size=ring_size,
+            draft_len=draft_len,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(kv_ref, kv_opt)
+    assert torch.equal(ik_ref, ik_opt)
+    if ratio == 2:
+        assert torch.equal(st_ref, st_opt)

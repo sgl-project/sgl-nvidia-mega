@@ -130,3 +130,103 @@ def test_prepare_low_ratio_uses_fast_compressor_and_falls_back_when_declined():
     assert ("fast", "hi") in log_fallback
     assert ("sglang_compressor", "hi") in log_fallback
     assert ("indexer", "sources") in log_fallback
+
+
+def test_fused_compress_index_k_supports_and_layout_id():
+    from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
+        fused_compress_index_k as fci,
+    )
+
+    assert fci.layout_id("v41_new") == fci.LAYOUT_V41_NEW
+    assert fci.layout_id("V41_FP4_NEW") == fci.LAYOUT_V41_FP4_NEW
+    assert fci.layout_id("uniform_fp8") == -1
+    assert fci.supports(6, (128, 512), 2, 128, "v41_fp4_new")
+    assert fci.supports(6, (128, 512), 1, 256, fci.LAYOUT_V41_NEW)
+    assert not fci.supports(0, (128, 512), 2, 128, "v41_fp4_new")
+    assert not fci.supports(6, (128, 512), 4, 128, "v41_fp4_new")
+    assert not fci.supports(6, (128, 512), 2, 96, "v41_fp4_new")
+    assert not fci.supports(6, (128, 512), 2, 128, "uniform_fp8")
+
+
+def test_prepare_low_ratio_index_q_first_stream_placement():
+    from sgl_nvidia_mega.deepseek_v41.attention import chain, indexer
+
+    def run(with_compressor: bool):
+        log = []
+        current = _Stream("main", log)
+        current.record_event = lambda: "evt"
+        streams = [_Stream(n, log) for n in ("kv", "query", "sources")]
+        hi = _Stream("hi", log)
+        attn = SimpleNamespace(
+            alt_streams=streams,
+            compressor=object() if with_compressor else None,
+            indexer=SimpleNamespace(
+                wq_b=SimpleNamespace(weight="w", weight_scale_inv_swizzled="ws")
+            ),
+            fuse_wqa_wkv=False,
+            compress_ratio=2,
+        )
+        stream_of = {"cur": current}
+        plugin = SimpleNamespace(
+            check=False,
+            serves=lambda *a: True,
+            head_weights=lambda *a: log.append(("hw", stream_of["cur"].name)) or "hw",
+            pack=lambda *a: (
+                log.append(("pack", stream_of["cur"].name))
+                or indexer.Query(torch.zeros(1), torch.zeros(1), torch.zeros(1))
+            ),
+            topk=lambda *a: log.append(("topk", stream_of["cur"].name)),
+        )
+        q_ops = SimpleNamespace(
+            compressor_stream=hi,
+            compressor=SimpleNamespace(
+                run=lambda *a: log.append(("comp", stream_of["cur"].name)) or True
+            ),
+            indexer=plugin,
+            wq_b_ll=True,
+            index_q_first=True,
+            compute_q_a=lambda *a: (
+                "q_lora",
+                chain.Mxfp8Rows(torch.zeros(6, 4), torch.zeros(4)),
+            ),
+            index_q_b=lambda *a: ("raw", "q_for_wqb"),
+            compute_q_b=lambda *a: torch.zeros(1),
+            kv_to_cache=lambda *a: log.append(("kv", stream_of["cur"].name)),
+        )
+        view = SimpleNamespace(metadata=SimpleNamespace())
+
+        def stream_ctx(s):
+            prev = stream_of["cur"]
+            stream_of["cur"] = s
+
+            class Ctx:
+                def __enter__(self):
+                    return s
+
+                def __exit__(self, *a):
+                    stream_of["cur"] = prev
+
+            return Ctx()
+
+        with (
+            mock.patch.object(torch.cuda, "current_stream", lambda: stream_of["cur"]),
+            mock.patch.object(torch.cuda, "stream", stream_ctx),
+            mock.patch.object(torch.Tensor, "record_stream", lambda self, s: None),
+            mock.patch.object(
+                indexer, "request_rows", lambda view, fb, rows: (torch.zeros(6), None)
+            ),
+        ):
+            prepare.low_ratio(
+                attn, torch.zeros(6, 4), torch.zeros(6), _fb(), view, None, None, q_ops
+            )
+        return log
+
+    log_with = run(with_compressor=True)
+    assert ("comp", "hi") in log_with
+    assert ("topk", "hi") in log_with
+    assert ("wait", "sources", "hi") not in log_with
+
+    log_without = run(with_compressor=False)
+    assert ("topk", "main") in log_without
+    assert ("wait", "sources", "main") not in log_without
+    assert ("wait", "main", "sources") not in log_without

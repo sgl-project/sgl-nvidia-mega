@@ -516,7 +516,7 @@ class StepIndexer:
         reindex_select.reindex_select(
             data.q_fp4,
             data.q_sf,
-            data.weights,
+            data.weights if data.weights_bf16 is None else data.weights_bf16,
             k_cache,
             table.phys_blocks,
             table.valid_lens,

@@ -13,10 +13,13 @@ and ``index_k_norm_rope_pack_store``. Here:
 - ``wkv_gate`` / ``wkv`` run on SGLang's ``tiny_gemm_bf16`` (one SM103 tensor-core
   cluster launch with PDL, no ``splitKreduce``; not bitwise with cuBLAS due to FP32
   summation order, ~2e-6 relative error);
-- ``wk`` + ``k_norm`` + RoPE + two-stage FP4 pack + 68B cache store run in one zero-
-  cluster SM103 kernel (``sm103/attention/fused_index_k.py``; bitwise identical to
-  ``index_k_norm_rope_pack_store(tiny_gemm_bf16(latent, wk), ...)``) whose PDL weight
-  preloads overlap with ``c1`` / ``c2_decode_norm_rope_store``.
+- when ``owns_k`` and the KV layout is ``V41_NEW`` or ``V41_FP4_NEW``, the compressor
+  (pair-pool + RMSNorm + main-KV RoPE/quant/paged store) and index-K branch (``wk`` +
+  ``k_norm`` + RoPE + two-stage FP4 pack + 68B cache store) run in one zero-cluster
+  SM103 kernel (``sm103/attention/fused_compress_index_k.py``; bitwise identical to
+  ``c1/c2_decode_norm_rope_store`` + ``fused_index_k``), with PDL weight preloads
+  overlapping ``wkv`` / ``wkv_gate``; otherwise ``c1`` / ``c2_decode_norm_rope_store``
+  chains into ``sm103/attention/fused_index_k.py``.
 
 Any shape, mode, or buffer layout outside the fast path returns ``False`` so
 ``prepare.low_ratio`` falls back to SGLang's ``view.low_ratio_sources``."""
@@ -26,7 +29,10 @@ from __future__ import annotations
 import torch
 
 from sgl_nvidia_mega.deepseek_v41.attention import indexer as indexer_mod
-from sgl_nvidia_mega.deepseek_v41.sm103.attention import fused_index_k
+from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
+    fused_compress_index_k,
+    fused_index_k,
+)
 
 MAX_ROWS = 24
 DEFAULT_INDEX_K_PAGE_SIZE = 128
@@ -110,6 +116,7 @@ class StepCompressor:
 
     def __init__(self, device_index: int, page_size: int = DEFAULT_INDEX_K_PAGE_SIZE):
         fused_index_k.precompile(device_index, page_size=page_size, ratios=(1, 2))
+        fused_compress_index_k.precompile(device_index, ratios=(1, 2))
 
     @staticmethod
     def run(attn, x, positions, fb, view) -> bool:
@@ -193,6 +200,62 @@ class StepCompressor:
 
         if ratio == 1:
             proj = tiny_gemm_bf16(x, comp.wkv.weight)
+            out_loc = core.c1_out_loc
+            state = None
+        else:
+            state = pool.get_attention_compress_states(layer_id)
+            proj = tiny_gemm_bf16(x, comp.wkv_gate.weight, out_dtype=torch.float32)
+            out_loc = core.c2_out_loc
+
+        if owns_k:
+            assert out_loc is not None
+            index_k_cache = pool.get_index_k_with_scale_buffer(layer_id)
+            ik_page_bytes = index_k_cache.shape[1]
+            ik_page_size = ik_page_bytes // fused_index_k.SLOT_BYTES
+            lid = fused_compress_index_k.layout_id(kv_layout)
+            use_fused_compress_ik = (
+                ik_page_bytes % fused_index_k.SLOT_BYTES == 0
+                and indexer.wk.bias is None
+                and indexer.wk.weight.dtype == torch.bfloat16
+                and fused_compress_index_k.supports(
+                    rows,
+                    tuple(indexer.wk.weight.shape),
+                    ratio,
+                    page_size,
+                    kv_layout,
+                )
+                and (
+                    not torch.cuda.is_current_stream_capturing()
+                    or fused_compress_index_k.is_loaded(proj.device.index, ratio, lid)
+                )
+            )
+            if use_fused_compress_ik:
+                fused_compress_index_k.fused_compress_index_k(
+                    proj,
+                    comp.norm.weight.data,
+                    comp.norm.eps,
+                    freqs_cis,
+                    pos,
+                    core.raw_out_loc,
+                    kv_cache,
+                    indexer.wk.weight,
+                    indexer.k_norm.weight.data,
+                    indexer.k_norm.eps,
+                    out_loc,
+                    index_k_cache,
+                    ratio=ratio,
+                    kv_page_size=page_size,
+                    kv_layout=kv_layout,
+                    kv_state=state.kv_score_buffer.kv_score
+                    if state is not None
+                    else None,
+                    req=req if state is not None else None,
+                    ring_size=state.ring_size if state is not None else 1,
+                    draft_len=draft_len,
+                )
+                return True
+
+        if ratio == 1:
             latent = c1_decode_norm_rope_store(
                 proj,
                 comp.norm.weight.data,
@@ -204,10 +267,8 @@ class StepCompressor:
                 page_size=page_size,
                 layout=kv_layout,
             )
-            out_loc = core.c1_out_loc
         else:
-            state = pool.get_attention_compress_states(layer_id)
-            proj = tiny_gemm_bf16(x, comp.wkv_gate.weight, out_dtype=torch.float32)
+            assert state is not None
             latent = c2_decode_norm_rope_store(
                 proj,
                 state.kv_score_buffer.kv_score,
@@ -223,13 +284,8 @@ class StepCompressor:
                 draft_len=draft_len,
                 layout=kv_layout,
             )
-            out_loc = core.c2_out_loc
 
         if owns_k:
-            assert out_loc is not None
-            index_k_cache = pool.get_index_k_with_scale_buffer(layer_id)
-            ik_page_bytes = index_k_cache.shape[1]
-            ik_page_size = ik_page_bytes // fused_index_k.SLOT_BYTES
             pos_i64 = pos.dtype == torch.int64
             use_fused = (
                 ik_page_bytes % fused_index_k.SLOT_BYTES == 0
