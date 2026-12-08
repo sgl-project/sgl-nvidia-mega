@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``draft_topk`` (env ``MUSE_VR_DRAFT_TOPK=1``, default off).
 
-The DFLASH candidate selector (``candidate_topk`` in ``models/dflash.py``) takes the top-k of the draft head's logits per
-draft position with ``radix_topk`` (``kernels/ops/sampling/topk.py``: ``flashinfer.top_k(..., sorted=True,
-deterministic=True)``, a radix select plus a stable sort). This component serves that call with one multi-CTA exact top-k
-kernel (``ops/draft_topk``, ``csrc/draft_topk.cuh``) for 2-D contiguous CUDA bf16/fp16/fp32 inputs with k <= 32 and at
-most 65536 columns; other calls run stock. SGLang also calls ``radix_topk`` outside the selector (the top-k sampling in
+The DFLASH candidate selector (``candidate_topk`` in ``speculative/dflash_candidate_topk.py``; ``models/dflash.py``
+before sgl-project/sglang#55936) takes the top-k of the draft head's logits per draft position with ``radix_topk``
+(``kernels/ops/sampling/topk.py``: ``flashinfer.top_k(..., sorted=True, deterministic=True)``, a radix select plus a
+stable sort). This component serves that call with one multi-CTA exact top-k kernel (``ops/draft_topk``,
+``csrc/draft_topk.cuh``) for 2-D contiguous CUDA bf16/fp16/fp32 inputs with k <= 32 and at most 65536 columns; other
+calls run stock. SGLang also calls ``radix_topk`` outside the selector (the top-k sampling in
 ``speculative/dflash_utils.py``), and a hook on it reaches every module that imported it, so the component acts only on
 calls made inside ``candidate_topk``.
 
@@ -37,6 +38,7 @@ this run stock (counted ``stock:rows above max``), so the multi-CTA kernel can s
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 
 import torch
@@ -45,7 +47,11 @@ from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("candidate_topk", "radix_topk"),
+    # the selector: speculative/dflash_candidate_topk.py (sgl-project/sglang#55936), models/dflash.py before that
+    "srt/speculative/dflash_candidate_topk.py|srt/models/dflash.py": (
+        "candidate_topk",
+        "radix_topk",
+    ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 # The candidate selector's top-k call this component serves
@@ -62,8 +68,12 @@ SGLANG_MIRRORS = {
 logger = logging.getLogger(__name__)
 
 NAME = "draft_topk"  # env MUSE_VR_DRAFT_TOPK
-TARGET = "sglang.srt.models.dflash.radix_topk"
-T_SELECTOR = "sglang.srt.models.dflash.candidate_topk"
+# The module holding the selector: speculative/dflash_candidate_topk.py (sgl-project/sglang#55936), models/dflash.py
+# before that
+SELECTOR_MODULES = (
+    "sglang.srt.speculative.dflash_candidate_topk",
+    "sglang.srt.models.dflash",
+)
 
 _state = {"selector_depth": 0}  # > 0 while candidate_topk runs
 
@@ -149,7 +159,15 @@ def register() -> bool:
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(T_SELECTOR, around_candidate_topk, HookType.AROUND)
-    HookRegistry.register(TARGET, around_radix_topk, HookType.AROUND)
+    module = next(
+        (m for m in SELECTOR_MODULES if importlib.util.find_spec(m) is not None), None
+    )
+    if module is None:
+        bed.report(NAME, False, reason="no candidate selector module")
+        return False
+    HookRegistry.register(
+        module + ".candidate_topk", around_candidate_topk, HookType.AROUND
+    )
+    HookRegistry.register(module + ".radix_topk", around_radix_topk, HookType.AROUND)
     bed.report(NAME, True)
     return True

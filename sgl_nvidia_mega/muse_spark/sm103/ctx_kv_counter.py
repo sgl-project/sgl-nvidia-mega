@@ -32,7 +32,7 @@ from sgl_nvidia_mega.muse_spark.components import bed
 logger = logging.getLogger("muse_vr_plugin")
 
 NAME = "ctx_kv_counter"
-FLASHINFER_VERSIONS = ("0.7.2", "0.7.5.post1")
+FLASHINFER_VERSIONS = ("0.7.2", "0.7.5.post1", "0.7.6.post1")
 KW = "multi_ctas_kv_counter_buffer"
 
 _state: dict = {"engaged": None, "bufs": {}, "keep": [], "sig": None, "need": {}}
