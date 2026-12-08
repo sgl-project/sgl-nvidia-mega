@@ -25,6 +25,8 @@ def test_the_slot_is_a_tp4_decode_default_bitwise_target_slot():
     assert SLOT not in runtime.OPT_IN_SLOTS
     assert SLOT in runtime.DEFAULT_ON_SLOTS and SLOT in runtime.SHIPPED_SLOTS
     assert SLOT in runtime.TP4_DECODE_DEFAULT_SLOTS
+    # also at attention TP8 with the MoE at TP8, not at attention TP8 alone
+    assert SLOT in runtime.TP8_MOE_TP8_DEFAULT_SLOTS
     assert SLOT not in runtime.TP8_DEFAULT_SLOTS
     assert SLOT not in runtime.DRAFT_SLOTS
     assert SLOT not in runtime.NUMERICS_CHANGE_SLOTS
