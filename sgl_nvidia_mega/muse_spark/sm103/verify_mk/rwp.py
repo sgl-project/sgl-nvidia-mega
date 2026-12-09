@@ -24,23 +24,9 @@ Compliance: the placement is a function of the step's own live routing only (no 
 static expert placement); the windows are the fixed ring neighbours. Numerics against stock: Q2 (a legal static input
 scale plus a regrouping of the per-rank partial sums).
 
-Settings (read at install):
-
-* ``MUSE_VR_RWP=1``: install on a verify_mk server (default off);
-* ``MUSE_VR_RWP_MODE``: ``1`` balanced placement (default), ``0`` every expert on its owner through the same window
-  call (the stock placement, for same-server A/B);
-* ``MUSE_VR_RWP_MODE_FILE=<path>``: polled every 0.5 s; its content (``0``/``1``) sets the mode at run time (a device
-  word the program reads, so CUDA graphs need no recapture; the main thread writes it at the next decode graph replay,
-  so a flip lands between steps; ranks see the file up to ~1 s apart, so the placement can be split across ranks for
-  those steps, which changes their numbers but never their participation in the collectives). Timing A/B only: never
-  on a numerics or served run;
-* ``MUSE_VR_RWP_CENSUS`` (default 1): per-layer census atomics (calls, distinct experts, max block load, balanced max
-  load); every rank logs the deltas every ``MUSE_VR_RWP_CENSUS_S`` seconds [10] while they move;
-* ``MUSE_VR_RWP_ROWS=<lo>,<hi>``: the verify rows it serves [16,128];
-* ``MUSE_VR_RWP_CHECK=1`` (numerics server only, never timed): every RWP layer call also runs SGLang's stock call
-  (rank-local scale, own block, the step's original ids) on the same input and accumulates, per layer, the squared
-  error of RWP against stock, the stock output's square sum, the largest error and the largest stock value (the
-  finalized, all-reduced MoE output); the watcher logs rel-L2 and max errors. The forward continues on RWP's output.
+``MUSE_VR_RWP=1`` installs it on a verify_mk server (default off). It serves target-verify steps of ``ROWS`` rows with
+the balanced placement (the program's ``mode`` word is 1), and keeps per-layer census atomics (calls, distinct experts,
+max block load, balanced max load) that every rank logs every ``CENSUS_S`` seconds while they move.
 """
 
 from __future__ import annotations
@@ -77,12 +63,9 @@ TOP_K = 8
 CENSUS_FIELDS = ("calls", "distinct", "max_load", "max_balanced", "max_placed")
 
 ENV_ON = "MUSE_VR_RWP"
-ENV_MODE = "MUSE_VR_RWP_MODE"
-ENV_MODE_FILE = "MUSE_VR_RWP_MODE_FILE"
-ENV_CENSUS = "MUSE_VR_RWP_CENSUS"
-ENV_CENSUS_S = "MUSE_VR_RWP_CENSUS_S"
-ENV_ROWS = "MUSE_VR_RWP_ROWS"
-ENV_CHECK = "MUSE_VR_RWP_CHECK"
+ROWS = (16, 128)  # the target-verify rows it serves (lo, hi)
+MODE = 1  # the program's mode word: 1 = balanced two-window placement (0, every expert on its owner, is not served)
+CENSUS_S = 10  # seconds between two census log lines of a rank
 
 
 @triton.jit
@@ -216,7 +199,7 @@ def place_(
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Serving: the per-forward switch, the routing / prepare / expert hooks, the mode poller and the census log
+# Serving: the per-forward switch, the routing / prepare / expert hooks and the census log
 # --------------------------------------------------------------------------------------------------------------------
 STATE = SimpleNamespace(
     installed=False,
@@ -227,9 +210,6 @@ STATE = SimpleNamespace(
     mode=None,
     census=None,
     with_census=True,
-    check=False,
-    err=None,
-    orig={},
 )
 
 
@@ -294,8 +274,6 @@ def _hook_routing(block, layer: int) -> None:
                     and packed.dtype == torch.int32
                     and packed.shape[1] == TOP_K
                 )
-                if STATE.check:
-                    STATE.orig[layer] = packed.clone()
                 place_(
                     packed,
                     STATE.rank,
@@ -410,25 +388,6 @@ def _hook_experts(ex, win, layer: int) -> None:
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
-        if STATE.check:
-            # the stock call on the same input: SGLang's own prepare (rank-local scale) and ids (own block only)
-            ref = original_forward(
-                hidden_states,
-                topk_scores,
-                topk_ids,
-                post_expert_norm,
-                pre_expert_norm=pre_expert_norm,
-                packed_topk_ids=STATE.orig[layer],
-                prepared_input=original_prepare(hidden_states, pre_expert_norm),
-                ar_workspace=ar_workspace,
-            )
-            d = out.float() - ref.float()
-            r = ref.float()
-            STATE.err[layer, 0] += d.pow(2).sum()
-            STATE.err[layer, 1] += r.pow(2).sum()
-            STATE.err[layer, 2] = torch.maximum(STATE.err[layer, 2], d.abs().max())
-            STATE.err[layer, 3] = torch.maximum(STATE.err[layer, 3], r.abs().max())
-            STATE.err[layer, 4] += 1
         return out
 
     ex.prepare_input = prepare_input
@@ -464,28 +423,21 @@ def install(layers, rank: int) -> None:
     if reasons:
         raise ValueError("RWP: " + "; ".join(reasons))
     dev = torch.device("cuda", torch.cuda.current_device())
-    lo, _, hi = (os.environ.get(ENV_ROWS, "") or "16,128").partition(",")
-    STATE.lo, STATE.hi = int(lo), int(hi)
+    STATE.lo, STATE.hi = ROWS
     assert 16 <= STATE.lo <= STATE.hi <= 2048 // TOP_K, (STATE.lo, STATE.hi)
     STATE.rank = rank
-    STATE.mode = torch.full(
-        (1,), int(os.environ.get(ENV_MODE, "") or 1), dtype=torch.int32, device=dev
-    )
-    STATE.with_census = (os.environ.get(ENV_CENSUS, "") or "1") == "1"
+    STATE.mode = torch.full((1,), MODE, dtype=torch.int32, device=dev)
     STATE.census = torch.zeros(
         (len(layers), len(CENSUS_FIELDS)), dtype=torch.int32, device=dev
     )
-    STATE.check = (os.environ.get(ENV_CHECK, "") or "0") == "1"
-    STATE.err = torch.zeros((len(layers), 5), dtype=torch.float32, device=dev)
     for f in layers[1:-1]:
         ff = f.feed_forward
         layer = int(f.self_attn.layer_idx)
         _hook_routing(f.sgl_layer.mlp, layer)
         _hook_experts(ff.sgl_experts, _window(ff), layer)
-    STATE.mode_host = int(os.environ.get(ENV_MODE, "") or 1)
-    STATE.pending_mode, STATE.replays, STATE.flips = None, 0, []
+    STATE.mode_host = MODE
+    STATE.replays = 0
     STATE.census_host = torch.zeros(STATE.census.shape, dtype=torch.int32).pin_memory()
-    STATE.err_host = torch.zeros(STATE.err.shape, dtype=torch.float32).pin_memory()
     # The decode replay entry (replay_tick) is reached through verify_mk's HookRegistry AROUND hook on
     # DecodeCudaGraphRunner.execute, a pass-through until this flag is set.
     STATE.installed = True
@@ -499,61 +451,37 @@ def install(layers, rank: int) -> None:
         STATE.hi,
         STATE.mode_host,
         int(STATE.with_census),
-        os.environ.get(ENV_MODE_FILE) or "-",
+        "-",
     )
 
 
 def replay_tick() -> None:
-    """The decode graph runner's replay entry (main thread, between steps, never inside a capture): applies a pending
-    mode flip on the current stream and every ``COPY_EVERY`` replays enqueues the census / check counters' copy into
-    pinned host memory (non-blocking). The watcher thread makes no CUDA call: the flashinfer autotuner and SGLang
-    capture graphs in global capture mode, where another thread's synchronize invalidates the capture.
+    """The decode graph runner's replay entry (main thread, between steps, never inside a capture): every
+    ``COPY_EVERY`` replays enqueues the census counters' copy into pinned host memory (non-blocking). The watcher
+    thread makes no CUDA call: the flashinfer autotuner and SGLang capture graphs in global capture mode, where another
+    thread's synchronize invalidates the capture.
 
     Called by verify_mk's AROUND hook on ``DecodeCudaGraphRunner.execute`` (registered through HookRegistry) before
     the original replay, once ``STATE.installed`` is set."""
     if not STATE.installed or torch.cuda.is_current_stream_capturing():
         return
-    pending = STATE.pending_mode
-    if pending is not None and pending != STATE.mode_host:
-        STATE.mode.fill_(pending)
-        STATE.mode_host = pending
-        STATE.flips.append((time.time(), pending))
     STATE.replays += 1
     if STATE.replays % COPY_EVERY == 0:
         STATE.census_host.copy_(STATE.census, non_blocking=True)
-        if STATE.check:
-            STATE.err_host.copy_(STATE.err, non_blocking=True)
 
 
 COPY_EVERY = 100
 
 
 def _watch() -> None:
-    """Mode file poll (0.5 s) and census / check log from the pinned copies (every ``MUSE_VR_RWP_CENSUS_S`` s while
-    they move). No CUDA calls (see ``replay_tick``)."""
-    path = os.environ.get(ENV_MODE_FILE, "").strip()
-    every = float(os.environ.get(ENV_CENSUS_S, "") or 10)
-    seen_mtime, logged_flips = None, 0
+    """The census log from the pinned copy (every ``CENSUS_S`` s while it moves; polled every 0.5 s). No CUDA calls
+    (see ``replay_tick``)."""
     last = STATE.census_host.clone()
     last_log = time.time()
     while True:
         time.sleep(0.5)
         try:
-            if path:
-                st = os.stat(path)
-                if st.st_mtime != seen_mtime:
-                    seen_mtime = st.st_mtime
-                    STATE.pending_mode = int(open(path).read().strip() or 1)
-            while logged_flips < len(STATE.flips):
-                t, m = STATE.flips[logged_flips]
-                logged_flips += 1
-                logger.info(
-                    "[rwp] rank %d: mode %d applied at %s",
-                    STATE.rank,
-                    m,
-                    time.strftime("%H:%M:%S", time.localtime(t)),
-                )
-            if STATE.with_census and time.time() - last_log >= every:
+            if time.time() - last_log >= CENSUS_S:
                 last_log = time.time()
                 host = STATE.census_host.clone()
                 d = (host - last).sum(0).tolist()
@@ -571,22 +499,6 @@ def _watch() -> None:
                         d[3] / c,
                         d[4] / c,
                     )
-                if STATE.check:
-                    e = STATE.err_host.clone()
-                    e = e[e[:, 4] > 0]
-                    if len(e):
-                        rel = (e[:, 0] / e[:, 1].clamp_min(1e-30)).sqrt()
-                        logger.info(
-                            "[rwp] rank %d check: calls %d layers %d rel_l2 mean %.3e max %.3e max_abs_err %.3e "
-                            "max_abs_ref %.3e (cumulative)",
-                            STATE.rank,
-                            int(e[:, 4].sum()),
-                            len(e),
-                            float(rel.mean()),
-                            float(rel.max()),
-                            float(e[:, 2].max()),
-                            float(e[:, 3].max()),
-                        )
         except Exception:  # never take the server down from the watcher
             logger.exception("[rwp] watcher")
             time.sleep(5)

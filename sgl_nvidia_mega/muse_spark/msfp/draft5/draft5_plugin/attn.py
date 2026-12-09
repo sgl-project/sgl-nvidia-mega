@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Derived from sgl-nvidia-mega muse_spark/components/ops/draft_attn.py, Copyright (c) 2026 NVIDIA CORPORATION &
-# AFFILIATES, Apache-2.0. Changes: its own copy of the kernel (csrc/draft_attn.cuh) and JIT module name (no cache
-# collision with the component's), template arguments passed explicitly.
+# AFFILIATES, Apache-2.0. Changes: the fused attention + KV append kernel (csrc/draft_attn_append.cuh) under its own
+# JIT module name (no cache collision with the component's), template arguments passed explicitly.
 """DFlash draft-block attention: kQ query tokens per request at the end of the sequence, no causal mask, optional
 window, kGroup query heads per KV head, head_dim 128, paged bf16 KV cache. One thread-block cluster of ``splits`` CTAs
 per (request, KV head); partials combined through DSMEM (no separate combine launch).
 
-``module`` loads the plain kernel (``csrc/draft_attn.cuh``); ``attention_append`` runs the fused kernel
-(``csrc/draft_attn_append.cuh``), which also appends the block's K / V to the cache."""
+``attention_append`` runs the fused kernel (``csrc/draft_attn_append.cuh``), which also appends the block's K / V to
+the cache."""
 
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ SGLANG_READS = {
 }
 
 
-_CSRC = Path(__file__).resolve().parent / "csrc" / "draft_attn.cuh"
 SPLITS = 16
 
 
@@ -35,42 +34,6 @@ def use_pdl() -> bool:
     from sglang.kernels.jit.utils import is_arch_support_pdl
 
     return bool(is_arch_support_pdl())
-
-
-@functools.lru_cache(maxsize=None)
-def module(
-    q_tokens: int,
-    group: int,
-    splits: int,
-    pdl: bool,
-    early: bool = False,
-    pre: bool = False,
-    rows: int = 1,
-    parts: int = 2,
-):
-    from sglang.kernels.jit.utils import load_jit, make_cpp_args
-
-    # same template-argument trimming as mega's ops/draft_attn.module (defaults omitted)
-    if parts != 2:
-        args = make_cpp_args(
-            q_tokens, group, splits, pdl, bool(early), bool(pre), int(rows), int(parts)
-        )
-    elif rows != 1:
-        args = make_cpp_args(
-            q_tokens, group, splits, pdl, bool(early), bool(pre), int(rows)
-        )
-    elif pre:
-        args = make_cpp_args(q_tokens, group, splits, pdl, bool(early), True)
-    elif early:
-        args = make_cpp_args(q_tokens, group, splits, pdl, True)
-    else:
-        args = make_cpp_args(q_tokens, group, splits, pdl)
-    return load_jit(
-        "draft5_draft_attn",
-        *args,
-        cuda_files=[str(_CSRC)],
-        cuda_wrappers=[("run", f"d5vr::draft_attn::DraftAttn<{args}>::run")],
-    )
 
 
 _CSRC_APPEND = Path(__file__).resolve().parent / "csrc" / "draft_attn_append.cuh"

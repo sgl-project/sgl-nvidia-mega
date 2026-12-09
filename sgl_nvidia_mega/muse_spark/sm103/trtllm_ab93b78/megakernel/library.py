@@ -1321,7 +1321,7 @@ SG_KV_DEFINES = ("-DMSO_MK_SG_KV=1", "-DMSO_MK_SG_PAGE=128", "-DMSO_MK_FA_VBOX=0
 _src = f"lean_{LM_K.format(rl=1)}_lm2_s4"
 assert _src[: -len("_s4")] + "_sg_s4" not in MODES, _src
 MODES[_src[: -len("_s4")] + "_sg_s4"] = tuple(MODES[_src]) + SG_KV_DEFINES
-#: the served build's name (verify_mk runtime.MODE without MUSE_VR_VERIFY_MK_MINLAT)
+#: the served build's name (verify_mk runtime.MODE of the TEP8 build)
 SERVED_SG_MODE = _src[: -len("_s4")] + "_sg_s4"
 # ---- end verify_mk build ----
 
@@ -2225,11 +2225,11 @@ def dump_timeline(
         json.dump(dict(meta=meta, t0_ns=t0, ctas=ctas), f)
 
 
-# ---- MINLAT-5 12-03: MINK-2 FA phantom split in the SERVED build (MSO_MK_FA_PSPLIT=15, Q2: lpdrift .020 / passkey 9/9;
-# notes/handoffs/mink2.md s4). The served _sg_s4 mode itself carries the define (verify_mk runtime.MODE). ----
-# Merged tree (p2_mega): the served build itself stays as it is (the PD decode serves it); the define goes on the
-# MINK-7 twin below, which only verify_mk's MUSE_VR_VERIFY_MK_MINLAT=1 serves (the TP16 recipes serve the same
-# defines: the served build + PSPLIT + MK7_C2).
+# ---- MINLAT-5 12-03: MINK-2 FA phantom split (MSO_MK_FA_PSPLIT=15, Q2: lpdrift .020 / passkey 9/9;
+# notes/handoffs/mink2.md s4). ----
+# The served build itself stays as it is (the TEP8 PD decode serves it); the define goes on the
+# MINK-7 twin below, which verify_mk serves on the TEP16 build (geometry.RANKS == 16: the served build + PSPLIT +
+# MK7_C2).
 _m5_served = SERVED_SG_MODE
 M5_PSPLIT = ("-DMSO_MK_FA_PSPLIT=15",)
 # ---- end MINLAT-5 ----

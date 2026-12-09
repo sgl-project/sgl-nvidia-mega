@@ -3,7 +3,7 @@
 """dmoe6: TP8 verify routed-MoE stage with in-kernel routing and an early start of the persistent NVFP4 expert kernel
 (E1-R, package ``dmoe6_pe``).
 
-Where it acts. On a verify_mk D with RWP serving the step (``MUSE_VR_RWP=1``, mode 1, no check) and m9's RK-TC router
+Where it acts. On a verify_mk D with RWP serving the step (``MUSE_VR_RWP=1``) and m9's RK-TC router
 with RK-PUB ready words, for ``ROWS`` rows (16..32, B2-B4) it wraps ``MuseSpark1xMoE._forward_experts`` (AROUND) and
 runs the layer's routed-MoE stage as:
 
@@ -164,14 +164,6 @@ def _eligible(self, hidden_states, router_input, kw):
         return _refuse("no installed verify_mk rwp STATE", t)
     if not getattr(st, "on", False):
         return None  # RWP does not serve this forward (e.g. not a target-verify forward of its rows)
-    if int(getattr(st, "mode_host", -1)) != 1 or getattr(st, "check", False):
-        _log_once(
-            ("rwpmode", getattr(st, "mode_host", None)),
-            "RWP mode %s / check %s: E1-R not engaged",
-            getattr(st, "mode_host", None),
-            getattr(st, "check", None),
-        )
-        return None
     ms = sys.modules.get("sglang.srt.models.muse_spark")
     if ms is None or ms._is_cpu or not torch.cuda.is_available():
         return _refuse("no muse_spark module / cpu", t)

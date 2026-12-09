@@ -19,7 +19,6 @@ The layers are given as facades (``facades``) that expose the attributes the ven
 from __future__ import annotations
 
 import contextlib
-import os
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -56,11 +55,10 @@ SGLANG_READS = {
 
 #: The served build of ``serving.DEFAULT_MODE`` reading SGLang's paged KV cache (the vendored library's ``_sg`` modes).
 MODE = serving.DEFAULT_MODE[: -len("_s4")] + "_sg_s4"
-#: The TP16 min-latency build, behind ``MUSE_VR_VERIFY_MK_MINLAT=1``: the c2 FC2 head cap (library
-#: ``MK7_C2_TWINS``, with the FaAttn phantom split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library
-#: ``MK6_KM_TWINS``). Unset: the served build above, unchanged (the PD decode).
-MINLAT_ENV = "MUSE_VR_VERIFY_MK_MINLAT"
-if os.environ.get(MINLAT_ENV, "") == "1":
+#: The TEP16 build (``geometry.RANKS == 16``) is the min-latency one: the c2 FC2 head cap (library ``MK7_C2_TWINS``,
+#: with the FaAttn phantom split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library ``MK6_KM_TWINS``).
+#: TEP8: the served build above (the PD decode).
+if geometry.RANKS == 16:
     MODE = MODE[: -len("_sg_s4")] + "_mk4c2_sg_s4"
     MODE = MODE.replace("_km8_", "_km456_", 1)
 ROWS = serving.ROWS

@@ -10,9 +10,8 @@ backend's own write slots (get_fused_kv_write_buffers, the stock store's KVWrite
 from FUSE_BY_B. Anything ineligible runs the stock forward_extend.
 Variant names: [s8]r<rows>p<parts>[pre][e] (rows 1|2 = row split, parts 2|4 = key parts, pre = KV preload before the
 PDL wait, e = early PDL trigger; s8 = 8-CTA clusters).
-Load time: every FUSE_BY_B variant of the fused kernel and every VARIANT_BY_B variant of the plain draft attention
-kernel (csrc/draft_attn.cuh) are JIT-loaded, so no capture meets an unloaded kernel; a call first seen inside a
-capture with no loaded kernel runs stock (logged once).
+Load time: every FUSE_BY_B variant of the fused kernel is JIT-loaded, so no capture meets an unloaded kernel; a call
+first seen inside a capture with no loaded kernel runs stock (logged once).
 Numerics: Q2 (same operand precisions as FA4: bf16 Q/K/V, fp32 scores and accumulation, bf16 probabilities; softmax /
 output reduction order differs; error vs fp64 at most stock's). Draft side only (the target is verified by the stock
 probabilistic rejection sampler).
@@ -61,16 +60,6 @@ def _pkg_md5():
 
 QT = 8
 GROUP = 8
-# plain draft attention kernel variant per B (loaded at draft load)
-VARIANT_BY_B = {
-    1: "r2p4",
-    2: "r2p4",
-    3: "r2p4",
-    4: "r1p2e",
-    5: "r1p2e",
-    6: "r1p2e",
-    7: "r1p2e",
-}
 # fused kernel variant per B
 FUSE_BY_B = {
     1: "r2p4",
@@ -86,7 +75,6 @@ ATTN_MAX = 8  # largest B (requests) the fused kernel takes
 
 
 class _S:
-    loaded = set()
     logged = set()
     floaded = set()
 
@@ -108,32 +96,6 @@ def var_kw(v):
     kw["pre"] = "pre" in rest
     kw["early"] = rest.endswith("e")
     return kw
-
-
-def _key(v):
-    from . import attn
-
-    kw = var_kw(v)
-    return (
-        QT,
-        GROUP,
-        kw["splits"],
-        attn.use_pdl(),
-        kw["early"],
-        kw["pre"],
-        kw["rows"],
-        kw["parts"],
-    )
-
-
-def _load(v):
-    from . import attn
-
-    k = _key(v)
-    if k not in _S.loaded:
-        attn.module(*k)
-        _S.loaded.add(k)
-    return k
 
 
 def _fvariant(bs):
@@ -408,9 +370,6 @@ def _load_after(result, self_, *args, **kwargs):
             and getattr(self_, "is_draft_worker", False)
             and "DFlash" in type(model).__name__
         ):
-            vs = set(VARIANT_BY_B.values())
-            for v in sorted(vs):
-                _load(v)
             fvs = set(FUSE_BY_B.values())
             for v in sorted(fvs):
                 _fload(v)
@@ -418,9 +377,8 @@ def _load_after(result, self_, *args, **kwargs):
 
             attn.err_buffer(torch.device("cuda", torch.cuda.current_device()))
             logger.warning(
-                "d5 %s: draft attn kernels loaded: %s; fused: %s",
+                "d5 %s: fused draft attn kernels loaded: %s",
                 VERSION,
-                sorted(vs),
                 sorted(fvs),
             )
     except Exception:  # noqa: BLE001

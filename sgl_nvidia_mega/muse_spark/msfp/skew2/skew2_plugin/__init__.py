@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""skew2: MoE rank-skew fix for the TP8 = EP8 decode, RWP two-window ring placement with the cost-aware rule, for MoE
+"""skew2: MoE rank-skew fix for the TP8 = EP8 decode, RWP two-window ring placement (count rule), for MoE
 layers 1-60 of the target-verify steps, plus the placement + routing metadata fold (pp2) and the expert tile pin.
 
 * AROUND ``install_megakernel`` (model load, after the post-load transforms, before KV sizing; target model only):
@@ -12,9 +12,9 @@ layers 1-60 of the target-verify steps, plus the placement + routing metadata fo
   fingerprints ("skew2: fingerprint ok"). Then ``rwp.install`` (loaded as ``skew2_plugin.verify_mk.rwp`` so m9's
   RSIDE-after-RWP wrapper finds it), which hooks the routing and expert calls.
 * AROUND ``MuseSpark1xModel.forward``: ``rwp.arm`` per forward: RWP serves the target-verify forwards of
-  ``MUSE_VR_RWP_ROWS`` rows (default here 16,256).
+  ``rwp.ROWS`` rows (16-512).
 * the placement call (outermost wrapper of ``rwp.place_``): when m9's RWP metadata slot is present, pp2.place_populate
-  (rule ``MUSE_VR_RWP_RULE``: count | cost; kernel version bits PP2_VER, see pp2.py) replaces place_ + populate (one
+  (the count rule, ``rwp.RULE``; kernel version bits PP2_VER, see pp2.py) replaces place_ + populate (one
   launch, PDL); else m9's wrapper.
 * tile pin: m9's RWP slot is allocated at SGLang's default tile for 32 local experts
   (``_trtllm_moe_default_tile_n(T, 8, 32)``, the stock EP8 call's tile with autotune off) instead of 64 local (smaller
@@ -234,7 +234,7 @@ def _wrap_place(rwp):
     m9 = _S.m9
 
     def place_(packed, rank, mode, census, with_census):
-        rule = rwp.rule()
+        rule = rwp.RULE
         layer = m9._S.layer if m9 is not None else None
         md = None
         if layer is not None and m9 is not None and m9._rside_on():
@@ -256,7 +256,7 @@ def _wrap_place(rwp):
             _log_once(
                 ("pp2", packed.shape[0], rule, ver),
                 "engaged: RWP rule %s pp2 fold at T=%d rank %d tile %d mode0 0 pp2v %d (v%s)",
-                "cost" if rule else "count",
+                "count",
                 packed.shape[0],
                 _S.rank,
                 int(md.slots[0].tile_n),
@@ -268,7 +268,7 @@ def _wrap_place(rwp):
         _log_once(
             ("unfused", packed.shape[0], rule, md is not None),
             "engaged: RWP rule %s unfused place_ at T=%d rank %d (metadata slot %s) (v%s)",
-            "cost" if rule else "count",
+            "count",
             packed.shape[0],
             _S.rank,
             md is not None,
@@ -334,7 +334,6 @@ def install(model) -> None:
             break
     if reasons:
         raise RuntimeError("skew2: refused: " + "; ".join(reasons))
-    os.environ.setdefault("MUSE_VR_RWP_ROWS", "16,256")
     rwp = _load_rwp()
     _S.rwp = rwp
     grown = fill_window_stacks(layers, group.device_group, rank)
@@ -354,8 +353,8 @@ def install(model) -> None:
         rank,
         len(layers) - 2,
         grown,
-        os.environ.get("MUSE_VR_RWP_ROWS"),
-        os.environ.get("MUSE_VR_RWP_RULE", "count"),
+        "%d,%d" % rwp.ROWS,
+        "count",
         PP2_VER,
         time.time() - t0,
     )
@@ -381,7 +380,7 @@ def _forward_around(original, self, *args, **kwargs):
 
 
 def _execute_around(original, self, forward_batch, *args, **kwargs):
-    """AROUND ``DecodeCudaGraphRunner.execute``: skew2's rwp replay entry (mode flip, census copy), then the replay.
+    """AROUND ``DecodeCudaGraphRunner.execute``: skew2's rwp replay entry (census copy), then the replay.
     A pass-through until ``install`` ran ``rwp.install`` on this rank (``rwp.replay_tick`` checks ``STATE.installed``)."""
     rwp = _S.rwp
     if rwp is not None:
@@ -398,6 +397,6 @@ def register():
     logger.warning(
         "skew2 plugin v%s loaded: RWP + pp2 fold + tile pin (rule %s, pp2v %d)",
         VERSION,
-        os.environ.get("MUSE_VR_RWP_RULE", "count"),
+        "count",
         PP2_VER,
     )
