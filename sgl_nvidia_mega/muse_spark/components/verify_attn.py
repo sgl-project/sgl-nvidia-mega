@@ -142,22 +142,45 @@ PINS = {
         "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
         "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
         "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
+        # SGLang daba845f: MuseSpark1xAttention.forward unchanged; _fused_kv_store reads via layer_router (HND pages step aside)
+        "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
+        # SGLang 11249fb5: the forwards add the Hopper-only paths (rows / glue.*, all off on other GPUs); sgl_shims splits
+        # this revision with the *_rows functions
+        "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 51d9f3de: only post_load_weights changes (layer 0's input-norm weight kept in FP32 off Hopper)
+        "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
     ),
     "sglang/srt/layers/attention/trtllm_mha_backend.py": (
         "566d1031d644f71a8adb84d1e2a1581d3a6d1c3cac1e507451ac4cf034c39da4",
         "07223cbf82ab5ac14fcbaa9a47a8351132991016bae66c122bf09762ed8ed646",
+        # SGLang daba845f: same verify metadata, page tables and bmm scales; full-attention KV split scope off by default
+        "2a9cb7fa228274a2d72f2d0c2d521c729235ddbfc220cba20c7665825b4c4039",
+        # SGLang 51d9f3de: ENCODER_ONLY verify rows of a fused draft may read the window page table (no such layer here)
+        "a8f47c0d9bf015271169a9fd591c9fb31139f9c3335e240de8fa459f34fa43e2",
     ),
     "sglang/srt/layers/radix_attention.py": (
         "df6e94b67b61feb4f8e3a7b1fdb0c0444cc56e4bf9d90a622e028bddff31619e",
         "56a6acb0aaeb78c7c9bb8d1d78e5a23ac51fa35436b993aeb5a630cc9f285ff0",
+        # SGLang daba845f: same eager-attention diversion rule
+        "f68835660cdf5a7852fde037b706278619b05fcb2d738e5abf69f1f4b275d54b",
+        # SGLang 51d9f3de: forward takes optional positions for RoPE (this model passes none); same diversion rule
+        "ebb5a505ff3ac10433a360511c64bfaba2b8efb0dfdfa381bec4b71c96515ce5",
     ),
     "sglang/srt/layers/attention/base_attn_backend.py": (
         "66803e0026f90cdeced7471ca3e28ca1949229f06e6e627450f5a2598f4b1de8",
         "3ed449219c73b146bc3e6472390c933cdd1da18c88edcd6bfbb7d530cf4dafe0",
+        # SGLang daba845f: AttentionBackend.forward unchanged
+        "774e5b5ce6592d2f09e24dceebd14b1ec66a9c40f8bd2e553202922f2e255efd",
+        # SGLang 11249fb5: adds low_ratio_decode_index_positions only (indexer models); AttentionBackend.forward unchanged
+        "dbdf7dc015eb04d853ad9bdfeefcfd2d454f0eec9f2435bd0c4947f80adda002",
+        # SGLang 51d9f3de: adds resolve() and stage_draft_extend_metadata() only; AttentionBackend.forward unchanged
+        "95bb8a6516a1ff769284b9a338d11c106570b39bafc50f4f33fd8580b930019c",
     ),
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": (
         "99ed08f1f35bbd4174c4a40becfc7978b7a5ba0a055818e79470254e5c8a2b67",
         "af4a5bb8de205a99761e6959447748e2e00af0831e58e37fa0f862ce9e964a25",
+        # SGLang daba845f: adds HND-page stores only (slot rows unchanged)
+        "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
     ),
 }
 # Additionally for the fused output norm + gate.
@@ -165,15 +188,25 @@ PINS_NORM_GATE = {
     "sglang/kernels/ops/muse_spark_v12/fused_norm_gate.py": (
         "f127386eafe01455722466c9abf58c8f265c680e90a5e8b8b30175a6b27b44a6",
         "9463859fa6df630123239833d6486c8b8069942ebf127246c49217b44683c662",
+        # SGLang daba845f: HIP capability added only
+        "1eb3adc381d043c471418545bb4e08df6ee5c9cd6f19d58b8f05ea08d1b18ec7",
     ),
     "sglang/kernels/ops/muse_spark_v12/norm_gate.py": (
         "376f33a77014dd3f6ed160d3b6a46eb7ef50f3f4bde783bafdbcbaa4fe39aed9",
         "fb66534284d3980d9add7f2417d2b5f7c6e94c5f230c05eba93bf31db72d4815",
+        # SGLang daba845f: one precompiled module per layer shape; same selection rule
+        "b2d61d17ba015b72a35a04e44fdb45da1a39e970e959aecc93ec461d3ae19317",
     ),
-    "sglang/kernels/jit/csrc/muse_spark_v12/norm_gate.cuh": "c2a99a7b37fb810310539010cebea30352b25c1e841b41f8a0fb44aae657bf80",
+    "sglang/kernels/jit/csrc/muse_spark_v12/norm_gate.cuh": (
+        "c2a99a7b37fb810310539010cebea30352b25c1e841b41f8a0fb44aae657bf80",
+        # SGLang daba845f: same configs and select rule; sigmoid as rcp.approx.ftz(1 + ex2.approx.ftz) (GPU bitwise test: all 2^32 inputs identical)
+        "21ce450fd635867ced22c7808192d2c30b869f5e7019eb3110e5ee3b8cbfc9bd",
+    ),
     "sglang/kernels/fused_op.py": (
         "652ceeea3bbbdc2b864c3fa3cf914148d486392a90384506043d5c2ccf60eb3e",
         "749bc702db4102bb6e2620626a906ada67856daa1459bb5141bd1d652168cbd7",
+        # SGLang daba845f: backend list extended (tlx, plugin); same auto order on CUDA
+        "dc852f44d4aa92f5b30d80c5bd46e9486a9f4bd11596d9f5bb347d81b8e75a5e",
     ),
 }
 # The prologue arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
@@ -625,6 +658,16 @@ def _qk_full_prologue_eps(attn, qkv, kv_store):
     return float(qkn._eps)
 
 
+def _fp8_slot_rows(kv_store) -> bool:
+    """Whether the model's fused KV store writes FP8 slot rows ``[slots, heads * D]``, the layout these kernels read.
+    SGLang revisions with HND page pools (SGLANG_USE_HND_KVCACHE) hand ``[pages, heads, page, D]`` buffers instead."""
+    return (
+        kv_store is not None
+        and kv_store[0].dtype == torch.float8_e4m3fn
+        and kv_store[0].dim() == 2
+    )
+
+
 def _stock_diverts_attention(ra, forward_batch) -> bool:
     """Whether stock RadixAttention.forward would leave the attention backend for this call (prefill-wrapper layers):
     the branch layout checks its tc-piecewise forward context; SGLang main (no such context) diverts to eager
@@ -920,7 +963,7 @@ def _swa_path(attn, positions, qkv, forward_batch, backend):
     )
     fuse_rope = attn.rotary_emb is not None
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None  # nothing done yet: caller runs stock
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
@@ -1053,7 +1096,7 @@ def _swat6_path(attn, positions, qkv, forward_batch, backend):
         [attn.q_size, attn.kv_size, attn.kv_size, attn.q_size], dim=-1
     )
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None  # nothing done yet: caller runs the next path
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
@@ -1275,7 +1318,7 @@ def _swat_path(attn, positions, qkv, forward_batch, backend):
 
 def _kv_store_ok(attn, forward_batch, backend, contiguous: bool):
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(attn.attn.layer_id)
     if (
@@ -1350,7 +1393,7 @@ def _fullv_path(attn, positions, qkv, forward_batch, backend):
     if attn.rotary_emb is not None:
         return None  # the full-attention layers of this model have no RoPE; anything else runs stock
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
@@ -1509,7 +1552,7 @@ def _fullw_path(attn, positions, qkv, forward_batch, backend):
     if attn.rotary_emb is not None:
         return None
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
