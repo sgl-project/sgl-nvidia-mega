@@ -75,16 +75,16 @@ SGLANG_READS = {
 
 ARCHITECTURE = "DeepseekV4ForCausalLM"
 # the SGLang megakernel contract this spec is written against
-API_VERSION = 3
-# The FlashInfer low-latency GEMM file the wo_b publish epilogue subclasses, by the
-# sha256 of its source. FlashInfer 0.7.0-0.7.2 share one file; 0.7.3 only adds
-# tactic-enumeration caching, leaving the kernel class (including epilog_warp)
-# unchanged. Keep rejecting other source revisions until they are checked.
+API_VERSION = 4
+# The FlashInfer low-latency GEMM file the wo_b publish and shared-expert SwiGLU
+# epilogues subclass, by the sha256 of its source. The epilogues follow 0.7.6.post1's
+# synchronization (the scale read after the PDL wait, the tcgen05 fence before the
+# TMEM release, the cluster-scope mailbox wait), whose base warps they run with.
+# Keep rejecting other source revisions until they are checked.
 FLASHINFER_LL_GEMM = "gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py"
 FLASHINFER_LL_GEMM_SHA256 = frozenset(
     {
-        "118744bf9553da5fcbf6504739d499ec208dcf2034d473799ec11661e1313280",  # 0.7.0-0.7.2
-        "c9d16930cc99c98d2de57e10882f52611a784268ba497b2b10d613a935a5596c",  # 0.7.3, 0.7.4
+        "340e7ddc73a755b0a013e049a57e992e16a7d3d1f51bdeb45d0ceb9f86c502c2",  # 0.7.6.post1
     }
 )
 
@@ -188,7 +188,7 @@ REQUIREMENTS = Requirements(
         "startup_weight_load_mode": frozenset({"serial"}),
         # EP2: the trivial expert placement (rank r holds experts [r * 192, r * 192 +
         # 192)), which the routed pair's expert window assumes
-        "ep_num_redundant_experts": frozenset({0}),
+        "ep_num_redundant_experts": frozenset({0, 384}),
         "init_expert_location": frozenset({"trivial"}),
         "ep_dispatch_algorithm": frozenset({None}),
         "ep_join_mode": frozenset({None}),
@@ -293,7 +293,7 @@ NUMERICS = Numerics(
         # within 5 % of the pair's
         "attn.q_cluster.bf16_ulp": 128,
         "attn.q_cluster.rel_vs_pair_error": 1.05,
-        # slot attn_core_lean (opt-in, a numerics change): the core's output against an
+        # slot attn_core_lean (a numerics change): the core's output against an
         # fp64 attention over the v41_new bytes it reads, relative RMS
         # (test_deepseek_v41_core_lean.py: 0.0021 to 0.0023 measured)
         "attn.core_lean.rel_fp64": 4e-3,
@@ -370,6 +370,7 @@ SPEC = MegakernelSpec(
             Feature.SPECULATIVE_DECODING,
             Feature.MULTI_NODE_TP,
             Feature.EXPERT_PARALLEL,
+            Feature.PD_DISAGGREGATION,
         }
     ),
     numerics=NUMERICS,

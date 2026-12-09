@@ -55,7 +55,11 @@ SGLANG_READS = {
         "num_experts",
         "top_k",
         "quant_method",
+        "uses_expert_location",
     ),
+    # router_experts: the layer's slots less SGLang's redundant experts
+    "srt/runtime_context.py": ("get_exec",),
+    "srt/arg_groups/fields/*.py": ("ep_num_redundant_experts",),
     "srt/models/deepseek_v2.py": (
         "e_score_correction_bias_vl",
         "is_hash",
@@ -287,6 +291,20 @@ def expert_offset(experts: torch.nn.Module) -> int:
     return experts.moe_ep_rank * experts.num_local_experts
 
 
+def router_experts(experts: torch.nn.Module) -> int:
+    """The router's expert count: the layer's slots less SGLang's redundant ones."""
+    from sglang.srt.runtime_context import get_exec
+
+    if not experts.uses_expert_location:
+        return experts.num_experts
+    return experts.num_experts - get_exec().moe.ep_num_redundant_experts
+
+
+def _redundant_holds_all(experts: torch.nn.Module) -> bool:
+    routed = router_experts(experts)
+    return experts.num_experts != routed and experts.num_local_experts == routed
+
+
 def layer_weights(experts: torch.nn.Module, method, deal: bool):
     """The pair's (w13, w13 scales, w2, w2 scales), SwiGLU clamp, expert offset and deal
     group (-1: none). Under SGLang's balanced expert storage (every routed expert held,
@@ -300,6 +318,10 @@ def layer_weights(experts: torch.nn.Module, method, deal: bool):
         experts.w2_weight_scale_inv,
     )
     clamp = method._gemm1_clamp_limit_tensor
+    if deal and experts.moe_ep_size == 2 and _redundant_holds_all(experts):
+        # --ep-num-redundant-experts = the routed count, trivial placement: each EP
+        # rank's slots hold every routed expert in router-id order
+        return weights, clamp, 0, int(experts.moe_ep_rank)
     if not getattr(experts, "balanced_expert_storage", False):
         return weights, clamp, expert_offset(experts), -1
     if not deal:
@@ -329,6 +351,7 @@ def build(
     widths=(),
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
+    gemm2_k128: bool = False,
 ) -> Bound:
     """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built."""
     m = model.model
@@ -341,6 +364,7 @@ def build(
         widths=widths,
         gemm2_pipe=gemm2_pipe,
         gemm2_registers=gemm2_registers,
+        gemm2_k128=gemm2_k128,
     )
 
 
@@ -353,6 +377,7 @@ def build_layers(
     widths=(),
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
+    gemm2_k128: bool = False,
 ) -> Bound:
     """``build`` over a list of decoder layers (the target's, or the draft's stages),
     keyed by ``layer_id``. With ``shared_ll``, each built layer's shared expert on the
@@ -374,6 +399,8 @@ def build_layers(
     from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
         SERVED_MAX_ROWS,
         RoutedExpertGemm,
+        gemm2_k128_applies,
+        max_ctas,
     )
 
     reason, slots = "", {}
@@ -388,19 +415,27 @@ def build_layers(
             if mlp.alt_stream is None or mlp.num_fused_shared_experts:
                 continue  # SGLang's dual-stream order does not apply
             weights, clamp, offset, deal_group = layer_weights(experts, method, deal)
+            use_k128 = gemm2_k128 and (
+                not widths
+                or any(
+                    gemm2_k128_applies(max_ctas(w, experts.top_k, weights[0].size(0)))
+                    for w in widths
+                )
+            )
             gemm = RoutedExpertGemm(
                 *weights,
                 clamp,
                 top_k=experts.top_k,
                 max_rows=SERVED_MAX_ROWS,
                 gate_topk=gate_topk,
-                router_experts=experts.num_experts,
+                router_experts=router_experts(experts),
                 expert_offset=offset,
                 deal_group=deal_group,
                 gate_route=gate_route,
                 gate_route_quant=gate_route_quant,
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
+                gemm2_k128=use_k128,
             )
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
@@ -471,7 +506,7 @@ def _bind_shared(slots: dict, widths) -> str:
             if why:
                 skipped[i] = why
                 continue
-            slot.shared = shared_ll.SharedLL(slot.mlp, ROUTED_MAX_ROWS)
+            slot.shared = shared_ll.SharedLL(slot.mlp, ROUTED_MAX_ROWS, widths=widths)
             slot.shared.precompile(widths)
     except Exception as e:
         for slot in slots.values():
