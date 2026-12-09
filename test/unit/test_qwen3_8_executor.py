@@ -2457,7 +2457,7 @@ def _draft_backend(rows, **kw):
         ),
         sequence_lengths=torch.arange(rows) + 41,
         is_cuda_graph=kw.pop("graph", True),
-        fa2_valid_counts=kw.pop("counts", torch.zeros(16, dtype=torch.int32)),
+        topk_valid_counts=kw.pop("counts", torch.zeros(16, dtype=torch.int32)),
         row_req_pool_indices=kw.pop("row_requests", None),
     )
     scratch = lambda capacity, heads, dim, dtype, device, in_graph: (
@@ -2579,7 +2579,7 @@ class TestQsaDraft(unittest.TestCase):
         )
         self.assertEqual((lookup.shape, lookup.tail_width), ((3, 2055), 4))
         self.assertIs(lengths, backend.md.sequence_lengths)
-        self.assertIs(counts, backend.md.fa2_valid_counts)
+        self.assertIs(counts, backend.md.topk_valid_counts)
         # 2055 columns in 33 pages of 64; the graph's scratch capacity, BF16 pool
         self.assertEqual(tuple(pk.shape), (3 * 2112, 2, 256))
         self.assertEqual(
