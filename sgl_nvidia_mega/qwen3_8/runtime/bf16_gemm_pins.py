@@ -133,14 +133,22 @@ SGLANG_READS = {
 # What in_proj, mlp, logits_processor, gated_mix, attn_mix, ffn_mix and MixStreams mirror;
 # _pinned_mix_compute mirrors GatedResidual.__init__'s nested _mix_compute.
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet._forward_input_proj": "5269f43d28e6f303",
+    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet._forward_input_proj": (
+        "5269f43d28e6f303",
+        # sgl-project/sglang#55193: a row-major GEMM on gfx950 only; CUDA is unchanged
+        "b1f9dcacdb758eca",
+    ),
     "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
     "srt/layers/logits_processor.py:LogitsProcessor._compute_lm_head": (
         "b4fe8c96270053f7",
         "d6485ed1c8a88abe",
         "c29d4961b4727ff4",
     ),
-    "srt/layers/hyperconnection.py:GatedResidual.mix": "0c29cc57ab308f11",
+    "srt/layers/hyperconnection.py:GatedResidual.mix": (
+        "0c29cc57ab308f11",
+        # sgl-project/sglang#55191: a BLAS prefill mix on HIP only; CUDA is unchanged
+        "b51dc73d657abe29",
+    ),
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "c7b8a9994049394f",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "72f0a0d8ae06d42a",
     "srt/models/qwen4_exp.py:_MixStreams.__call__": "ce8ab88fd77307b5",
