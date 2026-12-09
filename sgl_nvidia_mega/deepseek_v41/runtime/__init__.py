@@ -163,6 +163,8 @@ SM107_ONLY_SLOTS = frozenset(
         # FlashInfer's low-latency MXFP8 GEMM, and the Engram prefetch's column quarters
         # and one-launch tail
         "target_lm_head_ll",
+        "engram_split_wkv",
+        "engram_tail",
         # sm107 mxfp8_ll.linear_wide (chain.wide_tactic)
         "attn_wo_b_wide",
         # sm107 attention.vllm_sparse_mla and attention.attnE_shadow
