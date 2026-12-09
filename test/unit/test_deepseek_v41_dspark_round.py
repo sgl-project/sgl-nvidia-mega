@@ -150,6 +150,10 @@ def test_the_gate_is_open_only_while_a_served_round_runs():
         # Neither a seed nor logprobs takes the accept out of its graph.
         ("region", False, False, dict(facts=SamplingFacts(seeded=True))),
         ("folded", False, False, dict(return_logprob=True)),
+        # The FutureMap deferred the step inputs: the launch reads the relay rows, or
+        # (seq_lens not the relay's output) the round gathers them first.
+        ("folded", False, False, dict(relay="launch")),
+        ("folded", False, False, dict(relay="gather")),
     ],
 )
 def test_verify_step_commits_round_data(
@@ -207,6 +211,14 @@ def test_verify_step_commits_round_data(
     batch = _batch()
     batch.seq_lens, batch.seq_lens_cpu = lens, lens
     batch.spec_info = draft_input
+    relay = asks.get("relay")
+    if relay is not None:
+        seq_lens_relay = NS(
+            out=lens if relay == "launch" else lens.clone(), source=torch.zeros(4)
+        )
+        bonus_relay = torch.zeros(4, dtype=torch.int64)
+        draft_input.seq_lens_relay, draft_input.bonus_relay = seq_lens_relay, bonus_relay
+        draft_input.future_indices = torch.tensor([3, 0])
     batch.req_pool_indices = torch.tensor([1, 2])
     batch.reqs = [object(), object()]
     batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
@@ -314,8 +326,11 @@ def test_verify_step_commits_round_data(
     obj._verify_epilogue = epilogue
 
     def target_verify(**kw):
+        # the result readback is waited for right before the verify
         assert events == (
-            ["watermark", "host_tree"] if first_row_only else ["watermark"]
+            ["watermark", "host_tree", "readback"]
+            if first_row_only
+            else ["watermark", "readback"]
         )
         events.append("target")
         assert obj._gate.open
@@ -346,6 +361,14 @@ def test_verify_step_commits_round_data(
         published.update(seq=new_seq_lens.clone())
 
     obj._verify_inputs_ready = obj._deferred_draft_kv = None
+    draft_slots = object()
+    obj._fused_input_slots = Mock(return_value=draft_slots)
+    obj._gather_step_inputs = Mock()
+    obj._note_relay_step_inputs = Mock()
+    obj._wait_result_readback = Mock(
+        side_effect=lambda: events.append("readback") or True
+    )
+    obj.num_draft_slot_steps = obj.num_readback_waits_before_verify = 0
     obj._simulated_num_correct_drafts = torch.tensor([1]) if simulated_greedy else None
     obj._simulate_acc_len = 2 if simulated_greedy else 0
     obj._simulate_acc_greedy = simulated_greedy
@@ -355,16 +378,39 @@ def test_verify_step_commits_round_data(
     monkeypatch.setattr(
         torch, "get_device_module", lambda *a: NS(current_stream=lambda: None)
     )
+    windows = []
     monkeypatch.setattr(
         runtime,
         "alloc_verify_window",
-        lambda **kw: NS(positions_2d=positions),
+        lambda **kw: windows.append(kw) or NS(positions_2d=positions),
     )
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
     )
     result = obj.decode_round(batch, on_publish=publish)
     assert not obj._gate.open
+    # the step-input launch writes the draft graph's input slots; nothing relayed
+    obj._fused_input_slots.assert_called_once_with(
+        bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
+    )
+    assert len(windows) == 1 and windows[0]["draft_slots"] is draft_slots
+    # the round consumed the deferred inputs either way
+    assert draft_input.seq_lens_relay is None and draft_input.bonus_relay is None
+    if relay == "launch":
+        assert windows[0]["relay_index"] is draft_input.future_indices
+        assert windows[0]["relay_seq_lens"] is seq_lens_relay.source
+        assert windows[0]["relay_output_tokens"] is bonus_relay
+        obj._gather_step_inputs.assert_not_called()
+        obj._note_relay_step_inputs.assert_called_once_with(
+            seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
+        )
+    else:
+        assert windows[0]["relay_index"] is None
+        assert windows[0]["relay_seq_lens"] is None
+        assert windows[0]["relay_output_tokens"] is None
+        assert obj._gather_step_inputs.call_count == (relay == "gather")
+        obj._note_relay_step_inputs.assert_not_called()
+    assert obj.num_readback_waits_before_verify == 1
     # Only an all-greedy step without a logits stage accepts in the verify graph.
     epilogue.begin_static_step.assert_called_once_with(bs, path == "folded")
     assert logprobs.call_count == int(batch.return_logprob)
@@ -447,8 +493,15 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _commit_target_mamba_states_after_verify=lambda **kw: None,
         _simulated_acc_len_rng=rng,
         _simulated_num_correct_drafts=scalar,
-        _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
+        _proposer=NS(
+            propose=lambda **kw: None,
+            draft_block_ids_view=lambda **kw: None,
+            fused_input_slots=lambda **kw: None,
+        ),
         _draft_sampler=None,
+        _wait_result_readback=lambda: False,
+        _gather_step_inputs_now=lambda batch: None,
+        _note_relay_step_inputs=lambda **kw: None,
     )
     parallel = NS(
         attn_dp_enabled=setup.get("attn_dp_enabled", False),
@@ -578,6 +631,7 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
             model_config=NS(
                 hf_text_config=text_config,
                 hf_config=NS(architectures=["DeepseekV4ForCausalLMDSpark"]),
+                vocab_size=10000,
             ),
             spec_algorithm=NS(is_dspark=lambda: True),
             is_draft_worker=is_draft,
@@ -605,8 +659,15 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         _commit_target_mamba_states_after_verify=lambda **kw: None,
         _simulated_acc_len_rng=torch.Generator().manual_seed(7),
         _simulated_num_correct_drafts=torch.zeros(1, dtype=torch.int64),
-        _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
+        _proposer=NS(
+            propose=lambda **kw: None,
+            draft_block_ids_view=lambda **kw: None,
+            fused_input_slots=lambda **kw: None,
+        ),
         _draft_sampler=None,
+        _wait_result_readback=lambda: False,
+        _gather_step_inputs_now=lambda batch: None,
+        _note_relay_step_inputs=lambda **kw: None,
     )
     binding = host.DSparkBinding(worker, runtime.DSPARK_BINDINGS)
     with (
