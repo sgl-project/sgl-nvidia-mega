@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
+from typing import Optional
 
 import torch
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
@@ -50,6 +51,14 @@ from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpilogue
 
 logger = logging.getLogger(__name__)
+
+
+def _host_temperatures(reqs, bs: int) -> Optional[tuple]:
+    """The requests' host temperatures in row order (what the sampler params pool
+    gathers for them), or None when the rows are not exactly these requests."""
+    if reqs is None or len(reqs) != bs:
+        return None
+    return tuple(r.sampling_params.temperature for r in reqs)
 
 
 class DSparkRuntime:
@@ -423,7 +432,9 @@ class DSparkRuntime:
                 )
         if self._sim_draw_ahead:
             self._begin_simulated_step_ahead(
-                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
+                bs=bs,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                reqs=batch.reqs,
             )
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
@@ -513,6 +524,7 @@ class DSparkRuntime:
                         if simulate_bonus_sampling_info is None
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
+                    key=_host_temperatures(batch.reqs, bs),
                 )
         # The previous step's result readback reads the accept buffers this verify
         # rewrites; nothing above writes them, so its copies run beside the step-input
@@ -579,8 +591,13 @@ class DSparkRuntime:
             )
         ):
             if simulate_bonus_sampling_info is not None:
+                # Keyed like the fold's staging: the copy (a launch between the
+                # verify graph and the region's) is skipped while the requests'
+                # temperatures repeat.
                 epilogue.begin_sim_bonus(
-                    bs, simulate_bonus_sampling_info.temperatures[:bs]
+                    bs,
+                    simulate_bonus_sampling_info.temperatures[:bs],
+                    key=_host_temperatures(batch.reqs, bs),
                 )
             region_accept = self._sampling_accept_graph.run(
                 bs=bs,
@@ -729,7 +746,9 @@ class DSparkRuntime:
             new_seq_lens=accept.new_seq_lens,
         )
 
-    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
+    def _begin_simulated_step_ahead(
+        self, *, bs: int, simulate_bonus_sampling_info, reqs=None
+    ):
         """Issued before the draft launch (neither write depends on it); a step that
         turns out not fold-eligible ignores the sim bonus buffers."""
         executor = self._verify_executor
@@ -743,6 +762,7 @@ class DSparkRuntime:
                     if simulate_bonus_sampling_info is None
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
+                key=_host_temperatures(reqs, bs),
             )
         self.num_sim_draws_ahead += 1
         if self.num_sim_draws_ahead == 1:
@@ -813,6 +833,7 @@ SGLANG_READS = {
         "spec_info",
         "spec_verify_tier_num_tokens",
     ),
+    "srt/managers/req.py": ("sampling_params",),
     "srt/managers/tp_worker.py": ("model_runner", "random_seed", "sampling_barrier"),
     "srt/managers/utils.py": ("GenerationBatchResult",),
     "srt/model_executor/forward_mode.py": ("ForwardMode", "DECODE", "TARGET_VERIFY"),
@@ -837,6 +858,7 @@ SGLANG_READS = {
         "temperatures",
         "vocab_size",
     ),
+    "srt/sampling/sampling_params.py": ("temperature",),
     "srt/sampling/sampling_pipeline.py": (
         "adjust",
         "commit",

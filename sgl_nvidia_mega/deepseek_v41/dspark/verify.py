@@ -110,6 +110,22 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         # (_tail_plan) and what it did write (_tail_done), for the current epilogue.
         self._tail_plan: Optional[TailFold] = None
         self._tail_done: Optional[TailFold] = None
+        # The host temperatures the simulated bonus temperatures were staged for
+        # (begin_sim_bonus's key), or None.
+        self._sim_temperatures_key: Optional[tuple] = None
+
+    def begin_sim_bonus(
+        self, bs: int, temperatures: Optional[torch.Tensor], key=None
+    ) -> None:
+        """SGLang's staging of the step's bonus temperatures, skipped while ``key``
+        (the requests' host temperatures, in row order) repeats: the device copy is a
+        launch between the draft and the verify, or between the verify graph and the
+        sampling-accept region's."""
+        if temperatures is not None and key is not None:
+            if key == self._sim_temperatures_key:
+                return
+        super().begin_sim_bonus(bs, temperatures)
+        self._sim_temperatures_key = None if temperatures is None else key
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size

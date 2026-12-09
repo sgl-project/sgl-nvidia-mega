@@ -696,3 +696,32 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
     assert draft.built is draft_built
     assert draft.deferred is obj._deferred_draft_kv
     assert TargetGraphRunner.epilogue is None and DraftGraphRunner.built is None
+
+
+def test_the_sim_bonus_temperatures_are_staged_once_while_the_requests_repeat(
+    monkeypatch,
+):
+    """begin_sim_bonus with the requests' host temperatures as its key copies the
+    device temperatures only when they change (greedy clears the key)."""
+    from sgl_nvidia_mega.deepseek_v41.dspark import verify as dspark_verify
+
+    copies = []
+    monkeypatch.setattr(
+        dspark_verify.DsparkVerifyEpilogue,
+        "begin_sim_bonus",
+        lambda self, bs, temperatures: copies.append((bs, temperatures)),
+    )
+    epi = dspark_verify.VerifyEpilogue.__new__(dspark_verify.VerifyEpilogue)
+    epi._sim_temperatures_key = None
+    temps = torch.tensor([0.5, 0.25])
+    reqs = [NS(sampling_params=NS(temperature=t)) for t in (0.5, 0.25)]
+    key = runtime._host_temperatures(reqs, 2)
+    assert key == (0.5, 0.25)
+    assert runtime._host_temperatures(reqs, 3) is None
+    epi.begin_sim_bonus(2, temps, key=key)
+    epi.begin_sim_bonus(2, temps, key=key)
+    assert len(copies) == 1
+    epi.begin_sim_bonus(2, None, key=None)  # greedy
+    epi.begin_sim_bonus(2, temps, key=key)
+    epi.begin_sim_bonus(2, temps)  # unkeyed: always staged
+    assert [t is None for _, t in copies] == [False, True, False, False]
