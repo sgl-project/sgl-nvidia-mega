@@ -241,22 +241,12 @@ def _materialize_around(orig, self, *a, **k):
             setattr(self, n, v)
 
 
-def _iter_around(orig, self, *a, **k):
-    # Pass-through: registered only so the plugin's hook list stays identical to the measured configuration.
-    return orig(self, *a, **k)
-
-
 def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     R, A = HookRegistry.register, HookType.AROUND
     DR = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner."
     R(DR + "__init__", _runner_init_around, A)
-    R(
-        "sglang.srt.managers.scheduler.Scheduler.increment_scheduler_iterations",
-        _iter_around,
-        A,
-    )
     if _GLUE:
         R(
             "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.glue_draft_metadata",

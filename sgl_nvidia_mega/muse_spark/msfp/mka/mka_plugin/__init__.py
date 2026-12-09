@@ -560,15 +560,6 @@ def _layer_forward_around(
     return _tail(self, ms, ns, ffn_output)
 
 
-# muse_spark.py's module global ``gemm_ag``: MK-A's served path diverts no gemm_ag call, so this AROUND hook only
-# passes through.
-_GEMM_AG_TARGET = "sglang.srt.models.muse_spark.gemm_ag"
-
-
-def _gemm_ag_around(original, comm, h, w, *a, **k):
-    return original(comm, h, w, *a, **k)
-
-
 def _tail(self, ms, stream, ffn_output):
     # ---- unchanged tail of MuseSpark1xDecoderLayer.forward ----
     if ffn_output.shape[-1] != stream.shape[-1]:
@@ -603,7 +594,6 @@ def register():
         _layer_forward_around,
         HookType.AROUND,
     )
-    HookRegistry.register(_GEMM_AG_TARGET, _gemm_ag_around, HookType.AROUND)
     logger.warning(
         "mka plugin %s loaded (md5 %s): MK-A v1 kernel (mka1_k) segment hook (M %d, trig %d)",
         RELEASE,

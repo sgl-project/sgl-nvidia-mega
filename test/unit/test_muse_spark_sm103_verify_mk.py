@@ -11,6 +11,7 @@ fresh on top of them and dropped again afterwards, so other tests see the real m
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 import sys
 import types
@@ -352,12 +353,13 @@ def test_register(mods, monkeypatch):
     monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
     monkeypatch.setattr(sgl_compat, "target", lambda dotted: "installed:" + dotted)
     assert plugin.register() is True
-    ((target, hook, hook_type),) = HookRegistry.hooks
-    assert (
-        target == "installed:" + plugin.TARGET
-        and hook is plugin._around_install
-        and hook_type.name == "AROUND"
+    (install, execute) = HookRegistry.hooks
+    assert install == (
+        "installed:" + plugin.TARGET,
+        plugin._around_install,
+        HookType.AROUND,
     )
+    assert execute == (plugin.EXECUTE, plugin._execute_around, HookType.AROUND)
 
 
 @pytest.fixture
@@ -485,6 +487,81 @@ def test_capture_check(mods):
     )
     mk.last_refusal = ""
     check(None, None, verify, 8)
+
+
+class FakeRunner:
+    def __init__(self, draft=False):
+        self.model_runner = types.SimpleNamespace(is_draft_worker=draft)
+
+
+@pytest.fixture
+def engage(mods, monkeypatch):
+    """The replay hook's install state, reset around each test."""
+    monkeypatch.setattr(
+        mods.plugin,
+        "_ENGAGE",
+        types.SimpleNamespace(mk=None, rank=0, eng=None, tick=None),
+    )
+    return mods.plugin
+
+
+def test_execute_hook_passes_through_before_install(engage):
+    seen = []
+
+    def original(*args, **kwargs):
+        seen.append((args, kwargs))
+        return "out"
+
+    runner, batch = (
+        FakeRunner(),
+        types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=1),
+    )
+    assert engage._execute_around(original, runner, batch, 7, key="k") == "out"
+    assert seen == [((runner, batch, 7), {"key": "k"})]
+
+
+def test_execute_hook_ticks_then_replays_then_counts(engage, caplog):
+    order = []
+    mk = types.SimpleNamespace()
+    engage._count_engagement(
+        types.SimpleNamespace(), 5, tick=lambda: order.append("old")
+    )
+    # a later install (a reloaded model) takes over: one rwp entry per replay, the new kernel's counts
+    engage._count_engagement(mk, 0, tick=lambda: order.append("tick"))
+    assert engage._ENGAGE.mk is mk and engage._ENGAGE.rank == 0
+
+    def original(runner, forward_batch):
+        order.append("replay")
+        return "out"
+
+    verify1 = types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=1)
+    verify4 = types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=4)
+    decode = types.SimpleNamespace(forward_mode=Mode("DECODE"), batch_size=1)
+    assert engage._execute_around(original, FakeRunner(), verify1) == "out"
+    assert order == ["tick", "replay"]
+    eng = mk.engage
+    assert (eng.graph_bs1, eng.graph_other) == (
+        0,
+        1,
+    )  # the bs-1 graph was not captured with the kernel
+    eng.graph_ok = True
+    with caplog.at_level(logging.INFO, logger=engage.__name__):
+        engage._execute_around(original, FakeRunner(), verify1)
+    assert (
+        eng.graph_bs1 == 1
+        and "engaged: first one-request verify graph replay" in caplog.text
+    )
+    engage._execute_around(original, FakeRunner(), verify4)
+    engage._execute_around(original, FakeRunner(), decode)  # not a verify forward
+    engage._execute_around(
+        original, FakeRunner(draft=True), verify1
+    )  # the draft's runner
+    assert (eng.graph_bs1, eng.graph_other) == (1, 2)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=engage.__name__):
+        for _ in range(engage.ENGAGE_EVERY - 3):
+            engage._execute_around(original, FakeRunner(), verify4)
+    assert "rank 0: engaged on 1 of 200 target-verify forwards" in caplog.text
 
 
 class FakeTapMk(FakeMk):

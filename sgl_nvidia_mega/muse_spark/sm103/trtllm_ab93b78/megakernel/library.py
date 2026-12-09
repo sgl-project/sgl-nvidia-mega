@@ -2228,7 +2228,7 @@ def dump_timeline(
 # ---- MINLAT-5 12-03: MINK-2 FA phantom split in the SERVED build (MSO_MK_FA_PSPLIT=15, Q2: lpdrift .020 / passkey 9/9;
 # notes/handoffs/mink2.md s4). The served _sg_s4 mode itself carries the define (verify_mk runtime.MODE). ----
 # Merged tree (p2_mega): the served build itself stays as it is (the PD decode serves it); the define goes on the
-# MINK-7 twin below, which only verify_mk's MUSE_VR_VERIFY_MK_MINLAT=1 serves (Benjamin's TP16 tree served the same
+# MINK-7 twin below, which only verify_mk's MUSE_VR_VERIFY_MK_MINLAT=1 serves (the TP16 recipes serve the same
 # defines: the served build + PSPLIT + MK7_C2).
 _m5_served = SERVED_SG_MODE
 M5_PSPLIT = ("-DMSO_MK_FA_PSPLIT=15",)

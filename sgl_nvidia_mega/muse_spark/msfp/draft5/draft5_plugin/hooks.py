@@ -12,8 +12,7 @@ Variant names: [s8]r<rows>p<parts>[pre][e] (rows 1|2 = row split, parts 2|4 = ke
 PDL wait, e = early PDL trigger; s8 = 8-CTA clusters).
 Load time: every FUSE_BY_B variant of the fused kernel and every VARIANT_BY_B variant of the plain draft attention
 kernel (csrc/draft_attn.cuh) are JIT-loaded, so no capture meets an unloaded kernel; a call first seen inside a
-capture with no loaded kernel runs stock (logged once). The FA4 call hook (flash_attn_with_kvcache) passes every call
-through, and the per-step hook on DFlashWorkerV2.forward_batch_generation returns the result unchanged.
+capture with no loaded kernel runs stock (logged once).
 Numerics: Q2 (same operand precisions as FA4: bf16 Q/K/V, fp32 scores and accumulation, bf16 probabilities; softmax /
 output reduction order differs; error vs fp64 at most stock's). Draft side only (the target is verified by the stock
 probabilistic rejection sampler).
@@ -135,10 +134,6 @@ def _load(v):
         attn.module(*k)
         _S.loaded.add(k)
     return k
-
-
-def _fa_around(original, self_, *args, ver=None, **kwargs):
-    return original(self_, *args, ver=ver, **kwargs)
 
 
 def _fvariant(bs):
@@ -403,10 +398,6 @@ def _fe_around(original, self_, *args, **kwargs):
     return o.view(-1, plan["H"] * 128)
 
 
-def _step_after(result, self_, *args, **kwargs):
-    return result
-
-
 def _load_after(result, self_, *args, **kwargs):
     import torch
 
@@ -442,12 +433,6 @@ def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
-        "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend."
-        "flash_attn_with_kvcache",
-        _fa_around,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
         "sglang.srt.model_executor.model_runner.ModelRunner.load_model",
         _load_after,
         HookType.AFTER,
@@ -456,11 +441,6 @@ def register():
         "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.forward_extend",
         _fe_around,
         HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2.forward_batch_generation",
-        _step_after,
-        HookType.AFTER,
     )
     logger.warning(
         "draft5 plugin %s loaded (md5 %s): draft attn hooks", VERSION, _pkg_md5()

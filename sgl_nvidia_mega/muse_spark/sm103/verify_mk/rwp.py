@@ -64,7 +64,6 @@ SGLANG_READS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
         "FlashInferTrtllmDeferredFinalizeOutput",
     ),
-    "srt/model_executor/runner/decode_cuda_graph_runner.py": ("DecodeCudaGraphRunner",),
 }
 
 
@@ -487,7 +486,8 @@ def install(layers, rank: int) -> None:
     STATE.pending_mode, STATE.replays, STATE.flips = None, 0, []
     STATE.census_host = torch.zeros(STATE.census.shape, dtype=torch.int32).pin_memory()
     STATE.err_host = torch.zeros(STATE.err.shape, dtype=torch.float32).pin_memory()
-    _hook_replay()
+    # The decode replay entry (replay_tick) is reached through verify_mk's HookRegistry AROUND hook on
+    # DecodeCudaGraphRunner.execute, a pass-through until this flag is set.
     STATE.installed = True
     threading.Thread(target=_watch, name="msfp-rwp", daemon=True).start()
     logger.info(
@@ -503,35 +503,26 @@ def install(layers, rank: int) -> None:
     )
 
 
-def _hook_replay() -> None:
+def replay_tick() -> None:
     """The decode graph runner's replay entry (main thread, between steps, never inside a capture): applies a pending
     mode flip on the current stream and every ``COPY_EVERY`` replays enqueues the census / check counters' copy into
     pinned host memory (non-blocking). The watcher thread makes no CUDA call: the flashinfer autotuner and SGLang
-    capture graphs in global capture mode, where another thread's synchronize invalidates the capture."""
-    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
-        DecodeCudaGraphRunner,
-    )
+    capture graphs in global capture mode, where another thread's synchronize invalidates the capture.
 
-    original = DecodeCudaGraphRunner.execute
-    if getattr(original, "_rwp_replay", False):
+    Called by verify_mk's AROUND hook on ``DecodeCudaGraphRunner.execute`` (registered through HookRegistry) before
+    the original replay, once ``STATE.installed`` is set."""
+    if not STATE.installed or torch.cuda.is_current_stream_capturing():
         return
-
-    def execute(self, forward_batch, *args, **kwargs):
-        if not torch.cuda.is_current_stream_capturing():
-            pending = STATE.pending_mode
-            if pending is not None and pending != STATE.mode_host:
-                STATE.mode.fill_(pending)
-                STATE.mode_host = pending
-                STATE.flips.append((time.time(), pending))
-            STATE.replays += 1
-            if STATE.replays % COPY_EVERY == 0:
-                STATE.census_host.copy_(STATE.census, non_blocking=True)
-                if STATE.check:
-                    STATE.err_host.copy_(STATE.err, non_blocking=True)
-        return original(self, forward_batch, *args, **kwargs)
-
-    execute._rwp_replay = True
-    DecodeCudaGraphRunner.execute = execute
+    pending = STATE.pending_mode
+    if pending is not None and pending != STATE.mode_host:
+        STATE.mode.fill_(pending)
+        STATE.mode_host = pending
+        STATE.flips.append((time.time(), pending))
+    STATE.replays += 1
+    if STATE.replays % COPY_EVERY == 0:
+        STATE.census_host.copy_(STATE.census, non_blocking=True)
+        if STATE.check:
+            STATE.err_host.copy_(STATE.err, non_blocking=True)
 
 
 COPY_EVERY = 100
@@ -539,7 +530,7 @@ COPY_EVERY = 100
 
 def _watch() -> None:
     """Mode file poll (0.5 s) and census / check log from the pinned copies (every ``MUSE_VR_RWP_CENSUS_S`` s while
-    they move). No CUDA calls (see ``_hook_replay``)."""
+    they move). No CUDA calls (see ``replay_tick``)."""
     path = os.environ.get(ENV_MODE_FILE, "").strip()
     every = float(os.environ.get(ENV_CENSUS_S, "") or 10)
     seen_mtime, logged_flips = None, 0

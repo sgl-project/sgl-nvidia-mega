@@ -41,7 +41,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from . import schedule
 
 logger = logging.getLogger(__name__)
-#: MEGA-5 (Benjamin, 1P2D decode sets ``rt``): critical-path-aware host choice (``_host_score(crit=...)``; ``1`` = ``r``).
+#: MEGA-5 (the 1P2D decode recipes set ``rt``): critical-path-aware host choice (``_host_score(crit=...)``; ``1`` = ``r``).
 #: Only which CTA hosts a folded list changes; every unit keeps its stage, id and code, so the outputs are bitwise those
 #: of the default fold.
 CRIT_ENV = "MUSE_VR_VERIFY_MK_FOLD_CRIT"
