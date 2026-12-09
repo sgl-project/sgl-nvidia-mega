@@ -47,6 +47,10 @@ SGLANG_PIN_SETS = (
         "sglang/kernels/ops/communication/muse_spark_moe_finalize_all_reduce.py": "b22ba8b4d895fd38c99a0835b5a37b82adaa8e7587379f09807cb072eceb9948",
         "sglang/kernels/ops/communication/muse_spark_moe_finalize_all_reduce_cutedsl.py": "9e503382ec0d904476aa039d77510486cc71563c2e1a8bfcbb8d9234e7e2e689",
     },
+    {  # SGLang daba845f
+        "sglang/kernels/ops/communication/muse_spark_moe_finalize_all_reduce.py": "f58cf0bacbeb9d03d545094854d076a7022caddf248f5d2c3c1ab21c8558b011",
+        "sglang/kernels/ops/communication/muse_spark_moe_finalize_all_reduce_cutedsl.py": "fb819abb9d771fcd0e4bc085380daf6ea40b4931c1966f61da86d7abe4683398",
+    },
     {  # original branch layout
         "sglang/kernels/ops/muse_spark_v12/fused_post_expert_norm_weighted_sum_trtllm.py": "d2ba335e91affae92c8563a249f56cfaa2e54b84ae3f8d6d692624c105e0d048",
         "sglang/kernels/ops/muse_spark_v12/fi_trtllm_moe_finalize_with_rmsnorm_cutedsl.py": "01fac72ef834b126c502252dcef1c83ab5cecef4a2c6241a0ec3e2292fb008a4",

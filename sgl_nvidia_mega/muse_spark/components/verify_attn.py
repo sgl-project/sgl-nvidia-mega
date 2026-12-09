@@ -178,11 +178,14 @@ PINS_NORM_GATE = {
 }
 # The prologue arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
 # (ops/swa_verify_attn.py, QK_ARITH / qk_arith); other releases keep the stock call.
-# flashinfer/decode.py (FlashInfer 0.7.1 and 0.7.2) for full_attn_split: the SM count is read through the
-# module-level name ``get_device_sm_count`` inside ``trtllm_batch_decode_with_kv_cache`` (once, in both releases).
+# flashinfer/decode.py (FlashInfer 0.7.1, 0.7.2, 0.7.5.post1 and 0.7.6.post1) for full_attn_split: the SM count is
+# read through the module-level name ``get_device_sm_count`` inside ``trtllm_batch_decode_with_kv_cache`` (once, in each
+# release).
 FLASHINFER_DECODE_SHA256 = (
     "8917d7f1a80707d823455d69d105d90a57e8bb8a71b248348f02d62c547a6f91",  # FlashInfer 0.7.1
     "de1f242bf2f598bc973a9d2f9625f8db1e4ccfc24085f686b2d0304c9076b20d",  # FlashInfer 0.7.2
+    "a5d973bf59a5b9b19a75f2b96d9253ea19047e4a4b484da544578f42517ca498",  # FlashInfer 0.7.5.post1
+    "965fbf3addd75e1adfc7fec72a42ee3d8c723c15354f64b962e3a9f13892e28a",  # FlashInfer 0.7.6.post1
 )
 
 TOKENS = 8
