@@ -78,6 +78,8 @@ class DSparkRuntime:
             "commit_target_mamba_states"
         )
         self._proposer = pull("proposer")
+        self._gather_step_inputs = pull("gather_step_inputs")
+        self._note_relay_step_inputs = pull("note_relay_step_inputs")
         self._resolve_draft_sampler = lambda: pull("draft_sampler")
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.verify_num_draft_tokens, device=self.device
@@ -337,6 +339,17 @@ class DSparkRuntime:
         anchor_ids = self._proposer.draft_block_ids_view(
             bs=bs, device=prefix_lens.device
         )
+        # The FutureMap left this step's bonus (and seq_lens) for the step-input launch
+        # below to read from the verify relay; a step that does not run the launch, or
+        # whose seq_lens are not the relay's output, gathers them here first.
+        seq_lens_relay = draft_input.seq_lens_relay
+        bonus_relay = draft_input.bonus_relay
+        if anchor_ids is None or (
+            seq_lens_relay is not None and seq_lens_relay.out is not batch.seq_lens
+        ):
+            self._gather_step_inputs(batch)
+            seq_lens_relay = bonus_relay = None
+        draft_input.seq_lens_relay = draft_input.bonus_relay = None
         window_seq_lens_cpu = (
             batch.seq_lens_cpu
             if batch.seq_lens_cpu is not None
@@ -352,7 +365,18 @@ class DSparkRuntime:
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
+            relay_index=(
+                draft_input.future_indices
+                if seq_lens_relay is not None or bonus_relay is not None
+                else None
+            ),
+            relay_seq_lens=None if seq_lens_relay is None else seq_lens_relay.source,
+            relay_output_tokens=bonus_relay,
         )
+        if seq_lens_relay is not None or bonus_relay is not None:
+            self._note_relay_step_inputs(
+                seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
+            )
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
@@ -741,8 +765,10 @@ SGLANG_READS = {
     "srt/managers/hisparse_coordinator.py": ("commit_spec_accept_lens",),
     "srt/managers/overlap_utils.py": (
         "adopted",
+        "out",
         "published_bonus",
         "published_seq_lens",
+        "source",
     ),
     "srt/managers/schedule_batch.py": (
         "batch_size",
@@ -798,8 +824,11 @@ SGLANG_READS = {
     ),
     "srt/speculative/dflash_info_v2.py": (
         "DFlashDraftInputV2",
+        "bonus_relay",
         "bonus_tokens",
+        "future_indices",
         "nxt_kv_lens_cpu",
+        "seq_lens_relay",
         "create_idle_input",
     ),
     "srt/speculative/draft_worker_common.py": ("build_block_pos_offsets",),
@@ -828,6 +857,9 @@ SGLANG_READS = {
     ),
     "srt/speculative/dspark_components/dspark_planner.py": (
         "alloc_verify_window",
+        "alloc_verify_window(relay_index)",
+        "alloc_verify_window(relay_seq_lens)",
+        "alloc_verify_window(relay_output_tokens)",
         "mode_value",
         "resolve_verify_token_budget",
         "schedule_layout",
@@ -863,4 +895,15 @@ SGLANG_READS = {
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
     "srt/speculative/ragged_verify.py": ("verify_lens",),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": ("pull",),
+}
+# SGLang's step inputs relayed into the step-input launch: until SGLang main has
+# them, the contract test skips these reads, naming the change.
+SGLANG_REQUIRES = {
+    # the FutureMap's step inputs relayed into the step-input launch (G4)
+    "srt/speculative/dflash_info_v2.py:bonus_relay": "sglang#TBD-G4",
+    "srt/speculative/dflash_info_v2.py:seq_lens_relay": "sglang#TBD-G4",
+    "srt/managers/overlap_utils.py:source": "sglang#TBD-G4",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_index)": "sglang#TBD-G4",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_seq_lens)": "sglang#TBD-G4",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_output_tokens)": "sglang#TBD-G4",
 }

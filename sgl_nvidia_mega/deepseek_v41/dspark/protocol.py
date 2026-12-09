@@ -22,6 +22,10 @@ DSPARK_BINDINGS = frozenset(
         "draft_context",
         "observe_acceptance",
         "commit_target_mamba_states",
+        # The FutureMap's deferred step inputs: gathered now for a round without the
+        # step-input launch, or recorded after a launch that read them from the relay
+        "gather_step_inputs",
+        "note_relay_step_inputs",
     }
 )
 RUNTIME = "sgl_nvidia_mega.deepseek_v41.dspark.runtime:DSparkRuntime"
