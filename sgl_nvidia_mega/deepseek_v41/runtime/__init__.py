@@ -553,7 +553,6 @@ def default_takes(
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
     heads whose routed experts have the padded intermediate width ``moe_padded`` (None:
     no routed experts, or not known; ``decode_shape``): never where its code is not
-    (SM107_ONLY_SLOTS off Rubin); listed (or a "+slot" extra), always; on a default start
     (SLOT_DIRECTORY); listed, always; on a default start
     a TP8_DEFAULT_SLOTS slot at attention TP8, a TP4_DECODE_DEFAULT_SLOTS slot at the
     TP4 decode shape (``tp4_decode_shape``) and a TP8_MOE_TP8_DEFAULT_SLOTS slot at
@@ -1045,10 +1044,7 @@ def build(model, ctx):
         "hc_coeff_fused": bound["boundary"].prenorm and bool(prenorm.fused()),
         "early_trigger": "early_trigger" in SLOTS and facts.hop_a,
         "hop_a_start_trigger": facts.hop_a
-        and default_takes(
-            "hop_a_start_trigger",
-            model.model.layers[model.model.start_layer].self_attn.n_local_heads,
-        ),
+        and default_takes("hop_a_start_trigger", heads),
         "hop_a_batch2": any(
             s.hop_a and w > slot_plan.HOP_A_BATCH1_ROWS for w, s in slots.items()
         ),
