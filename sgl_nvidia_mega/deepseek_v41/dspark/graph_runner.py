@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from functools import partial
 
 import torch
+from sglang.kernels.ops.speculative.cache_locs import DraftSlots
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_variants import Dsv41CandidateGraphVariants
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -62,6 +63,16 @@ class RoundGate:
     def __init__(self):
         self.open = False
         self.id = 0
+
+
+class StepInputSlots:
+    """Whether the round's step-input launch wrote the draft graph's input slots
+    (DraftSlots) for the next draft replay: DSparkRuntime._round sets it, and
+    DraftGraphRunner._take_staged_inputs takes it."""
+
+    def __init__(self):
+        self.written = False
+        self.num_replays = 0
 
 
 @contextmanager
@@ -398,6 +409,7 @@ class DraftGraphRunner(_RoundRunner):
 
     built = None  # the draft megakernel, or None: the draft forward is SGLang's
     deferred = None  # DeferredDraftKVStore, or None
+    step_inputs = None  # StepInputSlots, or None
 
     def __init__(self, model_runner, **kwargs):
         self._fork = None
@@ -450,9 +462,34 @@ class DraftGraphRunner(_RoundRunner):
             )
         super()._run_capture_tail_hooks(out, forward_batch, num_tokens)
 
+    def _take_staged_inputs(
+        self, forward_batch, *, raw_bs: int, bs: int, is_ragged: bool, glue_key
+    ) -> frozenset:
+        """The input slots the round's step-input launch wrote for this unpadded
+        replay (the draft batch is built on their views, so the load would copy none
+        of them anyway): named, the load skips them outright."""
+        staged = super()._take_staged_inputs(
+            forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
+        )
+        state = self.step_inputs
+        if state is None or not state.written:
+            return staged
+        state.written = False
+        if is_ragged or raw_bs != bs:
+            return staged
+        state.num_replays += 1
+        if state.num_replays == 1:
+            logger.info(
+                "Graph replay skipped the input copy of %s: the step-input launch "
+                "wrote them (first replay).",
+                ", ".join(sorted(DraftSlots._fields)),
+            )
+        return staged | frozenset(DraftSlots._fields)
+
 
 SGLANG_READS = {
     "kernels/ops/attention/dsv4/__init__.py": ("plan_topk_v2",),
+    "kernels/ops/speculative/cache_locs.py": ("DraftSlots",),
     "srt/arg_groups/fields/*.py": ("attn_cp_size", "debug_cuda_graph"),
     "srt/environ.py": ("SGLANG_IS_IN_CI", "envs"),
     "srt/kernel_plugins/nvidia/binding.py": ("request_window",),
@@ -556,4 +593,9 @@ SGLANG_READS = {
         "read_ragged_verify_mode",
         "STATIC",
     ),
+}
+# SGLang's draft graph input slots (written by the step-input launch): until SGLang
+# main has them, the contract test skips this read, naming the change.
+SGLANG_REQUIRES = {
+    "kernels/ops/speculative/cache_locs.py:DraftSlots": "sglang#TBD-G4",
 }

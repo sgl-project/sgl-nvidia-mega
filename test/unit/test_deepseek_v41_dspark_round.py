@@ -361,6 +361,7 @@ def test_verify_step_commits_round_data(
         published.update(seq=new_seq_lens.clone())
 
     obj._verify_inputs_ready = obj._deferred_draft_kv = None
+    obj._step_inputs = runtime.StepInputSlots()
     draft_slots = object()
     obj._fused_input_slots = Mock(return_value=draft_slots)
     obj._gather_step_inputs = Mock()
@@ -394,6 +395,7 @@ def test_verify_step_commits_round_data(
         bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
     )
     assert len(windows) == 1 and windows[0]["draft_slots"] is draft_slots
+    assert obj._step_inputs.written  # for the draft replay's load
     # the round consumed the deferred inputs either way
     assert draft_input.seq_lens_relay is None and draft_input.bonus_relay is None
     if relay == "launch":
@@ -725,3 +727,32 @@ def test_the_sim_bonus_temperatures_are_staged_once_while_the_requests_repeat(
     epi.begin_sim_bonus(2, temps, key=key)
     epi.begin_sim_bonus(2, temps)  # unkeyed: always staged
     assert [t is None for _, t in copies] == [False, True, False, False]
+
+
+@pytest.mark.parametrize(
+    "written, raw_bs, ragged, skipped",
+    [(True, 2, False, True), (False, 2, False, False), (True, 1, False, False),
+     (True, 2, True, False)],
+)
+def test_the_draft_replay_skips_the_slots_the_step_input_launch_wrote(
+    monkeypatch, written, raw_bs, ragged, skipped
+):
+    """Only an unpadded, unragged replay right after a launch that wrote the slots
+    skips them (once: the flag is taken), and logs it once."""
+    from sglang.kernels.ops.speculative.cache_locs import DraftSlots
+
+    state = runtime.StepInputSlots()
+    cls = bind(DraftGraphRunner, gate=RoundGate(), step_inputs=state)
+    runner = object.__new__(cls)
+    monkeypatch.setattr(
+        DecodeCudaGraphRunner,
+        "_take_staged_inputs",
+        lambda self, fb, **kw: frozenset({"early"}),
+    )
+    state.written = written
+    got = runner._take_staged_inputs(
+        None, raw_bs=raw_bs, bs=2, is_ragged=ragged, glue_key=()
+    )
+    want = {"early"} | (set(DraftSlots._fields) if skipped else set())
+    assert got == want
+    assert not state.written and state.num_replays == int(skipped)
