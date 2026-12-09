@@ -1,48 +1,59 @@
-"""COMM-3 SGLang plugin agx: payload-agnostic 1-shot push all-gather for GroupCoordinator._all_gather_into_tensor (GB300).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""agx: one-shot push all-gather for GroupCoordinator._all_gather_into_tensor on SM100 (GB300).
 
-Replaces NCCL (ring LL, 14-47 us in-server) for the small/medium all-gathers on the TP group in decode:
-  - the DFLASH candidate_topk fallback (2 x tp_group.all_gather of [N, K] fp32 vals / int64 ids, inside the draft graph;
-    srt/models/dflash.py, the fused candidate AG is gated on k3_ar_fusion so Muse takes NCCL)
-  - the eager verify-logits gather (LogitsProcessor._gather_softcap_fused: all_gather_into_tensor of fp32 [N, V/tp])
-and any other all_gather / all_gather_into_tensor on the enabled groups that fits the workspace.
+Replaces NCCL for the small and medium all-gathers of the TP group in decode, among them the DFlash candidate top-k
+fallback (two tp_group.all_gather calls of [N, K] fp32 values / int64 ids inside the draft graph) and the eager
+verify-logits gather (LogitsProcessor._gather_softcap_fused: fp32 [N, V / tp]), plus any other all_gather /
+all_gather_into_tensor on the TP group that fits the workspace.
 
-Kernel (raw 16 B copy, any dtype, bit-exact = Q1): block b pushes its slice of my shard into slot `rank` of every peer's
-symmetric buffer (plain v4 stores) and into my own output; __syncthreads; threads q < W fence.sc.sys and store the epoch
-into flag[rank][b] at peer q; warp q (lane 0) polls flag[q][b] >= epoch on my buffer (ld.acquire.sys; one warp per source,
-uniform arrival); __syncthreads; the block copies slot q, slice b, of every peer into the output (ld.relaxed.sys).
-Flags carry a monotonic 32-bit epoch (no clearing); data is double-buffered by epoch parity, which is safe because a peer
-two epochs ahead has received this rank's next-epoch flags, so this rank has finished reading. 64-bit in-kernel epoch commit
-(upper word advances once every block has committed), PDL wait/trigger. Grid <= min(AGX_MAX_BLOCKS, SMs, occupancy) so the
-grid is fully co-resident (block b on every rank only waits on block b of its peers, after its own push).
+Kernel (raw 16 B copies, any dtype, bit-exact): block b pushes its slice of this rank's shard into slot ``rank`` of every
+peer's symmetric buffer (plain v4 stores) and into its own output; __syncthreads; threads q < W fence.sc.sys and store
+the epoch into flag[rank][b] at peer q; warp q (lane 0) polls flag[q][b] >= epoch on this rank's buffer
+(ld.acquire.sys; one warp per source); __syncthreads; the block copies slot q, slice b, of every peer into the output
+(ld.relaxed.sys). Flags carry a monotonic 32-bit epoch (never cleared); data is double-buffered by epoch parity, which
+is safe because a peer two epochs ahead has received this rank's next-epoch flags, so this rank has finished reading.
+64-bit in-kernel epoch commit (the upper word advances once every block has committed), PDL wait / trigger. The grid is
+at most min(MAX_BLOCKS, SMs, occupancy) blocks, so it is fully co-resident (block b on every rank only waits on block b
+of its peers, after its own push).
 
-Hooks (HookRegistry AROUND): GroupCoordinator.__init__ (after the stock init: group name prefix in AGX_GROUPS, world in
-AGX_WORLDS, SM100 -> JIT-build, allocate data 2 x W x CH + flags W x FB u32 in torch symm_mem on the group's
-cpu_group, MIN-all-reduce an ok flag so all ranks take the same path) and GroupCoordinator._all_gather_into_tensor
-(contiguous input/output, output bytes == W x input bytes, input bytes % 16 == 0, 16 B aligned, input bytes <= CH -> agx;
-everything else -> stock).
+Hooks (HookRegistry AROUND):
+  GroupCoordinator.__init__: after the stock init, on the TP group with a world size in AGX_WORLDS on SM100,
+    JIT-build the kernel, allocate data 2 x W x CH bytes + flags W x FB u32 in torch symm_mem on the group's
+    cpu_group, and MIN-all-reduce an ok flag so every rank takes the same path.
+  GroupCoordinator._all_gather_into_tensor: contiguous input / output, output bytes == W x input bytes, input bytes a
+    multiple of 16 and 16 B aligned, input bytes <= CH -> agx; everything else -> stock.
 
-Env (read at import): AGX=1 enables; AGX_WORLDS=16 (comma list, e.g. 8,16); AGX_GROUPS=tp; AGX_MAX_MB=32 (total gathered
-bytes per call: CH = AGX_MAX_MB / W); AGX_MAX_BLOCKS=132; AGX_VPB=64 (16 B vectors per block before the grid grows);
-AGX_BUILD=/tmp/agx_ext_<uid>. Loaded through the sglang.srt.plugins entry point agx.
+Env (read at import): AGX=1 enables (dtail1 also requires it); AGX_WORLDS (comma list of TP world sizes, default 16);
+AGX_BUILD (JIT build directory). The workspace holds MAX_TOTAL_BYTES per call (CH = MAX_TOTAL_BYTES / W).
 """
+
 from __future__ import annotations
 
 import logging
 import os
 
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "srt/plugins/hook_registry.py": (
+        "HookRegistry",
+        "HookType",
+    ),
+}
+
+
 logger = logging.getLogger("agx_plugin")
 
 _ON = os.environ.get("AGX", "0") == "1"
 _WORLDS = {int(x) for x in os.environ.get("AGX_WORLDS", "16").split(",") if x}
-_GROUPS = {x for x in os.environ.get("AGX_GROUPS", "tp").split(",") if x}
-_MAXT = int(os.environ.get("AGX_MAX_MB", "32")) << 20
-_MAXB = int(os.environ.get("AGX_MAX_BLOCKS", "132"))
-_VPB = int(os.environ.get("AGX_VPB", "64"))
 _BUILD = os.environ.get("AGX_BUILD", f"/tmp/agx_ext_{os.getuid()}")
-FB = 264                 # flag slots per source (>= any grid)
+GROUPS = {"tp"}  # GroupCoordinator unique_name prefixes served
+MAX_TOTAL_BYTES = 32 << 20  # gathered bytes per call the workspace holds
+MAX_BLOCKS = 132  # grid cap (<= one block per SM on GB300)
+VECS_PER_BLOCK = 64  # 16 B vectors per block before the grid grows
+FB = 264  # flag slots per source (>= any grid)
 
-BYPASS = False           # tests only: route every call to the stock path
-_STATE = {}              # id(GroupCoordinator) -> _State
+_STATE = {}  # id(GroupCoordinator) -> _State
 _EXT = None
 _calls = [0]
 
@@ -181,33 +192,38 @@ class _State:
         self.ch, self.ctr, self.cap = ch, ctr, cap
 
 
-def _ext(build=None):
+def _ext():
     global _EXT
     if _EXT is None:
         from torch.utils.cpp_extension import load_inline
-        b = build or _BUILD
-        os.makedirs(b, exist_ok=True)
-        _EXT = load_inline("agx_ext", CPP_SRC, cuda_sources=CUDA_SRC, functions=["ag", "occ", "nsm"],
-                           extra_cuda_cflags=["-O3", "-arch=sm_103a", "-std=c++20"], build_directory=b)
+
+        os.makedirs(_BUILD, exist_ok=True)
+        _EXT = load_inline(
+            "agx_ext",
+            CPP_SRC,
+            cuda_sources=CUDA_SRC,
+            functions=["ag", "occ", "nsm"],
+            extra_cuda_cflags=["-O3", "-arch=sm_103a", "-std=c++20"],
+            build_directory=_BUILD,
+        )
     return _EXT
 
 
-def blocks_for(nbytes, cap, vpb=None):
+def blocks_for(nbytes, cap):
     nvec = nbytes // 16
-    v = vpb or _VPB
-    return max(1, min(cap, (nvec + v - 1) // v))
+    return max(1, min(cap, (nvec + VECS_PER_BLOCK - 1) // VECS_PER_BLOCK))
 
 
-def make_state(W, rank, device, group, max_total=None, maxb=None, build=None):
+def make_state(W, rank, device, group):
     """Allocate + rendezvous the workspace on `group` (a torch ProcessGroup). Collective over the group."""
     import torch
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
-    ext = _ext(build)
-    ch = ((max_total or _MAXT) + W - 1) // W
+    ext = _ext()
+    ch = (MAX_TOTAL_BYTES + W - 1) // W
     ch = (ch + 4095) // 4096 * 4096
-    cap = min(maxb or _MAXB, FB, int(ext.nsm()), int(ext.occ(W)))
+    cap = min(MAX_BLOCKS, FB, int(ext.nsm()), int(ext.occ(W)))
     data = symm_mem.empty(2 * W * ch, dtype=torch.uint8, device=device)
     hd = symm_mem.rendezvous(data, group=group)
     flags = symm_mem.empty(W * FB, dtype=torch.int32, device=device)
@@ -216,42 +232,79 @@ def make_state(W, rank, device, group, max_total=None, maxb=None, build=None):
     ctr = torch.zeros(2, dtype=torch.int64, device=device)
     torch.cuda.synchronize(device)
     dist.barrier(group=group)
-    return _State(W, rank, data, hd, [int(hd.buffer_ptrs[q]) for q in range(W)], flags, hf,
-                  [int(hf.buffer_ptrs[q]) for q in range(W)], ch, ctr, cap)
+    return _State(
+        W,
+        rank,
+        data,
+        hd,
+        [int(hd.buffer_ptrs[q]) for q in range(W)],
+        flags,
+        hf,
+        [int(hf.buffer_ptrs[q]) for q in range(W)],
+        ch,
+        ctr,
+        cap,
+    )
 
 
-def ag_into(st, output, input, blocks=None):
+def ag_into(st, output, input):
     nb = input.numel() * input.element_size()
-    b = blocks or blocks_for(nb, st.cap)
-    _EXT.ag(st.dptrs, st.fptrs, input.data_ptr(), output.data_ptr(), nb, st.ch, st.rank, st.ctr.data_ptr(), b, FB)
+    b = blocks_for(nb, st.cap)
+    _EXT.ag(
+        st.dptrs,
+        st.fptrs,
+        input.data_ptr(),
+        output.data_ptr(),
+        nb,
+        st.ch,
+        st.rank,
+        st.ctr.data_ptr(),
+        b,
+        FB,
+    )
     return b
 
 
 def fits(st, output, input):
     nb = input.numel() * input.element_size()
-    return (0 < nb <= st.ch and nb % 16 == 0 and input.is_cuda and input.is_contiguous() and output.is_contiguous()
-            and output.numel() * output.element_size() == st.W * nb and input.data_ptr() % 16 == 0
-            and output.data_ptr() % 16 == 0)
+    return (
+        0 < nb <= st.ch
+        and nb % 16 == 0
+        and input.is_cuda
+        and input.is_contiguous()
+        and output.is_contiguous()
+        and output.numel() * output.element_size() == st.W * nb
+        and input.data_ptr() % 16 == 0
+        and output.data_ptr() % 16 == 0
+    )
 
 
 def _init_around(original_fn, self, *args, **kwargs):
     original_fn(self, *args, **kwargs)
     name = str(getattr(self, "unique_name", "")).split(":")[0]
     W = getattr(self, "world_size", 0)
-    if name not in _GROUPS or W not in _WORLDS or getattr(self, "device", None) is None:
+    if name not in GROUPS or W not in _WORLDS or getattr(self, "device", None) is None:
         return
     import torch
     import torch.distributed as dist
-    if (torch.version.hip or getattr(self.device, "type", "") != "cuda"
-            or torch.cuda.get_device_capability(self.device)[0] != 10):
+
+    if (
+        torch.version.hip
+        or getattr(self.device, "type", "") != "cuda"
+        or torch.cuda.get_device_capability(self.device)[0] != 10
+    ):
         return
     ok = 1
     try:
-        _STATE[id(self)] = make_state(W, self.rank_in_group, self.device, self.cpu_group)
+        _STATE[id(self)] = make_state(
+            W, self.rank_in_group, self.device, self.cpu_group
+        )
     except Exception as e:  # noqa: BLE001
         ok = 0
         _STATE.pop(id(self), None)
-        logger.warning("agx: setup failed (%s: %s); stock path", type(e).__name__, str(e)[-600:])
+        logger.warning(
+            "agx: setup failed (%s: %s); stock path", type(e).__name__, str(e)[-600:]
+        )
     # every rank must take the same path: enable only if all ranks set up
     flag = torch.tensor([ok], dtype=torch.int32)
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.cpu_group)
@@ -260,17 +313,27 @@ def _init_around(original_fn, self, *args, **kwargs):
             logger.warning("agx: a peer failed setup; stock path on this rank too")
         return
     st = _STATE[id(self)]
-    logger.warning("agx: 1-shot push AG ENABLED on %s w%d (rank %d, all ranks set up; <= %d B per rank, max blocks %d)",
-                   self.unique_name, W, self.rank_in_group, st.ch, st.cap)
+    logger.warning(
+        "agx: 1-shot push AG ENABLED on %s w%d (rank %d, all ranks set up; <= %d B per rank, max blocks %d)",
+        self.unique_name,
+        W,
+        self.rank_in_group,
+        st.ch,
+        st.cap,
+    )
 
 
 def _ag_around(original_fn, self, output, input, *args, **kwargs):
     st = _STATE.get(id(self))
-    if st is not None and not BYPASS and not args and not kwargs and fits(st, output, input):
+    if st is not None and not args and not kwargs and fits(st, output, input):
         b = ag_into(st, output, input)
         if _calls[0] == 0:
-            logger.warning("agx: first agx call (%d B per rank, %s, %d blocks)", input.numel() * input.element_size(),
-                           str(input.dtype), b)
+            logger.warning(
+                "agx: first agx call (%d B per rank, %s, %d blocks)",
+                input.numel() * input.element_size(),
+                str(input.dtype),
+                b,
+            )
         _calls[0] += 1
         return None
     return original_fn(self, output, input, *args, **kwargs)
@@ -284,6 +347,13 @@ def register():
 
     base = "sglang.srt.distributed.parallel_state.GroupCoordinator"
     HookRegistry.register(base + ".__init__", _init_around, HookType.AROUND)
-    HookRegistry.register(base + "._all_gather_into_tensor", _ag_around, HookType.AROUND)
-    logger.warning("agx: hooks registered (groups %s, worlds %s, <= %d B total, max blocks %d)", sorted(_GROUPS),
-                   sorted(_WORLDS), _MAXT, _MAXB)
+    HookRegistry.register(
+        base + "._all_gather_into_tensor", _ag_around, HookType.AROUND
+    )
+    logger.warning(
+        "agx: hooks registered (groups %s, worlds %s, <= %d B total, max blocks %d)",
+        sorted(GROUPS),
+        sorted(_WORLDS),
+        MAX_TOTAL_BYTES,
+        MAX_BLOCKS,
+    )

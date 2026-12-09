@@ -1,45 +1,53 @@
-"""COMM-3 SGLang plugin car16x: w16 bf16 all-reduce on the ar2x Lamport 2-shot push kernel (GB300 NVL72, TEP16 / TP16).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""car16x: w16 bf16 all-reduce on the ar2x Lamport two-shot push kernel (GB300 NVL72, TEP16 / TP16).
 
-Measured at w16 (4 same-job nodes, in-graph, K back-to-back calls, max over ranks; notes/kernels/comm_ll.md s8.5), us:
-    size      CA stock auto   CA + car16   ar2x (this plugin)
-    128 KiB   7.65 (1shot)    7.84         6.27
-    256 KiB   11.28           9.33         6.69
-    512 KiB   17.88           9.64         7.22
-    1 MiB     14.17           10.45        8.47
-    2 MiB     16.05           13.23        12.30 (132 blocks)
 Kernel: RS push (each thread pushes one 16 B vector to its owner), block-transposed RS wait (warp q polls source q for
 32 consecutive vectors, one slot per lane), fp32 rank-order reduce on the owner, bf16 round, AG push of the result to
-every peer, per-element AG drain. -0 bf16 sentinel (inputs' -0 is stored as +0, as in sglang's push kernels), two
+every peer, per-element AG drain. -0 bf16 sentinel (inputs' -0 is stored as +0, as in SGLang's push kernels), two
 phases selected by an in-kernel 64-bit epoch commit, PDL. Numerics: the owner sums the W partials in fp32 in rank order
-from 0 and rounds once, the order sglang's 1shot/2shot push kernels use, and broadcasts it (all ranks bit-identical): Q1/Q2.
-Fuzz: 6,144 graph calls, random 16 KiB-8 MiB, 35% of calls with an injected 1-40 us rank sleep, no hang, maxerr 0.06.
+from 0 and rounds once, the order SGLang's 1shot / 2shot push kernels use, and broadcasts it (all ranks
+bit-identical).
 
-Hooks (HookRegistry AROUND): CustomAllReduceV2.__init__ (after the stock init, world == CAR16X_WORLD, SM100: JIT-build
-the kernel, allocate a torch symm_mem workspace of 4 x W x CH bytes, CH = CAR16X_MAX_KB / W, on the communicator's
-group) and CustomAllReduceV2.custom_all_reduce (bf16, contiguous, CAR16X_MIN_KB <= bytes <= CAR16X_MAX_KB, bytes a
-multiple of 16 W: run ar2x into a fresh tensor; everything else goes to the stock path). Grid is capped at
-CAR16X_MAX_BLOCKS (<= 1 block per SM) so the Lamport grid is always fully resident next to other kernels.
+Hooks (HookRegistry AROUND):
+  CustomAllReduceV2.__init__: after the stock init, world == WORLD on SM100, JIT-build the kernel and allocate a torch
+    symm_mem workspace of 4 x W x CH bytes (CH = _MAX / W) on the communicator's group; MIN-all-reduce an ok flag so
+    every rank takes the same path.
+  CustomAllReduceV2.custom_all_reduce: bf16, contiguous, _MIN <= bytes <= _MAX, bytes a multiple of 16 W -> ar2x into
+    a fresh tensor; everything else -> stock.
+The grid is capped at MAX_BLOCKS (<= one block per SM) so the Lamport grid is always fully resident next to other
+kernels. car16 still sets the stock table above _MAX.
 
-Env (read at import): CAR16X=1 enables; CAR16X_WORLD=16; CAR16X_MIN_KB=96; CAR16X_MAX_KB=2048; CAR16X_MAX_BLOCKS=132;
-CAR16X_BUILD=/tmp/car16x_ext_<uid> (node-local JIT dir, built once per node). Pairs with car16 (which still fixes the
-stock table above CAR16X_MAX_KB). Loaded through the sglang.srt.plugins entry point car16x.
+Env: CAR16X_BUILD (JIT build directory, built once per node).
+
+draft2 reads ``BYPASS``, ``_STATE`` (id(CustomAllReduceV2) -> _State with ``ptrs``, ``ch``, ``ctr``), ``_MIN`` and
+``_MAX``.
 """
+
 from __future__ import annotations
 
 import logging
 import os
 
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "srt/plugins/hook_registry.py": (
+        "HookRegistry",
+        "HookType",
+    ),
+}
+
+
 logger = logging.getLogger("car16x_plugin")
 
-_ON = os.environ.get("CAR16X", "0") == "1"
-_WORLD = int(os.environ.get("CAR16X_WORLD", "16"))
-_MIN = int(os.environ.get("CAR16X_MIN_KB", "96")) * 1024
-_MAX = int(os.environ.get("CAR16X_MAX_KB", "2048")) * 1024
-_MAXB = int(os.environ.get("CAR16X_MAX_BLOCKS", "132"))
+WORLD = 16
+_MIN = 96 * 1024  # smallest all-reduce (bytes) served
+_MAX = 2048 * 1024  # largest all-reduce (bytes) served; sizes the workspace
+MAX_BLOCKS = 132
 _BUILD = os.environ.get("CAR16X_BUILD", f"/tmp/car16x_ext_{os.getuid()}")
 
-BYPASS = False          # tests only: route every call to the stock path
-_STATE = {}             # id(CustomAllReduceV2) -> _State
+BYPASS = False  # tests only: route every call to the stock path
+_STATE = {}  # id(CustomAllReduceV2) -> _State
 _EXT = None
 _calls = [0]
 
@@ -210,16 +218,30 @@ int64_t nsm();
 
 class _State:
     def __init__(self, buf, handle, ptrs, ch, ctr, cap):
-        self.buf, self.handle, self.ptrs, self.ch, self.ctr, self.cap = buf, handle, ptrs, ch, ctr, cap
+        self.buf, self.handle, self.ptrs, self.ch, self.ctr, self.cap = (
+            buf,
+            handle,
+            ptrs,
+            ch,
+            ctr,
+            cap,
+        )
 
 
 def _ext():
     global _EXT
     if _EXT is None:
         from torch.utils.cpp_extension import load_inline
+
         os.makedirs(_BUILD, exist_ok=True)
-        _EXT = load_inline("car16x_ext", CPP_SRC, cuda_sources=CUDA_SRC, functions=["ar", "occ", "nsm"],
-                           extra_cuda_cflags=["-O3", "-arch=sm_103a", "-std=c++20"], build_directory=_BUILD)
+        _EXT = load_inline(
+            "car16x_ext",
+            CPP_SRC,
+            cuda_sources=CUDA_SRC,
+            functions=["ar", "occ", "nsm"],
+            extra_cuda_cflags=["-O3", "-arch=sm_103a", "-std=c++20"],
+            build_directory=_BUILD,
+        )
     return _EXT
 
 
@@ -237,7 +259,7 @@ def _setup(ca):
     ch = (_MAX + W - 1) // W
     ch = (ch + 4095) // 4096 * 4096
     ext = _ext()
-    cap = min(_MAXB, int(ext.nsm()), int(ext.occ(W)))
+    cap = min(MAX_BLOCKS, int(ext.nsm()), int(ext.occ(W)))
     buf = symm_mem.empty(4 * W * ch // 2, dtype=torch.bfloat16, device=ca.device)
     h = symm_mem.rendezvous(buf, group=ca.group)
     ptrs = [int(h.buffer_ptrs[q]) for q in range(W)]
@@ -246,16 +268,23 @@ def _setup(ca):
     torch.cuda.synchronize(ca.device)
     dist.barrier(group=ca.group)
     _STATE[id(ca)] = _State(buf, h, ptrs, ch, ctr, cap)
-    logger.info("car16x: rank %d set up: bf16 %d..%d B, ws %d MiB, max blocks %d", ca.rank, _MIN, _MAX,
-                4 * W * ch >> 20, cap)
+    logger.info(
+        "car16x: rank %d set up: bf16 %d..%d B, ws %d MiB, max blocks %d",
+        ca.rank,
+        _MIN,
+        _MAX,
+        4 * W * ch >> 20,
+        cap,
+    )
 
 
 def _init_around(original_fn, self, *args, **kwargs):
     original_fn(self, *args, **kwargs)
-    if getattr(self, "disabled", True) or getattr(self, "world_size", 0) != _WORLD:
+    if getattr(self, "disabled", True) or getattr(self, "world_size", 0) != WORLD:
         return
     import torch
     import torch.distributed as dist
+
     if torch.version.hip or torch.cuda.get_device_capability(self.device)[0] != 10:
         return
     ok = 1
@@ -263,42 +292,69 @@ def _init_around(original_fn, self, *args, **kwargs):
         _setup(self)
     except Exception as e:  # noqa: BLE001
         ok = 0
-        logger.warning("car16x: setup failed (%s: %s); stock path", type(e).__name__, str(e)[-600:])
+        logger.warning(
+            "car16x: setup failed (%s: %s); stock path", type(e).__name__, str(e)[-600:]
+        )
     # all ranks must take the same path (a rank on ar2x and a rank on stock would hang): enable only if every rank set up
     on_gpu = str(dist.get_backend(self.group)).lower() == "nccl"
-    flag = torch.tensor([ok], dtype=torch.int32, device=self.device if on_gpu else "cpu")
+    flag = torch.tensor(
+        [ok], dtype=torch.int32, device=self.device if on_gpu else "cpu"
+    )
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.group)
     if int(flag.item()) != 1:
         if _STATE.pop(id(self), None) is not None or ok:
             logger.warning("car16x: a peer failed setup; stock path on this rank too")
         return
-    logger.warning("car16x: ar2x w%d ENABLED (rank %d, all ranks set up)", self.world_size, self.rank)
+    logger.warning(
+        "car16x: ar2x w%d ENABLED (rank %d, all ranks set up)",
+        self.world_size,
+        self.rank,
+    )
 
 
 def _car_around(original_fn, self, input, *args, **kwargs):
     st = _STATE.get(id(self))
     if st is not None and not BYPASS and not args and not kwargs:
         import torch
+
         nb = input.numel() * input.element_size()
-        if (input.dtype == torch.bfloat16 and _MIN <= nb <= _MAX and nb % (16 * self.world_size) == 0
-                and input.is_contiguous() and input.data_ptr() % 16 == 0):
+        if (
+            input.dtype == torch.bfloat16
+            and _MIN <= nb <= _MAX
+            and nb % (16 * self.world_size) == 0
+            and input.is_contiguous()
+            and input.data_ptr() % 16 == 0
+        ):
             out = torch.empty_like(input)
-            _EXT.ar(st.ptrs, input.data_ptr(), out.data_ptr(), nb, st.ch, self.rank, st.ctr.data_ptr(),
-                    _blocks(nb, st.cap))
+            _EXT.ar(
+                st.ptrs,
+                input.data_ptr(),
+                out.data_ptr(),
+                nb,
+                st.ch,
+                self.rank,
+                st.ctr.data_ptr(),
+                _blocks(nb, st.cap),
+            )
             if _calls[0] == 0:
-                logger.warning("car16x: first ar2x call (%d B, %d blocks)", nb, _blocks(nb, st.cap))
+                logger.warning(
+                    "car16x: first ar2x call (%d B, %d blocks)", nb, _blocks(nb, st.cap)
+                )
             _calls[0] += 1
             return out
     return original_fn(self, input, *args, **kwargs)
 
 
 def register():
-    if not _ON:
-        logger.info("car16x: CAR16X!=1, plugin inert")
-        return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     base = "sglang.srt.distributed.device_communicators.custom_all_reduce_v2.CustomAllReduceV2"
     HookRegistry.register(base + ".__init__", _init_around, HookType.AROUND)
     HookRegistry.register(base + ".custom_all_reduce", _car_around, HookType.AROUND)
-    logger.warning("car16x: hooks registered (world %d, bf16 %d..%d B, max blocks %d)", _WORLD, _MIN, _MAX, _MAXB)
+    logger.warning(
+        "car16x: hooks registered (world %d, bf16 %d..%d B, max blocks %d)",
+        WORLD,
+        _MIN,
+        _MAX,
+        MAX_BLOCKS,
+    )

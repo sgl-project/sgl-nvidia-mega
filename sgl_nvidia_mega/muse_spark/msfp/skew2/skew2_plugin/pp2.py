@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """SKEW-2 F1: RWP two-window placement (count rule or the cost-aware rule (a')) + trtllm-gen routing metadata in ONE
 single-CTA CuTe DSL kernel, for T <= 256 (2048 slots).
 
@@ -47,7 +49,10 @@ RANKS = 8
 BLOCK = 32
 NLOC = 64
 MAX_SLOTS = 4096  # FXT-10 12-04 (skew2v02p): 2048 -> 4096 (T <= 512)
-CG, CB = 10, 28  # cost = CG * tiles + CB (SKEW-1 fit: b 3.8 us/expert, g 1.0 us/extra tile, in 0.1 us)
+CG, CB = (
+    10,
+    28,
+)  # cost = CG * tiles + CB (SKEW-1 fit: b 3.8 us/expert, g 1.0 us/extra tile, in 0.1 us)
 D840 = 840
 
 
@@ -57,34 +62,76 @@ def supported(md, n: int) -> bool:
         tile = int(s[0].tile_n)
     except Exception:  # noqa: BLE001
         return False
-    return (len(s) == 1 and tile > 0 and tile & (tile - 1) == 0 and int(md.local_expert_offset) == 0
-            and int(md.num_local_experts) == NLOC and int(md.top_k) == TOP_K and int(md.num_experts) == EXPERTS
-            and 0 < n <= MAX_SLOTS and n % TOP_K == 0 and s[0].expert_weights.dtype == torch.bfloat16)
+    return (
+        len(s) == 1
+        and tile > 0
+        and tile & (tile - 1) == 0
+        and int(md.local_expert_offset) == 0
+        and int(md.num_local_experts) == NLOC
+        and int(md.top_k) == TOP_K
+        and int(md.num_experts) == EXPERTS
+        and 0 < n <= MAX_SLOTS
+        and n % TOP_K == 0
+        and s[0].expert_weights.dtype == torch.bfloat16
+    )
 
 
 def _nt(n: int) -> int:
     return 512 if n <= 512 else 1024
 
 
-def place_populate(packed: torch.Tensor, rank: int, mode: torch.Tensor, census: torch.Tensor, with_census: bool, md,
-                   rule: int = 0, ver: int = 0):
+def place_populate(
+    packed: torch.Tensor,
+    rank: int,
+    mode: torch.Tensor,
+    census: torch.Tensor,
+    with_census: bool,
+    md,
+    rule: int = 0,
+    ver: int = 0,
+):
     """rwp.place_ (rule 0 count / 1 cost) + populate_trtllm_moe_routing_metadata_(md, packed) in one launch on the
     current stream. packed: [T, 8] int32 contiguous, rewritten in place; returns it."""
     s = md.slots[0]
     n = packed.numel()
     tl2 = int(s.tile_n).bit_length() - 1
-    f = _compile(n, tl2, bool(with_census), int(rule), s.permuted_idx_to_token_idx.numel(),
-                 s.cta_idx_xy_to_batch_idx.numel(), int(ver))
-    f(packed.view(-1), mode.view(-1), census.view(-1), s.total_num_padded_tokens, s.expanded_idx_to_permuted_idx,
-      s.permuted_idx_to_token_idx, s.expert_weights.view(torch.int16).view(-1), s.num_tokens_per_expert,
-      s.cta_idx_xy_to_batch_idx, s.cta_idx_xy_to_mn_limit, s.num_non_exiting_ctas, int(rank))
+    f = _compile(
+        n,
+        tl2,
+        bool(with_census),
+        int(rule),
+        s.permuted_idx_to_token_idx.numel(),
+        s.cta_idx_xy_to_batch_idx.numel(),
+        int(ver),
+    )
+    f(
+        packed.view(-1),
+        mode.view(-1),
+        census.view(-1),
+        s.total_num_padded_tokens,
+        s.expanded_idx_to_permuted_idx,
+        s.permuted_idx_to_token_idx,
+        s.expert_weights.view(torch.int16).view(-1),
+        s.num_tokens_per_expert,
+        s.cta_idx_xy_to_batch_idx,
+        s.cta_idx_xy_to_mn_limit,
+        s.num_non_exiting_ctas,
+        int(rank),
+    )
     return packed
 
 
 def precompile(md, n: int, with_census: bool, rule: int = 0, ver: int = 0):
     s = md.slots[0]
-    _compile(n, int(s.tile_n).bit_length() - 1, bool(with_census), int(rule), s.permuted_idx_to_token_idx.numel(),
-             s.cta_idx_xy_to_batch_idx.numel(), int(ver))
+    _compile(
+        n,
+        int(s.tile_n).bit_length() - 1,
+        bool(with_census),
+        int(rule),
+        s.permuted_idx_to_token_idx.numel(),
+        s.cta_idx_xy_to_batch_idx.numel(),
+        int(ver),
+    )
 
 
 @cache
@@ -96,12 +143,30 @@ def _compile(n, tl2, with_census, rule, n_p2t, n_cta, ver=0):
     i32 = cutlass.Int32
 
     def t1(dtype, length):
-        return cute.runtime.make_fake_compact_tensor(dtype, (length,), stride_order=(0,), assumed_align=4)
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (length,), stride_order=(0,), assumed_align=4
+        )
 
-    args = [t1(i32, n), t1(i32, 1), t1(i32, 5), t1(i32, 1), t1(i32, n), t1(i32, n_p2t), t1(cutlass.Int16, n),
-            t1(i32, EXPERTS), t1(i32, n_cta), t1(i32, n_cta), t1(i32, 1), i32(0)]
-    return cute.compile(k, *args, cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                        options="--enable-tvm-ffi")
+    args = [
+        t1(i32, n),
+        t1(i32, 1),
+        t1(i32, 5),
+        t1(i32, 1),
+        t1(i32, n),
+        t1(i32, n_p2t),
+        t1(cutlass.Int16, n),
+        t1(i32, EXPERTS),
+        t1(i32, n_cta),
+        t1(i32, n_cta),
+        t1(i32, 1),
+        i32(0),
+    ]
+    return cute.compile(
+        k,
+        *args,
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
 
 
 @cache
@@ -119,12 +184,42 @@ def _kernel_type():
             self.KS = self.NT // NLOC  # bit 1: threads per local expert
 
         @cute.jit
-        def __call__(self, mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank: Int32, stream):
-            self.kernel(mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank).launch(
-                grid=[1, 1, 1], block=[self.NT, 1, 1], stream=stream, use_pdl=True)
+        def __call__(
+            self,
+            mP,
+            mMode,
+            mCen,
+            mTot,
+            mE2P,
+            mP2T,
+            mEW,
+            mCnt,
+            mCB,
+            mCM,
+            mNC,
+            rank: Int32,
+            stream,
+        ):
+            self.kernel(
+                mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank
+            ).launch(grid=[1, 1, 1], block=[self.NT, 1, 1], stream=stream, use_pdl=True)
 
         @cute.kernel
-        def kernel(self, mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank: Int32):
+        def kernel(
+            self,
+            mP,
+            mMode,
+            mCen,
+            mTot,
+            mE2P,
+            mP2T,
+            mEW,
+            mCnt,
+            mCB,
+            mCM,
+            mNC,
+            rank: Int32,
+        ):
             tidx, _, _ = cute.arch.thread_idx()
             lane = tidx % 32
             warp = cute.arch.make_warp_uniform(tidx // 32)
@@ -137,18 +232,40 @@ def _kernel_type():
             sX = smem.allocate_tensor(Int32, cute.make_layout((RANKS,)), 16)
             sCnt = smem.allocate_tensor(Int32, cute.make_layout((NLOC,)), 16)
             sOff = smem.allocate_tensor(Int32, cute.make_layout((NLOC,)), 16)
-            sN = smem.allocate_tensor(Int32, cute.make_layout((EXPERTS,)), 16)  # cost: tokens per expert, then c_e
-            sMv = smem.allocate_tensor(Int32, cute.make_layout((EXPERTS,)), 16)  # cost: final mover flag
-            sL = smem.allocate_tensor(Int32, cute.make_layout((RANKS,)), 16)  # cost: block loads
-            sXc = smem.allocate_tensor(Int32, cute.make_layout((RANKS,)), 16)  # cost: flow x840
-            sRC = smem.allocate_tensor(Int32, cute.make_layout((2 * RANKS,)), 16)  # cost: rank costs (cost, count)
-            sMC = smem.allocate_tensor(Int32, cute.make_layout((2 * RANKS,)), 16)  # cost: movers per block (both)
+            sN = smem.allocate_tensor(
+                Int32, cute.make_layout((EXPERTS,)), 16
+            )  # cost: tokens per expert, then c_e
+            sMv = smem.allocate_tensor(
+                Int32, cute.make_layout((EXPERTS,)), 16
+            )  # cost: final mover flag
+            sL = smem.allocate_tensor(
+                Int32, cute.make_layout((RANKS,)), 16
+            )  # cost: block loads
+            sXc = smem.allocate_tensor(
+                Int32, cute.make_layout((RANKS,)), 16
+            )  # cost: flow x840
+            sRC = smem.allocate_tensor(
+                Int32, cute.make_layout((2 * RANKS,)), 16
+            )  # cost: rank costs (cost, count)
+            sMC = smem.allocate_tensor(
+                Int32, cute.make_layout((2 * RANKS,)), 16
+            )  # cost: movers per block (both)
             sUse = smem.allocate_tensor(Int32, cute.make_layout((1,)), 16)
-            sXb = smem.allocate_tensor(Int32, cute.make_layout((RANKS,)), 16)  # cost: the count rule's x_bal
-            sPres = smem.allocate_tensor(Int32, cute.make_layout((EXPERTS,)), 16)  # v0.2 bit 0: presence per expert
-            sCo = smem.allocate_tensor(Int32, cute.make_layout((NLOC,)), 16)  # v0.2 bit 1: CTA offset per expert
-            sNc = smem.allocate_tensor(Int32, cute.make_layout((NLOC,)), 16)  # v0.2 bit 1: CTAs per expert
-            sC = smem.allocate_tensor(Int32, cute.make_layout((NLOC,)), 16)  # v0.2 bit 1: slots per expert
+            sXb = smem.allocate_tensor(
+                Int32, cute.make_layout((RANKS,)), 16
+            )  # cost: the count rule's x_bal
+            sPres = smem.allocate_tensor(
+                Int32, cute.make_layout((EXPERTS,)), 16
+            )  # v0.2 bit 0: presence per expert
+            sCo = smem.allocate_tensor(
+                Int32, cute.make_layout((NLOC,)), 16
+            )  # v0.2 bit 1: CTA offset per expert
+            sNc = smem.allocate_tensor(
+                Int32, cute.make_layout((NLOC,)), 16
+            )  # v0.2 bit 1: CTAs per expert
+            sC = smem.allocate_tensor(
+                Int32, cute.make_layout((NLOC,)), 16
+            )  # v0.2 bit 1: slots per expert
             if tidx < RANKS:
                 sWord[tidx] = Uint32(0)
             if cutlass.const_expr(self.VP):
@@ -174,7 +291,9 @@ def _kernel_type():
                 p = Int32(-65536)
                 if sl < self.N:
                     p = mP[sl]
-                hi = (p >> 16) & 0xFFFF  # expert id, or 0xFFFF for padded rows (expert -1)
+                hi = (
+                    p >> 16
+                ) & 0xFFFF  # expert id, or 0xFFFF for padded rows (expert -1)
                 valid = Int32(0)
                 if sl < self.N:
                     if hi < EXPERTS:
@@ -186,7 +305,11 @@ def _kernel_type():
                     if cutlass.const_expr(self.VP):
                         sPres[gg] = Int32(1)
                     else:
-                        cute.arch.atomic_or(sWord.iterator + (gg >> 5), Uint32(1) << Uint32(gg & 31), scope="cta")
+                        cute.arch.atomic_or(
+                            sWord.iterator + (gg >> 5),
+                            Uint32(1) << Uint32(gg & 31),
+                            scope="cta",
+                        )
                     if cutlass.const_expr(self.COST):
                         cute.arch.atomic_add(sN.iterator + gg, Int32(1), scope="cta")
                 ps.append(p)
@@ -217,7 +340,9 @@ def _kernel_type():
                 if cutlass.const_expr(self.VP):
                     wr = Uint32(0)
                     for b in cutlass.range_constexpr(RANKS):
-                        bal = Uint32(cute.arch.vote_ballot_sync(sPres[b * BLOCK + lane] != 0))
+                        bal = Uint32(
+                            cute.arch.vote_ballot_sync(sPres[b * BLOCK + lane] != 0)
+                        )
                         if r == b:
                             wr = bal
                     if lane < RANKS:
@@ -259,7 +384,9 @@ def _kernel_type():
                     carc = Int32(0)
                     cmax = Int32(0)
                     for d in cutlass.range_constexpr(RANKS):
-                        carc = carc + cute.arch.shuffle_sync(lc, (r + (RANKS - d)) % RANKS)
+                        carc = carc + cute.arch.shuffle_sync(
+                            lc, (r + (RANKS - d)) % RANKS
+                        )
                         carcs.append(carc)
                         span = d + 1
                         cneed = (carc * D840) // (span + 1)
@@ -289,7 +416,9 @@ def _kernel_type():
                         f2 = ld
                         f3 = ld - x_bal + xb_prev
                         f4 = ld - x + x_prev
-                        for off in cutlass.range_constexpr(3):  # lanes 0..7 (8 distinct blocks)
+                        for off in cutlass.range_constexpr(
+                            3
+                        ):  # lanes 0..7 (8 distinct blocks)
                             o1 = cute.arch.shuffle_sync_bfly(f1, 1 << off)
                             o2 = cute.arch.shuffle_sync_bfly(f2, 1 << off)
                             o3 = cute.arch.shuffle_sync_bfly(f3, 1 << off)
@@ -302,11 +431,21 @@ def _kernel_type():
                             if o4 > f4:
                                 f4 = o4
                         if lane == 0:
-                            cute.arch.atomic_add(mCen.iterator + 0, Int32(1), sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 1, f1, sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 2, f2, sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 3, f3, sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 4, f4, sem="relaxed", scope="gpu")
+                            cute.arch.atomic_add(
+                                mCen.iterator + 0, Int32(1), sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 1, f1, sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 2, f2, sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 3, f3, sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 4, f4, sem="relaxed", scope="gpu"
+                            )
             cute.arch.sync_threads()
 
             # 4: (cost) movers of both rules, rank costs, choice
@@ -339,12 +478,18 @@ def _kernel_type():
                             mvn = Int32(1)
                     sMv[e] = mvc + 2 * mvn
                     if ce > 0:
-                        cute.arch.atomic_add(sRC.iterator + ((b + mvc) % RANKS), ce, scope="cta")
-                        cute.arch.atomic_add(sRC.iterator + (RANKS + (b + mvn) % RANKS), ce, scope="cta")
+                        cute.arch.atomic_add(
+                            sRC.iterator + ((b + mvc) % RANKS), ce, scope="cta"
+                        )
+                        cute.arch.atomic_add(
+                            sRC.iterator + (RANKS + (b + mvn) % RANKS), ce, scope="cta"
+                        )
                     if mvc == 1:
                         cute.arch.atomic_add(sMC.iterator + b, Int32(1), scope="cta")
                     if mvn == 1:
-                        cute.arch.atomic_add(sMC.iterator + (RANKS + b), Int32(1), scope="cta")
+                        cute.arch.atomic_add(
+                            sMC.iterator + (RANKS + b), Int32(1), scope="cta"
+                        )
                 cute.arch.sync_threads()
                 if warp == 0:
                     r = lane % RANKS
@@ -368,7 +513,9 @@ def _kernel_type():
                         if use == 1:
                             mvb = sMC[r]
                         mvp = cute.arch.shuffle_sync(mvb, (r + RANKS - 1) % RANKS)
-                        x_bal = sXb[r]  # census f3 = the count rule's balanced max (as rwp)
+                        x_bal = sXb[
+                            r
+                        ]  # census f3 = the count rule's balanced max (as rwp)
                         xb_prev = cute.arch.shuffle_sync(x_bal, (r + RANKS - 1) % RANKS)
                         f1 = ld
                         f2 = ld
@@ -387,11 +534,21 @@ def _kernel_type():
                             if o4 > f4:
                                 f4 = o4
                         if lane == 0:
-                            cute.arch.atomic_add(mCen.iterator + 0, Int32(1), sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 1, f1, sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 2, f2, sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 3, f3, sem="relaxed", scope="gpu")
-                            cute.arch.atomic_add(mCen.iterator + 4, f4, sem="relaxed", scope="gpu")
+                            cute.arch.atomic_add(
+                                mCen.iterator + 0, Int32(1), sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 1, f1, sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 2, f2, sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 3, f3, sem="relaxed", scope="gpu"
+                            )
+                            cute.arch.atomic_add(
+                                mCen.iterator + 4, f4, sem="relaxed", scope="gpu"
+                            )
                 cute.arch.sync_threads()
 
             # 5: rewrite into the window id space; local histogram
@@ -415,7 +572,9 @@ def _kernel_type():
                             inc = m & 1
                     else:
                         word_s = sWord[blk]
-                        above = Int32(cute.arch.popc((word_s >> Uint32(ii)) >> Uint32(1)))
+                        above = Int32(
+                            cute.arch.popc((word_s >> Uint32(ii)) >> Uint32(1))
+                        )
                         if above < sX[blk]:
                             inc = Int32(1)
                     er = (blk + inc) % RANKS
@@ -439,19 +598,29 @@ def _kernel_type():
                     key = Int32(NLOC) + lane  # non-local lanes: a key of their own
                     if is_local == 1:
                         key = e
-                    peers = Uint32(cute.arch.match_sync(Uint32(0xFFFFFFFF), key, kind="any"))
+                    peers = Uint32(
+                        cute.arch.match_sync(Uint32(0xFFFFFFFF), key, kind="any")
+                    )
                     lt = Uint32(cute.arch.lanemask_lt())
                     below = Int32(cute.arch.popc(peers & lt))
-                    leader = Int32(cute.arch.popc((peers & (~peers + Uint32(1))) - Uint32(1)))
+                    leader = Int32(
+                        cute.arch.popc((peers & (~peers + Uint32(1))) - Uint32(1))
+                    )
                     base = Int32(0)
                     if is_local == 1:
                         if below == 0:
-                            base = cute.arch.atomic_add(sCnt.iterator + e, Int32(cute.arch.popc(peers)), scope="cta")
+                            base = cute.arch.atomic_add(
+                                sCnt.iterator + e,
+                                Int32(cute.arch.popc(peers)),
+                                scope="cta",
+                            )
                     base = cute.arch.shuffle_sync(base, leader)
                     slot = base + below
                 else:
                     if is_local == 1:
-                        slot = cute.arch.atomic_add(sCnt.iterator + e, Int32(1), scope="cta")
+                        slot = cute.arch.atomic_add(
+                            sCnt.iterator + e, Int32(1), scope="cta"
+                        )
                 es.append(e)
                 locs.append(is_local)
                 slots_.append(slot)

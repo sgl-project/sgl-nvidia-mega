@@ -1,12 +1,13 @@
-"""MEGA-10 lever a2-P: RWP two-window placement + trtllm-gen routing metadata in ONE single-CTA CuTe DSL kernel.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""a2-P: RWP two-window placement + trtllm-gen routing metadata in ONE single-CTA CuTe DSL kernel.
 
-Today's served R side chain (MoE side stream, per layer), under MUSE_VR_RWP=1 with m9 RK-TC + RSIDE:
+The R side chain without it (MoE side stream, per layer), under MUSE_VR_RWP=1 with m9 RK-TC + RSIDE:
 
     RK-TC router -> route_warp -> rwp.place_ (Triton) -> populate_routing_metadata (FlashInfer cluster kernel)
 
-The FC1 on the main stream waits for it. MEGA-10 bkX2 measured the chain fully critical at B2-B8: one extra empty
-kernel costs 1.1-1.9 us/layer, and each extra microsecond costs ~1 us/layer, i.e. ~60 us/step. `place_populate`
-does the last two launches in one. It is pure integer work on at most 512 (T x 8) packed ids, so it is Q1 by
+The FC1 on the main stream waits for it, and the chain is fully critical at B2-B8. `place_populate` does the last
+two launches in one. It is pure integer work on at most 512 (T x 8) packed ids, so it is bitwise identical by
 construction:
   1. One thread per packed slot, `(expert << 16) | bf16 weight`; padded rows carry expert -1.
   2. Per-block presence words (smem atomic OR).
@@ -45,29 +46,67 @@ def supported(md, n: int) -> bool:
         tile = int(s[0].tile_n)
     except Exception:  # noqa: BLE001
         return False
-    return (len(s) == 1 and tile > 0 and tile & (tile - 1) == 0 and int(md.local_expert_offset) == 0
-            and int(md.num_local_experts) == NLOC and int(md.top_k) == TOP_K and int(md.num_experts) == EXPERTS
-            and 0 < n <= NT and n % TOP_K == 0 and s[0].expert_weights.dtype == torch.bfloat16)
+    return (
+        len(s) == 1
+        and tile > 0
+        and tile & (tile - 1) == 0
+        and int(md.local_expert_offset) == 0
+        and int(md.num_local_experts) == NLOC
+        and int(md.top_k) == TOP_K
+        and int(md.num_experts) == EXPERTS
+        and 0 < n <= NT
+        and n % TOP_K == 0
+        and s[0].expert_weights.dtype == torch.bfloat16
+    )
 
 
-def place_populate(packed: torch.Tensor, rank: int, mode: torch.Tensor, census: torch.Tensor, with_census: bool, md):
+def place_populate(
+    packed: torch.Tensor,
+    rank: int,
+    mode: torch.Tensor,
+    census: torch.Tensor,
+    with_census: bool,
+    md,
+):
     """rwp.place_(packed, rank, mode, census, with_census) followed by populate_trtllm_moe_routing_metadata_(md, packed),
     in one launch on the current stream. packed: [T, 8] int32 contiguous, rewritten in place; returns it."""
     s = md.slots[0]
     n = packed.numel()
     tl2 = int(s.tile_n).bit_length() - 1
-    f = _compile(n, tl2, bool(with_census), s.permuted_idx_to_token_idx.numel(), s.cta_idx_xy_to_batch_idx.numel())
-    f(packed.view(-1), mode.view(-1), census.view(-1), s.total_num_padded_tokens, s.expanded_idx_to_permuted_idx,
-      s.permuted_idx_to_token_idx, s.expert_weights.view(torch.int16).view(-1), s.num_tokens_per_expert,
-      s.cta_idx_xy_to_batch_idx, s.cta_idx_xy_to_mn_limit, s.num_non_exiting_ctas, int(rank))
+    f = _compile(
+        n,
+        tl2,
+        bool(with_census),
+        s.permuted_idx_to_token_idx.numel(),
+        s.cta_idx_xy_to_batch_idx.numel(),
+    )
+    f(
+        packed.view(-1),
+        mode.view(-1),
+        census.view(-1),
+        s.total_num_padded_tokens,
+        s.expanded_idx_to_permuted_idx,
+        s.permuted_idx_to_token_idx,
+        s.expert_weights.view(torch.int16).view(-1),
+        s.num_tokens_per_expert,
+        s.cta_idx_xy_to_batch_idx,
+        s.cta_idx_xy_to_mn_limit,
+        s.num_non_exiting_ctas,
+        int(rank),
+    )
     return packed
 
 
 def precompile(md, n: int, with_census: bool):
     """JIT the kernel for this slot and token count (host only, no launch)."""
     s = md.slots[0]
-    _compile(n, int(s.tile_n).bit_length() - 1, bool(with_census), s.permuted_idx_to_token_idx.numel(),
-             s.cta_idx_xy_to_batch_idx.numel())
+    _compile(
+        n,
+        int(s.tile_n).bit_length() - 1,
+        bool(with_census),
+        s.permuted_idx_to_token_idx.numel(),
+        s.cta_idx_xy_to_batch_idx.numel(),
+    )
 
 
 @cache
@@ -79,12 +118,30 @@ def _compile(n, tl2, with_census, n_p2t, n_cta):
     i32 = cutlass.Int32
 
     def t1(dtype, length):
-        return cute.runtime.make_fake_compact_tensor(dtype, (length,), stride_order=(0,), assumed_align=4)
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (length,), stride_order=(0,), assumed_align=4
+        )
 
-    args = [t1(i32, n), t1(i32, 1), t1(i32, 5), t1(i32, 1), t1(i32, n), t1(i32, n_p2t), t1(cutlass.Int16, n),
-            t1(i32, EXPERTS), t1(i32, n_cta), t1(i32, n_cta), t1(i32, 1), i32(0)]
-    return cute.compile(k, *args, cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                        options="--enable-tvm-ffi")
+    args = [
+        t1(i32, n),
+        t1(i32, 1),
+        t1(i32, 5),
+        t1(i32, 1),
+        t1(i32, n),
+        t1(i32, n_p2t),
+        t1(cutlass.Int16, n),
+        t1(i32, EXPERTS),
+        t1(i32, n_cta),
+        t1(i32, n_cta),
+        t1(i32, 1),
+        i32(0),
+    ]
+    return cute.compile(
+        k,
+        *args,
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
 
 
 @cache
@@ -98,12 +155,42 @@ def _kernel_type():
             self.N, self.TL, self.CEN = n, tl2, with_census
 
         @cute.jit
-        def __call__(self, mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank: Int32, stream):
-            self.kernel(mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank).launch(
-                grid=[1, 1, 1], block=[NT, 1, 1], stream=stream, use_pdl=True)
+        def __call__(
+            self,
+            mP,
+            mMode,
+            mCen,
+            mTot,
+            mE2P,
+            mP2T,
+            mEW,
+            mCnt,
+            mCB,
+            mCM,
+            mNC,
+            rank: Int32,
+            stream,
+        ):
+            self.kernel(
+                mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank
+            ).launch(grid=[1, 1, 1], block=[NT, 1, 1], stream=stream, use_pdl=True)
 
         @cute.kernel
-        def kernel(self, mP, mMode, mCen, mTot, mE2P, mP2T, mEW, mCnt, mCB, mCM, mNC, rank: Int32):
+        def kernel(
+            self,
+            mP,
+            mMode,
+            mCen,
+            mTot,
+            mE2P,
+            mP2T,
+            mEW,
+            mCnt,
+            mCB,
+            mCM,
+            mNC,
+            rank: Int32,
+        ):
             tidx, _, _ = cute.arch.thread_idx()
             lane = tidx % 32
             warp = cute.arch.make_warp_uniform(tidx // 32)
@@ -137,7 +224,9 @@ def _kernel_type():
             blk = gg >> 5
             ii = gg & 31
             if valid == 1:
-                cute.arch.atomic_or(sWord.iterator + blk, Uint32(1) << Uint32(ii), scope="cta")
+                cute.arch.atomic_or(
+                    sWord.iterator + blk, Uint32(1) << Uint32(ii), scope="cta"
+                )
             cute.arch.sync_threads()
 
             # 3: ring placement (warp 0; lane r < 8 owns block r, lanes >= 8 mirror lane % 8)
@@ -178,7 +267,9 @@ def _kernel_type():
                     f2 = ld
                     f3 = ld - x_bal + xb_prev
                     f4 = ld - x + x_prev
-                    for off in cutlass.range_constexpr(3):  # lanes 0..7 (8 distinct blocks)
+                    for off in cutlass.range_constexpr(
+                        3
+                    ):  # lanes 0..7 (8 distinct blocks)
                         o1 = cute.arch.shuffle_sync_bfly(f1, 1 << off)
                         o2 = cute.arch.shuffle_sync_bfly(f2, 1 << off)
                         o3 = cute.arch.shuffle_sync_bfly(f3, 1 << off)
@@ -191,11 +282,21 @@ def _kernel_type():
                         if o4 > f4:
                             f4 = o4
                     if lane == 0:
-                        cute.arch.atomic_add(mCen.iterator + 0, Int32(1), sem="relaxed", scope="gpu")
-                        cute.arch.atomic_add(mCen.iterator + 1, f1, sem="relaxed", scope="gpu")
-                        cute.arch.atomic_add(mCen.iterator + 2, f2, sem="relaxed", scope="gpu")
-                        cute.arch.atomic_add(mCen.iterator + 3, f3, sem="relaxed", scope="gpu")
-                        cute.arch.atomic_add(mCen.iterator + 4, f4, sem="relaxed", scope="gpu")
+                        cute.arch.atomic_add(
+                            mCen.iterator + 0, Int32(1), sem="relaxed", scope="gpu"
+                        )
+                        cute.arch.atomic_add(
+                            mCen.iterator + 1, f1, sem="relaxed", scope="gpu"
+                        )
+                        cute.arch.atomic_add(
+                            mCen.iterator + 2, f2, sem="relaxed", scope="gpu"
+                        )
+                        cute.arch.atomic_add(
+                            mCen.iterator + 3, f3, sem="relaxed", scope="gpu"
+                        )
+                        cute.arch.atomic_add(
+                            mCen.iterator + 4, f4, sem="relaxed", scope="gpu"
+                        )
             cute.arch.sync_threads()
 
             # 4: rewrite into the window id space

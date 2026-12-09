@@ -1,1 +1,2 @@
-# msfp port of Benjamin's pfk2-778fff58e619d2c1 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

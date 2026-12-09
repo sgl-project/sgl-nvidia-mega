@@ -65,6 +65,10 @@ SGLANG_READS = {
     ),
     "srt/distributed/parallel_state.py": ("get_tp_group",),
     "srt/models/muse_spark.py": ("layers_to_capture",),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": (
+        "DecodeCudaGraphRunner",
+        "execute",
+    ),
 }
 
 # The SGLang code the kernel computes in place of layers 1-60 of the one-request verify step, the weight layout it reads
@@ -304,7 +308,9 @@ def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
     )
     taps = _wrap_taps(lm, mk)
     _wrap_layers(lm, mk, taps)
-    from . import rwp  # msfp MEGA-4: replica-window placement on the stock multi-request verify steps
+    from . import (
+        rwp,  # msfp MEGA-4: replica-window placement on the stock multi-request verify steps
+    )
 
     if rwp.enabled():  # main has no compare mode (his MUSE_VR_VERIFY_MK_COMPARE=0 -> not compare is always true)
         _phase(comm, rank, "rwp", lambda: rwp.install(layers, rank))
@@ -370,7 +376,9 @@ def _wrap_layers(lm, mk, taps=None) -> None:
         ran = mk.begin_sg(forward_batch, positions, stream, attn_input)
         if taps is not None:
             taps.on = bool(ran)
-        _rwp.arm(forward_batch, ran, positions.shape[0])  # msfp MEGA-4 (a no-op unless installed)
+        _rwp.arm(
+            forward_batch, ran, positions.shape[0]
+        )  # msfp MEGA-4 (a no-op unless installed)
         if (
             forward_batch.forward_mode.is_target_verify()
             and not torch.cuda.is_current_stream_capturing()
@@ -489,10 +497,14 @@ class _Engage:
     kernel's launches for layers 1-60 (a refusal there fails the boot)."""
 
     def __init__(self):
-        self.graph_ok = False  # the one-request verify graph was captured with the kernel
+        self.graph_ok = (
+            False  # the one-request verify graph was captured with the kernel
+        )
         self.graph_bs1 = 0  # one-request verify graph replays: the kernel ran
         self.graph_other = 0  # verify graph replays of more requests (stock layers)
-        self.eager_kernel = 0  # eager verify forwards on the kernel (the capture's warm-ups)
+        self.eager_kernel = (
+            0  # eager verify forwards on the kernel (the capture's warm-ups)
+        )
         self.eager_stock = 0  # eager verify forwards on the stock layers
 
 

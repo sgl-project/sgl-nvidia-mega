@@ -1,5 +1,3 @@
-# DRAFT-1-torch patched
-# DRAFT-1 patched
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``draft_candidates`` (env ``MUSE_VR_DRAFT_CANDIDATES=1``, default off).
@@ -19,8 +17,9 @@ entries into the global top-k with the selection and ordering of ``torch.topk`` 
 and applies the same transform. Outputs are bit-identical to the stock path (``tests/test_draft_candidates.py``
 on one GPU for the merge and transform; ``tests/dist_draft_candidates.py`` across ranks for the whole call).
 
-Engaged only for: tensor-parallel size 2, 4 or 8 with a custom all-reduce push plane, a dense (unquantized) head,
-the FlashInfer shard top-k (bf16 values, int64 positions), k = 16 and row blocks that fit one push slot; the CUDA
+Engaged only for: tensor-parallel size 2, 4 or 8 (also 16 on GB300) with a custom all-reduce push plane, a dense
+(unquantized) head, the FlashInfer shard top-k (bf16 values, int64 positions), k = 16 and row blocks that fit one push
+slot; the CUDA
 kernels are built and loaded on the first eager call (the warm-up before graph capture), and a capture that finds them
 unloaded keeps the stock path. Every rank decides the same way for a call, so the exchange is issued on all ranks or
 none. The tie order of ``torch.topk`` on the gathered entries depends on the PyTorch build (``TIE_RULES``, measured per
@@ -78,7 +77,19 @@ logger = logging.getLogger(__name__)
 NAME = "draft_candidates"  # env MUSE_VR_DRAFT_CANDIDATES
 TARGET = "sglang.srt.models.dflash.DFlash2DraftModel.compute_candidates"
 TOP_K = 16
-_CUH = Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh"
+# The merge kernel per architecture: GB300 (sm_103) builds sm103/'s (the k-th key found by a bitwise threshold search,
+# then the selected entries placed by ballots: the same slots as the shared kernel's rank / position loops); every
+# other device builds the shared one. Key: whether the device is sm_103.
+_CUH = {
+    False: Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh",
+    True: Path(__file__).resolve().parents[1]
+    / "sm103"
+    / "csrc"
+    / "draft_candidates.cuh",
+}
+_JIT_NAME = {False: "muse_vr_draft_candidates", True: "muse_vr_draft_candidates_d1"}
+# Tensor-parallel sizes served; the sm103 kernel also serves 16.
+_TP_SIZES = {False: (2, 4, 8), True: (2, 4, 8, 16)}
 
 # sha256 of the SGLang sources (relative to the directory holding the ``sglang`` package) this component relies on: the
 # draft model (candidate_topk, its projection and shard top-k, the unary transform), the push plane and its
@@ -124,7 +135,7 @@ TIE_RULES = {
 }
 VALIDATED_TORCH = tuple(TIE_RULES)
 
-_state: dict = {"loaded": set(), "check": {}, "sms": {}}
+_state: dict = {"loaded": set(), "check": {}, "sms": {}, "sm103": {}}
 
 
 def _sm_count(device) -> int:
@@ -139,6 +150,21 @@ def _sm_count(device) -> int:
             torch.cuda.get_device_properties(idx).multi_processor_count
         )
     return n
+
+
+def _is_sm103(device) -> bool:
+    idx = (
+        device.index
+        if device is not None and device.index is not None
+        else torch.cuda.current_device()
+    )
+    v = _state["sm103"].get(idx)
+    if v is None:
+        v = _state["sm103"][idx] = tuple(torch.cuda.get_device_capability(idx)) == (
+            10,
+            3,
+        )
+    return v
 
 
 def stable_ties(world: int, rows: int, device=None) -> bool:
@@ -170,8 +196,8 @@ def _use_pdl() -> bool:
     return bool(is_arch_support_pdl())
 
 
-def module(world: int, pdl: bool):
-    return _module(int(world), bool(pdl))
+def module(world: int, pdl: bool, device=None):
+    return _module(int(world), bool(pdl), _is_sm103(device))
 
 
 def _cache(fn):
@@ -181,14 +207,14 @@ def _cache(fn):
 
 
 @_cache
-def _module(world: int, pdl: bool):
+def _module(world: int, pdl: bool, sm103: bool):
     from sglang.kernels.jit.utils import load_jit, make_cpp_args
 
     args = make_cpp_args(world, pdl)
     return load_jit(
-        "muse_vr_draft_candidates_d1",
+        _JIT_NAME[sm103],
         *args,
-        cuda_files=[str(_CUH)],
+        cuda_files=[str(_CUH[sm103])],
         cuda_wrappers=[
             ("run", f"MuseVrDraftCandidates<{args}>::run"),
             ("merge_only", f"MuseVrDraftCandidates<{args}>::merge_only"),
@@ -223,7 +249,7 @@ def merge_gathered(
     out_vals = torch.empty((n, TOP_K), dtype=torch.float32, device=dev)
     vals_like = torch.empty((n, TOP_K), dtype=torch.bfloat16, device=dev)
     ids_like = torch.empty((n, TOP_K), dtype=torch.int64, device=dev)
-    module(world, False).merge_only(
+    module(world, False, dev).merge_only(
         gathered_words,
         out_ids,
         out_vals,
@@ -306,7 +332,7 @@ def _preload(world: int, device) -> None:
         logger.warning(
             "%s: tie order self-check failed (%s); the stock path is kept", NAME, bad
         )
-    _module(world, _use_pdl())  # same build for the plane path
+    _module(world, _use_pdl(), _is_sm103(device))  # same build for the plane path
     if bed.flag(NAME + "_topk"):
         from .ops import shard_topk
 
@@ -343,8 +369,6 @@ def _eligible(model, hidden: torch.Tensor):
         return "head/selector", None
     if sampling_topk._flashinfer_top_k is None:
         return "no shard top-k kernel", None
-    if getattr(model, "merge_candidates_fused", False):
-        return "rocm merged path", None
     if not (hidden.is_cuda and hidden.dim() == 2):
         return "hidden layout", None
     weight = getattr(lm_head, "weight", None)
@@ -358,14 +382,12 @@ def _eligible(model, hidden: torch.Tensor):
     tp = int(getattr(lm_head, "tp_size", 1))
     group = getattr(lm_head, "tp_group", None)
     if (
-        tp not in (2, 4, 8, 16)  # TP16 (the kernel is world-generic; Benjamin DRAFT-1)
+        tp not in _TP_SIZES[_is_sm103(hidden.device)]
         or group is None
         or int(getattr(group, "world_size", 0)) != tp
         or tp != int(d.get_parallel().tp_size)
     ):
         return "tensor-parallel size", None
-    if getattr(lm_head, "tp_group", group) is not group:  # 6b374a55 gathers on lm_head.tp_group
-        return "head group", None
     comm = getattr(group, "ca_comm", None)
     if (
         not isinstance(comm, CustomAllReduceV2)
@@ -448,7 +470,7 @@ def compute_candidates(original, model, hidden: torch.Tensor):
     out_vals = torch.empty((n, TOP_K), dtype=torch.float32, device=hidden.device)
     mult, cap, has_mult, has_cap = transform_params(model)
     stable = stable_ties(tp, n, hidden.device)
-    _module(tp, _use_pdl()).run(
+    _module(tp, _use_pdl(), _is_sm103(hidden.device)).run(
         comm.obj,
         vals,
         ids,

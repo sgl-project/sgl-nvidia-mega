@@ -1,1 +1,2 @@
-# msfp port of Benjamin's pfm2dg_eng-08768f17a139b04b (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

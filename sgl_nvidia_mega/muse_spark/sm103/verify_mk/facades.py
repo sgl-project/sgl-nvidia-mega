@@ -34,7 +34,12 @@ import torch
 import torch.distributed as dist
 
 from ..trtllm_ab93b78.megakernel import experts as mk_experts
-from ..trtllm_ab93b78.megakernel import geometry, layer_mk, moe_hops, qkv  # verify_mk tp16: geometry
+from ..trtllm_ab93b78.megakernel import (  # verify_mk tp16: geometry
+    geometry,
+    layer_mk,
+    moe_hops,
+    qkv,
+)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {

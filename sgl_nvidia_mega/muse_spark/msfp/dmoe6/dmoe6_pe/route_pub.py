@@ -1,4 +1,6 @@
-"""DMOE-6 E1-R v2: route-and-publish, a small CuTe DSL kernel on the router's (side) stream.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""E1-R route-and-publish, a small CuTe DSL kernel on the router's (side) stream.
 
 It runs right after the router, concurrently with the expert input's all-gather on the main stream, and replaces
 SGLang's ``muse_spark_route_warp`` + m9 a2-P (place_ + populate) for the persistent expert kernel's E1-R build
@@ -17,6 +19,7 @@ expert kernel stores its new epoch only after it has seen every tag. The expert 
 behind fp4_quant) polls the words, places in-kernel and streams. Small CTAs (2 warps, no shared memory) so they
 co-reside with the expert kernel's one CTA per SM: the expert kernel's poll can never starve this kernel of an SM.
 """
+
 from __future__ import annotations
 
 import cutlass
@@ -30,7 +33,13 @@ WARPS = 2
 
 
 class RoutePublish:
-    def __init__(self, max_rows: int = 32, pdl: int = 0, scale: float = 2.5, logit_scale: float = 1.0):
+    def __init__(
+        self,
+        max_rows: int = 32,
+        pdl: int = 0,
+        scale: float = 2.5,
+        logit_scale: float = 1.0,
+    ):
         """``scale`` = route_warp's route_scale, ``logit_scale`` = its router_output_multiplier (applied to the logit
         before the sigmoid, ``x *= logit_scale`` in FP32), both as the launcher's FP32 ``float`` parameters."""
         import struct
@@ -87,8 +96,25 @@ class RoutePublish:
             key = list(okey)
             # the lane's keys sorted descending (19-comparator network; equal keys are equal words)
             for a, b in (
-                (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7), (0, 1), (2, 3),
-                (4, 5), (6, 7), (2, 4), (3, 5), (1, 4), (3, 6), (1, 2), (3, 4), (5, 6),
+                (0, 2),
+                (1, 3),
+                (4, 6),
+                (5, 7),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+                (0, 1),
+                (2, 3),
+                (4, 5),
+                (6, 7),
+                (2, 4),
+                (3, 5),
+                (1, 4),
+                (3, 6),
+                (1, 2),
+                (3, 4),
+                (5, 6),
             ):
                 hi_ = ptx.umax_u32(key[a], key[b])
                 lo_ = ptx.umin_u32(key[a], key[b])
@@ -102,12 +128,19 @@ class RoutePublish:
             run = Uint32(0)
             for k in cutlass.range_constexpr(TOP_K):
                 m = ptx.redux_max_u32(key[0])
-                winner = ptx.redux_min_u32(ptx.sel_eq_u32(key[0], m, lane_u, Uint32(32)))
+                winner = ptx.redux_min_u32(
+                    ptx.sel_eq_u32(key[0], m, lane_u, Uint32(32))
+                )
                 for j in cutlass.range_constexpr(TOP_K - 1):
                     key[j] = ptx.sel_eq_u32(lane_u, winner, key[j + 1], key[j])
-                key[TOP_K - 1] = ptx.sel_eq_u32(lane_u, winner, Uint32(0), key[TOP_K - 1])
+                key[TOP_K - 1] = ptx.sel_eq_u32(
+                    lane_u, winner, Uint32(0), key[TOP_K - 1]
+                )
                 run = ptx.sel_eq_u32(
-                    winner, prev_lane, ptx.sel_eq_u32(m, prev_key, run + Uint32(1), Uint32(0)), Uint32(0)
+                    winner,
+                    prev_lane,
+                    ptx.sel_eq_u32(m, prev_key, run + Uint32(1), Uint32(0)),
+                    Uint32(0),
                 )
                 prev_key = m
                 prev_lane = winner
@@ -120,7 +153,9 @@ class RoutePublish:
                 kj = ptx.shfl_idx_u32(okey[j], my_lane)
                 hits = hits | ptx.sel_eq_u32(kj, my_key, Uint32(1 << j), Uint32(0))
             for r in cutlass.range_constexpr(TOP_K - 1):
-                hits = ptx.sel_lt_u32(Uint32(r), my_run, hits & (hits - Uint32(1)), hits)
+                hits = ptx.sel_lt_u32(
+                    Uint32(r), my_run, hits & (hits - Uint32(1)), hits
+                )
             low = hits & (Uint32(0) - hits)
             jj = ptx.popc_u32(low - Uint32(1)) & 7
             wbits = Uint32(0)
@@ -143,7 +178,9 @@ class RoutePublish:
                     packed = Uint32(0xFFFF0000)
                     wb = Uint32(0)
                 ptx.st_u16(wout_addr + Int64(t * TOP_K + lane) * 2, wb)
-                ptx.st_relaxed_gpu_u64_pair(tag_addr + Int64(t * TOP_K + lane) * 8, packed, epoch)
+                ptx.st_relaxed_gpu_u64_pair(
+                    tag_addr + Int64(t * TOP_K + lane) * 8, packed, epoch
+                )
 
     @cute.jit
     def run(
@@ -157,7 +194,9 @@ class RoutePublish:
         num_tokens: Int32,
         stream,
     ):
-        self.kernel(logits_addr, bias_addr, nv_addr, epoch_addr, tag_addr, wout_addr, num_tokens).launch(
+        self.kernel(
+            logits_addr, bias_addr, nv_addr, epoch_addr, tag_addr, wout_addr, num_tokens
+        ).launch(
             grid=[self.ctas, 1, 1],
             block=[32 * WARPS, 1, 1],
             stream=stream,

@@ -35,10 +35,18 @@ VENDOR = (
     Path(sgl_nvidia_mega.__file__).resolve().parent / "muse_spark/sm103/trtllm_ab93b78"
 )
 ROWS, HIDDEN = 8, 8192
-OC = HIDDEN // int(__import__("os").environ.get("MSO_MK_RANKS", "8"))  # verify_mk tp16: o_proj input / unpool columns
-KVH = 16 // int(__import__("os").environ.get("MSO_MK_RANKS", "8"))  # verify_mk tp16: KV heads a rank (2 / 1)
-QKVC = (2 * (OC // 64) + 2 * KVH) * 64  # verify_mk tp16: QKV columns a rank (2304 / 1152)
-RANKS = int(__import__("os").environ.get("MSO_MK_RANKS", "8"))  # verify_mk tp16: geometry.RANKS
+OC = HIDDEN // int(
+    __import__("os").environ.get("MSO_MK_RANKS", "8")
+)  # verify_mk tp16: o_proj input / unpool columns
+KVH = 16 // int(
+    __import__("os").environ.get("MSO_MK_RANKS", "8")
+)  # verify_mk tp16: KV heads a rank (2 / 1)
+QKVC = (
+    2 * (OC // 64) + 2 * KVH
+) * 64  # verify_mk tp16: QKV columns a rank (2304 / 1152)
+RANKS = int(
+    __import__("os").environ.get("MSO_MK_RANKS", "8")
+)  # verify_mk tp16: geometry.RANKS
 
 
 # ---- stand-ins for the vendored host code: the names verify_mk reads ----
@@ -67,7 +75,9 @@ def _real_geometry() -> dict:
     """verify_mk tp16: the vendored ``geometry`` module (pure Python, no GPU) as it is, for the stand-in package."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("_sm103_mk_geometry", VENDOR / "megakernel" / "geometry.py")
+    spec = importlib.util.spec_from_file_location(
+        "_sm103_mk_geometry", VENDOR / "megakernel" / "geometry.py"
+    )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return {k: v for k, v in vars(mod).items() if not k.startswith("__")}
@@ -93,13 +103,17 @@ def _vendor_modules() -> dict:
         ),
         "layer_mk": dict(
             HopWorkspace=_Base,
-            HEADS_FIRST_BLOCKS=[2 * h for h in range(OC // 64)]  # verify_mk tp16: the rank's heads
+            HEADS_FIRST_BLOCKS=[
+                2 * h for h in range(OC // 64)
+            ]  # verify_mk tp16: the rank's heads
             + list(range(2 * (OC // 64), 2 * (OC // 64) + 2 * KVH))
             + [2 * h + 1 for h in range(OC // 64)],
             capture_layers=lambda: [1, 16, 30, 44, 59],
         ),
         "library": dict(KernelIo=lambda **kw: types.SimpleNamespace(**kw)),
-        "rl": dict(RlWorkspace=_Base, RANKS=RANKS, COPY_BYTES=RANKS * 16 * 1024, apply=None),
+        "rl": dict(
+            RlWorkspace=_Base, RANKS=RANKS, COPY_BYTES=RANKS * 16 * 1024, apply=None
+        ),
         "moe_hops": dict(
             RANKS=RANKS,
             OUTPUTS={  # moe_hops.OUTPUTS
@@ -414,9 +428,30 @@ class FakeMk:
         return ("mk", index)
 
 
+class Positions(str):
+    """The fake positions: layer 0 reads the row count (``positions.shape[0]``)."""
+
+    shape = (ROWS,)
+
+
+class Batch(str):
+    """The fake forward batch ("verify", "prefill", ...): layer 0 reads its forward mode."""
+
+    @property
+    def forward_mode(self):
+        return Mode("TARGET_VERIFY" if self == "verify" else self.upper())
+
+
+@pytest.fixture(autouse=True)
+def no_capture(monkeypatch):
+    """Layer 0 asks whether a CUDA graph is being captured; the CPU build of torch cannot answer."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+
 def run_loop(model, forward_batch):
     return [
-        layer.forward("pos", "stream", "x", forward_batch) for layer in model.layers
+        layer.forward(Positions("pos"), "stream", "x", Batch(forward_batch))
+        for layer in model.layers
     ]
 
 
@@ -475,6 +510,7 @@ class FakeTextModel:  # MuseSpark1xModel.forward's layer loop and DFlash capture
         self.copies = []
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        positions, forward_batch = Positions(positions), Batch(forward_batch)
         aux = []
         for index, layer in enumerate(self.layers):
             layer.forward(positions, "stream", "x", forward_batch)
@@ -1047,7 +1083,14 @@ def test_vendored_files_name_their_origin():
 def test_verify_mk_is_the_sm103_set():
     components = importlib.import_module(COMPONENTS)
     assert components.SM103 == frozenset(
-        {"verify_mk", "ctx_kv_counter", "draft_attn", "draft_topk"}
+        {
+            "verify_mk",
+            "ctx_kv_counter",
+            "draft_attn",
+            "draft_topk",
+            "selector_fused",
+            "selector_proj_overlap",
+        }
     )
     assert "verify_mk" in components.COMPONENTS
     assert COMPONENT_ISAS["sm103"] == frozenset({"sm_103"})

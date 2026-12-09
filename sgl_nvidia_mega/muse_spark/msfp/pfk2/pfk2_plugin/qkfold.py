@@ -1,4 +1,6 @@
-"""PFKERN-2 item 2: per-head q/k RMS norm (+ interleaved rope) + FP8 quant of q + FP8 paged K/V-cache store, one kernel.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Per-head q/k RMS norm (+ interleaved rope) + FP8 quant of q + FP8 paged K/V-cache store, one kernel.
 
 Stock prefill (Muse Spark, FP8 KV, TRT-LLM MHA backend) runs two kernels per layer:
   1. FusedQKNorm (Triton `_qk_rms_norm_fwd_kernel`) inside the captured graph segment: reads q, k (bf16, strided slices
@@ -11,9 +13,9 @@ handled in registers (no partner reload).
 Numerics follow the stock pair step by step: fp32 sum of squares / D, rsqrt(var + eps), x * rstd; with rope: round to
 bf16, rotate in fp32 (same expressions), round to bf16; without rope: round to bf16; then clamp to +-448 and convert
 to e4m3 (RN, as the stock cast). V: bf16 -> clamp -> e4m3. Slot 0 (CUDA-graph padding row) is skipped like the stock
-fused store. Only the fp32 reduction order can differ from the stock Triton tile (Q2); measured bit-exact on the
-bench (qkfold_bench.py) when it is not.
+fused store. Only the fp32 reduction order can differ from the stock Triton tile.
 """
+
 from __future__ import annotations
 
 import torch
@@ -24,7 +26,9 @@ FP8_MAX = tl.constexpr(448.0)
 
 
 @triton.jit
-def _ld_pairs(ptr, H: tl.constexpr, BT: tl.constexpr, D: tl.constexpr, m3, SPLIT: tl.constexpr):
+def _ld_pairs(
+    ptr, H: tl.constexpr, BT: tl.constexpr, D: tl.constexpr, m3, SPLIT: tl.constexpr
+):
     """[BT, H, D] bf16 rows at ptr ([BT, H, 1] base pointers) -> (even, odd) fp32 [BT, H, D/2], mean square [BT, H]."""
     if SPLIT:
         c = tl.arange(0, D)
@@ -40,7 +44,16 @@ def _ld_pairs(ptr, H: tl.constexpr, BT: tl.constexpr, D: tl.constexpr, m3, SPLIT
 
 
 @triton.jit
-def _st_pairs(ptr, xe, xo, H: tl.constexpr, BT: tl.constexpr, D: tl.constexpr, m3, SPLIT: tl.constexpr):
+def _st_pairs(
+    ptr,
+    xe,
+    xo,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    D: tl.constexpr,
+    m3,
+    SPLIT: tl.constexpr,
+):
     if SPLIT:
         c = tl.arange(0, D)
         x = tl.reshape(tl.join(xe, xo), [BT, H, D])
@@ -53,20 +66,36 @@ def _st_pairs(ptr, xe, xo, H: tl.constexpr, BT: tl.constexpr, D: tl.constexpr, m
 
 @triton.jit
 def _qk_fold_kernel(
-    QKV, Q_OUT, K_CACHE, V_CACHE, CACHE_LOC, POS, COS_SIN,
-    n_tokens, stride_qkv, stride_kc, stride_vc, eps,
-    NQ: tl.constexpr, NKV: tl.constexpr, D: tl.constexpr, BT: tl.constexpr,
-    HAS_ROPE: tl.constexpr, USE_PDL: tl.constexpr, SPLIT: tl.constexpr, CS3D: tl.constexpr = False,
+    QKV,
+    Q_OUT,
+    K_CACHE,
+    V_CACHE,
+    CACHE_LOC,
+    POS,
+    COS_SIN,
+    n_tokens,
+    stride_qkv,
+    stride_kc,
+    stride_vc,
+    eps,
+    NQ: tl.constexpr,
+    NKV: tl.constexpr,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    SPLIT: tl.constexpr,
+    CS3D: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
-    t = pid * BT + tl.arange(0, BT)                       # [BT]
+    t = pid * BT + tl.arange(0, BT)  # [BT]
     tmask = t < n_tokens
     t64 = t.to(tl.int64)
     HD2: tl.constexpr = D // 2
-    c2 = tl.arange(0, HD2)                                # pair index (freq)
+    c2 = tl.arange(0, HD2)  # pair index (freq)
     hq = tl.arange(0, NQ)
     hk = tl.arange(0, NKV)
     loc = tl.load(CACHE_LOC + t, mask=tmask, other=0).to(tl.int64)
@@ -75,15 +104,31 @@ def _qk_fold_kernel(
         pos = tl.load(POS + t, mask=tmask, other=0).to(tl.int64)
         if CS3D:
             # per-(token, head) loads in the q tile's own layout (L1 hits; no broadcast layout conversion)
-            cp = COS_SIN + pos[:, None, None] * D + c2[None, None, :] + 0 * hq[None, :, None]
+            cp = (
+                COS_SIN
+                + pos[:, None, None] * D
+                + c2[None, None, :]
+                + 0 * hq[None, :, None]
+            )
             cos = tl.load(cp, mask=tmask[:, None, None], other=1.0)
             sin = tl.load(cp + HD2, mask=tmask[:, None, None], other=0.0)
-            ckp = COS_SIN + pos[:, None, None] * D + c2[None, None, :] + 0 * hk[None, :, None]
+            ckp = (
+                COS_SIN
+                + pos[:, None, None] * D
+                + c2[None, None, :]
+                + 0 * hk[None, :, None]
+            )
             kcos = tl.load(ckp, mask=tmask[:, None, None], other=1.0)
             ksin = tl.load(ckp + HD2, mask=tmask[:, None, None], other=0.0)
         else:
-            cos = tl.load(COS_SIN + pos[:, None] * D + c2[None, :], mask=tmask[:, None], other=1.0)    # [BT, D/2]
-            sin = tl.load(COS_SIN + pos[:, None] * D + HD2 + c2[None, :], mask=tmask[:, None], other=0.0)
+            cos = tl.load(
+                COS_SIN + pos[:, None] * D + c2[None, :], mask=tmask[:, None], other=1.0
+            )  # [BT, D/2]
+            sin = tl.load(
+                COS_SIN + pos[:, None] * D + HD2 + c2[None, :],
+                mask=tmask[:, None],
+                other=0.0,
+            )
             cos = cos[:, None, :]
             sin = sin[:, None, :]
             kcos = cos
@@ -132,34 +177,70 @@ def _qk_fold_kernel(
     _st_pairs(vc, ve, vo, NKV, BT, D, lm, SPLIT)
 
 
-def qk_fold(qkv_base: torch.Tensor, stride_qkv: int, n: int, nq: int, nkv: int, d: int, eps: float,
-            k_cache: torch.Tensor, v_cache: torch.Tensor, cache_loc: torch.Tensor,
-            positions: torch.Tensor | None, cos_sin: torch.Tensor | None, q_out: torch.Tensor | None = None,
-            bt: int = 1, num_warps: int | None = None, pdl: bool = False, split: bool | None = None,
-            cs3d: bool | None = None) -> torch.Tensor:
+BT = 1  # tokens per program
+
+
+def qk_fold(
+    qkv_base: torch.Tensor,
+    stride_qkv: int,
+    n: int,
+    nq: int,
+    nkv: int,
+    d: int,
+    eps: float,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_loc: torch.Tensor,
+    positions: torch.Tensor | None,
+    cos_sin: torch.Tensor | None,
+    pdl: bool = False,
+) -> torch.Tensor:
     """qkv_base: any tensor whose data_ptr is row 0 col 0 of qkv (row stride `stride_qkv` elements; q | k | v columns
     adjacent). k_cache / v_cache: [slots, nkv * d] fp8 rows (row stride may exceed nkv * d). Returns fp8 q [n, nq * d]."""
     assert k_cache.dtype == torch.float8_e4m3fn and v_cache.dtype == torch.float8_e4m3fn
-    assert k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1 and k_cache.shape[-1] == nkv * d
-    if q_out is None:
-        q_out = torch.empty((n, nq * d), dtype=torch.float8_e4m3fn, device=qkv_base.device)
+    assert (
+        k_cache.stride(-1) == 1
+        and v_cache.stride(-1) == 1
+        and k_cache.shape[-1] == nkv * d
+    )
+    q_out = torch.empty((n, nq * d), dtype=torch.float8_e4m3fn, device=qkv_base.device)
     has_rope = positions is not None
-    # B300 sweep at M=32k (qkfold_bench.py): rope best = strided pair loads + per-head cos/sin, 4 warps (84 us);
+    # B300 sweep at M=32k: rope best = strided pair loads + per-head cos/sin, 4 warps (84 us);
     # NoPE best = contiguous loads + split, 2 warps (63 us).
-    if split is None:
-        split = not has_rope
-    if cs3d is None:
-        cs3d = has_rope
-    if num_warps is None:
-        num_warps = 4 if has_rope else 2
+    split = not has_rope
+    cs3d = has_rope
+    num_warps = 4 if has_rope else 2
     if has_rope:
-        assert cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.shape[-1] == d
+        assert (
+            cos_sin.dtype == torch.float32
+            and cos_sin.is_contiguous()
+            and cos_sin.shape[-1] == d
+        )
         positions = positions.contiguous()
     cache_loc = cache_loc.contiguous()
     extra = {"launch_pdl": True} if pdl else {}
-    _qk_fold_kernel[(triton.cdiv(n, bt),)](
-        qkv_base, q_out, k_cache, v_cache, cache_loc,
-        positions if has_rope else cache_loc, cos_sin if has_rope else q_out,
-        n, stride_qkv, k_cache.stride(0), v_cache.stride(0), eps,
-        NQ=nq, NKV=nkv, D=d, BT=bt, HAS_ROPE=has_rope, USE_PDL=pdl, SPLIT=split, CS3D=cs3d, num_warps=num_warps, **extra)
+    _qk_fold_kernel[(triton.cdiv(n, BT),)](
+        qkv_base,
+        q_out,
+        k_cache,
+        v_cache,
+        cache_loc,
+        positions if has_rope else cache_loc,
+        cos_sin if has_rope else q_out,
+        n,
+        stride_qkv,
+        k_cache.stride(0),
+        v_cache.stride(0),
+        eps,
+        NQ=nq,
+        NKV=nkv,
+        D=d,
+        BT=BT,
+        HAS_ROPE=has_rope,
+        USE_PDL=pdl,
+        SPLIT=split,
+        CS3D=cs3d,
+        num_warps=num_warps,
+        **extra,
+    )
     return q_out

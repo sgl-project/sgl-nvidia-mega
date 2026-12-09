@@ -1,1 +1,2 @@
-# msfp port of Benjamin's dcl8q-b77ef4c7a2758738 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

@@ -1,1 +1,2 @@
-# msfp port of Benjamin's mintail-43fd7c98a9b02c6b (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

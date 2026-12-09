@@ -1,1 +1,2 @@
-# msfp port of Benjamin's fxt1-4246eb2c36d5d13e (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

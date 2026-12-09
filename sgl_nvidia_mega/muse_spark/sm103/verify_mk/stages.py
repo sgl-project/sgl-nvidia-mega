@@ -33,10 +33,17 @@ from typing import Dict, Optional, Sequence
 import torch
 import torch.nn.functional as F
 
-from ..trtllm_ab93b78.megakernel import geometry, layer_mk, moe_hops  # verify_mk tp16: geometry
+from ..trtllm_ab93b78.megakernel import (  # verify_mk tp16: geometry
+    geometry,
+    layer_mk,
+    moe_hops,
+)
 
 ROWS = 8
-_QH, _KVH = geometry.Q_HEADS, geometry.KV_HEADS  # verify_mk tp16: the rank's heads (16, 2 / 8, 1)
+_QH, _KVH = (
+    geometry.Q_HEADS,
+    geometry.KV_HEADS,
+)  # verify_mk tp16: the rank's heads (16, 2 / 8, 1)
 ATTN_COLS = geometry.O_COLS  # this rank's query heads of 64 (1024 / 512)
 QKV_COLS = geometry.QKV_ROWS  # 2304 / 1152
 #: column blocks of the checkpoint-order QKV output (q_h at 128 h, g_h at 128 h + 64, then k, v)

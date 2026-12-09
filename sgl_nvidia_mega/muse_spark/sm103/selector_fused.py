@@ -1,4 +1,3 @@
-# DRAFT-1 patched
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``selector_fused`` (env ``MUSE_VR_SELECTOR_FUSED=1``, default off).
@@ -18,8 +17,8 @@ Numerics: draft-numerics. The score of a candidate is the same expression with o
 bf16 parameters give bf16 operands with fp32 accumulation there and here, fp32 parameters fp32 operands; the bed count
 records the codebook dtype served), but its dot product is summed in another order (and the walk's exponential and
 sums are this kernel's), so proposals and q rows can differ in the last places from the stock path; the verification
-and the committed tokens follow the target as before (tests/test_selector_fused.py reports the agreement with the
-stock path). The uniform draws are the stock ones, consumed one per slot as the stock walk does.
+and the committed tokens follow the target as before. The uniform draws are the stock ones, consumed one per slot as
+the stock walk does.
 
 Engaged when the selector's top_k <= 32, at most 16 slots, rank <= 1024, codebooks bf16 or fp32, the projected hidden
 state bf16 or fp32, and the staged rows fit the block's shared memory; otherwise both calls run stock. Hooks:
@@ -35,12 +34,13 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import threading
 from pathlib import Path
 
 import torch
 
-from . import bed
+from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -285,9 +285,11 @@ def register() -> bool:
     if not ok:
         bed.report(NAME, False, reason=why)
         return False
-    import os as _os  # DRAFT-1: the acceptance estimator (non-static ragged verify) re-reads the lattice
-
-    if _os.environ.get("SGLANG_RAGGED_VERIFY_MODE", "static").strip().lower() not in ("", "static"):
+    # a non-static ragged verify re-reads the lattice (acceptance estimator), which the placeholder cannot serve
+    if os.environ.get("SGLANG_RAGGED_VERIFY_MODE", "static").strip().lower() not in (
+        "",
+        "static",
+    ):
         bed.report(NAME, False, reason="ragged verify mode not static")
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType

@@ -1,1 +1,2 @@
-# msfp port of Benjamin's db16-c8ffbf2403c8b7eb (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

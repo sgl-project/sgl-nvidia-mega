@@ -1,5 +1,6 @@
-#!/usr/bin/env python3
-"""MEGA-13 MK-A v1 (= MEGA-12 r3 + F1 routing tail + F2 NVFP4 X epilogue + early trigger). Base: MK-A r3 (prototype; CUDA C++ + inline PTX via load_inline, MEGA-11 R1 precedent).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""MK-A v1 kernel (CUDA C++ + inline PTX via load_inline): the TP8 verify attention-to-MoE segment in one launch.
 
 MK-A = one launch per layer per rank (TEP8 decode), 128 CTAs (32 clusters of 4) x (256 compute + 32 producer) threads,
 1 CTA/SM, no grid barrier:
@@ -12,31 +13,26 @@ MK-A = one launch per layer per rank (TEP8 decode), 128 CTAs (32 clusters of 4) 
   items     : c<64 pre (8 tiles x 8 K-slices of 1024), c>=64 router (4 tiles x 16 K-slices of 512, TF32 m16n8k8); poll
               the xw K-slice (data = signal) -> split-K partial
   reducer   : last arriver per tile (atomic count) sums partials in fixed order; pre -> bf16 -> Lamport AG push to all
-              ranks; router -> fp32 logits + RK-PUB v0 ready words
+              ranks; router -> fp32 logits + ready words
   AG waiter : c<8 copies rank c's 512-col block into lat_out
-v1 (MEGA-13), all opt-in per launch (f1 / f2 / trig 0 = r3 behaviour):
+v1 options, per launch (f1 / f2 / trig 0 = the base launch):
   F1r  : no per-tile router reducer: the 64 router items count on WS_CNT[15]; router CTA it < M polls it, reduces
-         row it's 16 partials in r3's order (logits bitwise r3), routes it (warp 0): route_warp's MuseSpark top-8 bitwise (DMOE-6 route_pub statement for statement) ->
-         bf16 w [M, 8] and PE-R's tagged ids (packed, epoch = PE-R ws.epoch[0] + 1) for logits_call(route=3)
+         row it's 16 partials in the base order (logits bitwise), routes it (warp 0): route_warp's MuseSpark top-8
+         bitwise (dmoe6 route_pub statement for statement) -> bf16 w [M, 8] and PE-R's tagged ids (packed, epoch =
+         PE-R ws.epoch[0] + 1) for logits_call(route=3)
   F2   : AG waiter CTA c = row c (c < M), warp w = rank w's 512 cols: lat row + fused_norm_fp4_quant_static bytes
          (norm_fp4_quant.cuh static mode, kHidden 4096 / 256 threads, statement for statement): codes u8 [M, 2048],
          SF e4m3 [M, 256] linear
   F3a  : (flags & 4) no per-tile pre reducer: the 64 pre items count on WS_CNT[14]; pre CTA c < M polls it, reduces row
-         c's 512 cols (8 K-slices in r3's order: lat bitwise r3's) and Lamport-pushes the 1 KB row to every rank's AG
+         c's 512 cols (8 K-slices in the base order: lat bitwise) and Lamport-pushes the 1 KB row to every rank's AG
          inbox (same layout, so the AG waiters are unchanged)
   trig : 1 = griddepcontrol.launch_dependents right after griddepcontrol.wait (PE-R launches into the free SMs and
          polls the tags; its X loads wait for MK-A completion); 2 = after the norm (AR ingress complete: PE-R's tag
-         deadline then covers rank-local work only, not peer skew); 0 = after the reducer / routing phase (r3)
-Modes: --mode emu (1 GPU: 8 symmetric regions on one GPU, region 0 real, peers' inbox contents staged from a torch
-reference before each launch) and mka_tp8.py --impl mka3_bench (2 nodes x 4 GPUs, symm_mem regions over MNNVL).
+         deadline then covers rank-local work only, not peer skew); 0 = after the reducer / routing phase
+The Python layout constants below mirror the CUDA source's #defines.
 """
-import argparse
+
 import hashlib
-import json
-import os
-import statistics
-import sys
-import time
 
 import torch
 from torch.utils.cpp_extension import load_inline
@@ -53,9 +49,6 @@ WS_CNT = WS_RP + 16 * MMAX * NEXP * 4
 WS_XW = WS_CNT + 256
 WS_BYTES = WS_XW + 2 * MMAX * HID * 2
 NST = 24
-ST_NAMES = ["start", "wait", "xin", "wo", "omma", "push", "os_seen", "rstd1", "norm", "xw_seen", "itemW", "item", "red",
-            "agw", "exit"]
-FACT = False   # r3: stock rounding of the pre-FF norm output (rstd2 applied before the bf16 cast)
 
 CUDA_SRC = r"""
 #include <torch/extension.h>
@@ -1019,284 +1012,27 @@ _EXT = None
 def ext():
     global _EXT
     if _EXT is None:
-        _EXT = load_inline(name="mka1_" + hashlib.md5((CUDA_SRC + CPP_SRC).encode()).hexdigest()[:10], cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC, functions=["launch", "l2pf", "stage", "set_eps"],
-                           extra_cuda_cflags=["-gencode=arch=compute_103a,code=sm_103a", "-O3", "-lineinfo"],
-                           verbose=False)
+        _EXT = load_inline(
+            name="mka1_" + hashlib.md5((CUDA_SRC + CPP_SRC).encode()).hexdigest()[:10],
+            cpp_sources=CPP_SRC,
+            cuda_sources=CUDA_SRC,
+            functions=["launch", "l2pf", "stage", "set_eps"],
+            extra_cuda_cflags=[
+                "-gencode=arch=compute_103a,code=sm_103a",
+                "-O3",
+                "-lineinfo",
+            ],
+            verbose=False,
+        )
     return _EXT
-
-
-# ----------------------------------------------------------------------------------------------------------- weights
-def load_layer(ckpt, layer):
-    from safetensors import safe_open
-
-    idx = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
-    want = {"o": "self_attn.o_proj.weight", "pre": "mlp.pre_expert_proj.weight", "gate": "mlp.gate.weight",
-            "rg": "post_attention_residual_gate.gate", "pfn": "pre_feedforward_layernorm.weight"}
-    out = {}
-    for name, suf in want.items():
-        keys = [k for k in idx if k.endswith(f".layers.{layer}.{suf}")]
-        assert keys, f"missing {suf}"
-        with safe_open(os.path.join(ckpt, idx[keys[0]]), "pt", device="cpu") as f:
-            out[name] = f.get_tensor(keys[0])
-        print(f"  {name}: {keys[0]} {tuple(out[name].shape)} {out[name].dtype}", flush=True)
-    return out
 
 
 def swz(T, epr):
     """[n, K] tile -> [K/(128/esz) chunks][n][8 units, unit ^= n%8][epr] (TMA SWIZZLE_128B image), contiguous."""
     n, K = T.shape
     kc = K // (8 * epr)
-    src = T.reshape(n, kc, 8, epr).permute(1, 0, 2, 3)                          # [kc][n][u][e]
-    g = (torch.arange(8, device=T.device)[None, :] ^ (torch.arange(n, device=T.device)[:, None] % 8))
+    src = T.reshape(n, kc, 8, epr).permute(1, 0, 2, 3)  # [kc][n][u][e]
+    g = torch.arange(8, device=T.device)[None, :] ^ (
+        torch.arange(n, device=T.device)[:, None] % 8
+    )
     return torch.gather(src, 2, g[None, :, :, None].expand(kc, n, 8, epr)).contiguous()
-
-
-def pack_rank(d, r):
-    """MK-A tile images for rank r: o [128 CTAs], pre [64 items: t=c%8, j=c//8], router [64 items: t=i%4, j=i//4]."""
-    wo = d["wo"][r]
-    o = torch.stack([swz(wo[64 * c:64 * c + 64], 8) for c in range(G)]).contiguous()
-    wp = d["pre"][NPRE * r:NPRE * (r + 1)]
-    pre = torch.stack([swz(wp[64 * (c % 8):64 * (c % 8) + 64, 1024 * (c // 8):1024 * (c // 8) + 1024], 8)
-                       for c in range(64)]).contiguous()
-    wr = d["wr"]
-    rt = torch.stack([swz(wr[64 * (i % 4):64 * (i % 4) + 64, 512 * (i // 4):512 * (i // 4) + 512], 4)
-                      for i in range(64)]).contiguous()
-    return o, pre, rt
-
-
-def derived(wt, dev):
-    o = wt["o"].to(dev, torch.bfloat16)
-    wo = [o[:, KO * s:KO * (s + 1)].contiguous() for s in range(NR)]           # rank s: [8192, 1024]
-    pre = wt["pre"].to(dev, torch.bfloat16).contiguous()                       # [4096, 8192]
-    wr = wt["gate"].to(dev, torch.float32).contiguous()                        # [256, 8192]
-    w = wt["rg"].to(dev).view(-1).float() / 0.3
-    beta = torch.sigmoid(w)
-    alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=1e-3))
-    pfn = wt["pfn"].to(dev)
-    weff = (pfn + 1.0).to(torch.bfloat16).contiguous()
-    return dict(wo=wo, pre=pre, wr=wr, alpha=alpha.contiguous(), beta=beta.contiguous(), weff=weff)
-
-
-# --------------------------------------------------------------------------------------------------------- reference
-def norm_gate_ref(x, g, eps=1e-5):
-    xf = x.float().view(x.shape[0], 16, 64)
-    rs = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
-    return (xf * rs * torch.sigmoid(g.float().view_as(xf))).view_as(x).to(torch.bfloat16)
-
-
-def reference(inp, d, ng, truth="all"):
-    """Stock math for all 8 ranks (rank s owns attn[s], gate[s]); returns per-stage tensors."""
-    y = [norm_gate_ref(inp["attn"][s], inp["gate"][s]) if ng else inp["attn"][s] for s in range(NR)]
-    part = [(y[s] @ d["wo"][s].t()).to(torch.bfloat16) for s in range(NR)]   # [M, 8192] bf16
-    acc = part[0].float()
-    for s in range(1, NR):
-        acc = acc + part[s].float()
-    b = acc.to(torch.bfloat16)
-    bf = b.float()
-    nb = (bf * torch.rsqrt(bf.pow(2).mean(-1, keepdim=True) + 1e-8)).to(torch.bfloat16)
-    ns = d["alpha"] * inp["stream"] + d["beta"] * nb.float()
-    xw = ((ns * torch.rsqrt(ns.pow(2).mean(-1, keepdim=True) + 1e-5)) * d["weff"].float()).to(torch.bfloat16)
-    pre_s = (xw @ d["pre"].t()).to(torch.bfloat16)                              # stock rounding [M, 4096]
-    logits_s = xw.float() @ d["wr"].t()
-    # MK-A rounding: rstd2 factored out of the bf16 rounding (xw' = bf16(ns * w_eff); out = rstd2 * (W . xw'))
-    r2 = torch.rsqrt(ns.pow(2).mean(-1, keepdim=True) + 1e-5)
-    xwf = (ns * d["weff"].float()).to(torch.bfloat16)
-    pre = ((xwf.float() @ d["pre"].float().t()) * r2).to(torch.bfloat16)
-    logits = (xwf.float() @ d["wr"].t()) * r2
-    # fp64 truth from the same ns (no rounding of the pre-norm output)
-    n64 = ns.double()
-    xt = n64 * torch.rsqrt(n64.pow(2).mean(-1, keepdim=True) + 1e-5) * d["weff"].double()
-    logits_t = xt @ d["wr"].double().t()
-    pre_t = xt @ d["pre"].double().t() if truth == "all" else None
-    pre_f, logits_f = pre, logits
-    if not FACT:                                   # r3 kernel rounding = stock rounding (only accumulation order differs)
-        pre, logits = pre_s, logits_s
-    return dict(y=y, part=part, b=b, ns=ns, xw=xw, pre=pre, logits=logits, pre_s=pre_s, logits_s=logits_s,
-                pre_f=pre_f, logits_f=logits_f, pre_t=pre_t, logits_t=logits_t)
-
-
-def rrms(a, t):
-    return float(((a.double() - t).pow(2).mean() / t.pow(2).mean()).sqrt())
-
-
-def truth_errs(ref, lat_own, logits_k):
-    """relative RMS error vs fp64 truth: stock rounding, MK-A rounding (torch), MK-A kernel (rank-0 block)."""
-    return {"pre_rrms": {"stock": rrms(ref["pre_s"][:, :NPRE], ref["pre_t"][:, :NPRE]),
-                         "fact": rrms(ref["pre"][:, :NPRE], ref["pre_t"][:, :NPRE]),
-                         "kernel": rrms(lat_own, ref["pre_t"][:, :NPRE])},
-            "logits_rrms": {"stock_fp32": rrms(ref["logits_s"], ref["logits_t"]),
-                            "fact_fp32": rrms(ref["logits"], ref["logits_t"]),
-                            "kernel_tf32": rrms(logits_k, ref["logits_t"])}}
-
-
-def lamport(t_bf16):
-    w = t_bf16.contiguous().view(torch.int32)
-    return torch.where(w == 0, torch.full_like(w, 0x8000), w)
-
-
-def stage_imgs(ref, M, dev):
-    """Region-0 inbox images: one-shot partials of ranks 1..7 [NR][MMAX][HID] and AG blocks of ranks 1..7."""
-    os_ = torch.zeros(NR, MMAX, HID // 2, dtype=torch.int32, device=dev)
-    for s in range(1, NR):
-        os_[s, :M] = lamport(ref["part"][s])
-    ag2 = torch.zeros(NR, MMAX, NPRE // 2, dtype=torch.int32, device=dev)
-    for s in range(1, NR):
-        ag2[s, :M] = lamport(ref["pre"][:, NPRE * s:NPRE * (s + 1)])
-    return os_.contiguous(), ag2.contiguous()
-
-
-class Bufs:
-    def __init__(self, M, dev, nreg):
-        self.reg = torch.zeros(nreg * REG_BYTES, dtype=torch.uint8, device=dev)
-        self.ws = torch.zeros(WS_BYTES, dtype=torch.uint8, device=dev)
-        self.ns = torch.zeros(M, HID, dtype=torch.float32, device=dev)
-        self.lat = torch.zeros(M, 4096, dtype=torch.bfloat16, device=dev)
-        self.logits = torch.zeros(M, NEXP, dtype=torch.float32, device=dev)
-        self.ready = torch.zeros(64 * 144, dtype=torch.int32, device=dev)
-
-    def view(self, region, off, nbytes, dtype):
-        b = self.reg[region * REG_BYTES + off: region * REG_BYTES + off + nbytes]
-        return b.view(dtype)
-
-
-def errs(a, b):
-    a, b = a.float(), b.float()
-    d = (a - b).abs()
-    return dict(max_abs=float(d.max()), max_rel=float((d / b.abs().clamp_min(1e-3)).max()),
-                frac_ne=float((a != b).float().mean()), ref_rms=float(b.pow(2).mean().sqrt()))
-
-
-def summarize(stamps, M):
-    """stamps [R, G, NST] int64 ns -> per-phase medians (us)."""
-    rows = []
-    for s in stamps:
-        s = s.double()
-        t0 = s[:, 0].min()
-        w1 = s[:, 1].min()
-        rec = {"span": float(s[:, 14].max() - t0) / 1e3, "crit": float(s[:, 14].max() - w1) / 1e3}
-        rec["omma_max"] = float(s[:, 4].max() - w1) / 1e3
-        rec["os_seen_max"] = float(s[:, 6].max() - w1) / 1e3
-        rec["norm_max"] = float(s[:, 8].max() - w1) / 1e3
-        rec["xw_seen_max"] = float(s[:, 9].max() - w1) / 1e3
-        rec["item_max"] = float(s[:, 11].max() - w1) / 1e3
-        red = s[:, 12]
-        rec["logits_ready"] = float(red[64:][red[64:] > 0].max() - w1) / 1e3
-        rec["pre_red"] = float(red[:64][red[:64] > 0].max() - w1) / 1e3
-        rec["ag_end"] = float(s[:8, 13].max() - w1) / 1e3
-        rows.append(rec)
-    keys = rows[0].keys()
-    out = {k: round(statistics.median(r[k] for r in rows), 3) for k in keys}
-    det = {}
-    for i, nm in enumerate(ST_NAMES):
-        med, mx = [], []
-        for s in stamps:
-            s = s.double()
-            w1 = s[:, 1].min()
-            v = s[:, i][s[:, i] > 0] - w1
-            if len(v):
-                med.append(float(v.median()) / 1e3); mx.append(float(v.max()) / 1e3)
-        if med:
-            det[nm] = [round(statistics.median(med), 2), round(statistics.median(mx), 2)]
-    out["detail_med_max"] = det
-    out["o_gemm_cycles_med"] = float(torch.stack([s[:, 15].double().median() for s in stamps]).median())
-    mhz = [float(((s[:, 17] - s[:, 16]).double() / (s[:, 14] - s[:, 1]).double()).median()) * 1e3 for s in stamps]
-    out["sm_mhz"] = round(statistics.median(mhz), 0)
-    bi = [float((s[:, 21] - s[:, 20]).double().median()) / 1e3 for s in stamps]
-    out["item_bulk_issue_us"] = round(statistics.median(bi), 2)
-    return out
-
-
-# --------------------------------------------------------------------------------------------------------- emu mode
-def run_emu(a):
-    dev = torch.device("cuda")
-    X = ext()
-    print(f"loading layer {a.layer} from {a.ckpt}", flush=True)
-    wt = load_layer(a.ckpt, a.layer)
-    d = derived(wt, dev)
-    del wt
-    res = {"mode": "emu", "layer": a.layer, "rows": []}
-    for M in [int(x) for x in a.M.split(",")]:
-        for ncopy in [int(x) for x in a.ncopy.split(",")]:
-            for ng in [int(x) for x in a.ng.split(",")]:
-                torch.manual_seed(1234 + M)
-                inp = {"attn": [torch.randn(M, KO, device=dev).to(torch.bfloat16) for _ in range(NR)],
-                       "gate": [torch.randn(M, KO, device=dev).to(torch.bfloat16) for _ in range(NR)],
-                       "stream": torch.randn(M, HID, device=dev)}
-                ref = reference(inp, d, ng)
-                # weight copies (rank 0 slices) for cold-L2 rotation
-                pk0 = pack_rank(d, 0)
-                cw = [tuple(t.clone() for t in pk0) for _ in range(ncopy)]
-                B = Bufs(M, dev, NR)
-                peers = [B.reg.data_ptr() + i * REG_BYTES for i in range(NR)]
-                imgs = stage_imgs(ref, M, dev)
-                K = a.iters
-                stamps = torch.zeros(K, G, NST, dtype=torch.int64, device=dev)
-
-                def one(k):
-                    X.stage(B.reg.data_ptr(), imgs[0].data_ptr(), imgs[1].data_ptr(), B.ws.data_ptr(), M)
-                    wo, wpre, wr = cw[k % ncopy]
-                    if a.opf:
-                        X.l2pf(wo.data_ptr(), wo.numel() * 2)
-                    X.launch(peers, 0, M, inp["attn"][0].data_ptr(), inp["gate"][0].data_ptr(), wo.data_ptr(),
-                             inp["stream"].data_ptr(), d["alpha"].data_ptr(), d["beta"].data_ptr(),
-                             d["weff"].data_ptr(), wpre.data_ptr(), wr.data_ptr(), B.ns.data_ptr(), B.lat.data_ptr(),
-                             B.logits.data_ptr(), B.ready.data_ptr(), B.ws.data_ptr(), stamps[k].data_ptr(), ng, 0,
-                             7, 1, a.pf, 1)
-
-                def chk():
-                    return {"ns": errs(B.ns, ref["ns"]), "pre_own": errs(B.lat[:, :NPRE], ref["pre"][:, :NPRE]),
-                            "lat_peer_exact": bool(torch.equal(B.lat[:, NPRE:].float(), ref["pre"][:, NPRE:].float())),
-                            "logits": errs(B.logits, ref["logits"]),
-                            "ready_ok": bool((B.ready[4:4 + 4 * ((M + 7) // 8)] == 7).all()),
-                            "truth": truth_errs(ref, B.lat[:, :NPRE], B.logits)}
-                one(0)
-                torch.cuda.synchronize()
-                first = chk()
-                gs = torch.cuda.Stream()
-                gs.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(gs):
-                    one(0)
-                torch.cuda.current_stream().wait_stream(gs)
-                torch.cuda.synchronize()
-                gr = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(gr):
-                    for k in range(K):
-                        one(k)
-                for _ in range(a.reps):
-                    gr.replay()
-                torch.cuda.synchronize()
-                e = chk()
-                sm = summarize(stamps[K // 4:].cpu(), M)
-
-                row = {"M": M, "ncopy": ncopy, "ng": ng, "pf": a.pf, "opf": a.opf, "K": K, "reps": a.reps, "t": sm,
-                       "err_first": first, "err_last": e}
-                print(json.dumps(row), flush=True)
-                res["rows"].append(row)
-                del gr
-                del cw, B
-    if a.out:
-        json.dump(res, open(a.out, "w"), indent=1)
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", default="emu", choices=["emu", "tp8"])
-    ap.add_argument("--ckpt", default="/models")
-    ap.add_argument("--layer", type=int, default=3)
-    ap.add_argument("--M", default="16,32")
-    ap.add_argument("--ncopy", default="1,6")
-    ap.add_argument("--ng", default="1")
-    ap.add_argument("--pf", type=int, default=1)
-    ap.add_argument("--opf", type=int, default=0)
-    ap.add_argument("--iters", type=int, default=48)
-    ap.add_argument("--reps", type=int, default=40)
-    ap.add_argument("--out", default="")
-    a = ap.parse_args()
-    if a.mode == "emu":
-        run_emu(a)
-    else:
-        raise SystemExit("tp8 mode: see mka_tp8.py")
-
-
-if __name__ == "__main__":
-    main()

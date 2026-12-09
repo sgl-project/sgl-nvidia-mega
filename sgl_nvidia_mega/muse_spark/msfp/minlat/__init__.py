@@ -1,1 +1,2 @@
-# msfp port of Benjamin's minlat-da29c8d87bf757a3 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

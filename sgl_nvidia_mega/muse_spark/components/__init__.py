@@ -156,7 +156,16 @@ SM107_PACKAGE = "sgl_nvidia_mega.muse_spark.sm107"
 
 # The GB300-only set: components whose code lives in muse_spark/sm103, built for the architectures spec.COMPONENT_ISAS
 # lists for it. verify_mk runs TensorRT-LLM's decode megakernel built for sm_103a there.
-SM103 = frozenset({"verify_mk", "ctx_kv_counter", "draft_attn", "draft_topk"})
+SM103 = frozenset(
+    {
+        "verify_mk",
+        "ctx_kv_counter",
+        "draft_attn",
+        "draft_topk",
+        "selector_fused",
+        "selector_proj_overlap",
+    }
+)
 SM103_PACKAGE = "sgl_nvidia_mega.muse_spark.sm103"
 
 # spec.COMPONENT_ISAS key -> (members, package, name in the loader's reports)
@@ -255,7 +264,12 @@ def _engage_warp_redux_volatile() -> bool:
 def _settings_present() -> bool:
     """Whether some component setting (a MUSE_VR_* variable other than the loader's own) is present."""
     # MUSE_VR_MSFP (the msfp plugins) alone engages neither sgl_compat nor sgl_shims: see muse_spark/msfp
-    _infra = {"MUSE_VR_PLUGIN_SITE", "MUSE_VR_ENGAGE_DIR", "MUSE_VR_PLUGIN_DISABLE", "MUSE_VR_MSFP"}
+    _infra = {
+        "MUSE_VR_PLUGIN_SITE",
+        "MUSE_VR_ENGAGE_DIR",
+        "MUSE_VR_PLUGIN_DISABLE",
+        "MUSE_VR_MSFP",
+    }
     return any(k.startswith("MUSE_VR_") and k not in _infra for k in os.environ)
 
 

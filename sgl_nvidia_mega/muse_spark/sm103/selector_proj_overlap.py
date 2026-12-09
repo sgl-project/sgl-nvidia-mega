@@ -1,4 +1,3 @@
-# DRAFT-1 patched
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``selector_proj_overlap`` (env ``MUSE_VR_SELECTOR_PROJ_OVERLAP=1``, default off).
@@ -15,7 +14,7 @@ one copy on the side stream), records an event and calls the original. An AROUND
 ``CandidateSelector.build_lattice`` recognises that input (same storage, shape, strides and dtype): the calling stream
 waits for the event, and the projection module is stood in for (for that call only) by one returning the precomputed
 tensor. The side branch always joins the calling stream, also on an exception, so CUDA graph capture stays valid. Same
-module call on the same input: the lattice is bit-identical (tests/test_selector_proj_overlap.py).
+module call on the same input: the lattice is bit-identical.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ import threading
 
 import torch
 
-from . import bed
+from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -149,7 +148,9 @@ def around_build_lattice(original, sel, *args, **kwargs):
     # the sampler runs only inside the draft graph: count the capture too, so a silent miss shows up
     bed.count(
         NAME,
-        "overlapped:capture" if torch.cuda.is_current_stream_capturing() else "overlapped",
+        "overlapped:capture"
+        if torch.cuda.is_current_stream_capturing()
+        else "overlapped",
     )
     return out
 

@@ -1,1 +1,2 @@
-# msfp port of Benjamin's draft3-1d820dcf98b952d3 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

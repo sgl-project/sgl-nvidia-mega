@@ -1,4 +1,6 @@
-"""DRAFT-12 SGLang plugin: pfk PDL early-weight L2 prefetch for the drafter ccx / gate_up_silu GEMMs (see hooks.py)."""
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""DRAFT-12 SGLang plugin: the fused pre-head glue of the target decode / verify forward (see fnx.py)."""
 
 
 def register():

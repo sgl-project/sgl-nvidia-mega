@@ -1,1 +1,3 @@
-# msfp port of Benjamin's lmh1fn-06a0a7858ff633d1 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# lmh1fn: the megakernel's fused output boundary (final_norm) on MuseSpark1xModel._forward (lmh1fn_plugin).

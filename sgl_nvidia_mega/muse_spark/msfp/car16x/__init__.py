@@ -1,1 +1,2 @@
-# msfp port of Benjamin's car16x-afc043a73007c3d4 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

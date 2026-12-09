@@ -23,7 +23,9 @@ from ..trtllm_ab93b78.megakernel import geometry  # verify_mk tp16
 
 #: Slots of a page of SGLang's pool (``--page-size``), the builds' ``MSO_MK_SG_PAGE``.
 PAGE = 128
-KV_HEADS = geometry.KV_HEADS  # verify_mk tp16: the rank's KV heads (2 / 1): a slot is KV_HEADS x 64 B
+KV_HEADS = (
+    geometry.KV_HEADS
+)  # verify_mk tp16: the rank's KV heads (2 / 1): a slot is KV_HEADS x 64 B
 HEAD_DIM = 64
 
 

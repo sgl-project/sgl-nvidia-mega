@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """vtail-s (MINTAIL-3): vocab-parallel DFLASH verify tail for SMALL M (M < flashinfer's FilteredTopK row threshold,
 49 rows at V 202048, i.e. B1-6 at block 8), plus a sparse rejection sampler over the merged top-k support.
 
@@ -28,6 +30,7 @@ Sparse sampler (accept decisions Q1; bonus Q2):
   than the stock 4096-tile sums (and scans the CDF over the sorted support, not over V): the bonus differs only when
   the final coin lands within a few ulps of a CDF boundary (Q2).
 """
+
 from __future__ import annotations
 
 import torch
@@ -35,7 +38,13 @@ import triton
 import triton.language as tl
 
 # vtail v0.3 kernels (AGGDEC-4), vendored so this plugin does not need the aggdec4 plugin on the path
-from ._vtail_v03 import _sc_pad_argmax_kernel, _pack_kernel, _ord_key, K_LOCAL, BLOCK  # noqa: F401
+from ._vtail_v03 import (  # noqa: F401
+    BLOCK,
+    K_LOCAL,
+    _ord_key,
+    _pack_kernel,
+    _sc_pad_argmax_kernel,
+)
 
 
 def multicta_chunk(V, ctas=4, vec=4):
@@ -44,8 +53,18 @@ def multicta_chunk(V, ctas=4, vec=4):
 
 
 @triton.jit
-def _merge_mcta_kernel(pay_ptr, M, C, out_v_ptr, out_i_ptr, out_am_ptr,
-                       W: tl.constexpr, K: tl.constexpr, KSEL: tl.constexpr, PAYW: tl.constexpr):
+def _merge_mcta_kernel(
+    pay_ptr,
+    M,
+    C,
+    out_v_ptr,
+    out_i_ptr,
+    out_am_ptr,
+    W: tl.constexpr,
+    K: tl.constexpr,
+    KSEL: tl.constexpr,
+    PAYW: tl.constexpr,
+):
     """Global top-KSEL under order B (multi-CTA radix rule) from the W x K local candidates, in stock output order;
     plus the global sampling argmax (vtail v0.3 rule)."""
     row = tl.program_id(0).to(tl.int64)
@@ -80,9 +99,35 @@ def _merge_mcta_kernel(pay_ptr, M, C, out_v_ptr, out_i_ptr, out_am_ptr,
 
 
 @triton.jit
-def _sparse_chain_kernel(cand_ptr, s_cb, s_cs, ridx_ptr, s_ib, s_is, cid_ptr, s_kb, s_ks, q_ptr, s_qb, s_qs,
-                         p_ptr, id_ptr, u_ptr, s_ub, uf_ptr, pred_ptr, aidx_ptr, s_ab, s_as, atn_ptr, bonus_ptr, V,
-                         NS: tl.constexpr, KSEL: tl.constexpr, KQ: tl.constexpr):
+def _sparse_chain_kernel(
+    cand_ptr,
+    s_cb,
+    s_cs,
+    ridx_ptr,
+    s_ib,
+    s_is,
+    cid_ptr,
+    s_kb,
+    s_ks,
+    q_ptr,
+    s_qb,
+    s_qs,
+    p_ptr,
+    id_ptr,
+    u_ptr,
+    s_ub,
+    uf_ptr,
+    pred_ptr,
+    aidx_ptr,
+    s_ab,
+    s_as,
+    atn_ptr,
+    bonus_ptr,
+    V,
+    NS: tl.constexpr,
+    KSEL: tl.constexpr,
+    KQ: tl.constexpr,
+):
     """speculative_sampling_classic_kernel (non-block) on sparse rows: target row r of request b = (id_ptr, p_ptr)
     [b * NS + r, KSEL]; draft row r = selector (cid, q) [b, r, KQ]."""
     b = tl.program_id(0).to(tl.int64)
@@ -147,19 +192,29 @@ class VtsBuffers:
 
     def __init__(self, device, S, rank, world, max_rows, C):
         assert C % S == 0, (C, S)
-        self.S, self.rank, self.world, self.max_rows, self.C = S, rank, world, max_rows, C
+        self.S, self.rank, self.world, self.max_rows, self.C = (
+            S,
+            rank,
+            world,
+            max_rows,
+            C,
+        )
         self.base = rank * S
         self.off = ((rank * S) % C) % 1024
         self.stride = self.off + S
         self.nb = triton.cdiv(S, BLOCK)
-        self.buf = torch.empty(max_rows * self.stride, dtype=torch.float32, device=device)
+        self.buf = torch.empty(
+            max_rows * self.stride, dtype=torch.float32, device=device
+        )
         if self.off:
             self.buf.view(max_rows, self.stride)[:, : self.off].fill_(float("-inf"))
         self.pv = torch.empty(max_rows * self.nb, dtype=torch.float32, device=device)
         self.pi = torch.empty(max_rows * self.nb, dtype=torch.int32, device=device)
         self.payw = K_LOCAL + 1
         self.pay = torch.empty(max_rows * self.payw, dtype=torch.int64, device=device)
-        self.gath = torch.empty(world * max_rows * self.payw, dtype=torch.int64, device=device)
+        self.gath = torch.empty(
+            world * max_rows * self.payw, dtype=torch.int64, device=device
+        )
         self.flag = torch.zeros(1, dtype=torch.int32, device=device)
         self.nbp = triton.next_power_of_2(self.nb)
         self._views, self._outs = {}, {}
@@ -167,9 +222,13 @@ class VtsBuffers:
     def views(self, M):
         v = self._views.get(M)
         if v is None:
-            v = (self.buf[: M * self.stride].view(M, self.stride), self.pv[: M * self.nb], self.pi[: M * self.nb],
-                 self.pay[: M * self.payw].view(M, self.payw),
-                 self.gath[: self.world * M * self.payw].view(self.world * M, self.payw))
+            v = (
+                self.buf[: M * self.stride].view(M, self.stride),
+                self.pv[: M * self.nb],
+                self.pi[: M * self.nb],
+                self.pay[: M * self.payw].view(M, self.payw),
+                self.gath[: self.world * M * self.payw].view(self.world * M, self.payw),
+            )
             self._views[M] = v
         return v
 
@@ -177,8 +236,11 @@ class VtsBuffers:
         o = self._outs.get((M, ksel))
         if o is None:
             dev = self.buf.device
-            o = (torch.empty(M, ksel, dtype=torch.float32, device=dev), torch.empty(M, ksel, dtype=torch.int64, device=dev),
-                 torch.empty(M, dtype=torch.int64, device=dev))
+            o = (
+                torch.empty(M, ksel, dtype=torch.float32, device=dev),
+                torch.empty(M, ksel, dtype=torch.int64, device=dev),
+                torch.empty(M, dtype=torch.int64, device=dev),
+            )
             self._outs[(M, ksel)] = o
         return o
 
@@ -188,18 +250,53 @@ def local_stage(logits, softcap, bufs: VtsBuffers, topk_fn):
     assert S == bufs.S and M <= bufs.max_rows and logits.stride(1) == 1
     pad, pv, pi, pay, _ = bufs.views(M)
     _sc_pad_argmax_kernel[(bufs.nb, M)](
-        logits, logits.stride(0), pad, bufs.stride, bufs.off, pv, pi, S, bufs.nb,
-        float(softcap) if softcap else 1.0, BLOCK_SIZE=BLOCK, APPLY_SOFTCAP=bool(softcap))
+        logits,
+        logits.stride(0),
+        pad,
+        bufs.stride,
+        bufs.off,
+        pv,
+        pi,
+        S,
+        bufs.nb,
+        float(softcap) if softcap else 1.0,
+        BLOCK_SIZE=BLOCK,
+        APPLY_SOFTCAP=bool(softcap),
+    )
     tv, ti = topk_fn(pad, K_LOCAL)
-    _pack_kernel[(M,)](tv, ti, pv, pi, pay, bufs.flag, bufs.off, bufs.base, bufs.nb,
-                       K=K_LOCAL, NBP=bufs.nbp, PAYW=bufs.payw, num_warps=2)
+    _pack_kernel[(M,)](
+        tv,
+        ti,
+        pv,
+        pi,
+        pay,
+        bufs.flag,
+        bufs.off,
+        bufs.base,
+        bufs.nb,
+        K=K_LOCAL,
+        NBP=bufs.nbp,
+        PAYW=bufs.payw,
+        num_warps=2,
+    )
     return pay
 
 
 def merge_stage(gathered, M, world, ksel, C, out, num_warps=4):
     out_v, out_i, out_am = out
-    _merge_mcta_kernel[(M,)](gathered, M, C, out_v, out_i, out_am, W=world, K=K_LOCAL, KSEL=ksel, PAYW=K_LOCAL + 1,
-                             num_warps=num_warps)
+    _merge_mcta_kernel[(M,)](
+        gathered,
+        M,
+        C,
+        out_v,
+        out_i,
+        out_am,
+        W=world,
+        K=K_LOCAL,
+        KSEL=ksel,
+        PAYW=K_LOCAL + 1,
+        num_warps=num_warps,
+    )
     return out_v, out_i, out_am
 
 
@@ -207,10 +304,13 @@ def target_probs_sparse(vals, temps, top_ks, NS, V, max_top_k, uniform_top_k_val
     """build_speculative_verify_target_probs (sglang 6b374a55) sparse top-k branch up to the softmax, on the merged
     top-k: the exact torch ops on the same [M, k] tensors, so the probabilities are the stock ones bit for bit."""
     import torch.nn.functional as F
+
     expanded_temperature = torch.repeat_interleave(temps, NS, dim=0)
     topk_logits = vals / expanded_temperature
     if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
-        repeated_top_ks = torch.repeat_interleave(top_ks, NS, dim=0).to(dtype=torch.int64)
+        repeated_top_ks = torch.repeat_interleave(top_ks, NS, dim=0).to(
+            dtype=torch.int64
+        )
         repeated_top_ks.clamp_(min=1, max=V)
         ranks = torch.arange(max_top_k, device=vals.device, dtype=torch.int64)[None, :]
         valid = ranks < repeated_top_ks.unsqueeze(1)
@@ -227,8 +327,33 @@ def sparse_accept(candidates, cid, q, probs, ids, V, chain, bonus, gamma):
     u = torch.rand((bs, gamma), dtype=torch.float32, device=dev)
     uf = torch.rand((bs,), dtype=torch.float32, device=dev)
     _sparse_chain_kernel[(bs,)](
-        candidates, candidates.stride(0), candidates.stride(1), ridx, ridx.stride(0), ridx.stride(1),
-        cid, cid.stride(0), cid.stride(1), q, q.stride(0), q.stride(1), probs, ids, u, u.stride(0), uf,
-        pred, aidx, aidx.stride(0), aidx.stride(1), atn, bonus, V,
-        NS=NS, KSEL=probs.shape[1], KQ=cid.shape[-1], num_warps=1)
+        candidates,
+        candidates.stride(0),
+        candidates.stride(1),
+        ridx,
+        ridx.stride(0),
+        ridx.stride(1),
+        cid,
+        cid.stride(0),
+        cid.stride(1),
+        q,
+        q.stride(0),
+        q.stride(1),
+        probs,
+        ids,
+        u,
+        u.stride(0),
+        uf,
+        pred,
+        aidx,
+        aidx.stride(0),
+        aidx.stride(1),
+        atn,
+        bonus,
+        V,
+        NS=NS,
+        KSEL=probs.shape[1],
+        KQ=cid.shape[-1],
+        num_warps=1,
+    )
     return atn, bonus

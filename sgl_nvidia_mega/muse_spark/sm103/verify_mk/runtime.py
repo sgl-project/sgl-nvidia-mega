@@ -25,7 +25,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from ..trtllm_ab93b78.megakernel import geometry, layer_mk, rl, serving  # verify_mk tp16: geometry
+from ..trtllm_ab93b78.megakernel import (  # verify_mk tp16: geometry
+    geometry,
+    layer_mk,
+    rl,
+    serving,
+)
 from . import comm as sg_comm
 from . import kv
 
@@ -51,10 +56,9 @@ SGLANG_READS = {
 
 #: The served build of ``serving.DEFAULT_MODE`` reading SGLang's paged KV cache (the vendored library's ``_sg`` modes).
 MODE = serving.DEFAULT_MODE[: -len("_s4")] + "_sg_s4"
-#: The TP16 min-latency served build (Benjamin MINLAT-5 / MINK-6 / MINK-7, his TP16 c8 point), behind
-#: ``MUSE_VR_VERIFY_MK_MINLAT=1``: MINK-4's c2 FC2 head cap (library ``MK7_C2_TWINS``, with MINK-2's FaAttn phantom
-#: split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library ``MK6_KM_TWINS``). Unset: the served build
-#: above, unchanged (his 2P3D / 1P2D decode).
+#: The TP16 min-latency build, behind ``MUSE_VR_VERIFY_MK_MINLAT=1``: the c2 FC2 head cap (library
+#: ``MK7_C2_TWINS``, with the FaAttn phantom split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library
+#: ``MK6_KM_TWINS``). Unset: the served build above, unchanged (the PD decode).
 MINLAT_ENV = "MUSE_VR_VERIFY_MK_MINLAT"
 if os.environ.get(MINLAT_ENV, "") == "1":
     MODE = MODE[: -len("_sg_s4")] + "_mk4c2_sg_s4"

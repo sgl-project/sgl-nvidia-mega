@@ -1,1 +1,2 @@
-# msfp port of Benjamin's agx-61800f42f55c06e0 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

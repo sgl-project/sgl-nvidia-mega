@@ -1,2 +1,4 @@
-# msfp merge of Benjamin's m11-c99d66e267f010ae (2P3D, m11_plugin v3c) and m11-7d702067f8b8e99e (1P2D, m11_plugin v3i + dswa_plugin);
-# see m11_plugin/__init__.py (RELEASE) for the settings each point needs.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# m11: TP8 verify dense BF16 GEMMs on the lean split-K kernel (m11_plugin) and the fused SWA verify attention
+# segment with the full-layer kGate merge (dswa_plugin).

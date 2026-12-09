@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # HOP-6 GENERATED runtime-M fork (gen_fin_rt.py) of repos/sglang_ctr1119/sglang/kernels/ops/communication/muse_spark_moe_finalize_all_reduce_cutedsl.py md5 f03534108aacca35e62b7431f52c629c.
 # Do not edit; regenerate. Lab only until the TP8 rung (exact + graph + fuzz) passes.
 """CuTeDSL kernel for fused MOE finalize with RMSNorm.
@@ -35,8 +37,13 @@ import functools
 import math
 
 import torch
-
 from sglang.kernels.arch import current_arch
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "kernels/arch/__init__.py": ("current_arch",),
+}
+
 
 try:
     import cuda.bindings.driver as cuda
@@ -1293,11 +1300,25 @@ if HAS_CUTEDSL:
             if cluster_size > 1 and num_tokens * cluster_size > ar_controller_count:
                 raise ValueError("Persistent finalize AR requires cluster_size=1")
         _ko = MOEFinalizeRMSNormKernel(
-            dtype, num_tokens, hidden_dim, topk, hidden_dim_padded, threads_per_row, use_pdl=use_pdl,
-            eps=eps, weight_first=weight_first, cluster_size=cluster_size, ar_world_size=ar_world_size,
-            ar_controller_count=ar_controller_count, ar_multicast=ar_multicast, ar_two_shot=ar_two_shot)
+            dtype,
+            num_tokens,
+            hidden_dim,
+            topk,
+            hidden_dim_padded,
+            threads_per_row,
+            use_pdl=use_pdl,
+            eps=eps,
+            weight_first=weight_first,
+            cluster_size=cluster_size,
+            ar_world_size=ar_world_size,
+            ar_controller_count=ar_controller_count,
+            ar_multicast=ar_multicast,
+            ar_two_shot=ar_two_shot,
+        )
         if num_tokens > FIN_RT_MMAX:
-            raise ValueError("runtime-M finalize: M %d > FIN_RT_MMAX %d" % (num_tokens, FIN_RT_MMAX))
+            raise ValueError(
+                "runtime-M finalize: M %d > FIN_RT_MMAX %d" % (num_tokens, FIN_RT_MMAX)
+            )
         _struct = ("rt", _ko.rows, _ko.group_width, _ko.is_persistent)
         key = (
             dtype,
@@ -1337,7 +1358,11 @@ if HAS_CUTEDSL:
                 ar_multicast=ar_multicast,
                 ar_two_shot=ar_two_shot,
             )
-            assert (kernel_obj.rows, kernel_obj.group_width, kernel_obj.is_persistent) == _struct[1:]
+            assert (
+                kernel_obj.rows,
+                kernel_obj.group_width,
+                kernel_obj.is_persistent,
+            ) == _struct[1:]
             kernel_obj.num_tokens = FIN_RT_MMAX  # layouts only
             compiled = cute.compile(
                 kernel_obj,

@@ -1,1 +1,2 @@
-# msfp port of Benjamin's hop2aro-d1f949915f08662f (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

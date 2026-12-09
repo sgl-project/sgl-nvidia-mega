@@ -25,49 +25,85 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+import sglang.kernels.ops.gemm.cutedsl_bf16_gemm as _srv
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-from sglang.kernels.ops.gemm import cutedsl_bf16_gemm as _srv
 from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
     _TGV_CUTE_EXT_CTA_K,
     WorkTileInfo,
     _tcgen05_fence,
 )
 
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "kernels/ops/gemm/cutedsl_bf16_gemm.py": (
+        "WorkTileInfo",
+        "_TGV_CUTE_EXT_CTA_K",
+        "_make_compile_repr_tensors",
+        "_pick_tactic",
+        "_resolve_tactic",
+        "_tcgen05_fence",
+        "_to_cute_swap",
+        "make_fake_stream",
+    ),
+}
+
 
 @dsl_user_op
 def _s1_ld_relaxed_gpu_u32(addr, *, loc=None, ip=None):
     return cutlass.Int32(
-        llvm.inline_asm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.relaxed.gpu.global.b32 $0, [$1];",
-                        "=r,l,~{memory}", has_side_effects=True, is_align_stack=False,
-                        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+        llvm.inline_asm(
+            T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.b32 $0, [$1];",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def _s1_push_v4(saddr, addr, *, loc=None, ip=None):
     """16 B from SMEM -> Lamport canonical (+0 word -> 0x8000) -> multimem store to every rank."""
     llvm.inline_asm(
-        None, [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), addr.ir_value(loc=loc, ip=ip)],
+        None,
+        [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), addr.ir_value(loc=loc, ip=ip)],
         "{\n\t.reg .b32 w<4>;\n\t.reg .pred p<4>;\n\t"
         "ld.shared.v4.b32 {w0, w1, w2, w3}, [$0];\n\t"
         "setp.eq.u32 p0, w0, 0;\n\tsetp.eq.u32 p1, w1, 0;\n\tsetp.eq.u32 p2, w2, 0;\n\tsetp.eq.u32 p3, w3, 0;\n\t"
         "selp.b32 w0, 32768, w0, p0;\n\tselp.b32 w1, 32768, w1, p1;\n\t"
         "selp.b32 w2, 32768, w2, p2;\n\tselp.b32 w3, 32768, w3, p3;\n\t"
         "multimem.st.weak.global.v4.f32 [$1], {w0, w1, w2, w3};\n\t}",
-        "r,l,~{memory}", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc, ip=ip)
+        "r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def _s1_st_shared_bf16(saddr, val, *, loc=None, ip=None):
     v16 = llvm.bitcast(T.i16(), val.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
-    llvm.inline_asm(None, [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), v16], "st.shared.b16 [$0], $1;",
-                    "r,h,~{memory}", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
-                    loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), v16],
+        "st.shared.b16 [$0], $1;",
+        "r,h,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 def smem_need(cta_m: int, cta_n: int, stages: int, use_2cta: bool) -> int:
@@ -122,8 +158,11 @@ class S1TgvGemmKernel:
         self.s1 = s1
         self.keep_c = keep_c or not s1
         self.trigger_after_wait = trigger_after_wait
-        self.smem_bytes = (smem_bytes if smem_bytes is not None
-                           else utils.get_smem_capacity_in_bytes("sm_100"))
+        self.smem_bytes = (
+            smem_bytes
+            if smem_bytes is not None
+            else utils.get_smem_capacity_in_bytes("sm_100")
+        )
 
         # 1-CTA: cta_n ∈ [8, 256] step 8 (bf16 tcgen05.mma atom limit).
         # 2-CTA: cta_n ∈ [16, 256] step 16 (bf16 K-major cluster mma).
@@ -510,7 +549,7 @@ class S1TgvGemmKernel:
             )
 
         if cutlass.const_expr(self.use_2cta):
-            # Cluster-wide exit barrier (sgl-project/sglang#32907): cluster
+            # Cluster-wide exit barrier: cluster
             # sync previously existed only at kernel entry, so one CTA could
             # retire while its peer still had in-flight peer-redirected
             # mbarrier arrives / multicast tcgen05.commit / TMEM dealloc
@@ -796,7 +835,7 @@ class S1TgvGemmKernel:
         # The release arrival must land in phase 1. Made while phase 0 is still
         # open (an EPILOG warp has not arrived yet), it counts toward phase 0 and
         # the parity-1 wait passes before the EPILOG's tcgen05.ld. Phase-0 wait
-        # and tcgen05 fences as in flashinfer PR 7443 for the split-K kernel.
+        # and tcgen05 fences as in FlashInfer's split-K kernel.
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)  # phase 1: 32 of 160
         cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
@@ -1011,7 +1050,9 @@ class S1TgvGemmKernel:
             # epilogue thread multimem-stores 16 B (8 features of one token) into every rank's AG-norm buffer.
             # Staging = the first bytes of the A ring (sD is sA): every MMA that read it has retired once
             # bar_mma_epilog fired (2-CTA: the leader's multicast commit), and DMA issues no further loads.
-            assert self.cta_m * self.cta_n <= self.cta_m * self.cta_k * self.num_ab_stage
+            assert (
+                self.cta_m * self.cta_n <= self.cta_m * self.cta_k * self.num_ab_stage
+            )
             sbase = sD.iterator.toint()
             cD = cute.make_identity_tensor((self.cta_m, self.cta_n))
             tDcD = thr_t2r.partition_D(cute.flat_divide(cD, epi_tile)[None, None, 0, 0])
@@ -1025,7 +1066,9 @@ class S1TgvGemmKernel:
             phase = _s1_ld_relaxed_gpu_u32(ctr + cutlass.Int64(4)) & cutlass.Int32(1)
             num_rows = mC.shape[1]  # kernel N = tokens
             n_local = mC.shape[0]  # kernel M = this rank's output features
-            for j in cutlass.range_constexpr((self.cta_m * self.cta_n // 8 + 127) // 128):
+            for j in cutlass.range_constexpr(
+                (self.cta_m * self.cta_n // 8 + 127) // 128
+            ):
                 v = epi_tid + j * 128
                 n_l = v // (self.cta_m // 8)
                 m_l = (v - n_l * (self.cta_m // 8)) * 8
@@ -1034,9 +1077,15 @@ class S1TgvGemmKernel:
                 if v < self.cta_m * self.cta_n // 8:
                     if token < num_rows:
                         if feat < n_local:
-                            off = (cutlass.Int64(rank) * cutlass.Int64(num_rows) + cutlass.Int64(token)) * cutlass.Int64(
-                                n_local) + cutlass.Int64(feat)
-                            addr = ws_mc + cutlass.Int64(phase) * cutlass.Int64(half_bytes) + off * cutlass.Int64(2)
+                            off = (
+                                cutlass.Int64(rank) * cutlass.Int64(num_rows)
+                                + cutlass.Int64(token)
+                            ) * cutlass.Int64(n_local) + cutlass.Int64(feat)
+                            addr = (
+                                ws_mc
+                                + cutlass.Int64(phase) * cutlass.Int64(half_bytes)
+                                + off * cutlass.Int64(2)
+                            )
                             _s1_push_v4(sbase + (n_l * self.cta_m + m_l) * 2, addr)
 
 
@@ -1075,12 +1124,35 @@ def compiled_for(tactic, layout, *, s1, keep_c, trigger_after_wait, lean, use_pd
     fn = _CACHE.get(key)
     if fn is None:
         gemm = S1TgvGemmKernel(
-            acc_dtype=cutlass.Float32, cta_m=cta_m, cta_n=cta_n, cta_k=_TGV_CUTE_EXT_CTA_K, num_ab_stage=stages,
-            use_2cta=use_2cta, use_pdl=use_pdl, has_bias=False, out_dtype=cutlass.BFloat16, s1=s1, keep_c=keep_c,
-            trigger_after_wait=trigger_after_wait, smem_bytes=smem_need(cta_m, cta_n, stages, use_2cta) if lean else None)
-        a_, b_, c_, _ = _srv._make_compile_repr_tensors(torch.bfloat16, torch.bfloat16, False, *layout)
-        fn = cute_ext.compile(_s1_bmm, gemm, a_, b_, c_, cutlass.Int64(0), cutlass.Int64(0), cutlass.Int32(0),
-                              cutlass.Int32(0), _srv.make_fake_stream())
+            acc_dtype=cutlass.Float32,
+            cta_m=cta_m,
+            cta_n=cta_n,
+            cta_k=_TGV_CUTE_EXT_CTA_K,
+            num_ab_stage=stages,
+            use_2cta=use_2cta,
+            use_pdl=use_pdl,
+            has_bias=False,
+            out_dtype=cutlass.BFloat16,
+            s1=s1,
+            keep_c=keep_c,
+            trigger_after_wait=trigger_after_wait,
+            smem_bytes=smem_need(cta_m, cta_n, stages, use_2cta) if lean else None,
+        )
+        a_, b_, c_, _ = _srv._make_compile_repr_tensors(
+            torch.bfloat16, torch.bfloat16, False, *layout
+        )
+        fn = cute_ext.compile(
+            _s1_bmm,
+            gemm,
+            a_,
+            b_,
+            c_,
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            _srv.make_fake_stream(),
+        )
         _CACHE[key] = fn
     return fn
 
@@ -1101,18 +1173,53 @@ def tactic_of(m: int, n: int, k: int):
     return _srv._resolve_tactic(_srv._pick_tactic(m, n, k))
 
 
-def run(x, w, out, plane=None, tactic=None, *, s1=True, keep_c=False, trigger_after_wait=True, lean=True):
+def run(
+    x,
+    w,
+    out,
+    plane=None,
+    tactic=None,
+    *,
+    s1=True,
+    keep_c=False,
+    trigger_after_wait=True,
+    lean=True,
+):
     """out[M, N_local] = x[M, K] @ w[N_local, K]^T (bitwise the served sgl-tgv at the same tactic). With s1 (needs
     plane) the bytes of out are also pushed into the AG-norm buffer; keep_c=False skips the C store itself."""
     if tactic is None:
         tactic = tactic_of(x.shape[0], w.shape[0], w.shape[1])
     a_, b_, c_, _, layout = _srv._to_cute_swap(x, w.t(), out, None)
-    fn = compiled_for(tactic, layout, s1=s1, keep_c=keep_c, trigger_after_wait=trigger_after_wait, lean=lean)
+    fn = compiled_for(
+        tactic,
+        layout,
+        s1=s1,
+        keep_c=keep_c,
+        trigger_after_wait=trigger_after_wait,
+        lean=lean,
+    )
     stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     if plane is None:
         assert not s1
-        fn(a_, b_, c_, cutlass.Int64(0), cutlass.Int64(0), cutlass.Int32(0), cutlass.Int32(0), stream)
+        fn(
+            a_,
+            b_,
+            c_,
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            stream,
+        )
     else:
-        fn(a_, b_, c_, cutlass.Int64(plane.ws_mc), cutlass.Int64(plane.ctr), cutlass.Int32(plane.half_bytes),
-           cutlass.Int32(plane.rank), stream)
+        fn(
+            a_,
+            b_,
+            c_,
+            cutlass.Int64(plane.ws_mc),
+            cutlass.Int64(plane.ctr),
+            cutlass.Int32(plane.half_bytes),
+            cutlass.Int32(plane.rank),
+            stream,
+        )
     return out

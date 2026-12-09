@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+
 import cuda.bindings.driver as _cuda
 import cutlass
 import cutlass.cute as cute
@@ -142,9 +143,13 @@ def _epi_plan(tactic: "SplitKTactic") -> tuple[int, int, int]:
     s = tactic.split_k
     if getattr(tactic, "ro", 0):
         if tactic.mma_m % s:
-            raise ValueError(f"row-owner epilogue: mma_m={tactic.mma_m} not divisible by split_k={s}")
+            raise ValueError(
+                f"row-owner epilogue: mma_m={tactic.mma_m} not divisible by split_k={s}"
+            )
         nc = 1
-        while (tactic.mma_m * (tactic.mma_n // nc)) // 128 > 64 and tactic.mma_n // nc > 8:
+        while (
+            tactic.mma_m * (tactic.mma_n // nc)
+        ) // 128 > 64 and tactic.mma_n // nc > 8:
             nc *= 2
         epi_n = tactic.mma_n // nc
         ve = tactic.mma_m * epi_n // 128
@@ -591,20 +596,54 @@ def _prefetch_l2_line(addr, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def _gtimer(*, loc=None, ip=None):
-    return cutlass.Int64(llvm.inline_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", has_side_effects=True,
-                                         is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+    return cutlass.Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "mov.u64 $0, %globaltimer;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def _clk64(*, loc=None, ip=None):
-    return cutlass.Int64(llvm.inline_asm(T.i64(), [], "mov.u64 $0, %clock64;", "=l", has_side_effects=True,
-                                         is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+    return cutlass.Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "mov.u64 $0, %clock64;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 #: Stamp slots per CTA (globaltimer in [0, NSLOT), clock64 in [NSLOT, 2 NSLOT)).
 NSLOT = 16
 #: slot ids
-S_ENTRY, S_CLW, S_BWAIT, S_MMA0, S_MMAL, S_EPI, S_RED, S_STORE, S_AISS, S_MMAC, S_BISS = range(11)
+(
+    S_ENTRY,
+    S_CLW,
+    S_BWAIT,
+    S_MMA0,
+    S_MMAL,
+    S_EPI,
+    S_RED,
+    S_STORE,
+    S_AISS,
+    S_MMAC,
+    S_BISS,
+) = range(11)
 
 
 #: Rank that gathers partials and stores the output.
@@ -625,7 +664,11 @@ class SplitKDenseGemmKernel:
         smem_bytes: int | None = None,
     ) -> None:
         self.stamp = stamp
-        self.smem_bytes = smem_bytes if smem_bytes is not None else utils.get_smem_capacity_in_bytes(arch)
+        self.smem_bytes = (
+            smem_bytes
+            if smem_bytes is not None
+            else utils.get_smem_capacity_in_bytes(arch)
+        )
         self.acc_dtype = cutlass.Float32
         # Dynamic SMEM requested at launch: the capacity of ``arch``.
         self.arch = arch
@@ -664,7 +707,9 @@ class SplitKDenseGemmKernel:
             self.chunks_per_rank = chunks_per_rank
             self.slot_elements = chunks_per_rank * self.epilog_threads * self.ve
         self.mailbox_elements = tactic.split_k * self.slot_elements
-        self.chunked_red = tactic.split_k > 1 and not self.ro  # the GEMM-1 column-chunk reduce
+        self.chunked_red = (
+            tactic.split_k > 1 and not self.ro
+        )  # the GEMM-1 column-chunk reduce
         self.nc_phase2 = 0 if self.ro else self.num_chunks
         self.expected_transaction_bytes = (
             (tactic.split_k - 1) * self.slot_elements * _FP32_BYTES
@@ -936,7 +981,9 @@ class SplitKDenseGemmKernel:
             lane = cute.arch.lane_idx()
             for kt0 in cutlass.range(self.pf, unroll=1):
                 if kt0 < k_tile_count:
-                    self._pf_tile(g_tile, k_tile_start + kt0, lane, row_bytes, rows_valid)
+                    self._pf_tile(
+                        g_tile, k_tile_start + kt0, lane, row_bytes, rows_valid
+                    )
 
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
@@ -944,7 +991,11 @@ class SplitKDenseGemmKernel:
             if cutlass.const_expr(is_a and self.pf > 0):
                 if k_tile + self.pf < k_tile_count:
                     self._pf_tile(
-                        g_tile, k_tile_start + k_tile + self.pf, lane, row_bytes, rows_valid
+                        g_tile,
+                        k_tile_start + k_tile + self.pf,
+                        lane,
+                        row_bytes,
+                        rows_valid,
                     )
             cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
             with cute.arch.elect_one():
@@ -957,7 +1008,9 @@ class SplitKDenseGemmKernel:
                 )
             kt_g = k_tile_start + k_tile
             if cutlass.const_expr((not is_a) and self.kwrap > 1):
-                kt_g = kt_g % rows_valid  # rows_valid carries B's k-tile count for the B producer
+                kt_g = (
+                    kt_g % rows_valid
+                )  # rows_valid carries B's k-tile count for the B producer
             cute_ext.tma_load(
                 g_tile[None, None, kt_g],
                 s_tile[None, None, None, stage],
@@ -1168,14 +1221,18 @@ class SplitKDenseGemmKernel:
             R = cutlass.const_expr(self.rpo)
             NN = cutlass.const_expr(self.cta_n)
             SLOT = cutlass.const_expr(self.slot_elements)
-            cD = cute.flat_divide(cute.make_identity_tensor((self.cta_m, self.cta_n)), epi_tile)
+            cD = cute.flat_divide(
+                cute.make_identity_tensor((self.cta_m, self.cta_n)), epi_tile
+            )
             # Phase 1: every partial goes to its row's owner: own rows by st.shared, others by st.async.
             for c in cutlass.range_constexpr(NC):
                 cute_ext.partition_and_copy(thr_t2r, acc_epi[None, None, 0, c], rAcc)
                 cute.arch.fence_view_async_tmem_load()
                 if cutlass.const_expr(self.nacc > 1):
                     for a_i in cutlass.range_constexpr(1, self.nacc):
-                        cute_ext.partition_and_copy(thr_t2r, acc_epis[a_i][None, None, 0, c], rTmp)
+                        cute_ext.partition_and_copy(
+                            thr_t2r, acc_epis[a_i][None, None, 0, c], rTmp
+                        )
                         cute.arch.fence_view_async_tmem_load()
                         for v in cutlass.range_constexpr(VE):
                             rAcc[v] = rAcc[v] + rTmp[v]
@@ -1185,18 +1242,24 @@ class SplitKDenseGemmKernel:
                     row = crd[0]
                     col = crd[1]
                     owner = row // R
-                    off = split_rank * SLOT + col * R + (row - owner * R)  # slot layout [col][r]
+                    off = (
+                        split_rank * SLOT + col * R + (row - owner * R)
+                    )  # slot layout [col][r]
                     if cutlass.const_expr(S > 1):
                         if owner == split_rank:
                             mailbox[off] = rAcc[v]
                         else:
-                            _store_shared_remote_f32(rAcc[v], mailbox.iterator + off, bar_reduce, owner)
+                            _store_shared_remote_f32(
+                                rAcc[v], mailbox.iterator + off, bar_reduce, owner
+                            )
                     else:
                         mailbox[off] = rAcc[v]
             cute.arch.barrier(barrier_id=2, number_of_threads=self.epilog_threads)
             if cutlass.const_expr(S > 1):
                 if epi_tid == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, self.expected_transaction_bytes)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        bar_reduce, self.expected_transaction_bytes
+                    )
                 _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
             if cutlass.const_expr(self.stamp):
                 if epi_tid == 0:
@@ -1204,14 +1267,18 @@ class SplitKDenseGemmKernel:
                     mSt[sbase + NSLOT + S_RED] = _clk64()
             # Phase 2: my R x mma_n rows; slots summed in fixed order s = 0..S-1; consecutive threads on
             # consecutive kernel rows (contiguous public-N addresses).
-            J = cutlass.const_expr((self.rpo * self.cta_n + self.epilog_threads - 1) // self.epilog_threads)
+            J = cutlass.const_expr(
+                (self.rpo * self.cta_n + self.epilog_threads - 1) // self.epilog_threads
+            )
             rS = cute.make_rmem_tensor((J,), self.acc_dtype)
             rB = cute.make_rmem_tensor((J,), c_dtype)
             for j in cutlass.range_constexpr(J):
                 idx = epi_tid + j * self.epilog_threads
                 acc = cutlass.Float32(0.0)
                 if idx < R * NN:
-                    acc = mailbox[idx]  # slot [col][r]: consecutive threads on consecutive words
+                    acc = mailbox[
+                        idx
+                    ]  # slot [col][r]: consecutive threads on consecutive words
                     for s in cutlass.range_constexpr(1, S):
                         acc = acc + mailbox[s * SLOT + idx]
                 rS[j] = acc
@@ -1231,11 +1298,15 @@ class SplitKDenseGemmKernel:
             for c in cutlass.range_constexpr(NC):
                 owner = c // CPR
                 if split_rank != Int32(owner):
-                    cute_ext.partition_and_copy(thr_t2r, acc_epi[None, None, 0, c], rAcc)
+                    cute_ext.partition_and_copy(
+                        thr_t2r, acc_epi[None, None, 0, c], rAcc
+                    )
                     cute.arch.fence_view_async_tmem_load()
                     if cutlass.const_expr(self.nacc > 1):
                         for a_i in cutlass.range_constexpr(1, self.nacc):
-                            cute_ext.partition_and_copy(thr_t2r, acc_epis[a_i][None, None, 0, c], rTmp)
+                            cute_ext.partition_and_copy(
+                                thr_t2r, acc_epis[a_i][None, None, 0, c], rTmp
+                            )
                             cute.arch.fence_view_async_tmem_load()
                             for v in cutlass.range_constexpr(VE):
                                 rAcc[v] = rAcc[v] + rTmp[v]
@@ -1271,7 +1342,9 @@ class SplitKDenseGemmKernel:
                 cute.arch.fence_view_async_tmem_load()
                 if cutlass.const_expr(self.nacc > 1):
                     for a_i in cutlass.range_constexpr(1, self.nacc):
-                        cute_ext.partition_and_copy(thr_t2r, acc_epis[a_i][None, None, 0, c], rTmp)
+                        cute_ext.partition_and_copy(
+                            thr_t2r, acc_epis[a_i][None, None, 0, c], rTmp
+                        )
                         cute.arch.fence_view_async_tmem_load()
                         for v in cutlass.range_constexpr(VE):
                             rAcc[v] = rAcc[v] + rTmp[v]
@@ -1279,13 +1352,16 @@ class SplitKDenseGemmKernel:
                     for s in cutlass.range_constexpr(S):
                         if split_rank != Int32(s):
                             for v in cutlass.range_constexpr(VE):
-                                rAcc[v] = rAcc[v] + mailbox[
-                                    s * self.slot_elements
-                                    + (c % CPR) * (self.epilog_threads * VE)
-                                    + (v // 4) * (self.epilog_threads * 4)
-                                    + epi_tid * 4
-                                    + (v % 4)
-                                ]
+                                rAcc[v] = (
+                                    rAcc[v]
+                                    + mailbox[
+                                        s * self.slot_elements
+                                        + (c % CPR) * (self.epilog_threads * VE)
+                                        + (v // 4) * (self.epilog_threads * 4)
+                                        + epi_tid * 4
+                                        + (v % 4)
+                                    ]
+                                )
                 rD.store(rAcc.load().to(c_dtype))
                 cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, c])
         if cutlass.const_expr(self.stamp):
@@ -1376,9 +1452,7 @@ def _make_compile_repr_tensors(
 ):
     m, n, k, batch = 64, 8, _CTA_K, 1
     tensors = tuple(
-        _from_dlpack_dynamic(
-            _make_layout_tensor(shape, dt, leading_dim), leading_dim
-        )
+        _from_dlpack_dynamic(_make_layout_tensor(shape, dt, leading_dim), leading_dim)
         for shape, leading_dim, dt in (
             ((batch, n, k), a_leading, dtype),
             ((batch, k, m), b_leading, dtype),
@@ -1440,8 +1514,12 @@ def _get_compiled_splitk_kernel(
         )
 
     with _torch.cuda.device(device_index):
-        compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims, out_dtype=out_dtype)
-        st = _from_dlpack_dynamic(_torch.empty(64, dtype=_torch.int64, device="cuda"), 0, 16)
+        compile_tensors = _make_compile_repr_tensors(
+            dtype, has_bias, *leading_dims, out_dtype=out_dtype
+        )
+        st = _from_dlpack_dynamic(
+            _torch.empty(64, dtype=_torch.int64, device="cuda"), 0, 16
+        )
         return cute_ext.compile(
             _bmm_no_bias,
             SplitKDenseGemmKernel(
@@ -1466,9 +1544,11 @@ def _validate_runtime_tensors(a, b, bias, out, kwrap: int = 1) -> tuple[int, int
         raise ValueError("split-K dense GEMM accepts only 2D tensors")
     if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
         raise ValueError("all tensors must be on the same CUDA device")
-    if a.dtype not in _SUPPORTED_TORCH_DTYPES or any(
-        tensor.dtype != a.dtype for tensor in tensors if tensor is not out
-    ) or out.dtype not in (a.dtype, _torch.float32):
+    if (
+        a.dtype not in _SUPPORTED_TORCH_DTYPES
+        or any(tensor.dtype != a.dtype for tensor in tensors if tensor is not out)
+        or out.dtype not in (a.dtype, _torch.float32)
+    ):
         raise ValueError("a, b, out, and bias must share BF16 or FP16 dtype")
     if any(
         not (tensor.is_contiguous() or tensor.t().is_contiguous())
@@ -1529,7 +1609,9 @@ def run_splitk_dense(
             leading_dims=tensors[4],
             out_dtype=out.dtype,
             stamp=st is not None,
-            smem_bytes=(_smem_bytes(tactic, tactic.ab_stages) + 1024) if lean_smem else None,
+            smem_bytes=(_smem_bytes(tactic, tactic.ab_stages) + 1024)
+            if lean_smem
+            else None,
         )
         if st is None:
             st = _dummy_st(a.device)
@@ -1547,7 +1629,9 @@ def _dummy_st_cached(dev_index: int):
 
 
 def _dummy_st(device):
-    return _dummy_st_cached(device.index if device.index is not None else _torch.cuda.current_device())
+    return _dummy_st_cached(
+        device.index if device.index is not None else _torch.cuda.current_device()
+    )
 
 
 def grid_ctas(m: int, n: int, tactic: SplitKTactic) -> int:

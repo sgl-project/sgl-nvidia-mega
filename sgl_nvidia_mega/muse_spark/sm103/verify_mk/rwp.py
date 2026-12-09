@@ -50,11 +50,23 @@ import os
 import threading
 import time
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import List
 
 import torch
 import triton
 import triton.language as tl
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py": (
+        "fused_norm_fp4_quant_static",
+    ),
+    "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
+        "FlashInferTrtllmDeferredFinalizeOutput",
+    ),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": ("DecodeCudaGraphRunner",),
+}
+
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +161,9 @@ def _rwp_place_kernel(
     tl.store(packed_ptr + s, out, mask=smask)
 
     if CENSUS:
-        prev = ranks[None, :] == (ranks[:, None] + RANKS - 1) % RANKS  # [r, k]: k = r - 1
+        prev = (
+            ranks[None, :] == (ranks[:, None] + RANKS - 1) % RANKS
+        )  # [r, k]: k = r - 1
         xb_prev = tl.sum(tl.where(prev, x_bal[None, :], 0), axis=1)
         x_prev = tl.sum(tl.where(prev, x[None, :], 0), axis=1)
         # one vector atomic (5 lanes) instead of 5 scalar ones (each a serialized round trip, +2-4 us per launch)
@@ -163,14 +177,24 @@ def _rwp_place_kernel(
                 tl.where(
                     f == 2,
                     tl.max(load, axis=0),
-                    tl.where(f == 3, tl.max(load - x_bal + xb_prev, axis=0), tl.max(load - x + x_prev, axis=0)),
+                    tl.where(
+                        f == 3,
+                        tl.max(load - x_bal + xb_prev, axis=0),
+                        tl.max(load - x + x_prev, axis=0),
+                    ),
                 ),
             ),
         )
         tl.atomic_add(census_ptr + f, val, mask=f < 5, sem="relaxed")
 
 
-def place_(packed: torch.Tensor, rank: int, mode: torch.Tensor, census: torch.Tensor, with_census: bool) -> torch.Tensor:
+def place_(
+    packed: torch.Tensor,
+    rank: int,
+    mode: torch.Tensor,
+    census: torch.Tensor,
+    with_census: bool,
+) -> torch.Tensor:
     """Rewrite ``packed`` ([M, 8] int32, contiguous) in place into ``rank``'s two-window id space; returns it."""
     n = packed.numel()
     slots = max(16, triton.next_power_of_2(n))
@@ -195,8 +219,19 @@ def place_(packed: torch.Tensor, rank: int, mode: torch.Tensor, census: torch.Te
 # --------------------------------------------------------------------------------------------------------------------
 # Serving: the per-forward switch, the routing / prepare / expert hooks, the mode poller and the census log
 # --------------------------------------------------------------------------------------------------------------------
-STATE = SimpleNamespace(installed=False, on=False, lo=16, hi=128, rank=0, mode=None, census=None, with_census=True,
-                        check=False, err=None, orig={})
+STATE = SimpleNamespace(
+    installed=False,
+    on=False,
+    lo=16,
+    hi=128,
+    rank=0,
+    mode=None,
+    census=None,
+    with_census=True,
+    check=False,
+    err=None,
+    orig={},
+)
 
 
 def enabled() -> bool:
@@ -227,11 +262,14 @@ def _window(ff) -> SimpleNamespace:
         scale_c=st["fc31_scale_c"][:WINDOW].contiguous(),
         alpha2=st["fc2_alpha"][:WINDOW].contiguous(),
         # the activations' global scale, shaped as SGLang's own (fill_expert_stacks: fc31_input_scale = 1 / max)
-        in_quant=ff.experts.fc31_input_scale.reshape(ex.w13_input_scale_quant.shape).to(
-            ex.w13_input_scale_quant.dtype
-        ).contiguous(),
+        in_quant=ff.experts.fc31_input_scale.reshape(ex.w13_input_scale_quant.shape)
+        .to(ex.w13_input_scale_quant.dtype)
+        .contiguous(),
     )
-    assert w.w13.shape[0] == WINDOW and w.alpha1.shape == (WINDOW,), (tuple(w.w13.shape), tuple(w.alpha1.shape))
+    assert w.w13.shape[0] == WINDOW and w.alpha1.shape == (WINDOW,), (
+        tuple(w.w13.shape),
+        tuple(w.alpha1.shape),
+    )
     return w
 
 
@@ -252,10 +290,20 @@ def _hook_routing(block, layer: int) -> None:
             out = self.op(*args, **kwargs)
             if STATE.on and kwargs.get("want_packed") and out[2] is not None:
                 packed = out[2]
-                assert packed.is_contiguous() and packed.dtype == torch.int32 and packed.shape[1] == TOP_K
+                assert (
+                    packed.is_contiguous()
+                    and packed.dtype == torch.int32
+                    and packed.shape[1] == TOP_K
+                )
                 if STATE.check:
                     STATE.orig[layer] = packed.clone()
-                place_(packed, STATE.rank, STATE.mode, STATE.census[layer], STATE.with_census)
+                place_(
+                    packed,
+                    STATE.rank,
+                    STATE.mode,
+                    STATE.census[layer],
+                    STATE.with_census,
+                )
             return out
 
     def routing_op():
@@ -266,7 +314,9 @@ def _hook_routing(block, layer: int) -> None:
 
 
 def _hook_experts(ex, win, layer: int) -> None:
-    from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import fused_norm_fp4_quant_static
+    from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
+        fused_norm_fp4_quant_static,
+    )
 
     original_prepare = ex.prepare_input
     original_forward = ex.forward
@@ -275,9 +325,14 @@ def _hook_experts(ex, win, layer: int) -> None:
         if not STATE.on:
             return original_prepare(hidden_states, pre_expert_norm)
         hs_fp4, hs_scale_linear = fused_norm_fp4_quant_static(
-            hidden_states, ex._pre_norm_weight(pre_expert_norm), pre_expert_norm.eps, win.in_quant
+            hidden_states,
+            ex._pre_norm_weight(pre_expert_norm),
+            pre_expert_norm.eps,
+            win.in_quant,
         )
-        hs_scale = hs_scale_linear.view(torch.float8_e4m3fn).reshape(*hs_scale_linear.shape[:-1], -1)
+        hs_scale = hs_scale_linear.view(torch.float8_e4m3fn).reshape(
+            *hs_scale_linear.shape[:-1], -1
+        )
         return hs_fp4, hs_scale, None
 
     def forward(
@@ -305,7 +360,9 @@ def _hook_experts(ex, win, layer: int) -> None:
         # the ids were placed on the router's stream: without them the window call would run foreign ids
         assert packed_topk_ids is not None, "RWP: the routing gave no packed ids"
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import FlashInferTrtllmDeferredFinalizeOutput
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            FlashInferTrtllmDeferredFinalizeOutput,
+        )
 
         num_tokens = hidden_states.shape[0]
         if prepared_input is None:
@@ -366,7 +423,7 @@ def _hook_experts(ex, win, layer: int) -> None:
                 prepared_input=original_prepare(hidden_states, pre_expert_norm),
                 ar_workspace=ar_workspace,
             )
-            d = (out.float() - ref.float())
+            d = out.float() - ref.float()
             r = ref.float()
             STATE.err[layer, 0] += d.pow(2).sum()
             STATE.err[layer, 1] += r.pow(2).sum()
@@ -386,11 +443,19 @@ def _refusals(layers) -> List[str]:
         if getattr(ex, "use_marlin", False):
             out.append("marlin experts")
         if ex.quant_config.use_per_token_activation:
-            out.append("per-token activation scales (RWP serves the static global scale)")
+            out.append(
+                "per-token activation scales (RWP serves the static global scale)"
+            )
         if f.feed_forward._replicated_experts is None:
             out.append(f"layer {f.self_attn.layer_idx}: no expert stacks")
-        if ex.global_num_experts != EXPERTS or ex.num_local_experts != BLOCK or ex.top_k != TOP_K:
-            out.append(f"layer {f.self_attn.layer_idx}: experts {ex.global_num_experts}/{ex.num_local_experts}/{ex.top_k}")
+        if (
+            ex.global_num_experts != EXPERTS
+            or ex.num_local_experts != BLOCK
+            or ex.top_k != TOP_K
+        ):
+            out.append(
+                f"layer {f.self_attn.layer_idx}: experts {ex.global_num_experts}/{ex.num_local_experts}/{ex.top_k}"
+            )
     return sorted(set(out))
 
 
@@ -404,9 +469,13 @@ def install(layers, rank: int) -> None:
     STATE.lo, STATE.hi = int(lo), int(hi)
     assert 16 <= STATE.lo <= STATE.hi <= 2048 // TOP_K, (STATE.lo, STATE.hi)
     STATE.rank = rank
-    STATE.mode = torch.full((1,), int(os.environ.get(ENV_MODE, "") or 1), dtype=torch.int32, device=dev)
+    STATE.mode = torch.full(
+        (1,), int(os.environ.get(ENV_MODE, "") or 1), dtype=torch.int32, device=dev
+    )
     STATE.with_census = (os.environ.get(ENV_CENSUS, "") or "1") == "1"
-    STATE.census = torch.zeros((len(layers), len(CENSUS_FIELDS)), dtype=torch.int32, device=dev)
+    STATE.census = torch.zeros(
+        (len(layers), len(CENSUS_FIELDS)), dtype=torch.int32, device=dev
+    )
     STATE.check = (os.environ.get(ENV_CHECK, "") or "0") == "1"
     STATE.err = torch.zeros((len(layers), 5), dtype=torch.float32, device=dev)
     for f in layers[1:-1]:
@@ -439,7 +508,9 @@ def _hook_replay() -> None:
     mode flip on the current stream and every ``COPY_EVERY`` replays enqueues the census / check counters' copy into
     pinned host memory (non-blocking). The watcher thread makes no CUDA call: the flashinfer autotuner and SGLang
     capture graphs in global capture mode, where another thread's synchronize invalidates the capture."""
-    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import DecodeCudaGraphRunner
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
 
     original = DecodeCudaGraphRunner.execute
     if getattr(original, "_rwp_replay", False):
@@ -485,7 +556,12 @@ def _watch() -> None:
             while logged_flips < len(STATE.flips):
                 t, m = STATE.flips[logged_flips]
                 logged_flips += 1
-                logger.info("[rwp] rank %d: mode %d applied at %s", STATE.rank, m, time.strftime("%H:%M:%S", time.localtime(t)))
+                logger.info(
+                    "[rwp] rank %d: mode %d applied at %s",
+                    STATE.rank,
+                    m,
+                    time.strftime("%H:%M:%S", time.localtime(t)),
+                )
             if STATE.with_census and time.time() - last_log >= every:
                 last_log = time.time()
                 host = STATE.census_host.clone()

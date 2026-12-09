@@ -1,4 +1,3 @@
-// DRAFT-1 patched
 // Derived from SGLang (https://github.com/sgl-project/sglang), Apache License 2.0; see ../include/LICENSE.sglang.
 // SPDX-License-Identifier: Apache-2.0
 // Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
@@ -157,63 +156,69 @@ SGL_DEVICE void merge_row(
     key[q] = valid[q] ? order_key(bf16_bits_to_float(w0[q] >> 16)) : 0u;
   }
 
-  // DRAFT-1-merge: the k-th key (largest T with #{key >= T} >= kTopK, i.e. the kTopK-th largest key), bitwise
-  uint32_t kth = 0;
-#pragma unroll 1
-  for (int bit = 31; bit >= 0; --bit) {
-    const uint32_t cand = kth | (1u << bit);
-    uint32_t c = 0;
+  // rank of every entry in (key descending, entry ascending) order
+  uint32_t rank[kItems];
 #pragma unroll
-    for (uint32_t q = 0; q < kItems; ++q) c += (valid[q] && key[q] >= cand) ? 1u : 0u;
-    c = __reduce_add_sync(0xffffffffu, c);
-    if (c >= kTopK) kth = cand;
-  }
-  uint32_t above_b[kItems], eq_b[kItems];
-  uint32_t n_above = 0;
+  for (uint32_t q = 0; q < kItems; ++q) rank[q] = 0;
 #pragma unroll
-  for (uint32_t q = 0; q < kItems; ++q) {
-    above_b[q] = __ballot_sync(0xffffffffu, valid[q] && key[q] > kth);
-    eq_b[q] = __ballot_sync(0xffffffffu, valid[q] && key[q] == kth);
-    n_above += __popc(above_b[q]);
+  for (uint32_t qs = 0; qs < kItems; ++qs) {
+    for (uint32_t s = 0; s < 32; ++s) {
+      const uint32_t ks = __shfl_sync(0xffffffffu, key[qs], s);
+      const bool vs = (s + 32 * (qs / 2)) < kVecs;
+      const uint32_t es = 2 * (s + 32 * (qs / 2)) + (qs % 2);
+#pragma unroll
+      for (uint32_t q = 0; q < kItems; ++q) {
+        rank[q] += (vs && (ks > key[q] || (ks == key[q] && es < entry[q]))) ? 1u : 0u;
+      }
+    }
   }
 
-  // slots: invalid placeholders, then the selected entries (entries above the k-th key in entry order, then the
-  // entries equal to it in entry order until kTopK are placed: the same layout as the pinned rank / pos loops)
+  // key of the entry ranked kTopK - 1 (exactly one entry has that rank)
+  uint32_t kth_local = 0;
+  bool has_kth = false;
+#pragma unroll
+  for (uint32_t q = 0; q < kItems; ++q) {
+    if (valid[q] && rank[q] == kTopK - 1) {
+      kth_local = key[q];
+      has_kth = true;
+    }
+  }
+  const uint32_t owner = __ffs(__ballot_sync(0xffffffffu, has_kth)) - 1;
+  const uint32_t kth = __shfl_sync(0xffffffffu, kth_local, owner);
+
+  // output position of each selected entry
+  uint32_t pos[kItems];
+#pragma unroll
+  for (uint32_t q = 0; q < kItems; ++q) pos[q] = 0;
+#pragma unroll
+  for (uint32_t qs = 0; qs < kItems; ++qs) {
+    for (uint32_t s = 0; s < 32; ++s) {
+      const uint32_t ks = __shfl_sync(0xffffffffu, key[qs], s);
+      const bool vs = (s + 32 * (qs / 2)) < kVecs;
+      const uint32_t es = 2 * (s + 32 * (qs / 2)) + (qs % 2);
+#pragma unroll
+      for (uint32_t q = 0; q < kItems; ++q) {
+        pos[q] += (vs && ks > kth && es < entry[q]) ? 1u : 0u;
+      }
+    }
+  }
+
+  // slots: invalid placeholders, then the selected entries
   if (lane < kSortSlots) {
     sm.key[lane] = 0.0f;
     sm.idx[lane] = 0;
     sm.valid[lane] = false;
   }
   __syncwarp();
-  {
-    const uint32_t lt = (1u << lane) - 1u;
-    uint32_t pa = 0, pe = 0;
 #pragma unroll
-    for (uint32_t r = 0; r < kRounds; ++r) {
-      const uint32_t a0 = above_b[2 * r], a1 = above_b[2 * r + 1];
-      const uint32_t e0 = eq_b[2 * r], e1 = eq_b[2 * r + 1];
-#pragma unroll
-      for (uint32_t b = 0; b < 2; ++b) {
-        const uint32_t q = 2 * r + b;
-        const uint32_t before_a = pa + __popc(a0 & lt) + __popc(a1 & lt) + (b == 1 ? ((a0 >> lane) & 1u) : 0u);
-        const uint32_t before_e = pe + __popc(e0 & lt) + __popc(e1 & lt) + (b == 1 ? ((e0 >> lane) & 1u) : 0u);
-        int32_t p = -1;
-        if ((above_b[q] >> lane) & 1u) {
-          p = static_cast<int32_t>(before_a);
-        } else if (((eq_b[q] >> lane) & 1u) && n_above + before_e < kTopK) {
-          p = static_cast<int32_t>(n_above + before_e);
-        }
-        if (p >= 0) {
-          sm.key[p] = bf16_bits_to_float(w0[q] >> 16);
-          sm.idx[p] = static_cast<int32_t>(entry[q]);
-          sm.valid[p] = true;
-        }
-      }
-      pa += __popc(a0) + __popc(a1);
-      pe += __popc(e0) + __popc(e1);
+  for (uint32_t q = 0; q < kItems; ++q) {
+    if (valid[q] && rank[q] < kTopK) {
+      const uint32_t p = key[q] > kth ? pos[q] : rank[q];
+      sm.key[p] = bf16_bits_to_float(w0[q] >> 16);
+      sm.idx[p] = static_cast<int32_t>(entry[q]);
+      sm.valid[p] = true;
     }
   }
-  __syncwarp();
 
   if (params.stable_ties) {
     stable_slots(sm, lane);

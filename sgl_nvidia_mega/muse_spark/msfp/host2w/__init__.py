@@ -1,1 +1,2 @@
-# msfp port of Benjamin's host2w-a51cdcf309f9c406 (engine/plugins snapshot).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

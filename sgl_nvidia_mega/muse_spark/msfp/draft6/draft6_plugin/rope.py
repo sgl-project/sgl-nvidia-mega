@@ -8,11 +8,17 @@ drafter takes), copied verbatim, plus PDL:
   and flush) starts while this one runs.
 Same arithmetic and the same expression forms as stock (the kernel comment's codegen caveat is kept), so the result is
 expected bitwise stock (Q1): checked by the lab chain (chk vs A) and d6_attv_test before use."""
+
 from __future__ import annotations
 
 import torch
 import triton
 import triton.language as tl
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "srt/models/dflash.py": ("DFlashAttention",),
+}
 
 
 @triton.jit
@@ -77,22 +83,50 @@ def _d6_table_qk_norm_rope_kernel(
     tl.store(row + HALF + half_ar, o2.to(tl.bfloat16), mask=mask)
 
 
-def eligible(qkv, positions, q_weight, k_weight, cos_sin_cache, match_cuda=False, axis_map=None, kv_out=None):
+def eligible(
+    qkv,
+    positions,
+    q_weight,
+    k_weight,
+    cos_sin_cache,
+    match_cuda=False,
+    axis_map=None,
+    kv_out=None,
+):
     """None if this call is the drafter's stock path (match_cuda False, no kv_out, 1-D positions, bf16 qkv with unit
     column stride, contiguous weights and table), else the reason it is not."""
     if match_cuda or axis_map is not None or kv_out is not None:
         return "mode"
-    if qkv.dtype != torch.bfloat16 or qkv.ndim != 2 or qkv.stride(1) != 1 or not qkv.is_cuda:
+    if (
+        qkv.dtype != torch.bfloat16
+        or qkv.ndim != 2
+        or qkv.stride(1) != 1
+        or not qkv.is_cuda
+    ):
         return "qkv"
     if positions.ndim != 1 or positions.stride(0) != 1:
         return "positions"
-    if not (q_weight.is_contiguous() and k_weight.is_contiguous() and cos_sin_cache.is_contiguous()):
+    if not (
+        q_weight.is_contiguous()
+        and k_weight.is_contiguous()
+        and cos_sin_cache.is_contiguous()
+    ):
         return "contig"
     return None
 
 
-def table_qk_norm_rope_pdl(qkv, positions, q_weight, k_weight, cos_sin_cache, num_q_heads, num_k_heads, head_dim, eps,
-                           use_gdc=True):
+def table_qk_norm_rope_pdl(
+    qkv,
+    positions,
+    q_weight,
+    k_weight,
+    cos_sin_cache,
+    num_q_heads,
+    num_k_heads,
+    head_dim,
+    eps,
+    use_gdc=True,
+):
     """In place, as stock table_qk_norm_rope_ (match_cuda=False): grid (T, heads), one head per program, 4 warps."""
     T = qkv.shape[0]
     if T == 0:
@@ -100,9 +134,23 @@ def table_qk_norm_rope_pdl(qkv, positions, q_weight, k_weight, cos_sin_cache, nu
     num_heads = num_q_heads + num_k_heads
     kw = {"launch_pdl": True} if use_gdc else {}
     _d6_table_qk_norm_rope_kernel[(T, num_heads)](
-        qkv, q_weight, k_weight, cos_sin_cache, positions, qkv.stride(0), num_q_heads * head_dim,
-        NHQ=num_q_heads, NH=num_heads, D=head_dim, EPS=eps, BF16_TABLE=cos_sin_cache.dtype == torch.bfloat16,
-        HEADS_PER_PROGRAM=1, USE_GDC=bool(use_gdc), num_warps=4, **kw)
+        qkv,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        qkv.stride(0),
+        num_q_heads * head_dim,
+        NHQ=num_q_heads,
+        NH=num_heads,
+        D=head_dim,
+        EPS=eps,
+        BF16_TABLE=cos_sin_cache.dtype == torch.bfloat16,
+        HEADS_PER_PROGRAM=1,
+        USE_GDC=bool(use_gdc),
+        num_warps=4,
+        **kw,
+    )
 
 
 def preload(model):
@@ -113,17 +161,37 @@ def preload(model):
 
     done = set()
     for _, mod in model.named_modules():
-        if not (isinstance(mod, DFlashAttention) and getattr(mod, "use_table_qk_norm_rope", False)):
+        if not (
+            isinstance(mod, DFlashAttention)
+            and getattr(mod, "use_table_qk_norm_rope", False)
+        ):
             continue
         cs = mod.rotary_emb.cos_sin_cache
-        key = (int(mod.num_heads), int(mod.num_kv_heads), int(mod.head_dim), float(mod.q_norm.variance_epsilon),
-               cs.dtype, cs.device)
+        key = (
+            int(mod.num_heads),
+            int(mod.num_kv_heads),
+            int(mod.head_dim),
+            float(mod.q_norm.variance_epsilon),
+            cs.dtype,
+            cs.device,
+        )
         if key in done:
             continue
         nq, nk, d, eps = key[:4]
         qkv = torch.zeros(1, (nq + 2 * nk) * d, dtype=torch.bfloat16, device=cs.device)
         pos = torch.zeros(1, dtype=torch.int64, device=cs.device)
-        table_qk_norm_rope_pdl(qkv, pos, mod.q_norm.weight, mod.k_norm.weight, cs, nq, nk, d, eps, use_gdc=True)
+        table_qk_norm_rope_pdl(
+            qkv,
+            pos,
+            mod.q_norm.weight,
+            mod.k_norm.weight,
+            cs,
+            nq,
+            nk,
+            d,
+            eps,
+            use_gdc=True,
+        )
         done.add(key)
     if done:
         torch.cuda.synchronize()
