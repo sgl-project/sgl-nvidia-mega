@@ -56,6 +56,9 @@ TARGET_MAX_ROWS = 8
 # MXFP8 halves LM-head weight bytes (331 -> 165 MB at TP4), beating BF16 cuBLAS by
 # 40-65% across bs 2-8 (12-48 rows) on GB300 while reusing the same Mxfp8Weight copy.
 TARGET_MXFP8_WIDE_MAX_ROWS = 48
+# The kernel directories whose lm_head_mxfp8 streams the 9-TARGET_MXFP8_WIDE_MAX_ROWS
+# rows (matmul_wide); elsewhere those rows keep SGLang's matmul
+WIDE_DIRECTORIES = frozenset({"sm103"})
 # FlashInfer's token buckets: tuned at these, the low-M kernel is at least as fast at
 # the verify rows as tuned at them
 TUNING_ROWS = (1, 2, 4, 8)
@@ -86,11 +89,11 @@ class LowMLmHeadMethod:
         self.mxfp8 = mxfp8
         # slot target_lm_head_xload: the stream's build that loads x 16 bytes at a time
         self.xload = xload
+        # the MXFP8 copy past TARGET_MAX_ROWS rows: on WIDE_DIRECTORIES only
+        self.wide = mxfp8 is not None and arch.directory() in WIDE_DIRECTORIES
 
     def low_m(self, x: torch.Tensor, bias) -> bool:
-        max_rows = (
-            TARGET_MXFP8_WIDE_MAX_ROWS if self.mxfp8 is not None else TARGET_MAX_ROWS
-        )
+        max_rows = TARGET_MXFP8_WIDE_MAX_ROWS if self.wide else TARGET_MAX_ROWS
         return (
             bias is None
             and x.dim() == 2
@@ -131,7 +134,8 @@ class LowMLmHeadMethod:
             lm_head_mxfp8.precompile(
                 *self.mxfp8.shape, self.weight.device, xload=self.xload
             )
-            lm_head_mxfp8.precompile_wide(self.mxfp8)
+            if self.wide:
+                lm_head_mxfp8.precompile_wide(self.mxfp8)
             return
         if self.pinned:
             return

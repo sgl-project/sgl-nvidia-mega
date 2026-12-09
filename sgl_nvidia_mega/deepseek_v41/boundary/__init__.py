@@ -82,6 +82,8 @@ def build(model, ctx, group) -> Boundaries:
     from sgl_nvidia_mega.deepseek_v41.boundary import hop_a, prenorm
 
     m = model.model
+    heads = m.layers[m.start_layer].self_attn.n_local_heads
+    final_collapse = runtime.default_takes("hop_final_collapse", heads)
     hop, reason = None, "stock (slot off)"
     if "hop_a" in runtime.SLOTS:
         hop, reason = hop_a.build(
@@ -94,9 +96,10 @@ def build(model, ctx, group) -> Boundaries:
             batch2="hop_a_batch2" in runtime.SLOTS,
             hop_b_wide="hop_b_wide" in runtime.SLOTS,
             hop_b_cap16="hop_b_cap16" in runtime.SLOTS,
-            hop_b_quad_trigger="hop_b_quad_trigger" in runtime.SLOTS,
+            # a default start leaves both off on Rubin (SM107_DEFAULT_OFF_SLOTS)
+            hop_b_quad_trigger=runtime.default_takes("hop_b_quad_trigger", heads),
             mbarrier_exchange="hop_mbar" in runtime.SLOTS,
-            final_collapse="hop_final_collapse" in runtime.SLOTS,
+            final_collapse=final_collapse,
             wo_b_split="wo_b_publish_split" in runtime.SLOTS
             and _wo_b_split_default_takes(m, runtime),
         )
@@ -115,7 +118,7 @@ def build(model, ctx, group) -> Boundaries:
         two_shot_reason=two_shot_reason,
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
-        final_collapse="hop_final_collapse" in runtime.SLOTS,
+        final_collapse=final_collapse,
         head_norm=m.norm,
     )
 

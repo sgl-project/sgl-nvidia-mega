@@ -194,6 +194,30 @@ def test_the_target_streams_1_to_8_rows_and_sglangs_matmul_above(stream, rows):
         assert stream == [] and stream.wide == [] and torch.equal(ours, theirs)
 
 
+@pytest.mark.parametrize("rows", [8, 9, 48])
+def test_on_rubin_the_target_streams_1_to_8_rows_only(stream, monkeypatch, rows):
+    """sm107's lm_head_mxfp8 has no wide stream (logits.WIDE_DIRECTORIES): on Rubin the
+    9-48 rows keep SGLang's matmul, and tuning compiles no wide stream."""
+    model = _model()
+    w = model.lm_head.weight
+    with monkeypatch.context() as m:
+        m.setattr(arch, "directory", lambda: "sm107")
+        head = logits.TargetLmHead(model.lm_head, mxfp8=lh.shared(w))
+    assert not head.quant_method.wide
+    x = torch.randn(rows, DIM).to(torch.bfloat16)
+    ours = model.logits_processor._compute_lm_head(x, head)
+    theirs = model.logits_processor._compute_lm_head(x, model.lm_head)
+    assert stream.wide == []
+    if rows <= logits.TARGET_MAX_ROWS:
+        assert stream == [rows]
+    else:
+        assert stream == [] and torch.equal(ours, theirs)
+    wide = []
+    monkeypatch.setattr(lh, "precompile_wide", lambda q: wide.append(q))
+    head.quant_method.tune()
+    assert wide == []
+
+
 def test_build_streams_with_the_slot_and_checks_against_sglang(stream, monkeypatch):
     model = _model()
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"target_lm_head"}))

@@ -23,13 +23,16 @@ logger = logging.getLogger(__name__)
 def gemm2_options(slots) -> dict:
     """The routed GEMM2 build the slots ask for (slot gemm2_pipe; slot gemm2_reg_pool:
     that build capped at GEMM2_POOL_REGISTERS per thread)."""
+    from sgl_nvidia_mega.deepseek_v41.runtime import arch_takes
+
     GEMM2_POOL_REGISTERS = arch.kernel_module(
         "moe.routed_expert_gemm"
     ).GEMM2_POOL_REGISTERS
 
     pipe = "gemm2_pipe" in slots
     registers = GEMM2_POOL_REGISTERS if pipe and "gemm2_reg_pool" in slots else 0
-    gemm2_k128 = pipe and "gemm2_k128_3cta" in slots
+    # slot gemm2_k128_3cta: a build option of sm103's routed GEMM only (SM103_ONLY_SLOTS)
+    gemm2_k128 = pipe and "gemm2_k128_3cta" in slots and arch_takes("gemm2_k128_3cta")
     return dict(gemm2_pipe=pipe, gemm2_registers=registers, gemm2_k128=gemm2_k128)
 
 

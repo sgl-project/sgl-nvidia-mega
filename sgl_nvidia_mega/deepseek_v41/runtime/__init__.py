@@ -94,14 +94,38 @@ TP8_LOCAL_HEADS = 8
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
 # attn_wo_a_fp8's E4M3 wo_a measured about 1% per step slower served at batch 1 at
 # attention TP8 than the BF16 wo_a it recovers exactly (bitwise either way: the
-# fused wo_a widens it in shared memory before the same MMAs); listed, it runs there too
-SM107_DEFAULT_OFF_SLOTS = frozenset({"attn_wo_a_fp8"})
-# Slots whose implementation is in the sm107 kernel directory alone: a build argument,
-# function or module sm103's lacks. Off Rubin a default start declines them
+# fused wo_a widens it in shared memory before the same MMAs); hop_b_quad_trigger and
+# hop_final_collapse, not measured on Rubin (hop_final_collapse changes numerics);
+# listed, they run there too
+SM107_DEFAULT_OFF_SLOTS = frozenset(
+    {"attn_wo_a_fp8", "hop_b_quad_trigger", "hop_final_collapse"}
+)
+# Slots served on Rubin (the sm107 kernel directory) alone: their implementation is a
+# build argument, function or module sm103's lacks, or a Rubin path of the shared
+# modules that GB300's serving leaves as it was. Off Rubin a default start declines them
 # (default_takes / takes, one log each), and a listed or "+slot" one fails the start
 # (slot_reasons: a listed slot must build), so a GB300 start never reaches them. A new
 # slot that needs sm107-only code goes here.
 SM107_ONLY_SLOTS = frozenset()
+# Slots whose implementation is in the sm103 kernel directory alone, declined on Rubin
+# as SM107_ONLY_SLOTS are off it. A new slot that needs sm103-only code goes here.
+SM103_ONLY_SLOTS = frozenset(
+    {
+        # sm103 moe.routed_expert_gemm: RoutedExpertGemm(gemm2_k128=), gemm2_k128_applies
+        "gemm2_k128_3cta",
+        # sm103 runner.build_hop(tp8_cluster_tuning=), AllReduceMHC(tp8_cluster_tuning=)
+        "hop_tp8_cluster",
+        # sm103 mxfp8_ll.pad_weight_k_128, swiglu_mxfp8_buffers(q_stride=)
+        "shared_down_ll",
+        # sm103 attention.core_lean's window split
+        "attn_core_lean_window_split",
+    }
+)
+# The kernel directory that alone holds a slot of SM107_ONLY_SLOTS / SM103_ONLY_SLOTS
+SLOT_DIRECTORY = {
+    **{slot: "sm107" for slot in SM107_ONLY_SLOTS},
+    **{slot: "sm103" for slot in SM103_ONLY_SLOTS},
+}
 _ARCH_DECLINED: set = set()
 # The SGLang KV layout slot attn_core_lean reads; a default start takes the slot only on it
 CORE_LEAN_KV_LAYOUT = "v41_new"
@@ -423,19 +447,21 @@ def kv_layout() -> str:
 
 
 def arch_takes(slot: str) -> bool:
-    """Whether this GPU's kernel directory holds slot ``slot``'s code: a SM107_ONLY_SLOTS
-    slot only on Rubin (declined elsewhere, logged once; a named one has already failed
-    the start in slot_reasons)."""
-    if slot not in SM107_ONLY_SLOTS or arch.directory() == "sm107":
+    """Whether this GPU's kernel directory holds slot ``slot``'s code: a slot of
+    SLOT_DIRECTORY only on its directory (declined elsewhere, logged once; a named one
+    has already failed the start in slot_reasons)."""
+    home = SLOT_DIRECTORY.get(slot)
+    if home is None or arch.directory() == home:
         return True
     if slot not in _ARCH_DECLINED:
         import logging
 
         _ARCH_DECLINED.add(slot)
         logging.getLogger(__name__).info(
-            "NVIDIA megakernel: slot %s declined: its kernels are on Rubin (sm107) only, "
-            "this GPU's kernel directory is %s",
+            "NVIDIA megakernel: slot %s declined: its kernels are in the %s kernel "
+            "directory only, this GPU's kernel directory is %s",
             slot,
+            home,
             arch.directory(),
         )
     return False
@@ -454,8 +480,8 @@ def requested_unbuilt_error(missing: list, reasons: str) -> str:
     off = [s for s in missing if not arch_takes(s)]
     failed = [s for s in missing if s not in off]
     why = [
-        f"slot {s} is sm107-only; this GPU is {arch.directory()} (a listed slot must "
-        f"build: leave it out of {SLOTS_ENV} here)"
+        f"slot {s} is {SLOT_DIRECTORY[s]}-only; this GPU is {arch.directory()} (a "
+        f"listed slot must build: leave it out of {SLOTS_ENV} here)"
         for s in off
     ]
     if failed:
@@ -511,14 +537,15 @@ def slot_reasons() -> list[str]:
         f"{SLOTS_ENV}: unknown slot {name!r} (known: {', '.join(known)})"
         for name in sorted(SLOTS - set(known))
     ]
-    # a listed or "+slot" slot must build: one whose code is on Rubin alone fails the
-    # start off Rubin (a default start declines it instead, in arch_takes)
-    off_arch = sorted(named_slots() & SM107_ONLY_SLOTS)
-    if off_arch and arch.directory() != "sm107":
-        reasons += [
-            f"{SLOTS_ENV}: slot {slot} is sm107-only; this GPU is {arch.directory()}"
-            for slot in off_arch
-        ]
+    # a listed or "+slot" slot must build: one whose code is in another kernel
+    # directory alone fails the start (a default start declines it instead, in
+    # arch_takes)
+    here = arch.directory()
+    reasons += [
+        f"{SLOTS_ENV}: slot {slot} is {SLOT_DIRECTORY[slot]}-only; this GPU is {here}"
+        for slot in sorted(named_slots() & SLOT_DIRECTORY.keys())
+        if SLOT_DIRECTORY[slot] != here
+    ]
     for slot, needs in (
         ("gate", "moe"),
         ("shared_ll", "moe"),
@@ -829,6 +856,7 @@ def build(model, ctx):
         w: msgspec.structs.replace(s, hop_a=s.hop_a and w in hop.rows)
         for w, s in slot_plan.plan(pctx.widths, facts).items()
     }
+    heads = model.model.layers[model.model.start_layer].self_attn.n_local_heads
     built = {
         **built_slots(slots, bound, facts),
         "two_shot": any(s.two_shot for s in slots.values()),
@@ -854,7 +882,8 @@ def build(model, ctx):
         # hop B on hop A's widths only
         "hop_b_cap16": bound["boundary"].hop_b
         and all(w in hop.rows for w in hop.hop_b_rows),
-        "hop_b_quad_trigger": bound["boundary"].hop_b,
+        "hop_b_quad_trigger": bound["boundary"].hop_b
+        and default_takes("hop_b_quad_trigger", heads),
         "hop_mbar": facts.hop_a,
         "hop_final_collapse": bound["boundary"].final_collapse,
         # step-head work that needs no build: on when requested
@@ -910,7 +939,7 @@ def build(model, ctx):
             for a in bound["attention"].values()
         ),
         "attn_core_lean_window_split": (
-            "attn_core_lean_window_split" in SLOTS
+            takes("attn_core_lean_window_split")
             and any(a.core_lean for a in bound["attention"].values())
         ),
         "attn_index_q_first": any(

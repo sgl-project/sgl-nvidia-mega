@@ -136,7 +136,7 @@ class SharedLL:
     """One layer's shared expert at 1-``max_rows`` rows."""
 
     def __init__(self, mlp: torch.nn.Module, max_rows: int, widths=None):
-        from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+        from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, takes
 
         shared = mlp.shared_experts
         gate_up = shared.gate_up_proj
@@ -165,7 +165,7 @@ class SharedLL:
             use_down_ll = (
                 quant
                 and has_ll_width
-                and "shared_down_ll" in SLOTS
+                and takes("shared_down_ll")
                 and self.down_proj.weight.shape[0] % 128 == 0
                 and getattr(self.down_proj, "weight_scale_inv_swizzled", None)
                 is not None
@@ -270,7 +270,9 @@ class SwigluFold:
                 weight.device.index,
                 self.inter,
                 min(max_rows, mxfp8_ll.MAX_ROWS),
-                q_stride=q_stride_ll,
+                # slot shared_down_ll (sm103 only, SM103_ONLY_SLOTS): SharedLL pads
+                # the quant's rows for the padded down_proj there only
+                **({"q_stride": q_stride_ll} if q_stride_ll else {}),
             )
             if quant and q_stride_ll
             else None

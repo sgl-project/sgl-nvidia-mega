@@ -456,10 +456,9 @@ def build_layers(
             if mlp.alt_stream is None or mlp.num_fused_shared_experts:
                 continue  # SGLang's dual-stream order does not apply
             weights, clamp, offset, deal_group = layer_weights(experts, method, deal)
-            # gemm2_k128 is a build option of the sm103 routed GEMM only (its slot
-            # gemm2_k128_3cta is not served on other architectures)
-            k128 = {}
-            if gemm2_k128 and (
+            # gemm2_k128 is a build option of sm103's routed GEMM only (slot
+            # gemm2_k128_3cta, SM103_ONLY_SLOTS: moe.gemm2_options asks for it there only)
+            use_k128 = gemm2_k128 and (
                 not widths
                 or any(
                     kernels.gemm2_k128_applies(
@@ -467,8 +466,7 @@ def build_layers(
                     )
                     for w in widths
                 )
-            ):
-                k128["gemm2_k128"] = True
+            )
             gemm = RoutedExpertGemm(
                 *weights,
                 clamp,
@@ -482,7 +480,7 @@ def build_layers(
                 gate_route_quant=gate_route_quant,
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
-                **k128,
+                **({"gemm2_k128": True} if use_k128 else {}),
             )
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
