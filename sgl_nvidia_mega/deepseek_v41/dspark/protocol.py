@@ -28,6 +28,9 @@ DSPARK_BINDINGS = frozenset(
         "note_relay_step_inputs",
         # the draft graph's input slots, for the step-input launch to fill
         "fused_input_slots",
+        # declared: every served round waits for the previous step's result readback
+        # itself, right before its verify (DSparkRuntime._round)
+        "wait_result_readback",
     }
 )
 RUNTIME = "sgl_nvidia_mega.deepseek_v41.dspark.runtime:DSparkRuntime"

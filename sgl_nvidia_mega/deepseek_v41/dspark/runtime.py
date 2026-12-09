@@ -81,6 +81,7 @@ class DSparkRuntime:
         self._gather_step_inputs = pull("gather_step_inputs")
         self._note_relay_step_inputs = pull("note_relay_step_inputs")
         self._fused_input_slots = pull("fused_input_slots")
+        self._wait_result_readback = pull("wait_result_readback")
         self._resolve_draft_sampler = lambda: pull("draft_sampler")
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.verify_num_draft_tokens, device=self.device
@@ -105,6 +106,7 @@ class DSparkRuntime:
         self.num_sim_draws_ahead = 0
         self.num_relayed_in_graph_steps = 0
         self.num_draft_slot_steps = 0
+        self.num_readback_waits_before_verify = 0
         self._declines = set()
         # Open while this runtime's round runs; its graphs replay only then.
         self._gate = RoundGate()
@@ -511,6 +513,15 @@ class DSparkRuntime:
                         if simulate_bonus_sampling_info is None
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
+                )
+        # The previous step's result readback reads the accept buffers this verify
+        # rewrites; nothing above writes them, so its copies run beside the step-input
+        # launch and the draft (the promise declaring wait_result_readback makes).
+        if self._wait_result_readback():
+            self.num_readback_waits_before_verify += 1
+            if self.num_readback_waits_before_verify == 1:
+                logger.info(
+                    "Result readback waited for just before the verify (first step)."
                 )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
