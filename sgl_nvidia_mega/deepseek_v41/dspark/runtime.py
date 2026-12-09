@@ -80,6 +80,7 @@ class DSparkRuntime:
         self._proposer = pull("proposer")
         self._gather_step_inputs = pull("gather_step_inputs")
         self._note_relay_step_inputs = pull("note_relay_step_inputs")
+        self._fused_input_slots = pull("fused_input_slots")
         self._resolve_draft_sampler = lambda: pull("draft_sampler")
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.verify_num_draft_tokens, device=self.device
@@ -103,6 +104,7 @@ class DSparkRuntime:
         self.num_folded_verify_ids_steps = 0
         self.num_sim_draws_ahead = 0
         self.num_relayed_in_graph_steps = 0
+        self.num_draft_slot_steps = 0
         self._declines = set()
         # Open while this runtime's round runs; its graphs replay only then.
         self._gate = RoundGate()
@@ -355,6 +357,15 @@ class DSparkRuntime:
             if batch.seq_lens_cpu is not None
             else draft_input.nxt_kv_lens_cpu
         )
+        # The step-input launch also writes the draft graph's input slots; the draft
+        # batch is built on them, so the replay's load copies none of its inputs.
+        draft_slots = (
+            self._fused_input_slots(
+                bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
+            )
+            if anchor_ids is not None
+            else None
+        )
         verify_window = alloc_verify_window(
             batch=batch,
             bs=bs,
@@ -372,7 +383,15 @@ class DSparkRuntime:
             ),
             relay_seq_lens=None if seq_lens_relay is None else seq_lens_relay.source,
             relay_output_tokens=bonus_relay,
+            draft_slots=draft_slots,
         )
+        if draft_slots is not None:
+            self.num_draft_slot_steps += 1
+            if self.num_draft_slot_steps == 1:
+                logger.info(
+                    "The step-input launch writes the draft graph's input slots "
+                    "(first step)."
+                )
         if seq_lens_relay is not None or bonus_relay is not None:
             self._note_relay_step_inputs(
                 seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
@@ -860,6 +879,7 @@ SGLANG_READS = {
         "alloc_verify_window(relay_index)",
         "alloc_verify_window(relay_seq_lens)",
         "alloc_verify_window(relay_output_tokens)",
+        "alloc_verify_window(draft_slots)",
         "mode_value",
         "resolve_verify_token_budget",
         "schedule_layout",
@@ -906,4 +926,5 @@ SGLANG_REQUIRES = {
     "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_index)": "sglang#TBD-G4",
     "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_seq_lens)": "sglang#TBD-G4",
     "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_output_tokens)": "sglang#TBD-G4",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(draft_slots)": "sglang#TBD-G4",
 }
