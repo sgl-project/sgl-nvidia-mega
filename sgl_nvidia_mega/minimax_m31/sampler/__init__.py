@@ -104,12 +104,16 @@ SGLANG_MIRRORS = {
     "DsparkDraftSampler._markov_block": "043aea5cbc7f483a",
     "srt/models/dspark.py:DSparkDraftMixin.compute_base_logits": "151cd4b4e14a868b",
     "srt/speculative/dspark_components/dspark_draft.py:draft_markov_block": (
-        "c769d1e609a182fe"
+        "c769d1e609a182fe",
+        "f2374c9c9bac3cf1",
     ),
-    # sgl-project/sglang#51298 adds a step softcap and vocab limit, which only Inkling2's
-    # MTP head sets (the chain serves VanillaMarkov, which leaves both None), and #52728
-    # a folded-bias kernel path that _draft_step never takes
-    "srt/speculative/dspark_components/dspark_draft.py:_draft_step": "386e0f37a233f738",
+    # sgl-project/sglang#51298, #51236, #50187 add step softcap, vocab limit,
+    # logits activation and folded-bias paths (all None on VanillaMarkov, which the chain serves).
+    # sgl-project/sglang#53303 adds an SM120 fold; VanillaMarkov.fold_gemv is None.
+    "srt/speculative/dspark_components/dspark_draft.py:_draft_step": (
+        "27fc59a8d7a008e1",
+        "53062d9843686ab7",
+    ),
     "kernels/ops/speculative/dspark/markov_sample.py:_markov_sample_partial_kernel": (
         "f737cbcf38bd8cd2"
     ),
@@ -130,7 +134,7 @@ def head_reason(lm, *, gamma: int, world: int) -> str:
     rank (checked at the draft spec's build, before the LM head is attached)."""
     from sglang.srt.models.dspark import VanillaMarkov
 
-    from sgl_nvidia_mega.minimax_m31.sm103.draft import markov
+    from sgl_nvidia_mega.minimax_m31.kernels import markov
 
     head = lm.markov_head
     if head is None:
@@ -289,7 +293,7 @@ def prebuild(
     head cannot run the chain."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.minimax_m31.sm103.draft import markov
+    from sgl_nvidia_mega.minimax_m31.kernels import markov
 
     group = get_parallel().tp_group
     world, rank = group.world_size, group.rank_in_group
@@ -352,7 +356,7 @@ def _on_every_rank(cpu_group, step, what: str):
     no rank waits in a collective the others left."""
     if cpu_group is None:
         return step()
-    from sgl_nvidia_mega.minimax_m31.sm103 import host
+    from sgl_nvidia_mega.minimax_m31.kernels import host
 
     return host.agree(cpu_group, step, what)
 

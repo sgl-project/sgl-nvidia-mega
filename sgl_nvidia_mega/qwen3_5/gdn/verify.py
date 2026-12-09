@@ -138,13 +138,21 @@ SGLANG_MIRRORS = {
     # Upstream #48004 changes strided prefill staging, which target verify never takes.
     # sgl-project/sglang#39595 passes the FlyDSL prefill metadata in the prefill arm only.
     # sgl-project/sglang#44195 changes the prefill arm's track snapshot only.
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "f63f14df0f27935b",
+    # sgl-project/sglang#42388 adds lossless tuple verify only when ReplaySSM is off (this spec requires ReplaySSM).
+    # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
+        "3ea1a8e0a1b5c8c2",
+        "3934190b77b77393",
+    ),
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "2aec3b7168214c1d",
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
         "1d5fb1eabbb87ec4",
+        # sgl-project/sglang#54074 adds the bias after the symmetric-memory GEMM;
+        # the slot refuses an out_proj with a bias
+        "a132204b66a57682",
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path
     # _out_proj mirrors; the BF16 path remains the stock alternative.

@@ -22,6 +22,8 @@ from sgl_nvidia_mega.spec_step.ops import draft_extend_tail
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/layers/dp_attention.py": ("is_dp_attention_enabled",),
+    "srt/layers/logits_processor.py": ("gather_vocab_shard",),
+    "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy", "need_min_p"),
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
     "srt/speculative/eagle_utils.py": (
         "_PACKED_VERIFY_BCAST",
@@ -29,7 +31,6 @@ SGLANG_READS = {
         "_verify_uses_greedy",
         "_can_use_sparse_uno_tree_target_sampling",
         "_sharded_tokens",
-        "gather_full_logits",
         "_chain_accept_applies",
         "_chain_accept",
         "_apply_joint_top_k_top_p",
@@ -49,7 +50,7 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    "srt/speculative/eagle_utils.py:_tree_accept": "64c3d92c339b7b56",
+    "srt/speculative/eagle_utils.py:_tree_accept": "4683cd5a140166b7",
 }
 
 logger = logging.getLogger(__name__)
@@ -102,7 +103,7 @@ def _tree_accept(
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     greedy = _verify_uses_greedy(
-        is_all_greedy=sampling_info.is_all_greedy,
+        is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
         is_xpu=_is_xpu,
@@ -126,17 +127,14 @@ def _tree_accept(
             vocab_shard,
             local_keys=local_keys,
             temperatures=temperatures,
-            seeds=sampling_info.sampling_seed,
+            seeds=sampling_info.sampling_seeds,
         )
         if sharded_predict is None:
             # A local policy declines before consuming RNG. Rebuild the exact stock
             # logits, publish that mutation, and let the stock sampler consume RNG
             # in its original order.
-            next_token_logits = gather_full_logits(
-                next_token_logits, vocab_shard, get_parallel().tp_group
-            )
-            logits_output.next_token_logits = next_token_logits
-            logits_output.next_token_logits_vocab_shard = vocab_shard = None
+            next_token_logits = logits_output.gather_vocab_shard()
+            vocab_shard = None
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
         verify_input=verify_input,
@@ -315,7 +313,7 @@ def _tree_accept(
             top_k_renorm_prob,
             top_p_renorm_prob,
         )
-        if sampling_info.need_min_p_sampling:
+        if sampling_info.facts.need_min_p:
             target_probs = min_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(
@@ -416,13 +414,7 @@ def _tree_accept(
                         local_keys=local_keys,
                     )
                     if bonus_predict is None:
-                        next_token_logits = gather_full_logits(
-                            next_token_logits,
-                            vocab_shard,
-                            get_parallel().tp_group,
-                        )
-                        logits_output.next_token_logits = next_token_logits
-                        logits_output.next_token_logits_vocab_shard = None
+                        next_token_logits = logits_output.gather_vocab_shard()
                         vocab_shard = None
                 if bonus_predict is None:
                     bonus_predict = sampling_argmax(next_token_logits)
@@ -662,7 +654,7 @@ def _draft_extend_for_decode(
             draft_logits_output.next_token_logits,
             batch.sampling_info.temperatures,
             batch.sampling_info.top_ks,
-            sampling_seed=batch.sampling_info.sampling_seed,
+            sampling_seeds=batch.sampling_info.sampling_seeds,
             positions=batch_result.new_seq_lens,
         )
     elif self.topk == 1 and _is_hip:
