@@ -77,7 +77,7 @@ class _Model:
     def __init__(self, heads=8):
         attn = SimpleNamespace(n_local_heads=heads)
         self.model = SimpleNamespace(
-            start_layer=0, layers=[SimpleNamespace(self_attn=attn)]
+            start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
         )
 
 
