@@ -79,7 +79,7 @@ def build(model, ctx, group) -> Boundaries:
     """Bind weights, allocate buffers, compile; the result is ``st.bound["boundary"]``.
     Its ``hop_a`` / ``hop_a_reason`` / ``hop_a.rows`` say where hop A serves."""
     from sgl_nvidia_mega.deepseek_v41 import runtime
-    from sgl_nvidia_mega.deepseek_v41.boundary import hop_a, ll_release, prenorm
+    from sgl_nvidia_mega.deepseek_v41.boundary import hop_a, prenorm
 
     m = model.model
     heads = m.layers[m.start_layer].self_attn.n_local_heads
@@ -98,10 +98,7 @@ def build(model, ctx, group) -> Boundaries:
             group,
             hop_b="hop_b" in runtime.SLOTS,
             early_trigger="early_trigger" in runtime.SLOTS,
-            # its dependent, the next layer's wqkv_a, is FlashInfer's low-latency GEMM:
-            # released at the start from a checked FlashInfer only (ll_release)
-            hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS
-            and ll_release.takes("hop B"),
+            hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS,
             # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS); never
             # off Rubin (SM107_ONLY_SLOTS)
             hop_a_start_trigger=runtime.default_takes(
