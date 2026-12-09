@@ -4,7 +4,7 @@
 # RowShardedSplitKGemmKernel.reduce_rows and QnormDeferScaleGemmKernel.epilog_warp are
 # adapted from the epilog_warp of FlashInfer's
 # LowLatencyBlockscaledGemmKernel (flashinfer/gemm/kernels/cute_dsl/
-# low_latency_blockscaled_gemm.py, flashinfer-python 0.7.2), which is distributed
+# low_latency_blockscaled_gemm.py, flashinfer-python 0.7.6.post1), which is distributed
 # under this notice:
 #
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -73,6 +73,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream, make_ptr
+import flashinfer.cute_dsl.utils as fi_cute_utils
+import flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm as fi_ll_gemm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import (
     LowLatencyBlockscaledGemmKernel,
@@ -333,6 +335,9 @@ class RowShardedSplitKGemmKernel(LowLatencyBlockscaledGemmKernel):
         cute.arch.fence_view_async_tmem_load()
         if k_tile_count == 0:
             tDrAcc.fill(0.0)
+        # publishes the retired tcgen05.ld to the MMA warp's TMEM dealloc (FlashInfer
+        # 0.7.6.post1's epilogue, the GEMM the spec admits)
+        fi_ll_gemm._tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
 
         if epi_tid == 0:
@@ -398,7 +403,8 @@ class RowShardedSplitKGemmKernel(LowLatencyBlockscaledGemmKernel):
                         acc[0] = v1
                     else:
                         acc[0] = v0
-        cute.arch.mbarrier_wait(mailbox_mbar, 0)
+        # the peers' st.async complete it: a cluster-scope acquire, as FlashInfer's
+        fi_cute_utils.mbarrier_wait_acquire_cluster(mailbox_mbar, cutlass.Int32(0))
         # The base kernel's order: the element's owner rank there comes first ((feature % 32) // 8 at split-K 4,
         # element index 2 ((feature % 32) // 8) + row % 2 at split-K 8), then the other ranks ascending (fp32
         # addition does not reassociate). Mailbox slot = sender rank, minus one past this rank.
@@ -641,6 +647,8 @@ class QnormDeferScaleGemmKernel(LowLatencyBlockscaledGemmKernel):
         if cutlass.const_expr(self.split_k > 1):
             if k_tile_count == 0:
                 tDrAcc.fill(0.0)
+        # publishes the retired tcgen05.ld to the MMA warp's TMEM dealloc
+        fi_ll_gemm._tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
 
         elems_per_thread = self._mailbox_elems_per_thread
@@ -672,7 +680,7 @@ class QnormDeferScaleGemmKernel(LowLatencyBlockscaledGemmKernel):
                             mailbox_mbar,
                             cutlass.Int32(peer),
                         )
-            cute.arch.mbarrier_wait(mailbox_mbar, 0)
+            fi_cute_utils.mbarrier_wait_acquire_cluster(mailbox_mbar, cutlass.Int32(0))
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):
                 mailbox_base = s * 128 * shard_ept
