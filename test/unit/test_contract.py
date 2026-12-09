@@ -13,7 +13,8 @@ SGLang into the package is listed in ``SGLANG_MOVED`` the same way: while SGLang
 defines it, both copies must be the same code; once SGLang drops it, the pin retires.
 A DFlash runtime declares the worker names it binds (``DFLASH_BINDINGS``) and the
 guard values it serves (``DFLASH_GUARDS``); SGLang's DFlash binding must bind and
-guard each by name. A file that moved between SGLang versions is named newest first,
+guard each by name, and bind all or none of the names of SGLang's own phases
+(``DFLASH_STOCK_BINDINGS``). A file that moved between SGLang versions is named newest first,
 ``"new.py|old.py"``; the first one present is checked. A read name such as
 "replication|layout" accepts either field.
 An explicitly guarded opt-in extension uses ``SGLANG_OPTIONAL_READS``: its
@@ -26,6 +27,12 @@ SGLang's draft capture check marker, and the Kimi K3.1 DFlash runtime SGLang's D
 binding; against an SGLang without them, those reads and pins are skipped, naming each.
 The MiniMax-M3.1 package needs SGLang support newer than the oldest supported SGLang;
 against an SGLang without it its reads and pins are skipped, naming each file.
+A read or mirror that needs an SGLang change newer than the unit job's pin names it in
+the module's ``SGLANG_REQUIRES``: ``{"pattern:name": "sglang#N"}`` for a read, and
+``{mirror key: ("sglang#N", (digests before it, ...))}`` for a mirror. Where the
+installed SGLang lacks the change (the name is absent, or the function still has a
+digest from before it), the entry is skipped, naming the change; otherwise it is
+checked as usual, so a present but different entry still fails.
 """
 
 import ast
@@ -138,9 +145,17 @@ def test_sglang_provides_what_the_plugin_reads(path):
     assert not required.keys() & optional.keys(), (
         "contract cannot be both required and optional"
     )
+    requires = _declared(path, "SGLANG_REQUIRES")
     for pattern, names in (required | optional).items():
         files = _files(pattern)
         if not files and pattern in optional:
+            continue
+        if not files and all(f"{pattern}:{n}" in requires for n in names):
+            unchecked += [
+                f"{_id(path)} reads {pattern}:{n}, which needs "
+                f"{requires[f'{pattern}:{n}']}"
+                for n in names
+            ]
             continue
         assert files, f"{_id(path)}: no file matches any alternative in {pattern!r}"
         provided = frozenset().union(*map(_provided, files))
@@ -151,13 +166,24 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if files == _files(DRAFT_CHECK) and not _has_draft_check():
             skipped = [n for n in names if n in DRAFT_CHECK_NAMES]
             reason = NO_DRAFT_CHECK
+        if files == _files(CORRECTOR) and not _files(CORRECTOR_FILE):
+            skipped = [n for n in names if n in CORRECTOR_NAMES]
+            reason = NO_CORRECTOR
         if skipped:
             unchecked.append(f"{reason}: {_id(path)} reads {sorted(skipped)}")
             names = [n for n in names if n not in skipped]
-        missing += [
-            f"{pattern}: {n}"
+        absent = [
+            n
             for n in names
             if not any(alternative in provided for alternative in n.split("|"))
+        ]
+        unchecked += [
+            f"{_id(path)} reads {pattern}:{n}, which needs {requires[f'{pattern}:{n}']}"
+            for n in absent
+            if f"{pattern}:{n}" in requires
+        ]
+        missing += [
+            f"{pattern}: {n}" for n in absent if f"{pattern}:{n}" not in requires
         ]
     assert not missing, (
         f"SGLang no longer provides what {_id(path)} reads; repair it and its "
@@ -238,6 +264,14 @@ DRAFT_CHECK, DRAFT_CHECK_NAMES = (
     ("EAGLE_DRAFT_CAPTURE_CHECK",),
 )
 NO_DRAFT_CHECK = "this SGLang's EAGLE draft graph runners run no draft capture check"
+# What the DFlash worker offers only with the Domino corrector draft
+# (sgl-project/sglang#52165); read by the K3.1 DFlash runtime only for that draft.
+CORRECTOR, CORRECTOR_NAMES = (
+    "srt/speculative/dflash_worker_v2.py",
+    ("_append_target_hidden_decode(corrector_locs)",),
+)
+CORRECTOR_FILE = "srt/speculative/domino_corrector.py"
+NO_CORRECTOR = "this SGLang has no Domino corrector draft"
 
 
 # The Kimi K3.1 megakernel reads SGLang's K3.1 host bindings (sgl-project/sglang#48414);
@@ -479,12 +513,38 @@ def test_the_mirrored_sglang_code_is_unchanged(path, key, digest):
     files = _files(pattern)  # "new.py|old.py": the first one present
     assert len(files) == 1, f"{_id(path)}: {pattern} matches {len(files)} files"
     got = mirror_digest(files[0], qualname)
+    change, before = _declared(path, "SGLANG_REQUIRES").get(key, (None, ()))
+    if change and got in before:
+        pytest.skip(
+            f"{_id(path)} mirrors {key} as of {change}; this SGLang predates it"
+        )
     assert got is not None, f"{_id(path)}: SGLang no longer defines {key}"
     assert got in ((digest,) if isinstance(digest, str) else digest), (
         f"SGLang changed {key}, whose body {_id(path)} mirrors: re-read it, update "
         f"the mirror, then pin {got!r} in its SGLANG_MIRRORS (a tuple where the "
         "supported SGLangs differ)"
     )
+
+
+REQUIRERS = [
+    p for p in sorted(PACKAGE.rglob("*.py")) if _declared(p, "SGLANG_REQUIRES")
+]
+
+
+@pytest.mark.parametrize("path", REQUIRERS, ids=_id)
+def test_every_requirement_names_one_of_the_modules_reads_or_mirrors(path):
+    reads = _declared(path) | _declared(path, "SGLANG_OPTIONAL_READS")
+    entries = {f"{p}:{n}" for p, names in reads.items() for n in names}
+    mirrors = _mirrors(path)
+    for key, need in _declared(path, "SGLANG_REQUIRES").items():
+        if key in mirrors:
+            change, before = need
+            pinned = mirrors[key]
+            pinned = (pinned,) if isinstance(pinned, str) else pinned
+            assert change.startswith("sglang") and not set(before) & set(pinned), key
+        else:
+            assert key in entries, f"{_id(path)}: SGLANG_REQUIRES names no read {key}"
+            assert isinstance(need, str) and need.startswith("sglang"), key
 
 
 MOVED = [
@@ -557,6 +617,12 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
         _assigned(binding, "GUARDS")
     )
     assert not unguarded, f"{_id(path)}: SGLang has no guard key {sorted(unguarded)}"
+    # SGLang's own phases: an SGLang before them binds none, one with them binds all.
+    stock = _strings(_assigned(runtime, "DFLASH_STOCK_BINDINGS"))
+    bound = stock & _strings(_assigned(binding, "BINDINGS"))
+    assert bound in (frozenset(), stock), (
+        f"{_id(path)}: SGLang binds only {sorted(bound)} of {sorted(stock)}"
+    )
 
 
 def _built_classes() -> dict:
