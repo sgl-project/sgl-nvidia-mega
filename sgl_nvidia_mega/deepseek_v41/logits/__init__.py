@@ -126,7 +126,7 @@ class LowMLmHeadMethod:
             # a replay runs no Python: the captured row counts are where it serves
             self.captured_rows.add(rows)
             logger.info("NVIDIA megakernel: target_lm_head captured at %d rows", rows)
-        if self.ll:
+        if self.ll and rows <= TARGET_MAX_ROWS:
             return self._linear_ll(x)
         if self.mxfp8 is not None:
             lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")

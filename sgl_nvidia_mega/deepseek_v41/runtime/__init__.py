@@ -141,6 +141,9 @@ SM107_DEFAULT_OFF_SLOTS = frozenset(
 # slot that needs sm107-only code goes here.
 SM107_ONLY_SLOTS = frozenset(
     {
+        # the Rubin attention TP8 path of a shared module: the target LM head on
+        # FlashInfer's low-latency MXFP8 GEMM
+        "target_lm_head_ll",
         # sm107 runner.build_hop(hop_a_start_trigger=)
         "hop_a_start_trigger",
         # sm107 moe/router_mma front + routed_expert_gemm.bind_front
