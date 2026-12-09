@@ -7,9 +7,10 @@ from functools import cache
 from typing import Any
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import (
     architecture,
@@ -51,6 +52,7 @@ def _consumer_args(slots, cap, aux):
 
 
 @cache
+@compile_factory
 def compile_consumer(
     nb,
     delta,
@@ -71,14 +73,17 @@ def compile_consumer(
         deadline_ns=deadline_ns,
     )
     args = _consumer_args(slots, cap, aux)
-    return cute.compile(kernel, *args, make_fake_stream(), options=f"--gpu-arch={arch}")
+    return cached_compile(
+        kernel, *args, make_fake_stream(), options=f"--gpu-arch={arch}"
+    )
 
 
 @cache
+@compile_factory
 def compile_aux_mixture(nb, slots, cap, arch):
     """``AuxMixture`` alone over a consumer's argument list."""
     args = _consumer_args(slots, cap, True)
-    return cute.compile(
+    return cached_compile(
         AuxMixture(nb), *args, make_fake_stream(), options=f"--gpu-arch={arch}"
     )
 
