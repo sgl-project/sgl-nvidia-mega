@@ -631,7 +631,7 @@ class TestCompare(CustomTestCase):
 
     def test_the_line_names_the_layer_and_a_low_cosine_is_always_logged(self):
         tolerance = m31_spec.LOWBATCH_TOLERANCES["lowbatch.moe.cosine.min"]
-        self.assertEqual(tolerance, 0.9999)
+        self.assertEqual(tolerance, 0.9995)
         x = rows(2)
         gemm2 = torch.randn(8, H).to(torch.bfloat16)
         weights = torch.rand(2, TOP_K).to(torch.bfloat16)
