@@ -293,10 +293,12 @@ class MegakernelDecode:
             return got
         slots = self.slot_plan[step.rows]
         if slots.mega or slots.moe_lowbatch:
-            want = want.next_token_logits.clone()
+            want = parity.clone(want.next_token_logits)
             got = self._forward(step, input_ids, positions, forward_batch)
             what = "target logits" if slots.mega else "lowbatch logits"
-            parity.log_parity(what, want, got.next_token_logits)
+            # A warm-up step's output holds no logits: nothing to compare.
+            if want is not None and got.next_token_logits is not None:
+                parity.log_parity(what, want, got.next_token_logits)
             return got
         want = (parity.clone(want.next_token_logits), parity.clone(want.hidden_states))
         got = self._forward(step, input_ids, positions, forward_batch)

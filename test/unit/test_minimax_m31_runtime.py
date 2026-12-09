@@ -623,6 +623,49 @@ class TestParity(CustomTestCase):
             self._run("0", rows=16, plan={16: LOWBATCH})
             self.assertTrue(seen and not any(seen))
 
+    def test_a_step_without_logits_on_a_tolerance_width_is_not_compared(self):
+        """A warm-up step's output holds no logits. On a width a tolerance slot
+        serves (mega's 8 rows, moe_lowbatch's up to 32) the step still runs both
+        forwards and returns the executor's output; it logs no tolerance line, as
+        there is nothing to compare. A step with logits on both sides logs one."""
+
+        def output(logits):
+            return SimpleNamespace(next_token_logits=logits, hidden_states=None)
+
+        for rows, slots in ((8, MEGA), (16, LOWBATCH), (32, LOWBATCH)):
+            logits = torch.ones(rows, 8)
+            for want, got, compared in (
+                (None, None, False),
+                (None, logits, False),
+                (logits, None, False),
+                (logits, logits, True),
+            ):
+                with self.subTest(rows=rows, want=want is None, got=got is None):
+                    built = m31_executor.MegakernelDecode(
+                        None, widths=(rows,), plan={rows: slots}, bound={}
+                    )
+                    original = Mock(return_value=output(want))
+                    mine = output(got)
+                    with (
+                        patch.object(built, "_forward", return_value=mine) as forward,
+                        patch.object(m31_parity, "log_parity") as log,
+                    ):
+                        out = built._with_parity(
+                            "1",
+                            Step(mode="target_verify", rows=rows),
+                            original,
+                            "ids",
+                            "positions",
+                            "fb",
+                        )
+                    self.assertIs(out, mine)
+                    original.assert_called_once_with("ids", "positions", "fb")
+                    forward.assert_called_once()
+                    self.assertEqual(log.call_count, int(compared))
+                    if compared:
+                        what = "target logits" if slots.mega else "lowbatch logits"
+                        self.assertEqual(log.call_args.args[0], what)
+
 
 # ------------------------------------------------------------------- the build
 
