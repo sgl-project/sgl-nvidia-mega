@@ -46,12 +46,14 @@ from . import (
     attn_half,
     experts,
     fold,  # verify_mk: the 212-CTA plans on fewer CTAs
+    geometry,  # verify_mk tp16
     full_half,
     library,
     moe_hops,
     qkv,
     schedule,
     schedule_attn,
+    schedule_fa,  # verify_mk tp16: ROWS
     schedule_full,
     schedule_moe_hops,
 )
@@ -74,7 +76,12 @@ IFLAG_QKV_HEADS_FIRST = 256
 #: ``kIFlagFaLateLight``: the last 64 FaAttn slots get 13 / 16 of an early slot's pages (all units keyed).
 IFLAG_FA_LATE_LIGHT = 512
 #: Checkpoint 64-row block of each heads-first block (q_0 .. q_15 | k_0 k_1 | v_0 v_1 | g_0 .. g_15).
-HEADS_FIRST_BLOCKS = [2 * h for h in range(16)] + [32, 33, 34, 35] + [2 * h + 1 for h in range(16)]
+# verify_mk tp16: q_0 .. q_7 | k_0 | v_0 | g_0 .. g_7 at 16 ranks (geometry)
+HEADS_FIRST_BLOCKS = (
+    [2 * h for h in range(geometry.Q_HEADS)]
+    + [2 * geometry.Q_HEADS + j for j in range(2 * geometry.KV_HEADS)]
+    + [2 * h + 1 for h in range(geometry.Q_HEADS)]
+)
 # ---- end one-launch full layer ----
 # ---- kPIFlags bits of the pre-wait, entry and issue options (msoMegakernel.cu kIFlagI2b*) ----
 #: With early x in: the CTA's leading attention-half units run before griddepcontrol.wait too.
@@ -202,13 +209,20 @@ def plan_moe_half(ctas: int = 212) -> schedule.Plan:
     m = schedule_moe_hops
     assert ctas == 212 and m.DEFAULT_ROW_UNITS == 4
     plan: schedule.Plan = [[] for _ in range(ctas)]
+    # verify_mk tp16: the pool / unpool / router units on the first CTAs of their groups (all of them at 8 ranks)
     for c in range(ctas):
         if c < m.UNPOOL_CTA0:
-            plan[c] += [("MhPool", c - m.POOL_CTA0), ("MoeExperts", c + 1)]
+            plan[c] += ([("MhPool", c - m.POOL_CTA0)] if c - m.POOL_CTA0 < m.POOL_UNITS else []) + [
+                ("MoeExperts", c + 1)
+            ]
         elif c < m.ROUTER_CTA0:
-            plan[c] += [("MoeExperts", 0), ("MhUnpool", c - m.UNPOOL_CTA0)]
+            plan[c] += [("MoeExperts", 0)] + (
+                [("MhUnpool", c - m.UNPOOL_CTA0)] if c - m.UNPOOL_CTA0 < m.UNPOOL_UNITS else []
+            )
         elif c < m.ROW_CTA0:
-            plan[c] += [("MhRouter", c - m.ROUTER_CTA0), ("MoeExperts", 0)]
+            plan[c] += ([("MhRouter", c - m.ROUTER_CTA0)] if c - m.ROUTER_CTA0 < m.ROUTER_UNITS else []) + [
+                ("MoeExperts", 0)
+            ]
         elif c < m.CLEAR_CTA0:
             u = c - m.ROW_CTA0
             plan[c] += [("MhH1", u), ("MoeExperts", 0), ("MhFinal", u), ("MhF1", u)]
@@ -257,11 +271,11 @@ def plan_moe_half_i2a(
         return plan
     if not router_split:
         return plan
-    for c in range(m.ROUTER_CTA0, m.ROW_CTA0):
+    for c in range(m.ROUTER_CTA0, m.ROUTER_CTA0 + m.ROUTER_UNITS):  # verify_mk tp16: ROUTER_UNITS
         e = c - m.ROUTER_CTA0
         assert plan[c][0] == ("MhRouter", e)
         plan[c][0] = ("MhRouter", router_unit(e, 0, True))
-    for e in range(32):
+    for e in range(m.ROUTER_UNITS):  # verify_mk tp16
         c = m.UNPOOL_CTA0 + e
         assert plan[c][0][0] == "MoeExperts"
         plan[c].insert(0, ("MhRouter", router_unit(e, 1, True)))
@@ -333,6 +347,7 @@ def full_layer_tables(
     moe = plan_moe_half_i2a(ctas, router_split, router_local)  # the router options
     plan = [a + m for a, m in zip(attn, moe)]
     if ghost:  # ghost units
+        assert geometry.RANKS == 8, "verify_mk tp16: the ghost plan is TEP8's"
         for c, u in GHOST_PLAN:
             assert plan[c][-1][0] == "MoeExperts"
             plan[c].append(("I2bGhost", u))
@@ -433,7 +448,7 @@ def plan_full_one(
             fin = fin_qkv + sa._spread(rest, schedule.QKV_BLOCKS - sa.FIN_QKV)
             owners = {c: b for b, c in enumerate(fin)}
         elif gates_after_fa:
-            merges = [c for c in range(min(ctas - late_ctas, 128)) if c not in set(fin_qkv)]
+            merges = [c for c in range(min(ctas - late_ctas, schedule_fa.ROWS)) if c not in set(fin_qkv)]
             fin_g = sa._spread(merges, schedule.QKV_BLOCKS - sa.FIN_QKV)
             owners = {c: b for b, c in enumerate(fin_qkv)}
             after = {c: sa.FIN_QKV + k for k, c in enumerate(fin_g)}
@@ -465,9 +480,9 @@ def plan_full_one(
 def ft_gate_blocks(heads_first: bool) -> List[int]:
     """The QkvSum unit (= weight block) of each gate head h: ``20 + h`` in the heads-first weight, else ``2 h + 1``."""
     return (
-        [schedule_attn.FIN_QKV + h for h in range(16)]
+        [schedule_attn.FIN_QKV + h for h in range(geometry.Q_HEADS)]  # verify_mk tp16: the rank's heads
         if heads_first
-        else [2 * h + 1 for h in range(16)]
+        else [2 * h + 1 for h in range(geometry.Q_HEADS)]
     )
 
 
@@ -489,7 +504,7 @@ def ft_drop_gate_sums(plan: schedule.Plan, heads_first: bool) -> schedule.Plan:
 
 # ---- FaMerge candidates on every CTA (an MSO_MK_LM bit-1 build: the row is the CTA's arrival ticket) ----
 #: FaMerge rows (8 tokens x 16 query heads); an ``MSO_MK_LM`` bit-1 build merges the first LM_ROWS tickets.
-LM_ROWS = 128
+LM_ROWS = schedule_fa.ROWS  # verify_mk tp16: 8 tokens x the rank's query heads
 
 
 def lm_ticket_plan(plan: schedule.Plan) -> schedule.Plan:
@@ -1335,16 +1350,18 @@ def moe_inputs_from_layer(layer, next_norm_weight: torch.Tensor, rank: int) -> M
     r = int(rank)
     router = ff.router.weight.data.float()
     router_full = router.contiguous() if router.shape[0] == 256 else None  # the rank-local router
+    # verify_mk tp16: the rank's slices (geometry: 32 / 512 / 1024 rows at 8 ranks, 16 / 256 / 512 at 16)
+    ne, npl, nup = geometry.LOCAL_EXPERTS, geometry.POOL_LOCAL, geometry.UNPOOL_LOCAL
     router = (
-        router[32 * r : 32 * r + 32].contiguous() if router.shape[0] == 256 else router.contiguous()
+        router[ne * r : ne * r + ne].contiguous() if router.shape[0] == 256 else router.contiguous()
     )
     pool = ff.pooler.weight.data
     pool = (
-        pool[512 * r : 512 * r + 512].contiguous() if pool.shape[0] == 4096 else pool.contiguous()
+        pool[npl * r : npl * r + npl].contiguous() if pool.shape[0] == 4096 else pool.contiguous()
     )
     unpool = ff.unpooler.weight.data
     unpool = (
-        unpool[1024 * r : 1024 * r + 1024].contiguous()
+        unpool[nup * r : nup * r + nup].contiguous()
         if unpool.shape[0] == 8192
         else unpool.contiguous()
     )
@@ -1401,20 +1418,23 @@ def moe_inputs_from_bf16_layer(
     ``next_norm_weight``: the next layer's pre-QKV norm weight, or (layer 61) the final norm's."""
     from . import bf16_experts
 
+    assert geometry.RANKS == 8, "verify_mk tp16: the BF16-expert layers are TEP8 only (z1 builds)"
     ff = layer.feed_forward
     r = int(rank)
     router = ff.router.weight.data.float()
     router_full = router.contiguous() if router.shape[0] == 256 else None
+    # verify_mk tp16: the rank's slices (geometry: 32 / 512 / 1024 rows at 8 ranks, 16 / 256 / 512 at 16)
+    ne, npl, nup = geometry.LOCAL_EXPERTS, geometry.POOL_LOCAL, geometry.UNPOOL_LOCAL
     router = (
-        router[32 * r : 32 * r + 32].contiguous() if router.shape[0] == 256 else router.contiguous()
+        router[ne * r : ne * r + ne].contiguous() if router.shape[0] == 256 else router.contiguous()
     )
     pool = ff.pooler.weight.data
     pool = (
-        pool[512 * r : 512 * r + 512].contiguous() if pool.shape[0] == 4096 else pool.contiguous()
+        pool[npl * r : npl * r + npl].contiguous() if pool.shape[0] == 4096 else pool.contiguous()
     )
     unpool = ff.unpooler.weight.data
     unpool = (
-        unpool[1024 * r : 1024 * r + 1024].contiguous()
+        unpool[nup * r : nup * r + nup].contiguous()
         if unpool.shape[0] == 8192
         else unpool.contiguous()
     )

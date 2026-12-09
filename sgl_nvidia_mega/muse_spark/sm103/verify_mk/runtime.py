@@ -19,12 +19,13 @@ The layers are given as facades (``facades``) that expose the attributes the ven
 from __future__ import annotations
 
 import contextlib
+import os
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from ..trtllm_ab93b78.megakernel import layer_mk, rl, serving
+from ..trtllm_ab93b78.megakernel import geometry, layer_mk, rl, serving  # verify_mk tp16: geometry
 from . import comm as sg_comm
 from . import kv
 
@@ -50,6 +51,14 @@ SGLANG_READS = {
 
 #: The served build of ``serving.DEFAULT_MODE`` reading SGLang's paged KV cache (the vendored library's ``_sg`` modes).
 MODE = serving.DEFAULT_MODE[: -len("_s4")] + "_sg_s4"
+#: The TP16 min-latency served build (Benjamin MINLAT-5 / MINK-6 / MINK-7, his TP16 c8 point), behind
+#: ``MUSE_VR_VERIFY_MK_MINLAT=1``: MINK-4's c2 FC2 head cap (library ``MK7_C2_TWINS``, with MINK-2's FaAttn phantom
+#: split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library ``MK6_KM_TWINS``). Unset: the served build
+#: above, unchanged (his 2P3D / 1P2D decode).
+MINLAT_ENV = "MUSE_VR_VERIFY_MK_MINLAT"
+if os.environ.get(MINLAT_ENV, "") == "1":
+    MODE = MODE[: -len("_sg_s4")] + "_mk4c2_sg_s4"
+    MODE = MODE.replace("_km8_", "_km456_", 1)
 ROWS = serving.ROWS
 HIDDEN = serving.HIDDEN
 
@@ -66,12 +75,13 @@ def sg_workspaces():
 
 
 def mapping_of(tp_rank: int, local_rank: int) -> SimpleNamespace:
-    """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP8 = EP8 group."""
+    """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP = EP group of the build's
+    ``geometry.RANKS`` (8, or 16 with ``MSO_MK_RANKS=16``)."""
     return SimpleNamespace(
         tp_rank=int(tp_rank),
         local_rank=int(local_rank),
-        tp_size=8,
-        moe_ep_size=8,
+        tp_size=geometry.RANKS,
+        moe_ep_size=geometry.RANKS,
         pp_size=1,
     )
 

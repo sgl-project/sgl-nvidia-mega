@@ -35,6 +35,10 @@ VENDOR = (
     Path(sgl_nvidia_mega.__file__).resolve().parent / "muse_spark/sm103/trtllm_ab93b78"
 )
 ROWS, HIDDEN = 8, 8192
+OC = HIDDEN // int(__import__("os").environ.get("MSO_MK_RANKS", "8"))  # verify_mk tp16: o_proj input / unpool columns
+KVH = 16 // int(__import__("os").environ.get("MSO_MK_RANKS", "8"))  # verify_mk tp16: KV heads a rank (2 / 1)
+QKVC = (2 * (OC // 64) + 2 * KVH) * 64  # verify_mk tp16: QKV columns a rank (2304 / 1152)
+RANKS = int(__import__("os").environ.get("MSO_MK_RANKS", "8"))  # verify_mk tp16: geometry.RANKS
 
 
 # ---- stand-ins for the vendored host code: the names verify_mk reads ----
@@ -59,8 +63,19 @@ class _Base:  # the vendored workspace classes verify_mk's subclasses extend
     pass
 
 
+def _real_geometry() -> dict:
+    """verify_mk tp16: the vendored ``geometry`` module (pure Python, no GPU) as it is, for the stand-in package."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_sm103_mk_geometry", VENDOR / "megakernel" / "geometry.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return {k: v for k, v in vars(mod).items() if not k.startswith("__")}
+
+
 def _vendor_modules() -> dict:
     return {
+        "geometry": _real_geometry(),
         "serving": dict(
             ServedMegakernel=_ServedMegakernel,
             DEFAULT_MODE="lean_icfpoxaft_rt16_ld479_ue10_et5_nb3_bh11_pb15_rp1_rl1_ah903_xp40_km8_lm2_s4",
@@ -78,15 +93,15 @@ def _vendor_modules() -> dict:
         ),
         "layer_mk": dict(
             HopWorkspace=_Base,
-            HEADS_FIRST_BLOCKS=[2 * h for h in range(16)]
-            + [32, 33, 34, 35]
-            + [2 * h + 1 for h in range(16)],
+            HEADS_FIRST_BLOCKS=[2 * h for h in range(OC // 64)]  # verify_mk tp16: the rank's heads
+            + list(range(2 * (OC // 64), 2 * (OC // 64) + 2 * KVH))
+            + [2 * h + 1 for h in range(OC // 64)],
             capture_layers=lambda: [1, 16, 30, 44, 59],
         ),
         "library": dict(KernelIo=lambda **kw: types.SimpleNamespace(**kw)),
-        "rl": dict(RlWorkspace=_Base, RANKS=8, COPY_BYTES=128 * 1024, apply=None),
+        "rl": dict(RlWorkspace=_Base, RANKS=RANKS, COPY_BYTES=RANKS * 16 * 1024, apply=None),
         "moe_hops": dict(
-            RANKS=8,
+            RANKS=RANKS,
             OUTPUTS={  # moe_hops.OUTPUTS
                 "MhOutRes1": ((ROWS, HIDDEN), torch.float32),
                 "MhOutRes2": ((ROWS, HIDDEN), torch.float32),
@@ -216,9 +231,9 @@ def server(mods, monkeypatch):
     rc = sys.modules["sglang.srt.runtime_context"]
     state = types.SimpleNamespace(
         par=types.SimpleNamespace(
-            tp_size=8,
-            moe_ep_size=8,
-            attn_tp_size=8,
+            tp_size=RANKS,  # verify_mk tp16: the build's TEP group (MSO_MK_RANKS)
+            moe_ep_size=RANKS,
+            attn_tp_size=RANKS,
             pp_size=1,
             tp_rank=3,
             moe_ep_rank=3,
@@ -628,8 +643,8 @@ def test_mapping(mods):
     assert (m.tp_rank, m.local_rank, m.tp_size, m.moe_ep_size, m.pp_size) == (
         5,
         1,
-        8,
-        8,
+        RANKS,
+        RANKS,
         1,
     )
     assert runtime.MODE.endswith("_lm2_sg_s4") and not hasattr(runtime, "CHECK_MODE")
@@ -826,16 +841,16 @@ def test_check_build(mods):
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_check_buffer_accepts_sglang_layout(mods, dtype):
-    mods.kv.check_buffer(torch.zeros(3 * 128, 2, 64, dtype=dtype))
+    mods.kv.check_buffer(torch.zeros(3 * 128, KVH, 64, dtype=dtype))
 
 
 @pytest.mark.parametrize(
     "buf",
     [
-        torch.zeros(256, 128, dtype=torch.uint8),  # flattened rows
-        torch.zeros(200, 2, 64, dtype=torch.uint8),  # not whole pages
-        torch.zeros(256, 2, 64, dtype=torch.bfloat16),  # BF16 cache
-        torch.zeros(256, 2, 128, dtype=torch.uint8)[:, :, :64],  # strided
+        torch.zeros(256, KVH * 64, dtype=torch.uint8),  # flattened rows
+        torch.zeros(200, KVH, 64, dtype=torch.uint8),  # not whole pages
+        torch.zeros(256, KVH, 64, dtype=torch.bfloat16),  # BF16 cache
+        torch.zeros(256, KVH, 128, dtype=torch.uint8)[:, :, :64],  # strided
     ],
 )
 def test_check_buffer_rejects(mods, buf):
@@ -845,7 +860,7 @@ def test_check_buffer_rejects(mods, buf):
 
 def test_placeholder(mods):
     pool, table = mods.kv.placeholder(torch.device("cpu"))
-    assert pool.shape == (1, 2, 32, 64) and pool.dtype == torch.float8_e4m3fn
+    assert pool.shape == (1, KVH, 32, 64) and pool.dtype == torch.float8_e4m3fn
     assert table.shape == (2, 1) and table.dtype == torch.int32
 
 
@@ -860,8 +875,8 @@ def test_tensor_map_calls(mods):
         lib=types.SimpleNamespace(msoMkSgKvTensorMap=FakeFn(encode))
     )
     k, v = (
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
     )
     try:
         mods.kv.tensor_maps(lib, k, v, swizzle64=True)
@@ -880,8 +895,8 @@ def test_layer_kv_fields(mods, monkeypatch):
         lambda lib, k, v, swizzle64: torch.zeros(256, dtype=torch.uint8),
     )
     k, v = (
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
     )
     table = torch.zeros(1, 4, dtype=torch.int32)
     swa = kv.LayerKv(None, k, v, table, sliding=True).fields()
@@ -980,9 +995,21 @@ MODIFIED = {
     "megakernel/attn_half.py",
     "megakernel/full_half.py",
     "megakernel/qkv.py",
+    # verify_mk tp16: the TEP group as MSO_MK_RANKS (geometry.py)
+    "megakernel/experts.py",
+    "megakernel/moe_hops.py",
+    "megakernel/rl.py",
+    "megakernel/schedule_attn.py",
+    "megakernel/schedule_fa.py",
+    "megakernel/schedule_moe_hops.py",
+    "megakernel/full_attention.py",
+    "megakernel/stages/experts_defs.cuh",
+    "megakernel/stages/fullAttentionConfig.cuh",
+    "megakernel/stages/moe_hops.cuh",
+    "megakernel/stages/moe_hops_layout.cuh",
 }
 #: sgl-nvidia-mega's own files in the vendored tree (not from TensorRT-LLM)
-ADDED = {"megakernel/fold.py"}
+ADDED = {"megakernel/fold.py", "megakernel/geometry.py"}
 
 
 def test_vendored_files_name_their_origin():

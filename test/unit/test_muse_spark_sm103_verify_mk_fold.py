@@ -13,6 +13,7 @@ import pytest
 
 from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import (
     fold,
+    geometry,
     layer_mk,
     library,
     qkv,

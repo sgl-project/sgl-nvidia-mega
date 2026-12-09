@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/rl.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """``rl``: the router logits by linearity through o_proj (no pool composites).
 
 The router logits of a MoE layer are linear in the residual ``r`` and the o_proj partials ``o_r``:
@@ -51,7 +51,7 @@ from typing import Callable, Dict, List, Tuple
 
 import torch
 
-from . import schedule
+from . import geometry, schedule  # verify_mk tp16: geometry
 
 #: ``kPIFlags`` bits (``msoMegakernel.cu`` kIFlagRl*; bits 52-55).
 IFLAG_RL_ORACLE_LG = 1 << 52
@@ -59,13 +59,14 @@ IFLAG_RL_RECORD = 1 << 53
 IFLAG_RL_ORACLE_POOL = 1 << 54
 IFLAG_RL_ON = 1 << 55
 
-RANKS = 8
+RANKS = geometry.RANKS  # verify_mk tp16: 8 / 16
 HIDDEN = 8192
 POOL_WIDTH = 4096
 EXPERTS = 256
-O_COLS = 1024
-#: rl units (``stages/moe_hops_layout.cuh`` kRl*): MhRouter's 64 row-split units, 4 experts each.
-UNITS = 64
+O_COLS = geometry.O_COLS  # verify_mk tp16: 1024 / 512
+#: rl units (``stages/moe_hops_layout.cuh`` kRl*): MhRouter's 64 row-split units, 4 experts each (verify_mk tp16: 32
+#: units of 8 experts at 16 ranks).
+UNITS = 2 * geometry.LOCAL_EXPERTS
 EXPERTS_PER_UNIT = EXPERTS // UNITS
 PART_BYTES = O_COLS * EXPERTS_PER_UNIT * 4
 UNIT_BYTES = 2 * PART_BYTES
@@ -208,7 +209,8 @@ def boundary_slices(
 
 def rl_unit_of(router_unit: int) -> int:
     """The rl unit of a row-split ``MhRouter`` unit code (``stages/moe_hops.cuh`` ``rlUnitOf``)."""
-    return (router_unit & 31) + 32 * ((router_unit >> 5) & 1)
+    n = geometry.LOCAL_EXPERTS  # verify_mk tp16
+    return (router_unit & (n - 1)) + n * ((router_unit >> 5) & 1)
 
 
 def partial_slices(
@@ -219,7 +221,8 @@ def partial_slices(
     for row in range(rows):
         for q in range(units):
             for t in range(threads):
-                out.append((t >> 7, (t >> 4) & 7, row, 64 * q + 4 * (t & 15)))
+                for j in range(RANKS // 8):  # verify_mk tp16: vector j from source (t / 16) % 8 + 8 j
+                    out.append((t >> 7, ((t >> 4) & 7) + 8 * j, row, 64 * q + 4 * (t & 15)))
     return out
 
 
@@ -251,7 +254,8 @@ def composites(
 
 def pack(m: torch.Tensor) -> torch.Tensor:
     """``m`` FP32 ``[256, 1024]`` as the units' part layout ``[64 units][4 j][256 threads][4]``: thread
-    ``t = 4 ks + e`` of unit ``i`` holds columns ``16 ks + 4 j .. + 3`` of expert ``4 i + e``."""
+    ``t = 4 ks + e`` of unit ``i`` holds columns ``16 ks + 4 j .. + 3`` of expert ``4 i + e`` (verify_mk tp16: at 16
+    ranks ``[256, 512]`` as ``[32 units][4 j][256 threads][4]``, ``t = 8 ks + e``, expert ``8 i + e``)."""
     assert tuple(m.shape) == (EXPERTS, O_COLS)
     v = m.reshape(UNITS, EXPERTS_PER_UNIT, O_COLS // 16, 4, 4)  # [i][e][ks][j][c]
     return v.permute(0, 3, 2, 1, 4).reshape(UNITS, 4, 256, 4).contiguous()

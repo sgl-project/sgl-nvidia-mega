@@ -39,7 +39,7 @@ from typing import Dict, List, Mapping, Optional, Sequence
 
 import torch
 
-from . import schedule
+from . import geometry, schedule  # verify_mk tp16: geometry
 
 SOURCE = Path(__file__).resolve().parent / "msoMegakernel.cu"
 LIBRARY_NAME = "musespark_open_megakernel"
@@ -1321,6 +1321,8 @@ SG_KV_DEFINES = ("-DMSO_MK_SG_KV=1", "-DMSO_MK_SG_PAGE=128", "-DMSO_MK_FA_VBOX=0
 _src = f"lean_{LM_K.format(rl=1)}_lm2_s4"
 assert _src[: -len("_s4")] + "_sg_s4" not in MODES, _src
 MODES[_src[: -len("_s4")] + "_sg_s4"] = tuple(MODES[_src]) + SG_KV_DEFINES
+#: the served build's name (verify_mk runtime.MODE without MUSE_VR_VERIFY_MK_MINLAT)
+SERVED_SG_MODE = _src[: -len("_s4")] + "_sg_s4"
 # ---- end verify_mk build ----
 
 #: Parameter block fields, in the order of ``mso_mk::Param``.
@@ -1575,6 +1577,7 @@ class Library:
             "msoMkStampSy",  # the poll probe's first word
             "msoMkInit",
             "msoMkAhPartBytes",
+            "msoMkRanks",  # verify_mk tp16: MSO_MK_RANKS
         ):
             getattr(lib, name).restype = ctypes.c_int
             getattr(lib, name).argtypes = []
@@ -1611,6 +1614,9 @@ class Library:
         self.qkv_slices = lib.msoMkQkvSlices()
         assert self.qkv_slices == (4 if mode.endswith("_s4") else 1), "compile mode mismatch"
         self.ctas = lib.msoMkCtas()
+        # verify_mk tp16: the build's TEP group is the host plans' (geometry.RANKS, MSO_MK_RANKS)
+        self.ranks = lib.msoMkRanks()
+        assert self.ranks == geometry.RANKS, f"library built for {self.ranks} ranks, host geometry {geometry.RANKS}"
         # ---- verify_mk: the QKV runs, counted apart from the CTAs (MSO_MK_QKV_RUNS; = ctas on sm_107a) ----
         self.qkv_runs = lib.msoMkQkvRuns()
         assert self.qkv_runs >= self.ctas, "every CTA holds at least one QKV run"
@@ -1693,7 +1699,7 @@ def _build(mode: str, verbose: bool = False) -> str:
 
     target = arch_target()
     path = load(
-        name=f"{LIBRARY_NAME}_sm{target}_{mode}",
+        name=f"{LIBRARY_NAME}_sm{target}_{mode}{geometry.BUILD_SUFFIX}",  # verify_mk tp16: _r16
         sources=[str(SOURCE)],
         extra_cuda_cflags=list(NVCC_FLAGS)
         + list(MODES[mode])
@@ -1701,7 +1707,9 @@ def _build(mode: str, verbose: bool = False) -> str:
             f"-gencode=arch=compute_{target},code=sm_{target}",
             f"-DMSO_MK_HEADERS={_headers_digest()}",
         ]
-        + list(ARCH_DEFINES[target]),  # verify_mk: the target's defines (none on sm_107a)
+        + list(ARCH_DEFINES[target])  # verify_mk: the target's defines (none on sm_107a)
+        # verify_mk tp16: the TEP group (absent at 8, so the TEP8 builds keep their flags)
+        + ([f"-DMSO_MK_RANKS={geometry.RANKS}"] if geometry.RANKS != 8 else []),
         is_python_module=False,
         verbose=verbose,
     )
@@ -1838,6 +1846,56 @@ class ParamBlock:
         self.keep = tuple(keep)
 
 
+class WeightTableMismatch(AssertionError):
+    """The device's unit weight copies disagree with the planner's regions (MEGA-7)."""
+
+
+def audit_weight_table(tables: schedule.Tables, wt: torch.Tensor) -> Dict[str, int]:
+    """MEGA-7 12-03: check the device weight table ``wt`` (int64 ``[ctas, MAX_ROLES, 3]`` = (src0, src1, n0 | n1 << 32),
+    filled by msoWeightTableKernel from ``unitWeights``, i.e. the bytes every entry / issue-point copy really moves)
+    against the plan ``tables`` it was built for.
+
+    Raises ``WeightTableMismatch`` unless, with the DEVICE byte counts in place of the planner's ``unit_bytes``, every
+    unit region is in bounds, 1 KiB aligned and overlaps only units that end before its issue point
+    (``schedule.validate``), and every (stage, unit) has one byte count on every CTA. A device count that differs from
+    the planner's ``unit_bytes`` raises too: the unit's code reads the planner's layout, so a short copy leaves stale
+    bytes and a long one lands outside its region. This is the check that would have caught the r16 AhOproj tile
+    (unitWeights hardcoded the TEP8 16-chunk tile; at TEP16 a tile is 8 chunks): every rank count, every stage, at
+    install, before a single launch. Dynamic units (their own code fills a fixed region) must have no weight copy.
+    Returns a census {stage: units checked}."""
+    n = wt[..., 2]
+    nbytes = (n & 0xFFFFFFFF) + ((n >> 32) & 0xFFFFFFFF)
+    dynamic = tables.dynamic or {}
+    dev: Dict = {}
+    bad: List[str] = []
+    census: Dict[str, int] = {}
+    for c, units in enumerate(tables.plan):
+        for i, (stage, unit) in enumerate(units):
+            d = int(nbytes[c, i])
+            census[stage] = census.get(stage, 0) + 1
+            if stage in dynamic:
+                if d != 0:
+                    bad.append(f"CTA {c} role {i} {stage}/{unit}: a dynamic unit with a {d} B weight copy")
+                continue
+            if dev.setdefault((stage, unit), d) != d:
+                bad.append(f"CTA {c} role {i} {stage}/{unit}: {d} B here, {dev[(stage, unit)]} B on another CTA")
+            if tables.unit_bytes is not None:
+                p = int(tables.unit_bytes(stage, unit))
+                if p != d:
+                    off = int(tables.smem[c, i])
+                    bad.append(f"CTA {c} role {i} {stage}/{unit}: device copies {d} B ({d:#x}), the planner placed "
+                               f"{p} B ({p:#x}) at {off:#x} (region end {off + p:#x}, device end {off + d:#x}, "
+                               f"smem_main {tables.smem_main:#x}, ranks {geometry.RANKS})")
+    if not bad:
+        try:
+            schedule.validate(tables, lambda st, u: dev.get((st, u), 0), tables.smem_main, dynamic)
+        except AssertionError as e:
+            bad.append(f"placement with the device byte counts: {e!r}")
+    if bad:
+        raise WeightTableMismatch(f"verify_mk weight table vs plan: {len(bad)} problem(s); first: " + "; ".join(bad[:6]))
+    return census
+
+
 class Megakernel:
     """One plan of the library: its role tables, shared by every parameter block made from it.
 
@@ -1919,6 +1977,13 @@ class Megakernel:
             assert rc == 0, f"msoMkWeightTable: CUDA error {rc}"
             blocks.append(ParamBlock(block, copy, stamp_buf, keep))
         torch.cuda.current_stream().synchronize()
+        # MEGA-7 12-03: the device's unit weight bytes (unitWeights, via msoWeightTableKernel) against the planner's
+        # placement, once per plan, before any launch (MSO_MK_AUDIT=0 skips it).
+        if not getattr(self, "_audited", False) and os.environ.get("MSO_MK_AUDIT", "1") != "0":
+            built = [b for b in blocks if b is not None]
+            if built:
+                audit_weight_table(self.tables, self.weight_table(built[0]).cpu())
+            self._audited = True
         return blocks
 
     def weight_table(self, block: ParamBlock) -> torch.Tensor:
@@ -2158,3 +2223,36 @@ def dump_timeline(
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w") as f:
         json.dump(dict(meta=meta, t0_ns=t0, ctas=ctas), f)
+
+
+# ---- MINLAT-5 12-03: MINK-2 FA phantom split in the SERVED build (MSO_MK_FA_PSPLIT=15, Q2: lpdrift .020 / passkey 9/9;
+# notes/handoffs/mink2.md s4). The served _sg_s4 mode itself carries the define (verify_mk runtime.MODE). ----
+# Merged tree (p2_mega): the served build itself stays as it is (the PD decode serves it); the define goes on the
+# MINK-7 twin below, which only verify_mk's MUSE_VR_VERIFY_MK_MINLAT=1 serves (Benjamin's TP16 tree served the same
+# defines: the served build + PSPLIT + MK7_C2).
+_m5_served = SERVED_SG_MODE
+M5_PSPLIT = ("-DMSO_MK_FA_PSPLIT=15",)
+# ---- end MINLAT-5 ----
+
+
+# ---- MINK-7 c2 served: MINK-4's c2 (stages/experts_defs.cuh MSO_MK_PF bit 4, C2 = 2; Q1) on the served _sg_s4 build and its check
+# twin (verify_mk runtime MODE / CHECK_MODE take them; notes/kernels/mink7.md s1). ----
+MK7_C2 = ("-DMSO_MK_PF=4", "-DMSO_MK_PF_C2=2")
+MK7_C2_TWINS = {}
+for _src in (_m5_served, _m5_served.replace("lean_", "check_", 1).replace("_rl1_", "_rl3_", 1)):
+    if _src in MODES:
+        _dst = _src[: -len("_sg_s4")] + "_mk4c2_sg_s4"
+        MODES[_dst] = tuple(MODES[_src]) + (M5_PSPLIT if _src == _m5_served else ()) + MK7_C2
+        MK7_C2_TWINS[_dst] = _src
+# ---- end MINK-7 c2 served ----
+
+
+# ---- MINK-6 d1ak: km456 twins of every ``_km8_`` build (FaAttn issuer path: stages km_patch.py; only -DMSO_MK_KM=8 -> 456; Q1) ----
+MK6_KM_TWINS = {}
+for _src in [k for k in MODES if "_km8_" in k]:
+    _dst = _src.replace("_km8_", "_km456_", 1)
+    assert list(MODES[_src]).count("-DMSO_MK_KM=8") == 1, _src
+    if _dst not in MODES:
+        MODES[_dst] = tuple("-DMSO_MK_KM=456" if f == "-DMSO_MK_KM=8" else f for f in MODES[_src])
+        MK6_KM_TWINS[_dst] = _src
+# ---- end MINK-6 d1ak ----

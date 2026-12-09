@@ -1,3 +1,5 @@
+# DRAFT-1-torch patched
+# DRAFT-1 patched
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``draft_candidates`` (env ``MUSE_VR_DRAFT_CANDIDATES=1``, default off).
@@ -184,7 +186,7 @@ def _module(world: int, pdl: bool):
 
     args = make_cpp_args(world, pdl)
     return load_jit(
-        "muse_vr_draft_candidates",
+        "muse_vr_draft_candidates_d1",
         *args,
         cuda_files=[str(_CUH)],
         cuda_wrappers=[
@@ -341,6 +343,8 @@ def _eligible(model, hidden: torch.Tensor):
         return "head/selector", None
     if sampling_topk._flashinfer_top_k is None:
         return "no shard top-k kernel", None
+    if getattr(model, "merge_candidates_fused", False):
+        return "rocm merged path", None
     if not (hidden.is_cuda and hidden.dim() == 2):
         return "hidden layout", None
     weight = getattr(lm_head, "weight", None)
@@ -354,12 +358,14 @@ def _eligible(model, hidden: torch.Tensor):
     tp = int(getattr(lm_head, "tp_size", 1))
     group = getattr(lm_head, "tp_group", None)
     if (
-        tp not in (2, 4, 8)
+        tp not in (2, 4, 8, 16)  # TP16 (the kernel is world-generic; Benjamin DRAFT-1)
         or group is None
         or int(getattr(group, "world_size", 0)) != tp
         or tp != int(d.get_parallel().tp_size)
     ):
         return "tensor-parallel size", None
+    if getattr(lm_head, "tp_group", group) is not group:  # 6b374a55 gathers on lm_head.tp_group
+        return "head group", None
     comm = getattr(group, "ca_comm", None)
     if (
         not isinstance(comm, CustomAllReduceV2)

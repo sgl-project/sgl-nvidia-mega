@@ -33,12 +33,18 @@ unit keeps its id: the same tiles are computed by the same code.
 
 from __future__ import annotations
 
+import os
+
 import logging
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import schedule
 
 logger = logging.getLogger(__name__)
+#: MEGA-5 (Benjamin, 1P2D decode sets ``rt``): critical-path-aware host choice (``_host_score(crit=...)``; ``1`` = ``r``).
+#: Only which CTA hosts a folded list changes; every unit keeps its stage, id and code, so the outputs are bitwise those
+#: of the default fold.
+CRIT_ENV = "MUSE_VR_VERIFY_MK_FOLD_CRIT"
 
 #: Stage rank of the merged order: a unit never waits for a unit of a higher rank (``_deps``). ``MhRouter`` is ranked
 #: before ``MhH1`` (the rl build: ``MhH1`` sums the rl units' partials) and is never folded onto a CTA with an ``MhH1``
@@ -111,7 +117,20 @@ def fit(tables: schedule.Tables, lib) -> schedule.Tables:
     if tables.ctas == lib.ctas:
         return tables
     assert tables.ctas > lib.ctas and tables.unit_bytes is not None, (tables.ctas, lib.ctas)
-    plan = fold_plan(tables.plan, lib.ctas)
+    crit = os.environ.get(CRIT_ENV, "").strip()
+    crit = "r" if crit == "1" else crit
+    if "t" in crit:
+        plan = fold_plan_split2(tables.plan, lib.ctas, crit)
+    elif "s" in crit:
+        plan = fold_plan_split(tables.plan, lib.ctas, crit)
+    else:
+        plan = fold_plan(
+            tables.plan,
+            lib.ctas,
+            choose_hosts(tables.plan, lib.ctas, crit=crit) if crit not in ("", "0") else None,
+        )
+    if crit not in ("", "0"):
+        logger.warning("[verify_mk fold] %s=%s: critical-path-aware hosts (%s)", CRIT_ENV, crit, _crit_census(plan))
     plan = spread_oproj(plan, tables.unit_bytes, tables.dynamic)
     for rl in (True, False):
         check_plan(plan, rl=rl, runs=tables.ctas)
@@ -121,6 +140,88 @@ def fit(tables: schedule.Tables, lib) -> schedule.Tables:
 # ---------------------------------------------------------------------------------------------------------------------
 # Folding
 # ---------------------------------------------------------------------------------------------------------------------
+def _split_row(part: Sequence[Tuple[str, int]]) -> List[List[Tuple[str, int]]]:
+    """A folded part with ``MhH1`` as two parts: its units ranked before ``MhH1`` (the QKV run and o_proj) and the rest
+    (``MhH1`` .. ``MhF1``, which must share a CTA: r' passes from ``MhH1(u)`` to ``MhF1(u)`` in shared memory)."""
+    if not any(st == "MhH1" for st, _ in part):
+        return [list(part)]
+    lo = [(st, u) for st, u in part if RANK[st] < RANK["MhH1"]]
+    hi = [(st, u) for st, u in part if RANK[st] >= RANK["MhH1"]]
+    return [p for p in (lo, hi) if p]
+
+
+def fold_plan_split(plan: schedule.Plan, ctas: int, crit: str) -> schedule.Plan:
+    """MEGA-5 ``CRIT_ENV`` rule ``s``: ``fold_plan`` with every folded row list split in two (``_split_row``), so its
+    ``MhH1`` / ``MhFinal`` / ``MhF1`` can sit on a CTA without ``MhPool`` while its QKV run and o_proj take a host the
+    default rule would pick. Parts are placed (the ``MhH1`` parts first, then heaviest first) on the feasible host with the lowest
+    ``_host_score(crit)``, judged against the host's list with the parts already placed on it; a host takes at most one
+    part with a QKV run and at most one with ``MhH1``; never the publisher CTA (``ctas - 1``). Every unit keeps its stage
+    and id (as ``fold_plan``)."""
+    v_ctas = len(plan)
+    assert v_ctas > ctas
+    parts: List[List[Tuple[str, int]]] = []
+    for v in range(ctas, v_ctas):
+        parts.extend(_split_row(_folded_part(plan[v])))
+    # the MhH1 parts first (their hosts are the fewest), then the heaviest first
+    order = sorted(range(len(parts)), key=lambda i: (not any(st == "MhH1" for st, _ in parts[i]), -_cost(parts[i]), i))
+    kept = sorted(u for c in range(ctas) for st, u in plan[c] if st == "FaAttn")
+    slot = {u: s for s, u in enumerate(kept)}
+    cur = [[("FaAttn", slot[u]) if st == "FaAttn" else (st, u) for st, u in plan[c]] for c in range(ctas)]
+    has_run = [False] * ctas
+    has_h1 = [False] * ctas
+    for i in order:
+        part = parts[i]
+        pn = {st for st, _ in part}
+        run, h1 = "QkvRun" in pn, "MhH1" in pn
+        cands = [c for c in range(ctas - 1)
+                 if not (run and has_run[c]) and not (h1 and has_h1[c]) and _feasible(cur[c], part)]
+        assert cands, f"no host for folded part {part}"
+        best = min(cands, key=lambda c: (_host_score(cur[c], part, crit), c))
+        cur[best] = merge(cur[best], part)
+        has_run[best] = has_run[best] or run
+        has_h1[best] = has_h1[best] or h1
+    return cur
+
+
+def fold_plan_split2(plan: schedule.Plan, ctas: int, crit: str) -> schedule.Plan:
+    """MEGA-5 ``CRIT_ENV`` rule ``t``: the hosts of ``choose_hosts(crit)`` for every folded list's units ranked up to
+    ``AhOproj`` (so every QKV run, gate sum and o_proj unit sits where the whole list would), and two moves:
+    * a row list's ``MhH1`` / ``MhFinal`` / ``MhF1`` onto a CTA without ``MhPool``, ``MhRouter`` or ``MhH1`` (the
+      pool then no longer waits behind ``MhH1``'s ``rlFinalize``);
+    * a router list's ``MhRouter`` unit onto a CTA without ``MhRouter`` or ``MhH1`` (it merges after the host's
+      attention and o_proj units, so the early-critical rule does not apply), which frees its list's host for a row
+      part.
+    Placement: the ``MhH1`` parts first, then the router units, each on the feasible host with the lowest
+    ``_host_score(crit)`` against the host's list as it stands; never the publisher CTA (``ctas - 1``)."""
+    v_ctas = len(plan)
+    assert v_ctas > ctas
+    hosts = choose_hosts(plan, ctas, crit=crit)
+    kept = sorted(u for c in range(ctas) for st, u in plan[c] if st == "FaAttn")
+    slot = {u: s for s, u in enumerate(kept)}
+    cur = [[("FaAttn", slot[u]) if st == "FaAttn" else (st, u) for st, u in plan[c]] for c in range(ctas)]
+    late: List[List[Tuple[str, int]]] = []
+    for v in range(ctas, v_ctas):
+        part = _folded_part(plan[v])
+        names = {st for st, _ in part}
+        cut = RANK["MhH1"] if "MhH1" in names else RANK["MhRouter"] if "MhRouter" in names else None
+        lo = [(st, u) for st, u in part if cut is None or RANK[st] < cut]
+        hi = [] if cut is None else [(st, u) for st, u in part if RANK[st] >= cut]
+        if lo:
+            cur[hosts[v]] = merge(cur[hosts[v]], lo)
+        if hi:
+            late.append(hi)
+    late.sort(key=lambda p: (not any(st == "MhH1" for st, _ in p), -_cost(p)))
+    for part in late:
+        pn = {st for st, _ in part}
+        cands = [c for c in range(ctas - 1)
+                 if not ({st for st, _ in cur[c]} & ({"MhH1", "MhRouter"} | ({"MhPool"} if "MhH1" in pn else set())))
+                 and _feasible(cur[c], part)]
+        assert cands, f"no host for folded part {part}"
+        best = min(cands, key=lambda c: (_host_score(cur[c], part, crit + "s"), c))
+        cur[best] = merge(cur[best], part)
+    return cur
+
+
 def _ranks(units: Sequence[Tuple[str, int]]) -> List[int]:
     out, r = [], 0
     for st, _ in units:
@@ -208,19 +309,41 @@ def _feasible(host: Sequence[Tuple[str, int]], other: Sequence[Tuple[str, int]])
 _EARLY_CRITICAL = ("XSsq", "AhQkvFin", "QkvSum", "AhSwaAttn")
 
 
-def _host_score(host: Sequence[Tuple[str, int]], part: Sequence[Tuple[str, int]]) -> float:
+def _host_score(host: Sequence[Tuple[str, int]], part: Sequence[Tuple[str, int]], crit: str = "") -> float:
     """Lower is better: the host's work, far more for a host with an early critical unit, a little more for a host
-    whose unit after the experts would delay the folded list's MhFinal / MhF1."""
+    whose unit after the experts would delay the folded list's MhFinal / MhF1.
+
+    ``crit`` (MEGA-5, ``CRIT_ENV``): a string of rule letters.
+    * ``r``: +50 for a folded router list on a host that already runs an ``MhRouter`` unit. The two rl units run back
+      to back on one CTA (stamps: the second ends ~3.3 us after the others), and every rank's ``MhH1`` waits in
+      ``rlFinalize`` for the last rl partial, so one doubled CTA delays the logits, the pool and the experts' X.
+    * ``s``: the row lists are split (``fold_plan_split``); here, +50 for a part with ``MhH1`` on a host with
+      ``MhPool`` (the pool unit would wait behind ``MhH1``'s ``rlFinalize``), and no early-critical penalty for a part
+      whose units all rank after ``AhOproj`` (they merge behind the host's attention units).
+    """
     hn, pn = {st for st, _ in host}, {st for st, _ in part}
     score = _cost(host)
-    if hn & set(_EARLY_CRITICAL):
+    # rule s: a part whose units all rank after o_proj cannot run ahead of the host's early critical units
+    late_part = "s" in crit and all(RANK[st] > RANK["AhOproj"] for st in pn)
+    if hn & set(_EARLY_CRITICAL) and not late_part:
         score += 100.0
     if "MhUnpool" in hn and pn & {"MhFinal", "MhF1"}:
         score += 2.0
+    if "r" in crit and "MhRouter" in hn and "MhRouter" in pn:
+        score += 50.0
+    if "s" in crit and "MhH1" in pn and "MhPool" in hn:
+        score += 50.0
     return score
 
 
-def choose_hosts(plan: schedule.Plan, ctas: int) -> Dict[int, int]:
+def _crit_census(plan: schedule.Plan) -> str:
+    """CTAs with two rl units, and with an ``MhH1`` unit ahead of an ``MhPool`` unit (the log line of ``CRIT_ENV``)."""
+    two_rl = sum(1 for units in plan if sum(1 for st, _ in units if st == "MhRouter") >= 2)
+    h1_pool = sum(1 for units in plan if {"MhH1", "MhPool"} <= {st for st, _ in units})
+    return f"CTAs with two MhRouter units: {two_rl}; with MhH1 and MhPool: {h1_pool}"
+
+
+def choose_hosts(plan: schedule.Plan, ctas: int, crit: str = "") -> Dict[int, int]:
     """Folded list ``v >= ctas`` -> its host CTA (< ctas, at most one folded list each). The heaviest folded lists first,
     each onto the feasible host with the lowest ``_host_score``; never the experts' publisher CTA (``ctas - 1``, it
     runs the routing for every CTA)."""
@@ -231,7 +354,7 @@ def choose_hosts(plan: schedule.Plan, ctas: int) -> Dict[int, int]:
         part = _folded_part(plan[v])
         cands = [c for c in free if _feasible(plan[c], part)]
         assert cands, f"no host for virtual CTA {v}: {plan[v]}"
-        best = min(cands, key=lambda c: (_host_score(plan[c], part), c))
+        best = min(cands, key=lambda c: (_host_score(plan[c], part, crit), c))
         out[v] = best
         free.remove(best)
     return out

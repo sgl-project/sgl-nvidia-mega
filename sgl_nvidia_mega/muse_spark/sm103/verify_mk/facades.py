@@ -34,7 +34,7 @@ import torch
 import torch.distributed as dist
 
 from ..trtllm_ab93b78.megakernel import experts as mk_experts
-from ..trtllm_ab93b78.megakernel import layer_mk, moe_hops, qkv
+from ..trtllm_ab93b78.megakernel import geometry, layer_mk, moe_hops, qkv  # verify_mk tp16: geometry
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -48,9 +48,9 @@ SGLANG_READS = {
 }
 
 LAYERS = 62
-RANKS = 8
-LOCAL = mk_experts.EXPERTS // RANKS  # experts per rank (EP8)
-QKV_ROWS = 2304
+RANKS = geometry.RANKS  # verify_mk tp16: the TP = EP group (MSO_MK_RANKS, 8 / 16)
+LOCAL = mk_experts.EXPERTS // geometry.EP  # experts per rank (EP8: 32, EP16: 16)
+QKV_ROWS = geometry.QKV_ROWS  # 2304 / 1152
 #: stack key -> SGLang's parameter on ``MuseSpark1xFp4Experts``
 STACK_PARAMS = (
     ("w3_w1_weight", "gate_up_proj"),
@@ -318,7 +318,7 @@ def fill_expert_stacks(
     layers: List[SimpleNamespace], group: dist.ProcessGroup, rank: int
 ) -> Dict[str, float]:
     """The three-window stacks and scalars of layers 1-60 (collective over ``group``, SGLang's TP device group, where
-    rank r holds experts ``[32 r, 32 r + 32)``). Returns the memory record (GiB)."""
+    rank r holds experts ``[LOCAL r, LOCAL r + LOCAL)``). Returns the memory record (GiB)."""
     world = dist.get_world_size(group)
     assert world == RANKS and dist.get_rank(group) == rank
     peers = {d: dist.get_global_rank(group, (rank + d) % RANKS) for d in (-2, -1, 1, 2)}
@@ -353,8 +353,9 @@ def fill_expert_stacks(
             ]
         for req in dist.batch_isend_irecv(ops):
             req.wait()
+        _rebind_megamoe(ex)
         # the scalars: every rank's weight scales, and the input scales' maxima over all 256 experts
-        ws13 = ex.gate_up_proj_weight_scale_2.float()  # [32, 2]: gate (w1), up (w3)
+        ws13 = ex.gate_up_proj_weight_scale_2.float()  # [LOCAL, 2]: gate (w1), up (w3)
         ws2 = ex.down_proj_weight_scale_2.float().reshape(LOCAL)
         gathered = torch.empty(RANKS, LOCAL, 3, dtype=torch.float32, device=ws13.device)
         dist.all_gather_into_tensor(
@@ -387,5 +388,6 @@ def fill_expert_stacks(
         ).check()
     torch.cuda.synchronize()
     grown = (torch.cuda.memory_allocated() - before) / 2**30
-    # the replicas only (two windows of 864 MiB per layer) when SGLang's old expert tensors were freed
-    return dict(grown_gib=grown, expected_gib=2 * 0.84375 * (LAYERS - 2))
+    # the replicas only (two windows of LOCAL x 27 MiB per layer: 864 MiB at EP8) when SGLang's old expert tensors were
+    # freed
+    return dict(grown_gib=grown, expected_gib=2 * 0.84375 * (LOCAL / 32) * (LAYERS - 2))

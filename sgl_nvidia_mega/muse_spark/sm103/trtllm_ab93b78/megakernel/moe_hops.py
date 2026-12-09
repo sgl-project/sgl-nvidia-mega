@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/moe_hops.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """The MoE-side hops of a decoder layer as megakernel stages over the 8 ranks of a TEP8 group
 (``stages/moe_hops.cuh``, plan in ``schedule_moe_hops.py``).
 
@@ -34,9 +34,9 @@ from typing import Dict, List, Optional, Sequence
 
 import torch
 
-from . import library, qkv, schedule_moe_hops
+from . import geometry, library, qkv, schedule_moe_hops  # verify_mk tp16: geometry
 
-RANKS = 8
+RANKS = geometry.RANKS  # verify_mk tp16: 8 / 16
 HIDDEN = 8192
 POOL_WIDTH = 4096
 EXPERTS = 256
@@ -247,7 +247,7 @@ class MoeHopWorkspace:
         from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 
         assert copies == 3, "the F2' / arena clear rule needs three copies"
-        assert comm.Get_size() == RANKS, "built for a group of 8"
+        assert comm.Get_size() == RANKS, f"built for a group of {RANKS}"
         self.arena_bytes = arena_bytes(lib)  # the arena copy of the build's ``nb`` level
         self.fz_bytes = fz_bytes(lib)  # the build's ``fz`` block per copy, after the copies
         self.copies = copies
@@ -332,9 +332,13 @@ class LayerWeights:
         """The GEMV weights in the kernel's packed order (``qkv.pack_bf16``) and the boundary coefficients per
         boundary unit (``pack_coef``), once per row-unit count."""
         if self.packed.get("row_units") != row_units_:
-            assert self.router.dtype == torch.float32 and tuple(self.router.shape) == (32, HIDDEN)
-            assert tuple(self.pool.shape) == (512, HIDDEN) and tuple(self.unpool.shape) == (
-                1024,
+            # verify_mk tp16: the rank's slices (32 / 512 / 1024 rows at 8 ranks, 16 / 256 / 512 at 16)
+            assert self.router.dtype == torch.float32 and tuple(self.router.shape) == (
+                geometry.LOCAL_EXPERTS,
+                HIDDEN,
+            )
+            assert tuple(self.pool.shape) == (geometry.POOL_LOCAL, HIDDEN) and tuple(self.unpool.shape) == (
+                geometry.UNPOOL_LOCAL,
                 POOL_WIDTH,
             )
             for t in (self.alpha1, self.beta1, self.alpha2, self.beta2):

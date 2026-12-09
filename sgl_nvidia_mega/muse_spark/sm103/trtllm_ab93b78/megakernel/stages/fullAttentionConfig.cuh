@@ -14,10 +14,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
+// Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
 // ../../LICENSE.tensorrt_llm):
 // tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/stages/fullAttentionConfig.cuh
-// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 
 // Shapes and shared-memory layout of the full-attention stages (fullAttention.cuh); host and device. Included by
 // msoMegakernel.cu inside namespace mso_mk, after kSmemMain.
@@ -26,14 +26,21 @@ namespace fa
 {
 constexpr int kD = 64;
 constexpr int kPage = 32;
-constexpr int kHkv = 2;
+constexpr int kHkv = 2; // the unit's two KV-head row blocks (TMEM lanes 64 h + ...; ring parts) -- structural
 constexpr int kG = 8;
-constexpr int kHq = kHkv * kG;
+// ---- verify_mk tp16: the rank's real heads (MSO_MK_RANKS). At TEP16 a rank holds one KV head (8 query heads): the
+// unit keeps its two-head structure and block h = 1 is a phantom: its Q rows are zeros (no poll), its K / V boxes are
+// the TMA map's out-of-bounds zero fill (the map is one head wide), its step rows are zeros and never reach the pool,
+// and its output rows are not stored. TEP8: kHkvR = kHkv, every statement as before. ----
+constexpr int kHkvR = kRankKvHeads;             // real KV heads (2 / 1)
+constexpr int kHq = kHkvR * kG;                 // real query heads (16 / 8)
+static_assert(kHkvR == 1 || kHkvR == kHkv, "one or two real KV heads");
 constexpr int kRows = 128;                      // TMEM lanes = query rows of both KV heads
-constexpr int kQkvCols = 2 * (kHq + kHkv) * kD; // 2304: [q_0 | g_0 | ... | q_15 | g_15 | k_0 | k_1 | v_0 | v_1]
-constexpr int kKCol = 2 * kHq * kD;             // 2048
-constexpr int kVCol = kKCol + kHkv * kD;        // 2176
-constexpr int kOutCols = kHq * kD;              // 1024
+constexpr int kQkvCols = 2 * (kHq + kHkvR) * kD; // 2304 / 1152: [q_0 | g_0 | ... | q_15 | g_15 | k_0 | k_1 | v_0 | v_1]
+constexpr int kKCol = 2 * kHq * kD;             // 2048 / 1024
+constexpr int kVCol = kKCol + kHkvR * kD;       // 2176 / 1088
+constexpr int kOutCols = kHq * kD;              // 1024 / 512
+// ---- end verify_mk tp16 ----
 #ifndef MSO_MK_FA_RING
 #define MSO_MK_FA_RING 16
 #endif
@@ -82,6 +89,12 @@ static_assert(MSO_MK_FA_RC == 16 || MSO_MK_FA_RC == 32, "MSO_MK_FA_RC: 16 or 32"
 //        all of them up front: fewer registers live across the statement, the same MMAs in the same order.
 // bit 64: with 8, one PV statement for every tile, a tail tile's included: MMA q is predicated on q < np (the tile's
 //        pages), as the per-MMA path issues it, so the issuer's path has no branch over a tail path.
+// bit 128 (MINK-6): qkTile's step-page patch check as bit 16's one compare per tile, without bit 16's QK statement
+//        (so with MSO_MK_FA_PSPLIT bit 1, which keeps the per-MMA QK path): the per-page loop and its patch body run
+//        only on a tile with a page at or past the first new page; the same pages are patched.
+// bit 256 (MINK-6): with MSO_MK_FA_PSPLIT bit 1, QK(t)'s four MMAs (the per-MMA path's j = 0, 1, 4, 5: Q_hi then
+//        Q_lo, K steps 0 and 1 of K atom 0, the first one overwriting) and its s_full commit as one statement with
+//        one elect.sync and one code copy for every slot (kmQk4p). Not with bits 2 / 16.
 // Numerics contract: value-identical by construction. The same MMAs (same A / B operands, instruction descriptors and
 // accumulate flags) are issued by the same lane (lane 0 of the converged issuer warp, as elect.sync picks it for the
 // per-MMA statements) in the same order with the same commits after them, and the same pages are patched; only the
@@ -90,7 +103,7 @@ static_assert(MSO_MK_FA_RC == 16 || MSO_MK_FA_RC == 32, "MSO_MK_FA_RC: 16 or 32"
 #ifndef MSO_MK_KM
 #define MSO_MK_KM 0
 #endif
-static_assert((MSO_MK_KM & ~127) == 0, "MSO_MK_KM: bits 1, 2, 4, 8, 16, 32 and 64");
+static_assert((MSO_MK_KM & ~511) == 0, "MSO_MK_KM: bits 1, 2, 4, 8, 16, 32, 64, 128 and 256");
 static_assert((MSO_MK_KM & 64) == 0 || (MSO_MK_KM & 8) != 0, "MSO_MK_KM: bit 64 extends the bit 8 statement");
 static_assert((MSO_MK_KM & 32) == 0 || (MSO_MK_KM & 24) != 0, "MSO_MK_KM: bit 32 shapes the bit 8 / 16 statements");
 static_assert((MSO_MK_KM & 9) != 9 && (MSO_MK_KM & 18) != 18, "MSO_MK_KM: bit 8 replaces bit 1, bit 16 replaces bit 2");
@@ -185,7 +198,7 @@ static_assert(kRegionBytes <= kSmemMain, "full-attention region exceeds the unit
 constexpr float kSmScaleLog2 = 1.4426950408889634f / 8.0f; // log2(e) / sqrt(64)
 constexpr float kPre = 4.0f; // P is formed against m - 2^4 (log2 units): P <= 2^8 before the E4M3 rounding
 constexpr float kTau = 4.0f; // m is raised only when the tile max exceeds it by more than 2^4 (log2 units)
-constexpr int kMergeUnits = kRows;
+constexpr int kMergeUnits = kTok * kHq; // verify_mk tp16: (token, real query head) rows (128 / 64)
 // Instruction descriptors (kind::f8f6f4, E4M3 x E4M3 -> F32, M = 128, N = 128): QK with A and B K-major; PV with B
 // MN-major.
 constexpr uint32_t kIdescQk = (1u << 4) | ((128u >> 3) << 17) | ((128u >> 4) << 24);

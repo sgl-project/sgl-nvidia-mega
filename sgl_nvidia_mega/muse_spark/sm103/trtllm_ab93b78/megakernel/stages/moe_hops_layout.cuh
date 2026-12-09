@@ -14,10 +14,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
+// Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
 // ../../LICENSE.tensorrt_llm):
 // tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/stages/moe_hops_layout.cuh
-// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 
 // The MoE-side hops of a decoder layer (stages/moe_hops.cuh): shapes, the per-copy layout of the multicast workspace
 // and of the stages' local arena, the clear-unit geometry. Included inside namespace mso_mk by msoMegakernel.cu, in
@@ -44,7 +44,7 @@
 #error MSO_MK_MH_FMA must be 0 (no contraction), 1 (fma(a, r, b v)) or 2 (fma(b, v, a r))
 #endif
 
-constexpr int kMhRanks = 8;
+constexpr int kMhRanks = kRanks; // verify_mk tp16: MSO_MK_RANKS (8 / 16)
 constexpr int kMhExperts = 256;
 constexpr int kMhLocalExperts = kMhExperts / kMhRanks;
 constexpr int kMhPoolWidth = 4096;                    // pooled width (expert hidden)
@@ -272,9 +272,11 @@ static_assert(kMhClearSpan % kMhClearUnits == 0 && kMhClearUnitBytes % 16 == 0, 
 // slab (MhRouter's region): the A part W_R diag(gamma_a) over the rank's residual columns [1024 rank, +1024), then the
 // D part D_r = W_R diag(gamma_b) W_o,r over the rank's o_proj input, both FP32. The workspace (per copy): the A and the
 // B partials [8 source ranks][8 rows][256 experts] FP32, every word kEmpty until its producer stores it.
-constexpr int kRlUnits = 2 * kMhLocalExperts;                  // 64
-constexpr int kRlExpertsPerUnit = kMhExperts / kRlUnits;       // 4
-constexpr int kRlOCols = 1024;                                 // a rank's o_proj input width and residual K slice
+constexpr int kRlUnits = 2 * kMhLocalExperts;                  // 64 (32 at 16 ranks)
+constexpr int kRlExpertsPerUnit = kMhExperts / kRlUnits;       // 4 (8 at 16 ranks)
+constexpr int kRlEShift = kRlExpertsPerUnit == 4 ? 2 : 3;      // verify_mk tp16: log2 kRlExpertsPerUnit
+static_assert(kRlExpertsPerUnit == 1 << kRlEShift, "rl experts a unit: 4 or 8");
+constexpr int kRlOCols = kRankOCols;                           // a rank's o_proj input width and residual K slice
 constexpr int kRlPartBytes = kRlOCols * kRlExpertsPerUnit * 4; // 16 KiB
 constexpr int kRlUnitBytes = 2 * kRlPartBytes;                 // 32 KiB
 static_assert(kRlUnitBytes == kMhRouterUnitBytes && kRlOCols * kMhRanks == 8192, "an rl unit takes MhRouter's region");

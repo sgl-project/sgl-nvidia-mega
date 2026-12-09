@@ -25,6 +25,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from . import geometry  # verify_mk tp16
+
 #: Stage codes (``mso_mk::Stage``).
 STAGES: Dict[str, int] = {
     "QkvRun": 1,
@@ -81,9 +83,10 @@ ISSUE_NONE = -2
 #: Region alignment of the placement.
 REGION_ALIGN = 1024
 
-#: QKV geometry (``mso_mk::kQkv*``): [2304, 8192] in 144 tiles of 16 rows x 128 chunks of 64 columns.
+#: QKV geometry (``mso_mk::kQkv*``): [2304, 8192] in 144 tiles of 16 rows x 128 chunks of 64 columns (verify_mk
+#: tp16: [1152, 8192] in 72 tiles at 16 ranks, ``geometry``).
 HIDDEN = 8192
-QKV_ROWS = 2304
+QKV_ROWS = geometry.QKV_ROWS
 CHUNK_COLS = 64
 BF16_BLOCK = 2048
 CHUNKS_PER_ROW = HIDDEN // CHUNK_COLS

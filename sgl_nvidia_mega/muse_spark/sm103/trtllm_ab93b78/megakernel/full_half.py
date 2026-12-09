@@ -75,7 +75,7 @@ class FullHalf:
         )
         self.mk = library.Megakernel(self.lib, self.ws_f, self.tables, timeout_ms=timeout_ms)
         dev = self.ws_f.arena.device
-        n = full_attention.ROWS * 16 * self.units
+        n = full_attention.ROWS * full_attention.Q_HEADS * self.units  # verify_mk tp16: (token, query head) rows
         # Single-reader partial slots: kEmpty between launches.
         self.part_o = torch.full(
             (n * full_attention.HEAD_DIM // 2,), -0.0, dtype=torch.float32, device=dev

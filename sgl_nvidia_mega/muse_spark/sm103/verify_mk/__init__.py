@@ -38,6 +38,7 @@ backend's verify-graph metadata: ``SGLANG_MIRRORS`` lists that SGLang code with 
 from __future__ import annotations
 
 import logging
+import os  # msfp: _count_engagement reads MUSE_VR_VERIFY_MK_ENGAGE_EVERY (main dropped this import with the dev switches)
 from types import SimpleNamespace
 from typing import Callable, List
 
@@ -135,6 +136,7 @@ SGLANG_MIRRORS = {
 logger = logging.getLogger(__name__)
 
 NAME = "verify_mk"  # env MUSE_VR_VERIFY_MK
+ENGAGE_EVERY = "MUSE_VR_VERIFY_MK_ENGAGE_EVERY"  # msfp: rank 0 logs the engagement count every N verify forwards [1000]
 # SGLang's install_megakernel at its original location; sgl_compat resolves where the installed SGLang has it
 TARGET = "sglang.srt.megakernels.runtime.install_megakernel"
 LAYERS = 62
@@ -199,9 +201,14 @@ def refusals(lm) -> List[str]:
     sizes = dict(
         tp=par.tp_size, ep=par.moe_ep_size, attn_tp=par.attn_tp_size, pp=par.pp_size
     )
-    if sizes != dict(tp=8, ep=8, attn_tp=8, pp=1):
+    # verify_mk tp16: the build's TEP group (MSO_MK_RANKS, 8 by default or 16; geometry is read at import)
+    from ..trtllm_ab93b78.megakernel import geometry
+
+    ranks = geometry.RANKS
+    if sizes != dict(tp=ranks, ep=ranks, attn_tp=ranks, pp=1):
         reasons.append(
-            f"parallelism {sizes} (the kernel runs TP8 = EP8, no attention DP, no PP)"
+            f"parallelism {sizes} (the kernel runs TP{ranks} = EP{ranks} with MSO_MK_RANKS={ranks}, no attention DP, "
+            "no PP)"
         )
     elif (
         par.moe_ep_rank != par.tp_rank
@@ -297,7 +304,12 @@ def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
     )
     taps = _wrap_taps(lm, mk)
     _wrap_layers(lm, mk, taps)
+    from . import rwp  # msfp MEGA-4: replica-window placement on the stock multi-request verify steps
+
+    if rwp.enabled():  # main has no compare mode (his MUSE_VR_VERIFY_MK_COMPARE=0 -> not compare is always true)
+        _phase(comm, rank, "rwp", lambda: rwp.install(layers, rank))
     capture_tail_hooks.append(_capture_check(mk))
+    _count_engagement(mk, rank)
     lm.__dict__["_verify_mk"] = (
         mk  # not an nn.Module attribute: nothing joins the state dict
     )
@@ -349,6 +361,8 @@ def _phase(comm, rank: int, what: str, fn: Callable):
 def _wrap_layers(lm, mk, taps=None) -> None:
     """Instance ``forward`` of layers 0..60 (``MuseSpark1xDecoderLayer.forward``'s arguments and result); ``taps``: the
     state of ``_wrap_taps``, which layer 0 tells whether this forward runs the kernel."""
+    from . import rwp as _rwp
+
     first = lm.layers[0]
     original0 = first.forward
 
@@ -356,6 +370,16 @@ def _wrap_layers(lm, mk, taps=None) -> None:
         ran = mk.begin_sg(forward_batch, positions, stream, attn_input)
         if taps is not None:
             taps.on = bool(ran)
+        _rwp.arm(forward_batch, ran, positions.shape[0])  # msfp MEGA-4 (a no-op unless installed)
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and not torch.cuda.is_current_stream_capturing()
+        ):  # msfp: an eager verify forward (the capture's warm-ups, or a batch no graph takes)
+            eng = mk.__dict__.setdefault("engage", _Engage())
+            if ran:
+                eng.eager_kernel += 1
+            else:
+                eng.eager_stock += 1
         return original0(positions, stream, attn_input, forward_batch)
 
     first.forward = layer0_forward
@@ -453,5 +477,71 @@ def _capture_check(mk) -> Callable:
                 raise RuntimeError(
                     f"[verify_mk] the one-request verify graph would run layers 1-60 stock: {mk.last_refusal}"
                 )
+            # msfp: a warm-up or the capture bound the kernel (a later refusal still raises above)
+            mk.__dict__.setdefault("engage", _Engage()).graph_ok = True
 
     return check
+
+
+class _Engage:
+    """msfp: verify-forward counts. A graph replay runs no Python, so the count is taken where SGLang replays: a
+    target-verify replay of one request runs the one-request verify graph, which ``_capture_check`` guarantees holds the
+    kernel's launches for layers 1-60 (a refusal there fails the boot)."""
+
+    def __init__(self):
+        self.graph_ok = False  # the one-request verify graph was captured with the kernel
+        self.graph_bs1 = 0  # one-request verify graph replays: the kernel ran
+        self.graph_other = 0  # verify graph replays of more requests (stock layers)
+        self.eager_kernel = 0  # eager verify forwards on the kernel (the capture's warm-ups)
+        self.eager_stock = 0  # eager verify forwards on the stock layers
+
+
+def _count_engagement(mk, rank: int) -> None:
+    """msfp: count target-verify forwards that run the kernel, for the launcher's engage check. Every rank logs its
+    first kernel replay; rank 0 logs the totals every ``MUSE_VR_VERIFY_MK_ENGAGE_EVERY`` verify forwards [1000]:
+    ``[verify_mk] rank 0: engaged on E of T target-verify forwards (graph bs1 E, graph bs>1 G, eager K kernel / S stock)``.
+    Host-only (a few attribute reads per replay); nothing is added to the graphs."""
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+
+    eng = mk.__dict__.setdefault("engage", _Engage())
+    every = max(1, int(os.environ.get(ENGAGE_EVERY, "") or 1000))
+    original = DecodeCudaGraphRunner.execute
+    if getattr(original, "_verify_mk_engage", False):
+        return
+
+    def execute(self, forward_batch, *args, **kwargs):
+        out = original(self, forward_batch, *args, **kwargs)
+        if forward_batch.forward_mode.is_target_verify() and not getattr(
+            self.model_runner, "is_draft_worker", False
+        ):
+            if forward_batch.batch_size == 1 and eng.graph_ok:
+                eng.graph_bs1 += 1
+                if eng.graph_bs1 == 1:
+                    key = getattr(self, "_replay_graph_key", None)
+                    logger.info(
+                        "[verify_mk] rank %d: engaged: first one-request verify graph replay (graph key %s %s): "
+                        "layers 1-60 run as the kernel",
+                        rank,
+                        getattr(key, "size", "?"),
+                        getattr(key, "attention_variant", "?"),
+                    )
+            else:
+                eng.graph_other += 1
+            total = eng.graph_bs1 + eng.graph_other + eng.eager_stock
+            if rank == 0 and total % every == 0:
+                logger.info(
+                    "[verify_mk] rank 0: engaged on %d of %d target-verify forwards (graph bs1 %d, graph bs>1 %d, "
+                    "eager %d kernel / %d stock)",
+                    eng.graph_bs1,
+                    total,
+                    eng.graph_bs1,
+                    eng.graph_other,
+                    eng.eager_kernel,
+                    eng.eager_stock,
+                )
+        return out
+
+    execute._verify_mk_engage = True
+    DecodeCudaGraphRunner.execute = execute

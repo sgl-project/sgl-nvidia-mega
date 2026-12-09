@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/schedule_moe_hops.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """Host plan of the MoE-side hop stages (``stages/moe_hops.cuh``): which CTA runs which unit, in which order.
 Pure Python (no GPU).
 
@@ -26,11 +26,17 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-from . import schedule
+from . import geometry, schedule  # verify_mk tp16: geometry
 
-POOL_UNITS = 64
-UNPOOL_UNITS = 64
-ROUTER_UNITS = 32
+# verify_mk tp16: the unit counts follow the rank's slices (pool 2 x 512 / 16 x 2, unpool 1024 / 16, router 32 at 8
+# ranks; 32, 32, 16 at 16); the CTA groups keep their TEP8 bases and sizes (``*_GROUP``), the units on the first CTAs
+# of each group.
+POOL_UNITS = 2 * geometry.POOL_LOCAL // 16
+UNPOOL_UNITS = geometry.UNPOOL_LOCAL // 16
+ROUTER_UNITS = geometry.LOCAL_EXPERTS
+POOL_GROUP = 64
+UNPOOL_GROUP = 64
+ROUTER_GROUP = 32
 ROW_UNITS = 32
 CLEAR_UNITS = 20
 POOL_UNIT_BYTES = 64 * schedule.BF16_BLOCK
@@ -42,9 +48,9 @@ DEFAULT_ROW_UNITS = 4
 
 #: First CTA of each group.
 POOL_CTA0 = 0
-UNPOOL_CTA0 = POOL_CTA0 + POOL_UNITS
-ROUTER_CTA0 = UNPOOL_CTA0 + UNPOOL_UNITS
-ROW_CTA0 = ROUTER_CTA0 + ROUTER_UNITS
+UNPOOL_CTA0 = POOL_CTA0 + POOL_GROUP
+ROUTER_CTA0 = UNPOOL_CTA0 + UNPOOL_GROUP
+ROW_CTA0 = ROUTER_CTA0 + ROUTER_GROUP
 CLEAR_CTA0 = ROW_CTA0 + ROW_UNITS
 assert CLEAR_CTA0 + CLEAR_UNITS == 212
 

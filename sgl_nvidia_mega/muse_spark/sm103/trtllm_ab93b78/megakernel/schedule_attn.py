@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/schedule_attn.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """Host planner of the attention-half megakernel (``stages/attnHalf.cuh``): one launch per sliding-window layer from
 the QKV projection to the hop1 slot. Pure Python (no GPU), tested on the CPU.
 
@@ -26,15 +26,15 @@ from __future__ import annotations
 
 from typing import List, Sequence
 
-from . import schedule
+from . import geometry, schedule  # verify_mk tp16: geometry
 
 #: Stage geometry (``stages/attnHalf.cuh``).
-KV_HEADS = 2
+KV_HEADS = geometry.KV_HEADS  # verify_mk tp16: 2 / 1
 ATTN_BLOCKS = 33
 ATTN_UNITS = KV_HEADS * ATTN_BLOCKS
 FIN_UNITS = schedule.QKV_BLOCKS
 O_TILES = 512
-O_TILE_BYTES = 16 * schedule.BF16_BLOCK
+O_TILE_BYTES = (geometry.O_COLS // 64) * schedule.BF16_BLOCK  # verify_mk tp16: 16 rows x the rank's o_proj input
 ENTRY_OFF = 178176
 ENTRY_BYTES = 8192
 SCRATCH_OFF = 98304
@@ -45,8 +45,9 @@ DYNAMIC = {
 }
 #: The CTAs that take three o_proj tiles (88 x 3 + 124 x 2 = 512).
 THREE_TILE_CTAS = 88
-#: QkvFin units of the q, k and v blocks (heads-first packed order: q_0..q_15 | k_0 k_1 | v_0 v_1 | g_0..g_15).
-FIN_QKV = 20
+#: QkvFin units of the q, k and v blocks (heads-first packed order: q_0..q_15 | k_0 k_1 | v_0 v_1 | g_0..g_15; verify_mk
+#: tp16: q_0..q_7 | k_0 | v_0 | g_0..g_7 at 16 ranks).
+FIN_QKV = geometry.Q_HEADS + 2 * geometry.KV_HEADS
 #: The first gate tile of a K slice in the heads-first order.
 GATE_TILE0 = FIN_QKV * schedule.QKV_TILES_PER_BLOCK
 #: The last CTAs of the grid, which start last: under PDL behind the served boundary kernel (64 CTAs) they wait for
@@ -70,7 +71,7 @@ def oproj_unit(first_tile: int, tiles: int) -> int:
 #: ``stages/attnHalf.cuh`` ``kAhOMaxTiles``: a 4-tile unit (128 KiB of weights) only on a CTA without an attention
 #: unit (whose scratch starts at ``SCRATCH_OFF``).
 MAX_O_TILES = 4
-assert MAX_O_TILES * O_TILE_BYTES > SCRATCH_OFF
+assert MAX_O_TILES * O_TILE_BYTES > SCRATCH_OFF or geometry.RANKS == 16  # verify_mk tp16: 64 KiB fits anywhere
 
 
 def _oproj_counts(
@@ -91,6 +92,13 @@ def _oproj_counts(
     hosts = [c for c in range(ctas) if not merge[c]]
     four_ok = [c for c in hosts if not attn[c]]
     n4 = O_TILES - 3 * len(hosts)
+    if n4 < 0 and geometry.RANKS == 16:
+        # verify_mk tp16: 32 merging CTAs leave more hosts than 3 tiles each need: 3 on as many CTAs without an
+        # attention unit as needed, 2 on the rest
+        n3 = O_TILES - 2 * len(hosts)
+        assert 0 <= n3 <= len(four_ok), (n3, len(four_ok))
+        three = set(_spread(four_ok, n3))
+        return [0 if merge[c] else (3 if c in three else 2) for c in range(ctas)]
     assert 0 <= n4 <= len(four_ok), (n4, len(four_ok))
     four = set(_spread(four_ok, n4))
     return [0 if merge[c] else (4 if c in four else 3) for c in range(ctas)]

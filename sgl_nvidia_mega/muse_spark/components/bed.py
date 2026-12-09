@@ -102,13 +102,80 @@ def file_sha256(relpath: str) -> str | None:
         return None
 
 
-def sha_ok(got: str | None, want) -> bool:
-    """``want``: one sha256 hex digest, or a tuple of the digests of every validated release of that source; a tuple
-    entry ``"absent"`` accepts a release that does not have the source at all (a reference the component does not
-    import, removed upstream)."""
+def _sha_ok_strict(got: str | None, want) -> bool:
     if got is None:
         return not isinstance(want, str) and "absent" in want
     return got == want if isinstance(want, str) else got in want
+
+
+# --- msfp (MEGA-1) extra pins -------------------------------------------------------------------------------------
+# MUSE_VR_EXTRA_PINS=<json file>: {"<our sha256>": {"relpath": ..., "replaces": [pinned sha256, ...],
+#   "components": {component module name: [MUSE_VR_* names that must be unset]} (or a list), "requires_off": [...],
+#   "reason": ...}}
+# A digest listed there is accepted in place of a pin only when (a) the pin being checked lists one of "replaces"
+# (same source, reviewed revision), (b) the calling component is in "components", and (c) none of "requires_off" is
+# enabled (the re-pin covers only the reviewed sub-features). Every acceptance and refusal is recorded in the
+# engagement JSON under "repins".
+_repins: list[dict] = []
+
+
+@functools.lru_cache(maxsize=1)
+def _extra_pins() -> dict:
+    p = os.environ.get("MUSE_VR_EXTRA_PINS", "")
+    if not p:
+        return {}
+    try:
+        with open(p) as f:
+            d = json.load(f)
+        return {k: v for k, v in d.items() if not k.startswith("_")}
+    except (OSError, ValueError) as e:
+        logger.warning("muse_vr_plugin: cannot read MUSE_VR_EXTRA_PINS=%s (%s)", p, e)
+        return {}
+
+
+def _caller_component() -> str:
+    import sys
+
+    f = sys._getframe(1)
+    while f is not None:
+        m = f.f_globals.get("__name__", "")
+        if m.startswith("sgl_nvidia_mega.muse_spark.") and not m.endswith(".components.bed"):
+            return m.rsplit(".", 1)[-1]
+        f = f.f_back
+    return "?"
+
+
+def sha_ok(got: str | None, want) -> bool:
+    """``want``: one sha256 hex digest, or a tuple of the digests of every validated release of that source; a tuple
+    entry ``"absent"`` accepts a release that does not have the source at all (a reference the component does not
+    import, removed upstream). msfp: also accepts a reviewed MUSE_VR_EXTRA_PINS re-pin (see above)."""
+    if _sha_ok_strict(got, want):
+        return True
+    ex = _extra_pins().get(got or "")
+    if not ex:
+        return False
+    wants = (want,) if isinstance(want, str) else tuple(want)
+    comp = _caller_component()
+    why = None
+    if not set(wants) & set(ex.get("replaces", ())):
+        why = "pin-not-replaced"
+    elif comp not in ex.get("components", ()):
+        why = "component-not-covered"
+    else:
+        comps = ex.get("components", ())
+        req = list(ex.get("requires_off", ())) + (list(comps.get(comp, ())) if isinstance(comps, dict) else [])
+        on = [n for n in req if enabled(n)]
+        if on:
+            why = "unreviewed-subfeature-on:" + ",".join(on)
+    rec = dict(component=comp, relpath=ex.get("relpath"), ours=(got or "")[:16], accepted=why is None,
+               why=why or ex.get("reason", ""), pinned=sha_label(want))
+    with _lock:
+        if rec not in _repins:
+            _repins.append(rec)
+            _dump()
+    if why is not None:
+        logger.warning("muse_vr_plugin: extra pin for %s refused for %s (%s)", ex.get("relpath"), comp, why)
+    return why is None
 
 
 def sha_label(want) -> str:
@@ -144,6 +211,7 @@ def _dump() -> None:
                     "t": time.time(),
                     "installs": _installs,
                     "counts": _counts,
+                    "repins": _repins,
                 },
                 f,
                 indent=1,

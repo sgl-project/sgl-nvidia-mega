@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/schedule_fa.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """Host planner of the megakernel's full-attention stages (``stages/fullAttention.cuh``). Pure Python (no GPU).
 
 Every CTA ``c < units`` runs the attention unit ``c`` first (its shared-memory region is written from kernel entry on,
@@ -15,10 +15,10 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
-from . import schedule
+from . import geometry, schedule  # verify_mk tp16: geometry
 
-#: Rows of the decode step (tokens x query heads of one rank) = merge units.
-ROWS = 128
+#: Rows of the decode step (tokens x query heads of one rank) = merge units (verify_mk tp16: 64 at 16 ranks).
+ROWS = 8 * geometry.Q_HEADS
 PAGE = 32
 #: ``fa::kMaxUnitPages``: pages one attention unit can hold the block ids of.
 MAX_UNIT_PAGES = 256

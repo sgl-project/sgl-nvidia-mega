@@ -102,6 +102,8 @@ COMPONENTS = (
     "prefill_qkn",
     "kv_draftwin",
     "draft_topk",
+    "selector_fused",  # before selector_proj_overlap, so that one's build_lattice hook wraps this one's
+    "selector_proj_overlap",
     "draft_head_lt",
     "verify_topk_sample",  # last: its hooks wrap the other components' hooks
 )
@@ -252,7 +254,8 @@ def _engage_warp_redux_volatile() -> bool:
 
 def _settings_present() -> bool:
     """Whether some component setting (a MUSE_VR_* variable other than the loader's own) is present."""
-    _infra = {"MUSE_VR_PLUGIN_SITE", "MUSE_VR_ENGAGE_DIR", "MUSE_VR_PLUGIN_DISABLE"}
+    # MUSE_VR_MSFP (the msfp plugins) alone engages neither sgl_compat nor sgl_shims: see muse_spark/msfp
+    _infra = {"MUSE_VR_PLUGIN_SITE", "MUSE_VR_ENGAGE_DIR", "MUSE_VR_PLUGIN_DISABLE", "MUSE_VR_MSFP"}
     return any(k.startswith("MUSE_VR_") and k not in _infra for k in os.environ)
 
 
@@ -265,6 +268,11 @@ def register_all() -> dict[str, bool]:
     global _registered
     if _registered is not None:
         return _registered
+    # The msfp plugins register first: as separate SGLang plugins their hooks were registered before this package's
+    # (their entry points sat ahead of it on PYTHONPATH), so hooks on a shared target wrap in the same order.
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    msfp.register_all()
     if _state["engaged"] is None:
         from . import bed, sgl_compat
 
