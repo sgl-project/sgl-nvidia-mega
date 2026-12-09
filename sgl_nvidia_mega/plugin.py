@@ -34,10 +34,16 @@ SPECS = (
         "sgl_nvidia_mega.minimax_m31.spec:SPEC",
     ),
     ("DSparkMiniMaxDraftModel", "sgl_nvidia_mega.minimax_m31.draft:SPEC"),
+    # Qwen3.8: the executor owns the target's and the MTP draft's forward.
+    ("Qwen4ExpForConditionalGeneration", "sgl_nvidia_mega.qwen3_8.spec:SPEC"),
+    ("Qwen4ExpForCausalLMMTP", "sgl_nvidia_mega.qwen3_8.spec:DRAFT_SPEC"),
     # Kimi K3.1: the DFlash target verify step and the sparse decode step
     ("KimiK31ForConditionalGeneration", "sgl_nvidia_mega.kimi_k31.spec:SPEC"),
-    # the Kimi K3.1 DFlash2 draft: its decoder layers on the megakernel chain
+    # the Kimi K3.1 DFlash drafts: their decoder layers on the megakernel chain. Both
+    # architectures share SGLang's DFlash backbone (DFlashDraftModel.forward); they differ
+    # only in the proposal head (selector, or the Domino transformer corrector).
     ("DFlash2DraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
+    ("DFlash2DominoDraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
 )
 
 # Test only: with SGLANG_NVIDIA_MEGAKERNEL_PARITY_SORT_TOPK=1, the composition check
@@ -76,6 +82,11 @@ def register() -> None:
             return
     for architecture, path in SPECS:
         megakernels.register(architecture=architecture, path=path)
+    # DeepSeek-V4.1: the KV layout it takes for one-request serving, chosen at
+    # argument resolution when the user leaves it unset
+    from sgl_nvidia_mega.deepseek_v41 import serving
+
+    serving.register()
     # Muse Spark's kernels hook SGLang's own forward rather than replacing a
     # whole step; each is opt-in and default off, so this is a no-op unless a
     # MUSE_VR_* switch is set.
