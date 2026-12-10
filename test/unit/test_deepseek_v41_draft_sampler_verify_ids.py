@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """SGLang hands the DSpark draft steps its verify ids buffer only where the factory says
 it takes it (``takes_verify_ids``); the flag must hold where build_steps takes it."""
 
