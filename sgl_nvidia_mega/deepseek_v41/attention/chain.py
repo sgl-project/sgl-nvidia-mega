@@ -1122,10 +1122,13 @@ def wo_a(
 
 
 def wo_b_wide(attn, rows: int) -> bool:
-    """wo_b's TP-partial runs on the low-latency GEMM's wide tile at these rows (9-48,
-    where the shape has a wide tactic) in place of SGLang's MXFP8 GEMM: a numerics
-    change (the low-latency kernel's K order; bitwise with its row-tile path)."""
-    return attn.wo_b.bias is None and (
+    """Slot attn_wo_b_wide: wo_b's TP-partial runs on the low-latency GEMM's wide tile
+    at these rows (9-48, where the shape has a wide tactic) in place of SGLang's MXFP8
+    GEMM: a numerics change (the low-latency kernel's K order; bitwise with its
+    row-tile path)."""
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+
+    return "attn_wo_b_wide" in SLOTS and attn.wo_b.bias is None and (
         wide_tactic(attn.wo_b, rows) is not None
     )
 

@@ -103,6 +103,10 @@ DEFAULT_ON_SLOTS = (
     "engram_gate_fuse",
     "draft_lm_head_bf16",
     "attn_qnorm_defer",
+    # attn_wo_b_wide: with attn, wo_b's TP-partial past 8 rows on the low-latency GEMM's
+    # wide tile where the shape has a wide tactic, in place of SGLang's MXFP8 GEMM (the
+    # low-latency kernel's K order: a numerics change)
+    "attn_wo_b_wide",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -144,6 +148,8 @@ SM107_ONLY_SLOTS = frozenset(
         # the Rubin attention TP8 path of a shared module: the target LM head on
         # FlashInfer's low-latency MXFP8 GEMM
         "target_lm_head_ll",
+        # sm107 mxfp8_ll.linear_wide (chain.wide_tactic)
+        "attn_wo_b_wide",
         # sm107 runner.build_hop(hop_a_start_trigger=)
         "hop_a_start_trigger",
         # sm107 moe/router_mma front + routed_expert_gemm.bind_front
@@ -204,6 +210,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "attn_compressor_fast",
         "engram_gate_fuse",
         "attn_qnorm_defer",
+        "attn_wo_b_wide",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -617,6 +624,7 @@ def slot_reasons() -> list[str]:
         ("router_2stage_quant", "gate_route_quant"),
         ("hop_a_batch2", "hop_a"),
         ("attn_qkv_a", "attn"),
+        ("attn_wo_b_wide", "attn"),
         ("attn_indexer", "attn"),
         ("attn_indexer_narrow", "attn_indexer"),
         ("attn_indexer_fused", "attn_indexer"),
