@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Adapted from an internal DSV4.1 Rubin tree's python/sglang/kernels/ops/layernorm/qkv_norm_store.py
-# (Apache-2.0), itself over SGLang's rmsnorm_mxfp8 and its fused_k_norm_rope_flashmla
+# Over SGLang's rmsnorm_mxfp8 and its fused_k_norm_rope_flashmla
 # (python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh, Apache-2.0, SGLang Team).
 """The q-LoRA norm + MXFP8 of ``q_norm_quant.rmsnorm_mxfp8`` and the window KV store of
-SGLang's ``fused_k_norm_rope_flashmla`` (V4 layout) in one launch (QKV_NORM_STORE, from
-internal DSV4.1 Rubin work; chain.ChainOps ``qkv_norm_store``): programs [0, GQ) are
+SGLang's ``fused_k_norm_rope_flashmla`` (V4 layout) in one launch (QKV_NORM_STORE;
+chain.ChainOps ``qkv_norm_store``): programs [0, GQ) are
 ``_rmsnorm_mxfp8_kernel``'s programs, programs [GQ, GQ + M) each store one row's KV.
 Both halves are bitwise their standalone kernels: the q half keeps Triton's layout and op
 sequence (8 warps), the KV half the CUDA kernel's (256 threads x 2 values, fma partials,
@@ -19,8 +18,8 @@ newest tile, which holds all of them, after its wait (``swa_head_after_wait``, r
 ``chain.stores_window_early``). The window's other tiles and every other reader of this
 step's rows see them through the PDL waits.
 
-``kv_store_fp8`` launches the KV programs alone (KV_STORE_EARLY_TRIGGER, from internal
-work; chain.ChainOps ``kv_store``, 6-8 rows): the window KV store where the q norm runs
+``kv_store_fp8`` launches the KV programs alone (KV_STORE_EARLY_TRIGGER;
+chain.ChainOps ``kv_store``, 6-8 rows): the window KV store where the q norm runs
 apart, bitwise SGLang's store, with the same entry trigger and the same pairing.
 SGLang's store lets its dependents launch only after its loads and norm."""
 

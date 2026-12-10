@@ -39,8 +39,8 @@
 // `trigger` places the dependents' launch: kTriggerAfterWrite once the selection is
 // written and fenced, so one that reads it before its own wait sees it (in a captured
 // graph a stream join is a programmatic edge too); kTriggerBeforeWrite just before it is
-// written; kTriggerAfterWait right after the grid-dependency wait (TOPK_SMALL_EARLY_TRIGGER,
-// from internal work: every dependent reads the selection after its own wait).
+// written; kTriggerAfterWait right after the grid-dependency wait (TOPK_SMALL_EARLY_TRIGGER:
+// every dependent reads the selection after its own wait).
 //
 // Variant macros: RS_CLUSTER (CTAs per row), RS_TILES (tiles per CTA) and
 // RS_SMEM_BYTES (the launcher's dynamic shared memory); RS_QUERY_AFTER_WAIT (1: the

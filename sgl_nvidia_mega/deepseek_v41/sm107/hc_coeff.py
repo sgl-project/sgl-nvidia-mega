@@ -12,7 +12,7 @@ then SGLang's reduce + Sinkhorn over the partials, with the bits of the pair
 - split (``dsv41_hc_partials`` + ``dsv41_hc_sinkhorn``, the wider calls): the
   slices' CTAs store their partials and exit, and a one-warp CTA per row, launched
   under them by PDL, runs the reduce + Sinkhorn once they are done, as the pair's
-  Triton kernel does (15-19% less time than the pair at 12-48 rows, alone). The
+  Triton kernel does (faster than the pair at 12-48 rows, alone). The
   slices hold their SMs (shared memory and tensor memory a co-running GEMM's CTA
   cannot share) only for the GEMM; the tail's CTAs use no shared memory and fit
   beside any other kernel's.
@@ -211,8 +211,8 @@ class HcCoeff:
                 # from their predecessor's trigger, keeping the GEMMs that run beside
                 # the coefficients off 16 SMs. In the L0 chains (hop -> coefficients
                 # beside the FFN or the attention front, 9-48 rows) this launch is
-                # never behind the pair it replaces; under PDL it was 1.3 us/layer
-                # behind at 24 rows.
+                # never behind the pair it replaces; under PDL it was behind at
+                # 24 rows.
                 pdl=False,
             )
             launch(

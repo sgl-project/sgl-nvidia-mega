@@ -35,8 +35,8 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""The q-LoRA norm deferred into the two low-latency MXFP8 GEMMs around it (QNORM_DEFER,
-from internal DSV4.1 Rubin work; chain.ChainOps ``qnorm_defer``).
+"""The q-LoRA norm deferred into the two low-latency MXFP8 GEMMs around it (QNORM_DEFER;
+chain.ChainOps ``qnorm_defer``).
 
 Problem. Each attention layer runs ``wqkv_a`` (FlashInfer ``cutedsl_low_latency`` MXFP8 GEMM), then a q norm kernel
 (``rmsnorm_mxfp8``: row RMS, times gamma, MXFP8 quantization), then ``wq_b``. The norm is a separate kernel and a

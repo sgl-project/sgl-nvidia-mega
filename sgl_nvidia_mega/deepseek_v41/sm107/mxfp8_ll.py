@@ -174,7 +174,6 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic | RunnerTactic] = {
     (107, 576, 5120, 64): (128, 9, 1, 4),
     # attention TP8's target LM-head shard (slot target_lm_head_ll; vocab 129280 / 8):
     # best offered tactic at 1, 4, 6 and 8 rows, 8 weight copies streaming past L2
-    # (9.0 us vs 9.1-9.3 for the next ones)
     (107, 16160, 5120, 1): (128, 12, 1, 1),
     (107, 16160, 5120, 2): (128, 12, 1, 1),
     (107, 16160, 5120, 4): (128, 12, 1, 1),

@@ -447,7 +447,7 @@ DRAFT_SLOTS = frozenset(
 # target_lm_head_xload: with target_lm_head_mxfp8, the stream's build that brings the rows
 # of x in as 16-byte loads all issued before their shared stores, so the first MMAs wait one
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
-# attn_qnorm_defer (QNORM_DEFER, from internal DSV4.1 Rubin work): with attn_qkv_a, at 1-8
+# attn_qnorm_defer (QNORM_DEFER): with attn_qkv_a, at 1-8
 # rows in the target's layers without an indexer, where wqkv_a's tactic splits K 4 or 8
 # (sm107/attention/qnorm_defer.py, ahead of attn_q_cluster / attn_q_norm_gemm), wqkv_a's
 # epilogue writes MXFP8(q gamma) and the rows' sums of squares and wq_b's scales its rows

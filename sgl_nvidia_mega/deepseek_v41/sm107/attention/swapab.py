@@ -23,8 +23,8 @@ HEAD_DIM = 512
 COMBINE_EARLY_TRIGGER = True
 SOFTMAX_SCALE = HEAD_DIM**-0.5
 # Rubin (VR200), 16 local heads: swap-AB beats FlashMLA's legacy sparse decode at 25-48 rows
-# (bench, PDL latency form, per call: -51/-49/-47/-20% at 30/36/42/48 rows, both ~1e-3 rel vs
-# FP32), so the target step takes it to 48 rows (the draft keeps chain.SWAPAB_MAX_ROWS)
+# (per call, PDL latency form; both within 1e-3 of FP32), so the target step takes it to 48
+# rows (the draft keeps chain.SWAPAB_MAX_ROWS)
 TARGET_MAX_ROWS_16H = 48
 # per-CTA %globaltimer stamps (bench only): [rows * tiles, STAMP_SLOTS] int64
 STAMP_SLOTS = 16
@@ -77,12 +77,11 @@ def _combine(
 
 
 # Cluster merge (slot attn_cluster_merge): a row's tiles as one cluster of NT CTAs that
-# merge through distributed shared memory. Where it engages (GB300, attention half bench,
-# us per layer, 6 rows): 8 heads, low-ratio range (10 tiles) -1.2..-1.5; 16 heads +0.5..+1.2
-# (its 124 KB CTAs need ten free SMs of one GPC beside wq_b's 64 CTAs and launch late);
-# window only (2 tiles) +0.5..+0.7 (two CTAs merge all units). At most 8 rows: one wave.
-# Served (TP8 + EP2, batch 1, nsys): partial 8.6 vs 5.7 + combine 1.7, wo_a 2.6 vs 3.5 us
-# per low-ratio layer; no step gain. Attention TP4's 16 heads take the async merge below.
+# merge through distributed shared memory. It engages at 8 heads over the low-ratio
+# range (10 tiles), where it is faster; at 16 heads its 124 KB CTAs need ten free SMs of
+# one GPC beside wq_b's 64 CTAs and launch late, and over the window alone (2 tiles) two
+# CTAs merge all units, so neither takes it. At most 8 rows: one wave. Attention TP4's
+# 16 heads take the async merge below.
 CLUSTER_HEADS = (8,)
 CLUSTER_MIN_TILES = 4
 CLUSTER_MAX_TILES = 16  # the hardware's largest (non-portable) cluster
@@ -131,11 +130,10 @@ def async_takes(rows: int, heads: int, pdl: bool) -> bool:
 
 
 # The window alone (the window-only layers' 2 tiles, past ASYNC_MAX_ROWS in the 4-warp
-# compensated launch) merges in the kernel too (SWAPAB_ASYNC_MERGE, which the internal tree engages
-# at 6-48 verify rows) from WINDOW_MERGE_MIN_ROWS rows. Window-only chain on Vera Rubin
-# (wq_b, swap-AB, wo_a): -1.7/-3.0/-3.4% at 36/42/48 rows, flat at 30-32, +0.6-1.9% at
-# 13-24; at 1-6 rows (8-head clusters, no merge pipe) 1.6x slower, flat at 12. Bitwise
-# the combine kernel's (swapab_gluon._merge_heads takes its FMA contractions).
+# compensated launch) merges in the kernel too (SWAPAB_ASYNC_MERGE) from
+# WINDOW_MERGE_MIN_ROWS rows, where the window-only chain on Vera Rubin (wq_b, swap-AB,
+# wo_a) is faster; below it, flat or slower. Bitwise the combine kernel's
+# (swapab_gluon._merge_heads takes its FMA contractions).
 WINDOW_TILES = 2
 WINDOW_MERGE_MIN_ROWS = 30
 

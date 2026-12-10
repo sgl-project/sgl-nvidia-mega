@@ -13,8 +13,8 @@ scale and the output fields stay SGLang's. With slot target_lm_head_mxfp8 the 1-
 stream an MXFP8 copy of the shard instead (sm103/lm_head_mxfp8.py; the verifier's logits
 at lower precision, a numerics change), shared with the draft's head; more rows keep
 SGLang's matmul on the BF16 weight. Slot target_lm_head_xload builds that stream with x
-brought in as 16-byte loads issued together (bitwise). Slot target_lm_head_ll (the internal tree's
-target head) runs the 1-8 rows on FlashInfer's low-latency MXFP8 GEMM instead (W8A8, the
+brought in as 16-byte loads issued together (bitwise). Slot target_lm_head_ll runs the
+1-8 rows on FlashInfer's low-latency MXFP8 GEMM instead (W8A8, the
 rows quantized too) and ``head`` writes its input in one launch, SGLang's combine +
 RMSNorm + MXFP8 quant (hc_combine_norm_mxfp8), a numerics change."""
 

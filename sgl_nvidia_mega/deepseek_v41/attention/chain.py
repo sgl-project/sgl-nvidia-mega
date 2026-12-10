@@ -410,8 +410,7 @@ def kv_store_applies(attn) -> bool:
 # The KV store launch (ChainOps.kv_store) runs at 6-8 rows: there the query chain
 # waited on SGLang's store. At 1-4 rows the query chain's own front is the longer
 # path, so the early launch saves nothing, and gathering swap-AB's window head after
-# its wait costs more (Vera Rubin L0, front + swap-AB: TP4 -1.7/-2.5% at 6/8 rows,
-# +1.2-1.4% at 1-4 rows).
+# its wait costs more (the L0 split point).
 KV_STORE_MIN_ROWS = 6
 
 
