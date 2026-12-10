@@ -2,13 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """INDEX_Q_EARLY_TRIGGER on CPU: the plugin indexer asks SGLang's index-q pack
 (``index_q_rope_pack_weights(..., early_trigger=True)``) to release its dependents at
-entry only where the pairing holds: the installed SGLang's pack takes
-``early_trigger`` (its signature), this arch's fused consumer reads the
-query after its PDL wait (``reindex_select.READS_QUERY_AFTER_WAIT``), slot
-attn_indexer_fused is on, and the layer's one reader of the query this step is that
-consumer (a candidate consumer at the fused kernel's shapes). An older SGLang (or
-another arch) keeps the exit trigger and the consumer's read order, and one log line
-says which. The kernels and the race of the pairing are tested on GPU by the L0."""
+entry only where the pairing holds: this arch's fused consumer reads the query after
+its PDL wait (``reindex_select.READS_QUERY_AFTER_WAIT``), slot attn_indexer_fused is
+on, and the layer's one reader of the query this step is that consumer (a candidate
+consumer at the fused kernel's shapes). Another arch keeps the exit trigger and the
+consumer's read order, and one log line says which."""
 
 import logging
 import sys
@@ -36,9 +34,8 @@ def _plugin(fused=True):
     return p
 
 
-def _rope_module(monkeypatch, has, calls=None):
-    """SGLang's fp4_indexer_rope as a stub: its pack with or without ``early_trigger``
-    (an older SGLang's signature)."""
+def _rope_module(monkeypatch, calls=None):
+    """SGLang's fp4_indexer_rope as a stub."""
     m = types.ModuleType(ROPE)
 
     def run(head_weights, kw):
@@ -47,15 +44,8 @@ def _rope_module(monkeypatch, has, calls=None):
         rows, heads = head_weights.shape
         return torch.zeros(rows * heads, 64), torch.zeros(rows * heads), head_weights
 
-    if has:
-
-        def pack(q, freqs, positions, head_weights, scale, *, early_trigger=False):
-            return run(head_weights, {"early_trigger": True} if early_trigger else {})
-
-    else:
-
-        def pack(q, freqs, positions, head_weights, scale):
-            return run(head_weights, {})
+    def pack(q, freqs, positions, head_weights, scale, *, early_trigger=False):
+        return run(head_weights, {"early_trigger": True} if early_trigger else {})
 
     m.index_q_rope_pack_weights = pack
     monkeypatch.setitem(sys.modules, ROPE, m)
@@ -71,18 +61,17 @@ def _reindex(monkeypatch, reads_after, why=""):
 
 
 @pytest.mark.parametrize(
-    "has, reads_after, fused, want, says",
+    "reads_after, fused, want, says",
     [
-        (True, True, True, True, "on (the fused consumer reads the query after"),
-        (False, True, True, False, "off (installed SGLang predates"),
-        (True, False, True, False, "off (this arch's fused consumer reads the query"),
-        (True, True, False, False, "off (slot attn_indexer_fused is off)"),
+        (True, True, True, "on (the fused consumer reads the query after"),
+        (False, True, False, "off (this arch's fused consumer reads the query"),
+        (True, False, False, "off (slot attn_indexer_fused is off)"),
     ],
 )
-def test_the_pairing_needs_sglangs_capability_and_the_consumers_contract(
-    monkeypatch, caplog, has, reads_after, fused, want, says
+def test_the_pairing_needs_the_consumers_contract(
+    monkeypatch, caplog, reads_after, fused, want, says
 ):
-    _rope_module(monkeypatch, has)
+    _rope_module(monkeypatch)
     _reindex(monkeypatch, reads_after)
     p = _plugin(fused)
     with caplog.at_level(logging.INFO, logger=indexer.logger.name):
@@ -96,7 +85,7 @@ def test_the_pairing_needs_sglangs_capability_and_the_consumers_contract(
 @pytest.mark.parametrize("early", [False, True])
 def test_the_pack_asks_for_the_early_trigger_only_when_paired(monkeypatch, early):
     calls = []
-    _rope_module(monkeypatch, True, calls)
+    _rope_module(monkeypatch, calls)
     attn = SimpleNamespace(
         freqs_cis=torch.zeros(8, 32, dtype=torch.complex64),
         indexer=SimpleNamespace(
@@ -106,7 +95,6 @@ def test_the_pack_asks_for_the_early_trigger_only_when_paired(monkeypatch, early
     data = _plugin().pack(
         attn, torch.zeros(6, 32 * 128), torch.zeros(6, 32), torch.zeros(6), None, early
     )
-    # without the pairing the call is the one an older SGLang takes
     assert calls == ([{"early_trigger": True}] if early else [{}])
     assert data.early is early
 
@@ -242,81 +230,3 @@ def test_the_launch_takes_the_query_after_wait_build(monkeypatch, flags, build, 
     assert builds == [(True,) if build else ()]
     (args,) = launches
     assert args[-2].value == inputs
-
-
-def test_an_older_sglang_keeps_the_exit_trigger_and_the_default_build(
-    monkeypatch, caplog
-):
-    """The cross-repo fallback, end to end on CPU: SGLang's pack without
-    ``early_trigger`` (an older SGLang). The plugin logs "off" once, the pack is
-    called as before (no new keyword), and the fused consumer launches sm107's
-    default build with the query read before its wait, as before."""
-    from sgl_nvidia_mega.deepseek_v41.sm107.attention import reindex_select as rs
-
-    calls = []
-    _rope_module(monkeypatch, False, calls)
-    monkeypatch.setattr(indexer, "reindex_select", rs)
-    monkeypatch.setattr(indexer.arch, "directory", lambda: "sm107")
-    builds, launches = [], []
-    monkeypatch.setattr(
-        rs, "load_kernel", lambda index, *qaw: builds.append(qaw) or "kernel"
-    )
-    monkeypatch.setattr(rs, "_k_map", lambda k_cache: "map")
-    monkeypatch.setattr(
-        rs,
-        "_launch",
-        lambda kernel, grid, args, stream, cluster: launches.append(args),
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "current_stream",
-        lambda: SimpleNamespace(cuda_stream=0, wait_event=lambda e: None),
-    )
-    rows = 6
-    k_cache = torch.zeros(4, 256, 1, 68, dtype=torch.uint8)
-    scoring = types.ModuleType(SCORING)
-    scoring.get_index_k_cache = lambda **kw: k_cache
-    capture = types.ModuleType(CAPTURE)
-    capture.skip_low_ratio_indexer = lambda ratio: False
-    capture.skip_candidate_filtering = lambda: False
-    p = _plugin()
-    with (
-        caplog.at_level(logging.INFO, logger=indexer.logger.name),
-        mock.patch.dict(sys.modules, {SCORING: scoring, CAPTURE: capture}),
-    ):
-        # a candidate consumer at the fused kernel's shapes: paired, it would be early
-        early = p.query_early(_attn(), _view(rows), rows)
-    lines = [r.getMessage() for r in caplog.records]
-    lines = [line for line in lines if "INDEX_Q early" in line]
-    assert early is False
-    assert len(lines) == 1
-    assert "off (installed SGLang predates the index-q early trigger)" in lines[0]
-
-    attn = SimpleNamespace(
-        freqs_cis=torch.zeros(8, 32, dtype=torch.complex64),
-        indexer=SimpleNamespace(
-            n_local_heads=32, index_head_dim=128, head_weight_scale=0.5
-        ),
-    )
-    data = p.pack(
-        attn,
-        torch.zeros(rows, 32 * 128),
-        torch.zeros(rows, 32),
-        torch.zeros(rows),
-        None,
-        early,
-    )
-    assert calls == [{}] and data.early is False
-    table = indexer.Table(
-        "blocks",
-        "schedule",
-        torch.zeros(rows, 2048, dtype=torch.int32),
-        torch.zeros(rows, dtype=torch.int32),
-        "ready",
-    )
-    out = torch.zeros(rows, 512, dtype=torch.int32)
-    indexer.StepIndexer._consume_fused(data, k_cache, table, out)
-    # sm107's default build (``load_kernel(index)``), the query before the wait
-    assert builds == [()]
-    (args,) = launches
-    assert args[-2].value == 1

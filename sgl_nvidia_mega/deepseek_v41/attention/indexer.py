@@ -40,7 +40,6 @@ bitwise (``CHECK_ENV`` also compares its logits with DeepGEMM's)."""
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 from typing import NamedTuple, Optional
@@ -109,7 +108,6 @@ SGLANG_READS = {
     "srt/layers/deep_gemm_wrapper/configurer.py": ("DEEPGEMM_PAGED_SPARSE_MQA_LOGITS",),
     "kernels/ops/attention/dsv4/fp4_indexer_rope.py": (
         "index_q_rope_pack_weights",
-        # probed by signature (StepIndexer.index_q_early; PROBED in test_contract.py)
         "index_q_rope_pack_weights(early_trigger)",
     ),
     "kernels/ops/attention/dsv4/index_logits.py": (
@@ -133,6 +131,10 @@ SGLANG_READS = {
         "kv_pool",
         "pool",
     ),
+}
+
+SGLANG_REQUIRES = {
+    "kernels/ops/attention/dsv4/fp4_indexer_rope.py:index_q_rope_pack_weights(early_trigger)": "sglang#TBD-indexq",
 }
 
 
@@ -293,7 +295,7 @@ class StepIndexer:
             positions,
             head_weights,
             indexer.head_weight_scale,
-            **({"early_trigger": True} if early else {}),
+            early_trigger=early,
         )
         return Query(
             q_fp4.view(rows, 1, heads, 64),
@@ -304,24 +306,14 @@ class StepIndexer:
         )
 
     def index_q_early(self) -> bool:
-        """Whether INDEX_Q_EARLY_TRIGGER can pair here (decided once, logged): the
-        installed SGLang's pack takes ``early_trigger`` (its signature: an older SGLang
-        has no such parameter and keeps its exit trigger) and this arch's fused
-        consumer reads the query after its PDL wait
-        (``reindex_select.READS_QUERY_AFTER_WAIT``)."""
+        """Whether INDEX_Q_EARLY_TRIGGER can pair here (decided once, logged): this
+        arch's fused consumer reads the query after its PDL wait
+        (``reindex_select.READS_QUERY_AFTER_WAIT``) and slot attn_indexer_fused is on."""
         if self._q_early is None:
-            from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
-                index_q_rope_pack_weights,
-            )
-
-            pack = inspect.signature(index_q_rope_pack_weights).parameters
-            sglang_has = "early_trigger" in pack
             reads_after = getattr(reindex_select, "READS_QUERY_AFTER_WAIT", False)
-            self._q_early = bool(sglang_has and reads_after and self.fused)
+            self._q_early = bool(reads_after and self.fused)
             if self._q_early:
                 why = "on (the fused consumer reads the query after its wait)"
-            elif not sglang_has:
-                why = "off (installed SGLang predates the index-q early trigger)"
             elif not reads_after:
                 why = "off (this arch's fused consumer reads the query before its wait)"
             else:
