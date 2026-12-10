@@ -70,11 +70,11 @@ from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
+import flashinfer.cute_dsl.utils as fi_cute_utils
+import flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm as fi_ll_gemm
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream, make_ptr
-import flashinfer.cute_dsl.utils as fi_cute_utils
-import flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm as fi_ll_gemm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import (
     LowLatencyBlockscaledGemmKernel,

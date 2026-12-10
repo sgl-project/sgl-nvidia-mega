@@ -1127,8 +1127,10 @@ def wo_b_wide(attn, rows: int) -> bool:
     row-tile path)."""
     from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
 
-    return "attn_wo_b_wide" in SLOTS and attn.wo_b.bias is None and (
-        wide_tactic(attn.wo_b, rows) is not None
+    return (
+        "attn_wo_b_wide" in SLOTS
+        and attn.wo_b.bias is None
+        and (wide_tactic(attn.wo_b, rows) is not None)
     )
 
 
