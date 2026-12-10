@@ -691,7 +691,16 @@ def test_the_boundary_build_takes_this_directorys_hop_a(
             assert kw.get("hop_a_start_trigger", False) is start
             assert kw.get("seam", False) is (seam and "hop_b" in runtime.SLOTS)
         assert (bound._seam is not None) is seam
-        assert not any("declin" in r.getMessage() for r in caplog.records)
+        # nothing declines on Rubin but the sm103-only slots the build asks for
+        # (arch_takes: boundary.build asks runtime.takes for hop_tp8_cluster)
+        sm103_only = [
+            f"slot {s} declined: the sm103 kernel directory alone serves it, "
+            "this GPU's kernel directory is sm107"
+            for s in runtime.SM103_ONLY_SLOTS
+        ]
+        declined = [r.getMessage() for r in caplog.records]
+        declined = [m for m in declined if "declin" in m]
+        assert all(any(p in m for p in sm103_only) for m in declined), declined
     else:
         assert kw is None or not {"hop_a_start_trigger", "seam"} & set(kw)
         assert bound._seam is None
