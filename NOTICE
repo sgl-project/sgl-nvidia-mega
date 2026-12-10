@@ -6,7 +6,8 @@ Portions are adapted from SGLang (https://github.com/sgl-project/sglang): the st
 decode step of DeepSeek-V4.1 (the layer loop, the mHC boundaries, the attention, the
 MoE, Engram and the head) follows SGLang's own model code (Apache License 2.0,
 Copyright SGLang Team), and the router GEMM in
-sgl_nvidia_mega/deepseek_v41/sm103/moe/src/router_mma.cu is SGLang's tiny_mma kernel
+sgl_nvidia_mega/deepseek_v41/sm103/moe/src/router_mma.cu (and its Rubin copy
+deepseek_v41/sm107/moe/src/router_mma.cu) is SGLang's tiny_mma kernel
 (python/sglang/kernels/jit/csrc/gemm/tiny_gemm/mma.cuh) rebuilt for one schedule with an
 earlier dependent release. Each adapted file names its origin in its header.
 
@@ -33,14 +34,17 @@ slots moe_nofill and moe_swap (SGLang's MoE, FusedMoE deferred-finalize and Flas
 TRT-LLM MoE runner code); moe_nofill's launch of FlashInfer's per-token NVFP4 quantize
 follows FlashInfer's host code (Apache License 2.0, Copyright (c) 2025 by FlashInfer
 team). Its DSpark Markov chain kernel (sgl_nvidia_mega/minimax_m31/sm103/draft/markov.cu,
-as deepseek_v41/sm103/markov.cu, and its Rubin copy minimax_m31/sm107/draft/markov.cu) is
+as deepseek_v41/sm103/markov.cu, and their Rubin copies minimax_m31/sm107/draft/markov.cu and
+deepseek_v41/sm107/markov.cu) is
 modified from the vLLM project's (Apache License 2.0, Copyright contributors to the vLLM
 project). Each adapted file names its origin in its header.
 
 Portions are adapted from DeepGEMM (https://github.com/deepseek-ai/DeepGEMM): the
-K-split body of sgl_nvidia_mega/deepseek_v41/sm103/src/hc_coeff.cu follows its
-sm100_tf32_hc_prenorm_gemm kernel, and sgl_nvidia_mega/deepseek_v41/sm103/attention/src/
-paged_logits_q6.cu follows its legacy sm100_paged_mqa_logits kernel and scheduler (MIT
+K-split body of sgl_nvidia_mega/deepseek_v41/sm103/src/hc_coeff.cu (and its Rubin copy
+deepseek_v41/sm107/src/hc_coeff.cu) follows its sm100_tf32_hc_prenorm_gemm kernel, and
+sgl_nvidia_mega/deepseek_v41/sm103/attention/src/paged_logits_q6.cu (and its Rubin copy
+deepseek_v41/sm107/attention/src/paged_logits_q6.cu) follows its legacy
+sm100_paged_mqa_logits kernel and scheduler (MIT
 License, Copyright (c) 2025 DeepSeek; the full notice is kept in each file).
 
 Portions are adapted from muLLM (NVIDIA Corporation, Apache-2.0): the DeepSeek-V4.1
@@ -52,9 +56,13 @@ sm103/attention/src/core_lean.cu, the split-K wo_b projection that publishes int
 all-reduce mailbox in sm103/attention/src/wo_b_split.cu, the Engram projection's
 tagged-mailbox exchange (publish and collect) in sgl_nvidia_mega/deepseek_v41/engram/
 exchange.cu and its later-layer schedule, and the scheduling switch behind slot
-attn_compressor_priority. The
+attn_compressor_priority. The Rubin copies of the five sm103/ files above are
+deepseek_v41/sm107/moe/src/gemm2_pipe.cu, deepseek_v41/sm107/attention/src/q_cluster.cu,
+deepseek_v41/sm107/attention/src/wo_a_fused.cu, deepseek_v41/sm107/attention/src/core_lean.cu
+and deepseek_v41/sm107/attention/src/wo_b_split.cu. The
 in-kernel phase stamps of the DSpark Markov chain in sgl_nvidia_mega/deepseek_v41/sm103/
-markov.cu follow muLLM's chain-stamp method, and its acquire load of the exchange records
+markov.cu (and its Rubin copy deepseek_v41/sm107/markov.cu) follow muLLM's chain-stamp
+method, and its acquire load of the exchange records
 (slot markov_lowlat) matches muLLM's idiom; slot markov_shard_logits keeps the draft
 step logits sharded per rank as muLLM keeps its draft distribution. The draft stages'
 shared expert on the low-latency GEMM (slot draft_shared_ll) follows muLLM's draft MoE
