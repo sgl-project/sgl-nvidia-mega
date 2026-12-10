@@ -183,6 +183,8 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#44349 and #51899: the beam-search trie head and input
         # candidate selectors (neither serves a draft step)
         "f1604e7bcf4cd8fa",
+        # sgl-project/sglang#56465: LM-head scratch reserved for input logprobs only
+        "e1252fa344af3720",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",

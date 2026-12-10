@@ -86,6 +86,8 @@ SGLANG_MIRRORS = {
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
         "3ea1a8e0a1b5c8c2",
         "3934190b77b77393",
+        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
+        "a82384cecc5a41da",
     ),
     "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
 }

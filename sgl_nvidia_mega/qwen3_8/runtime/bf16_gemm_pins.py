@@ -143,6 +143,8 @@ SGLANG_MIRRORS = {
         "b4fe8c96270053f7",
         "d6485ed1c8a88abe",
         "c29d4961b4727ff4",
+        # sgl-project/sglang#56465: the mm out-dtype test moved to a helper (same test)
+        "4c0f2bea04efcc36",
     ),
     "srt/layers/hyperconnection.py:GatedResidual.mix": (
         "0c29cc57ab308f11",
