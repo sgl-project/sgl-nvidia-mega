@@ -75,8 +75,6 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "draft_lm_head_mxfp8",
         # no served gain shown
         "hop_b_cap16",
-        "hop_tp8_cluster",
-        "gemm1_2cta",
     ],
 )
 def test_the_remaining_slots_stay_opt_in(slot):
@@ -88,7 +86,12 @@ def test_no_measurement_only_slot_runs_by_default():
 
 
 def test_the_dropped_slots_are_unknown():
-    for slot in ("attn_core_staged", "draft_mx_boundary"):
+    for slot in (
+        "attn_core_staged",
+        "draft_mx_boundary",
+        "hop_tp8_cluster",
+        "gemm1_2cta",
+    ):
         assert slot not in (*runtime.SHIPPED_SLOTS, *runtime.OPT_IN_SLOTS)
 
 
@@ -119,15 +122,6 @@ def test_window_split_requires_core_lean(monkeypatch):
         "'attn_core_lean_window_split' needs slot 'attn_core_lean'" in r
         for r in runtime.slot_reasons()
     )
-
-
-def test_gemm1_2cta_requires_moe(monkeypatch):
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({"gemm1_2cta"}))
-    assert any("'gemm1_2cta' needs slot 'moe'" in r for r in runtime.slot_reasons())
-    monkeypatch.setattr(
-        runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS) - {"gemm1_2cta"}
-    )
-    assert runtime.slot_reasons() == []
 
 
 @pytest.mark.parametrize(

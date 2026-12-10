@@ -270,3 +270,101 @@ def test_step_compressor_build_check_on_cuda():
     if (major, minor) < (10, 3):
         pytest.skip(f"requires SM103, got sm_{major}{minor}")
     compressor.StepCompressor(torch.cuda.current_device())
+
+
+def test_step_compressor_builds_for_sglang_index_page_size(monkeypatch, caplog):
+    seen = {}
+    monkeypatch.setattr(compressor, "_index_k_page_size", lambda: 64)
+    monkeypatch.setattr(
+        compressor.fused_index_k,
+        "precompile",
+        lambda dev, *, page_size, ratios: seen.update(
+            ik_dev=dev, ik_page_size=page_size, ik_ratios=ratios
+        ),
+    )
+    monkeypatch.setattr(
+        compressor.fused_compress_index_k,
+        "precompile",
+        lambda dev, *, ratios: seen.update(fci_dev=dev, fci_ratios=ratios),
+    )
+    monkeypatch.setattr(
+        compressor.StepCompressor,
+        "check",
+        staticmethod(
+            lambda dev, *, page_size: seen.update(
+                check_dev=dev, check_page_size=page_size
+            )
+        ),
+    )
+    with caplog.at_level("INFO", logger=compressor.logger.name):
+        sc = compressor.StepCompressor(0)
+    assert sc.page_size == 64
+    assert seen == {
+        "ik_dev": 0,
+        "ik_page_size": 64,
+        "ik_ratios": (1, 2),
+        "fci_dev": 0,
+        "fci_ratios": (1, 2),
+        "check_dev": 0,
+        "check_page_size": 64,
+    }
+    assert any("page_size=64" in r.message for r in caplog.records)
+
+
+def test_unloaded_fused_kernels_decline_even_outside_capture(monkeypatch):
+    indexer = SimpleNamespace(
+        wk=SimpleNamespace(
+            bias=None, weight=torch.empty(128, 512, dtype=torch.bfloat16)
+        ),
+        k_norm=SimpleNamespace(
+            weight=SimpleNamespace(data=torch.ones(128, dtype=torch.bfloat16)),
+            eps=1e-6,
+        ),
+    )
+    comp = SimpleNamespace(
+        norm=SimpleNamespace(
+            weight=SimpleNamespace(data=torch.ones(512, dtype=torch.bfloat16)),
+            eps=1e-6,
+        ),
+    )
+    layer = SimpleNamespace(compress_ratio=2, compressor=comp, indexer=indexer)
+
+    monkeypatch.setattr(compressor.fused_index_k, "is_loaded", lambda *a: False)
+    monkeypatch.setattr(
+        compressor.fused_index_k,
+        "fused_index_k",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not compile")),
+    )
+    assert not compressor.StepCompressor.fused_index_k(
+        layer=layer,
+        latent=torch.empty(6, 512, dtype=torch.bfloat16),
+        freqs_cis=torch.empty(16, 64, dtype=torch.float32),
+        pos=torch.arange(6, dtype=torch.int64),
+        out_loc=torch.arange(6, dtype=torch.int64),
+        index_k_cache=torch.empty(2, 64 * 68, dtype=torch.uint8),
+    )
+
+    monkeypatch.setattr(
+        compressor.fused_compress_index_k, "is_loaded", lambda *a: False
+    )
+    monkeypatch.setattr(
+        compressor.fused_compress_index_k,
+        "fused_compress_index_k",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not compile")),
+    )
+    assert not compressor.StepCompressor.fused_compress_and_index_k(
+        layer=layer,
+        projected=torch.empty(6, 1024, dtype=torch.float32),
+        freqs_cis=torch.empty(16, 64, dtype=torch.float32),
+        pos=torch.arange(6, dtype=torch.int64),
+        req=torch.zeros(6, dtype=torch.int64),
+        raw_out_loc=torch.arange(6, dtype=torch.int64),
+        out_loc=torch.arange(6, dtype=torch.int64),
+        kv_cache=torch.empty(2, 128 * 528, dtype=torch.uint8),
+        index_k_cache=torch.empty(2, 64 * 68, dtype=torch.uint8),
+        page_size=128,
+        kv_layout="v41_new",
+        kv_score=torch.empty(8, 1024, dtype=torch.float32),
+        ring_size=8,
+        draft_len=6,
+    )

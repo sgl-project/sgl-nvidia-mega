@@ -110,7 +110,6 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "attn_core_lean",
         "attn_core_lean_window_split",
         "hop_final_collapse",
-        "hop_tp8_cluster",
         "moe_balanced",
         "attn_compressor_fast",
         "engram_gate_fuse",
@@ -336,8 +335,6 @@ OPT_IN_SLOTS = (
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
-    "hop_tp8_cluster",
-    "gemm1_2cta",
 )
 # Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
 # the target spec's resident blocks)
@@ -438,7 +435,6 @@ def slot_reasons() -> list[str]:
         ("hop_b_cap16", "hop_b_wide"),
         ("hop_b_quad_trigger", "hop_b"),
         ("hop_mbar", "hop_a"),
-        ("hop_tp8_cluster", "hop_a"),
         ("hop_final_collapse", "hop_b"),
         ("draft_lm_head", "markov"),
         ("target_lm_head_mxfp8", "target_lm_head"),
@@ -490,7 +486,6 @@ def slot_reasons() -> list[str]:
         ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
-        ("gemm1_2cta", "moe"),
         ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
@@ -629,11 +624,6 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             getattr(slot.gemm, "router_2stage_spec", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
-        # slot gemm1_2cta: 256-thread 2-CTA/SM K=256 routed GEMM1 (107.5 KB SMEM)
-        "gemm1_2cta": any(
-            getattr(slot.gemm, "gemm1_2cta", None) is not None
-            for slot in getattr(bound["moe"], "slots", {}).values()
-        ),
         # slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic routed GEMM2
         "gemm2_k128_3cta": any(
             getattr(slot.gemm, "gemm2_k128", None) is not None
@@ -753,7 +743,6 @@ def build(model, ctx):
         and all(w in hop.rows for w in hop.hop_b_rows),
         "hop_b_quad_trigger": bound["boundary"].hop_b,
         "hop_mbar": facts.hop_a,
-        "hop_tp8_cluster": bool(hop is not None and hop.tp8_cluster_tuned),
         "hop_final_collapse": bound["boundary"].final_collapse,
         # step-head work that needs no build: on when requested
         "sched_ahead": "sched_ahead" in SLOTS,

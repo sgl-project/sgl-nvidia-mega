@@ -24,6 +24,7 @@ Build checks both fused kernels bit for bit against SGLang's kernels.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -33,12 +34,16 @@ from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
     fused_index_k,
 )
 
+logger = logging.getLogger(__name__)
+
 MAX_ROWS = 24
-DEFAULT_INDEX_K_PAGE_SIZE = 128
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/ops/gemm/tiny_gemm.py": ("tiny_gemm_bf16",),
+    "kernels/ops/gemm/tiny_gemm.py": (
+        "tiny_gemm_bf16",
+        "tiny_gemm_bf16(out_dtype)",
+    ),
     "kernels/ops/attention/dsv4/fp4_indexer_rope.py": ("index_k_norm_rope_pack_store",),
     "kernels/ops/attention/dsv4/low_ratio_compress.py": (
         "KVLayout",
@@ -54,9 +59,11 @@ SGLANG_READS = {
         "wkv_gate",
         "wkv",
         "norm",
+        "eps",
         "wk",
         "k_norm",
     ),
+    "srt/mem_cache/deepseek_v4_memory_pool.py": ("DSV41_INDEX_PAGE_SIZE",),
 }
 
 SGLANG_REQUIRES = {
@@ -64,6 +71,12 @@ SGLANG_REQUIRES = {
         "sglang#56899"
     ),
 }
+
+
+def _index_k_page_size() -> int:
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV41_INDEX_PAGE_SIZE
+
+    return int(DSV41_INDEX_PAGE_SIZE)
 
 
 def reason(attn) -> str:
@@ -90,15 +103,26 @@ class StepCompressor:
     """Fast decode/verify compressor + fused index-K cache writer implementing SGLang's
     ``LowRatioCompressorOps`` protocol."""
 
-    def __init__(self, device_index: int, page_size: int = DEFAULT_INDEX_K_PAGE_SIZE):
+    def __init__(self, device_index: int, page_size: Optional[int] = None):
+        if page_size is None:
+            page_size = _index_k_page_size()
+        self.page_size = page_size
         fused_index_k.precompile(device_index, page_size=page_size, ratios=(1, 2))
         fused_compress_index_k.precompile(device_index, ratios=(1, 2))
         self.check(device_index, page_size=page_size)
+        logger.info(
+            "NVIDIA megakernel: slot attn_compressor_fast compiled and checked "
+            "bit for bit for index-K page_size=%d (steps with any other page size "
+            "or unloaded kernel decline to SGLang)",
+            page_size,
+        )
 
     @staticmethod
-    def check(device_index: int, page_size: int = DEFAULT_INDEX_K_PAGE_SIZE) -> None:
+    def check(device_index: int, page_size: Optional[int] = None) -> None:
         """Verify ``fused_index_k`` and ``fused_compress_index_k`` bit for bit against
         SGLang's reference kernels across ratios 1 and 2 and supported KV layouts."""
+        if page_size is None:
+            page_size = _index_k_page_size()
         from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
             index_k_norm_rope_pack_store,
         )
@@ -112,6 +136,7 @@ class StepCompressor:
         dev = torch.device("cuda", device_index)
         gen = torch.Generator(device=dev).manual_seed(43)
         rows = 6
+        pages = max(4, (256 + page_size - 1) // page_size)
         norm_w = (1.0 + 0.1 * torch.randn(512, device=dev, generator=gen)).bfloat16()
         knorm_w = (1.0 + 0.1 * torch.randn(128, device=dev, generator=gen)).bfloat16()
         wk = (torch.randn(128, 512, device=dev, generator=gen) * 0.1).bfloat16()
@@ -157,11 +182,11 @@ class StepCompressor:
                 (KVLayout.V41_FP4_NEW, 288),
             ):
                 kv_ref = torch.full(
-                    (4, page_size * kv_bytes), 0x5A, dtype=torch.uint8, device=dev
+                    (pages, page_size * kv_bytes), 0x5A, dtype=torch.uint8, device=dev
                 )
                 kv_opt = kv_ref.clone()
                 ik_sgl = torch.full(
-                    (4, page_size * fused_index_k.SLOT_BYTES),
+                    (pages, page_size * fused_index_k.SLOT_BYTES),
                     0xA5,
                     dtype=torch.uint8,
                     device=dev,
@@ -314,10 +339,7 @@ class StepCompressor:
                 page_size,
                 kv_layout,
             )
-            and (
-                not torch.cuda.is_current_stream_capturing()
-                or fused_compress_index_k.is_loaded(projected.device.index, ratio, lid)
-            )
+            and fused_compress_index_k.is_loaded(projected.device.index, ratio, lid)
         ):
             return False
         fused_compress_index_k.fused_compress_index_k(
@@ -366,11 +388,8 @@ class StepCompressor:
             and indexer.wk.bias is None
             and indexer.wk.weight.dtype == torch.bfloat16
             and fused_index_k.supports(rows, tuple(indexer.wk.weight.shape), ratio)
-            and (
-                not torch.cuda.is_current_stream_capturing()
-                or fused_index_k.is_loaded(
-                    latent.device.index, ik_page_size, ratio, pos_i64
-                )
+            and fused_index_k.is_loaded(
+                latent.device.index, ik_page_size, ratio, pos_i64
             )
         ):
             return False

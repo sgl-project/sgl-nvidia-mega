@@ -109,8 +109,6 @@ Opt-in slots (run only when listed):
 | `lm_head_pinned_tactic` | untuned tactics | Both low-M LM heads on one fixed tactic per row count | Measurement aid |
 | `draft_lm_head_mxfp8` | **measurement only** | With `draft_lm_head`: the draft's LM head on the MXFP8 copy | The checkpoint ships one BF16 `head.weight` shared by the target and the draft, and InferenceX's review rules forbid a draft head below the checkpoint's precision (`plan.MEASUREMENT_ONLY_SLOTS`) |
 | `hop_b_cap16` | bitwise | Hop B's row tiles at 9-16 rows only | No served gain shown (`+16 us` on the batch-1 verify graph) |
-| `hop_tp8_cluster` | **numerics change** | At attention TP8 (hidden 5120): tunes Lamport consumer clusters (`16` CTAs x `64` threads for hop A, `8` CTAs x `128` threads for 1-8 row hop B) | On 8 x GB300 same-node A/B with per-warp `st.async` `mbarrier_exchange`, the `5x128` cluster geometry beat `16x64`/`8x128` at ISL=100K (`-18.0 us`) |
-| `gemm1_2cta` | bitwise | With `moe`: 256-thread, 2-CTA/SM K=128 6-stage GEMM1 (109.0 KB SMEM, 64 TMEM cols, CLC idle-CTA drain) for `ctas >= 16` launches | On 8 x GB300 TP8 + EP2 (`moe_balanced`) same-node A/B, disabling `gemm1_2cta` with 12-slice `hc_coeff` beat `gemm1_2cta=ON` by `-39..-43 us` mean step time |
 
 Listing `sm148` admits the 148 SMs of a B300 instead of the 152 required otherwise.
 

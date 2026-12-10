@@ -107,16 +107,3 @@ def test_the_slot_is_default_on_and_needs_hop_b():
         "hop_mbar" in runtime.DEFAULT_ON_SLOTS and "hop_mbar" in runtime.SHIPPED_SLOTS
     )
     assert "hop_mbar" not in runtime.OPT_IN_SLOTS
-    assert "hop_tp8_cluster" in runtime.OPT_IN_SLOTS
-    assert "hop_tp8_cluster" in runtime.NUMERICS_CHANGE_SLOTS
-
-
-def test_hop_tp8_cluster_reports_built_only_when_tuned():
-    """hop_tp8_cluster is reported active only when the mailbox actually compiled the
-    TP8-tuned consumer (tp == 8 and hidden == 5120), not at TP4."""
-    from sgl_nvidia_mega.deepseek_v41.boundary.hop_a import HopA
-
-    tp4 = HopA(SimpleNamespace(hop=SimpleNamespace(tp8_cluster_tuned=False)), (1, 6))
-    tp8 = HopA(SimpleNamespace(hop=SimpleNamespace(tp8_cluster_tuned=True)), (1, 6))
-    assert tp4.tp8_cluster_tuned is False
-    assert tp8.tp8_cluster_tuned is True

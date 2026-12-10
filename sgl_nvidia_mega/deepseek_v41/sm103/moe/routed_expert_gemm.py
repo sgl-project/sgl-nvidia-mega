@@ -172,20 +172,12 @@ def load_kernels(device_index: int) -> dict[str, _Kernel]:
         return kernels
 
 
-GEMM1_2CTA_MIN_CTAS = 16
-GEMM1_2CTA_SMEM_BYTES = 111616
-
 GEMM2_K128_MIN_CTAS = 15
 GEMM2_K128_MAX_CTAS = 64
 GEMM2_K128_SMEM_BYTES = 111616
 
 ROUTER_2STAGE_EAGER_SLOTS = 16
 ROUTER_2STAGE_CAPTURE_SLOTS = 64
-
-
-def gemm1_2cta_applies(ctas: int) -> bool:
-    """Whether ``ctas`` token tiles can reach the 152-SM Wave-2 cliff (ctas >= 16)."""
-    return ctas >= GEMM1_2CTA_MIN_CTAS
 
 
 def gemm2_k128_applies(ctas: int) -> bool:
@@ -200,40 +192,6 @@ def register_pool(source: str, registers: int) -> str:
     if source.count(bound) != 1:
         raise ValueError("expected one __launch_bounds__(512, 1) kernel")
     return source.replace(bound, f"__global__ __maxnreg__({registers}) void")
-
-
-@cache
-def load_gemm1_2cta(device_index: int) -> _Kernel:
-    """Slot gemm1_2cta: 256-thread 2-CTA/SM K=128 6-stage GEMM1 (109.0 KB SMEM, bitwise)."""
-    device = torch.device("cuda", device_index)
-    cu = _driver()
-    with torch.cuda.device(device):
-        torch.zeros(1, device=device)
-        major, minor = torch.cuda.get_device_capability(device)
-        source = (SOURCE_DIR / "gemm1_2cta.cu").read_text()
-        k = _load(
-            compile_source(source, "gemm1_2cta_k128_s6", f"sm_{major}{minor}a"),
-            "dsv41_routed_expert_gemm1_2cta",
-            (256, 1, 1),
-            GEMM1_2CTA_SMEM_BYTES,
-        )
-        _check(
-            cu.cuFuncSetAttribute(
-                k.function,
-                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                100,
-            ),
-            "gemm1_2cta carveout",
-        )
-        _check(
-            cu.cuFuncSetAttribute(
-                k.function,
-                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                227 * 1024,
-            ),
-            "gemm1_2cta maxsmem",
-        )
-        return k
 
 
 @cache
@@ -654,7 +612,6 @@ class RoutedExpertGemm:
         gate_topk: bool = False,
         router_experts: Optional[int] = None,
         expert_offset: int = 0,
-        gemm1_2cta: bool = False,
         gemm2_pipe: bool = False,
         gemm2_registers: int = 0,
         gemm2_k128: bool = False,
@@ -760,12 +717,6 @@ class RoutedExpertGemm:
             _weight_map(w13, 2 * PADDED, HIDDEN, 2),
             _scale_map(w13_scale, 2),
         )
-        self.gemm1_2cta = load_gemm1_2cta(w13.device.index) if gemm1_2cta else None
-        self._gemm1_2cta_maps = (
-            (_weight_map(w13, 2 * PADDED, HIDDEN, 1), _scale_map(w13_scale, 1))
-            if self.gemm1_2cta is not None
-            else None
-        )
         self.gemm2_maps = (_weight_map(w2, HIDDEN, PADDED, 2), _scale_map(w2_scale, 1))
         if gemm2_registers and not gemm2_pipe:
             raise ValueError("the GEMM2 register pool is a build of the pipeline GEMM2")
@@ -792,17 +743,13 @@ class RoutedExpertGemm:
     def _launch_gemm1(
         self, gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
     ):
-        if self.gemm1_2cta is not None and gemm1_2cta_applies(grid1[1]):
-            kernel, maps, launch_grid = self.gemm1_2cta, self._gemm1_2cta_maps, grid1
-        else:
-            kernel, maps = gemm1, self.gemm1_maps
-            max_active_ctas = (grid1[1] + 1) // 2 if self.deal_group >= 0 else grid1[1]
-            launch_grid = (min(self._sms, grid1[0] * max_active_ctas), 1, 1)
+        max_active_ctas = (grid1[1] + 1) // 2 if self.deal_group >= 0 else grid1[1]
+        launch_grid = (min(self._sms, grid1[0] * max_active_ctas), 1, 1)
         _launch(
-            kernel,
+            gemm1,
             launch_grid,
             [
-                *maps,
+                *self.gemm1_maps,
                 _pointer(x_quant),
                 _pointer(x_scale),
                 _pointer(record),
