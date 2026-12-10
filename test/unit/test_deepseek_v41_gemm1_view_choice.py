@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""(g1view) GEMM1's w13 TMA view on the sm107 persistent pair, on CPU: the view
+"""GEMM1's w13 TMA view on the sm107 persistent pair, on CPU: the view
 ends at ``a_rows`` (the zero-row skip) only where that cuts a row GEMM1's m
 tiles read (``w13_view_cuts``). At the MoE TP4 shape the 1152 rows end with the ninth
 tile, so every GEMM1 build (narrow, wide, localized wide) takes the full view there; at

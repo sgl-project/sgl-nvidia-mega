@@ -8,7 +8,7 @@
 // expert and one row limit per CTA) serves it in several tiles. An expert's
 // first CTA is the exclusive prefix sum of the tiles of the experts below it
 // (one block scan over the expert ids); a slot's rank is the number of earlier
-// rows that chose the expert (a row mask per expert). (route32) The
+// rows that chose the expert (a row mask per expert). The
 // mask is two 32-bit words, rows 32 w .. 32 w + 31 in word w: a 32-bit shared
 // atomicOr is one native instruction, a 64-bit one a compare-and-swap loop that
 // serializes the slots of an expert.

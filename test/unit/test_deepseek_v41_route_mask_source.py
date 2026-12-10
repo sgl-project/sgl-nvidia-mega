@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""(route32) The sm107 wide route builds keep each expert's row mask in two
+"""The sm107 wide route builds keep each expert's row mask in two
 32-bit words, on CPU (source): a 32-bit shared atomicOr is one native instruction
 (ATOMS.OR), a 64-bit one a compare-and-swap loop (ATOMS.CAST.SPIN.64) that
 serializes the slots of an expert. route_wide.cu (gate_topk + route_wide past 8

@@ -53,7 +53,7 @@ __device__ __forceinline__ int MaxCtas(int rows, int top_k, int experts) {
 template <int kLevels>
 struct Scratch {
   // the rows that chose each expert (rows < 64), rows 32 w .. 32 w + 31 in word w:
-  // (route32) 32-bit words, whose shared atomicOr is native (route_wide.cu)
+  // 32-bit words, whose shared atomicOr is native (route_wide.cu)
   unsigned int rows_of[2][kMaxExperts];
   unsigned int present[kLevels * kWords];   // level l: the experts chosen by more than 8 l rows
   unsigned int prefix[kWords + 1];          // word w: the tiles of the experts below it; [kWords]: all

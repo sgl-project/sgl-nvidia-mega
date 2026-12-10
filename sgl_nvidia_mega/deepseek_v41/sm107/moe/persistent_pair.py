@@ -145,7 +145,7 @@ def m_tiles(slice_: int) -> int:
 
 
 def w13_view_cuts(a_rows: int, slice_: int) -> bool:
-    """(g1view) Whether GEMM1's w13 view ends at ``a_rows``
+    """Whether GEMM1's w13 view ends at ``a_rows``
     (``RoutedExpertGemm1.cut_rows``): only where that cuts a row its m tiles read, as at
     the MoE TP8 shape (576 of 640 rows). At TP4 the 1152 rows end with the ninth tile,
     so the view takes all of w13's rows there."""
@@ -174,7 +174,7 @@ def _gemm1(
     gemm = RoutedExpertGemm1(HIDDEN, slice_, padded, k1, s1, packed_fp4=packed)
     # with ready: count each token tile's finished items in the record's ready words
     gemm.signal_ready = ready
-    gemm.cut_rows = cut_rows  # (g1view) w13_view_cuts
+    gemm.cut_rows = cut_rows  # w13_view_cuts
     with torch.cuda.device(device_index):
         return cute.compile(
             gemm,
@@ -212,7 +212,7 @@ def _gemm1_localized(device_index: int, slice_: int, padded: int, cut_rows: bool
     k1, s1, _, _ = PACKED_TILING
     gemm = RoutedExpertGemm1Localized(HIDDEN, slice_, padded, k1, s1, packed_fp4=True)
     gemm.signal_ready = True
-    gemm.cut_rows = cut_rows  # (g1view) w13_view_cuts
+    gemm.cut_rows = cut_rows  # w13_view_cuts
     with torch.cuda.device(device_index):
         return cute.compile(
             gemm,
@@ -486,7 +486,7 @@ class PersistentPair:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.grid1 = self.grid2 = sms
         self.a_rows = w13_rows_read(w13, self.slice)
-        # (g1view) GEMM1's w13 view ends at a_rows only where that cuts a row read
+        # GEMM1's w13 view ends at a_rows only where that cuts a row read
         self.cut_rows = w13_view_cuts(self.a_rows, self.slice)
         # the K64 packed-E2M1 MMA: SM107 only (no other GPU has the encoding)
         self.packed = torch.cuda.get_device_capability(device) == (10, 7)
