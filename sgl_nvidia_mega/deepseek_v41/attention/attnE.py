@@ -95,6 +95,30 @@ SGLANG_READS = {
     "srt/layers/attention/dsv4/dsv41_sparse.py": ("index_topk",),
 }
 
+# SGLang's KV side-row view (the DeepSeek-V4 pool view a target build allocates its
+# rows beside): until SGLang main has it, the contract test skips these reads, naming
+# the change.
+SGLANG_REQUIRES = {
+    "kernels/plugin_kernels/nvidia/spec.py:KvSideRowQuery": "sglang#TBD-KvSide",
+    "kernels/plugin_kernels/nvidia/spec.py:pool": "sglang#TBD-KvSide",
+    "kernels/plugin_kernels/nvidia/spec.py:kv_layout": "sglang#TBD-KvSide",
+    "kernels/plugin_kernels/nvidia/spec.py:paged_swa": "sglang#TBD-KvSide",
+    "kernels/plugin_kernels/nvidia/spec.py:compress_ratio": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:dsv4": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:Dsv4PoolView": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:kv_layout": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:paged_swa": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:sliding_window": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:swa_page_size": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:swa_buffers": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:compressed_page_size": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:compressed_buffers": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:layer_source": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:compress_ratios": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:translate_full_to_swa": "sglang#TBD-KvSide",
+    "srt/kernel_plugins/nvidia/binding.py:side_bytes_charged": "sglang#TBD-KvSide",
+}
+
 # The query rows attnE serves (more: swap-AB, the kernel's measured crossover at
 # attention TP4; fewer: swap-AB, faster there)
 MIN_ROWS, MAX_ROWS = 13, 48

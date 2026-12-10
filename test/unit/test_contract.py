@@ -233,6 +233,10 @@ PINNED_TOLERATED = {
         "KvPoolView.get_index_k_with_scale_buffer",
     ),
 }
+# What SGLang's KV side-row view (sglang#TBD-KvSide: the DeepSeek-V4 pool view slot
+# attn_e allocates its rows beside) adds to the tolerated lists; an SGLang without it
+# pins the rest
+KV_SIDE_TOLERATED = ("Dsv4PoolView.translate_full_to_swa",)
 # What SGLang's megakernel DSA binding view adds to binding.py (the DSA view and the
 # MLA pool members): an SGLang without it skips these reads and pins
 DSA_VIEW_PINS = ("TOLERATED_DSA_CALLABLES", "TOLERATED_DSA_WRITES")
@@ -328,11 +332,19 @@ def _binding_tuple(name: str) -> tuple:
     raise AssertionError(f"{BINDING} defines no {name}")
 
 
+def _has_kv_side_view() -> bool:
+    return "Dsv4PoolView" in _provided(_files(BINDING)[0])
+
+
 @pytest.mark.parametrize("name", sorted(PINNED_TOLERATED))
 def test_the_binding_tolerates_exactly_the_pinned_sglang_code(name):
     if name in DSA_VIEW_PINS and not _has_dsa_view():
         pytest.skip(NO_DSA_VIEW)
-    assert _binding_tuple(name) == PINNED_TOLERATED[name]
+    pinned = PINNED_TOLERATED[name]
+    if not _has_kv_side_view():
+        # an SGLang before the KV side-row view tolerates the rest exactly
+        pinned = tuple(n for n in pinned if n not in KV_SIDE_TOLERATED)
+    assert _binding_tuple(name) == pinned
 
 
 def _binding_functions() -> frozenset:
