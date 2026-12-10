@@ -82,10 +82,7 @@ SGLANG_READS = {
 # (test/unit/test_contract.py recomputes it on the installed SGLang)
 SGLANG_MIRRORS = {
     # sgl-project/sglang#51596; the routed chain runs on the current stream here, so its quantize stays in it
-    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": (
-        "1a64464f8e449287",
-        "52fb1eb9769989e7",
-    ),
+    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": "52fb1eb9769989e7",
 }
 
 logger = logging.getLogger(__name__)
