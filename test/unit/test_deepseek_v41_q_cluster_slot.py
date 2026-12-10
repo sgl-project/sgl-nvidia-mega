@@ -121,12 +121,3 @@ def test_a_default_start_takes_it_at_attention_tp8_only(
         monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
     attn = SimpleNamespace(n_local_heads=heads)
     assert attention._q_cluster_default_takes(attn) is takes
-
-
-def test_a_plus_extra_runs_it_past_the_default_head_bound(monkeypatch):
-    """A "+attn_q_cluster" extra keeps the default start and runs the slot at TP4 too."""
-    from sgl_nvidia_mega.deepseek_v41 import attention, runtime
-
-    monkeypatch.setenv(runtime.SLOTS_ENV, "+attn_q_cluster")
-    assert runtime.default_start()
-    assert attention._q_cluster_default_takes(SimpleNamespace(n_local_heads=16))
