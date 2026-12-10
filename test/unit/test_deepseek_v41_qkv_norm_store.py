@@ -190,12 +190,7 @@ def _low_ratio(stored, log):
         index_q_input=lambda attn, q_lora, q: "index_input",
         kv_to_cache=lambda *a: log.append(("kv", stream_of["cur"].name)),
     )
-    view = SimpleNamespace(
-        low_ratio_sources=lambda **kw: log.append("sources"),
-        attnE_after_kv_store=lambda attn, rows, fb: log.append(
-            ("mirror", stream_of["cur"].name)
-        ),
-    )
+    view = SimpleNamespace(low_ratio_sources=lambda **kw: log.append("sources"))
     stream_of = {"cur": current}
 
     def stream_ctx(s):
@@ -211,9 +206,13 @@ def _low_ratio(stored, log):
 
         return Ctx()
 
+    def mirror(attn, rows, fb, view):
+        log.append(("mirror", stream_of["cur"].name))
+
     with (
         mock.patch.object(torch.cuda, "current_stream", lambda: stream_of["cur"]),
         mock.patch.object(torch.cuda, "stream", stream_ctx),
+        mock.patch.object(prepare.attnE, "after_kv_store", mirror),
     ):
         return prepare.low_ratio(
             attn, torch.zeros(6, 4), torch.zeros(6), None, view, None, None, q_ops

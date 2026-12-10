@@ -210,6 +210,7 @@ PINNED_TOLERATED = {
         "KdaStepView.track_decode_state",
         "KvPoolView.set_swa_key_buffer_radix_fused_norm_rope",
         "KvPoolView.pool",
+        "Dsv4PoolView.translate_full_to_swa",
         "sglang.kernels.ops",
         "the replaced model's modules, weights and quant methods",
     ),
@@ -353,7 +354,9 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         name.split(".", 1)[1]
         for key in ("TOLERATED_CALLABLES", "TOLERATED_DSA_CALLABLES")
         for name in PINNED_TOLERATED[key]
-        if name.startswith(("ForwardView.", "KdaStepView.", "KvPoolView.", "DsaView."))
+        if name.startswith(
+            ("ForwardView.", "KdaStepView.", "KvPoolView.", "DsaView.", "Dsv4PoolView.")
+        )
     }
     data = {
         "ForwardView",
@@ -416,6 +419,19 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "hybrid",
         "indexer",
         "caches",
+        # the DeepSeek-V4 pool view a build keeping KV side rows allocates from
+        "dsv4",
+        "Dsv4PoolView",
+        "kv_layout",
+        "paged_swa",
+        "sliding_window",
+        "swa_page_size",
+        "swa_buffers",
+        "compressed_page_size",
+        "compressed_buffers",
+        "layer_source",
+        "compress_ratios",
+        "side_bytes_charged",
     }
     # Startup agreement is a host preparation API, not a borrowed runtime-view
     # callable to replace with data. Keep its exact signature covered separately.

@@ -107,6 +107,11 @@ DEFAULT_ON_SLOTS = (
     # wide tile where the shape has a wide tactic, in place of SGLang's MXFP8 GEMM (the
     # low-latency kernel's K order: a numerics change)
     "attn_wo_b_wide",
+    # attn_e (attnE): with attn, on swap-AB's layers at attention TP4 (16 local heads)
+    # with a ratio-1/2 compressed cache, 13-48 rows: vLLM's SparseMlaDecodeCute on a
+    # uniform-E4M3 copy of the V4 KV rows the build keeps beside SGLang's pool
+    # (attention/attnE.py; FP8 query and P: a numerics change)
+    "attn_e",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -150,6 +155,8 @@ SM107_ONLY_SLOTS = frozenset(
         "target_lm_head_ll",
         # sm107 mxfp8_ll.linear_wide (chain.wide_tactic)
         "attn_wo_b_wide",
+        # sm107 attention.vllm_sparse_mla and attention.attnE_shadow
+        "attn_e",
         # sm107 runner.build_hop(hop_a_start_trigger=)
         "hop_a_start_trigger",
         # sm107 moe/router_mma front + routed_expert_gemm.bind_front
@@ -211,6 +218,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "engram_gate_fuse",
         "attn_qnorm_defer",
         "attn_wo_b_wide",
+        "attn_e",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -625,6 +633,7 @@ def slot_reasons() -> list[str]:
         ("hop_a_batch2", "hop_a"),
         ("attn_qkv_a", "attn"),
         ("attn_wo_b_wide", "attn"),
+        ("attn_e", "attn"),
         ("attn_indexer", "attn"),
         ("attn_indexer_narrow", "attn_indexer"),
         ("attn_indexer_fused", "attn_indexer"),
@@ -953,6 +962,7 @@ def build(model, ctx):
     from sgl_nvidia_mega.deepseek_v41.runtime.executor import (
         PACKAGES,
         MegakernelDecode,
+        MegakernelDecodeAttnE,
     )
 
     CLUSTER_HEADS = arch.kernel_module("attention.swapab").CLUSTER_HEADS
@@ -1058,6 +1068,8 @@ def build(model, ctx):
             and a.chain[0].indexer.fused
             for a in bound["attention"].values()
         ),
+        # attnE on swap-AB's ratio-1/2 layers at 16 local heads (attention TP4)
+        "attn_e": any(a.attnE for a in bound["attention"].values()),
         # the in-cluster merge takes swap-AB on 8 local heads only (attention TP8)
         "attn_cluster_merge": any(
             getattr(a, "cluster_merge", False) and a.attn.n_local_heads in CLUSTER_HEADS
@@ -1181,6 +1193,8 @@ def build(model, ctx):
         )
         + bench.fixed_summary()
     )
-    return MegakernelDecode(
+    # slot attn_e keeps its shadow beside SGLang's KV pool (MegakernelDecodeAttnE)
+    cls = MegakernelDecodeAttnE if built["attn_e"] else MegakernelDecode
+    return cls(
         model, slots, bound, widths=pctx.widths, summary=summary, binding=ctx.binding
     )

@@ -60,8 +60,13 @@ _SM103_HOP = "draft_step: its slots through runtime.default_takes (SM103_ONLY_SL
 _WIDE_HEAD = "LowMLmHeadMethod.wide: logits.WIDE_DIRECTORIES (sm103)"
 _K128 = "moe.gemm2_options: arch_takes('gemm2_k128_3cta') (SM103_ONLY_SLOTS)"
 _DOWN_LL = "SharedLL: takes('shared_down_ll') (SM103_ONLY_SLOTS)"
+_ATTNE = "attnE.Shadow: prepared only where slot attn_e built (attnE_applies: sm107)"
 GATED = {
     ("attention/chain.py", "attnE_decode", "module attention.vllm_sparse_mla.sparse_mla_cute"): "AttentionStep.attnE: attnE_applies (sm107)",
+    ("attention/attnE.py", "Shadow.__init__", "module attention.attnE_shadow"): _ATTNE,
+    ("attention/attnE.py", "Shadow._convert", "module attention.attnE_shadow"): _ATTNE,
+    ("attention/attnE.py", "Shadow._pack", "module attention.attnE_shadow"): _ATTNE,
+    ("attention/attnE.py", "Shadow.inputs", "module attention.attnE_shadow"): _ATTNE,
     ("attention/chain.py", "qnorm_defer_tactics", "module attention.qnorm_defer"): _QNORM_DEFER,
     ("attention/chain.py", "qnorm_defer_workspace", "module attention.qnorm_defer"): _QNORM_DEFER,
     ("attention/chain.py", "ChainOps.__init__", "module attention.qnorm_defer"): _QNORM_DEFER,

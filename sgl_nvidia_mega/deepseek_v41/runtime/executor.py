@@ -34,6 +34,7 @@ import torch
 
 from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.deepseek_v41 import attention, boundary, engram, logits, moe
+from sgl_nvidia_mega.deepseek_v41.attention import attnE
 from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, bench, embedding, prologue
 from sgl_nvidia_mega.deepseek_v41.runtime.state import StepState
 
@@ -51,6 +52,12 @@ SGLANG_READS = {
         "summary",
         "plan",
         "forward",
+        # slot attn_e's side rows and prefix conversion
+        "SupportsKvSideRows",
+        "kv_side_row_bytes",
+        "kv_side_bytes_allocated",
+        "SupportsPrefixReady",
+        "prefix_ready",
     ),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/layers/layer_boundary/adapters/attention.py": (
@@ -281,6 +288,27 @@ class MegakernelDecode:
             *diffs,
         )
         return got
+
+
+class MegakernelDecodeAttnE(MegakernelDecode):
+    """The build where slot attn_e builds: it keeps attnE's shadow beside SGLang's KV
+    pool (SGLang's SupportsKvSideRows: ``kv_side_row_bytes`` before the pools are
+    sized, ``kv_side_bytes_allocated`` after the spec's prepare) and converts the rows
+    written outside it (SupportsPrefixReady: ``prefix_ready``)."""
+
+    def kv_side_row_bytes(self, query) -> tuple[int, int]:
+        return attnE.side_row_bytes(query)
+
+    @property
+    def kv_side_bytes_allocated(self) -> int:
+        return attnE.allocated_bytes()
+
+    def prepare_side_rows(self, view) -> None:
+        """The spec's prepare (spec._prepare)."""
+        attnE.prepare(self.lm, view)
+
+    def prefix_ready(self, request_rows, kv_lens, req_to_token) -> None:
+        attnE.prefix_ready(request_rows, kv_lens, req_to_token)
 
 
 def _clone(t):

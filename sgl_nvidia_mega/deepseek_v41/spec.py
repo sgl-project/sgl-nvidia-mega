@@ -36,6 +36,7 @@ SGLANG_READS = {
         "Requirements",
         "decode_graph_backends",
         "config_disable_reasons",
+        "prepare",
     ),
     # the decode CUDA graph backend _config_disable_reasons reads
     "srt/model_executor/cuda_graph_config.py": ("decode", "backend", '"disabled"'),
@@ -362,6 +363,14 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
     return runtime.model_disable_reasons(model)
 
 
+def _prepare(built, view) -> None:
+    """SGLang's prepare, before capture: slot attn_e's shadow beside the KV pool."""
+    from sgl_nvidia_mega.deepseek_v41.runtime.executor import MegakernelDecodeAttnE
+
+    if isinstance(built, MegakernelDecodeAttnE):
+        built.prepare_side_rows(view)
+
+
 def _build(model, hf_config, ctx):
     from sgl_nvidia_mega.deepseek_v41 import runtime
     from sgl_nvidia_mega.deepseek_v41.dspark.protocol import RUNTIME
@@ -385,6 +394,7 @@ SPEC = MegakernelSpec(
     # the two-shot slot alone covers the widths past the routed-expert pair
     max_rows=max_rows("two_shot" in SLOTS),
     build=_build,
+    prepare=_prepare,
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,

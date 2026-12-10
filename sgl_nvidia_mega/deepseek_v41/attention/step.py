@@ -211,8 +211,8 @@ class AttentionStep:
         self.swapab = chain_ops and chain.swapab_applies(attn, heads8=swapab_h8)
         # slot attn_cluster_merge: swap-AB merges its tiles in the kernel where it applies
         self.cluster_merge = self.swapab and cluster_merge
-        # attnE: vLLM's kernel on SGLang's uniform-E4M3 shadow, on the swap-AB query, at
-        # the rows SGLang's backend reports (attention TP4's ratio-1/2 layers, sm107)
+        # slot attn_e: vLLM's kernel on the build's uniform-E4M3 shadow, on the swap-AB
+        # query, at attnE's rows (attention TP4's ratio-1/2 layers, sm107)
         self.attnE = self.swapab and chain.attnE_applies(attn)
         self.swapab_max_rows = chain.swapab_max_rows(attn)
         # slot wo_a_g1: the fused wo_a on attention TP8's 1 local group

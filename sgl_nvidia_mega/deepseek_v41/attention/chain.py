@@ -22,7 +22,7 @@ import torch
 
 from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41 import plan as slot_plan
-from sgl_nvidia_mega.deepseek_v41.attention import ops
+from sgl_nvidia_mega.deepseek_v41.attention import attnE, ops
 
 mxfp8_ll = arch.kernels("mxfp8_ll")
 core_lean_kernel = arch.kernels("attention.core_lean")
@@ -100,9 +100,6 @@ SGLANG_READS = {
         "kv_pool",
         "swa_out_cache_loc",
         "uniform_fp8",
-        # attnE's span and inputs (PROBED in test_contract.py)
-        "attnE_rows",
-        "attnE_inputs",
     ),
     "srt/mem_cache/deepseek_v4_memory_pool.py": (
         "request_window",
@@ -118,19 +115,6 @@ SGLANG_READS = {
     "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
     # SGLANG_DSV41_FUSED_WO_A is read only where SGLang still defines it
     "srt/environ.py": ("envs", "SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE"),
-}
-# attnE's inputs (ForwardView.attnE_inputs): only an SGLang with the attnE path has them
-SGLANG_OPTIONAL_READS = {
-    "kernels/ops/attention/dsv4/attnE_uniform.py": (
-        "AttnEInputs",
-        "table",
-        "lens",
-        "swa_shadow",
-        "comp_shadow",
-        "cos_sin",
-        "q_scale_inv",
-        "softmax_scale",
-    ),
 }
 
 
@@ -247,28 +231,31 @@ def core_lean_takes(rows: int, fb, view) -> bool:
     )
 
 
-# attnE: vLLM's SparseMlaDecodeCute (sm107/attention/vllm_sparse_mla) on
-# SGLang's uniform-E4M3 shadow of the V4 KV pools, on attention TP4's 16 heads of a
-# ratio-1/2 layer, at the rows SGLang's backend reports (ForwardView.attnE_rows); its
-# declines by reason (logged once each) and engaged calls by rows (the first logged)
+# Slot attn_e (attnE): vLLM's SparseMlaDecodeCute (sm107/attention/vllm_sparse_mla) on
+# the build's uniform-E4M3 shadow of the V4 KV pools (attention/attnE.py), on attention
+# TP4's 16 heads of a ratio-1/2 layer, at attnE.MIN_ROWS-MAX_ROWS rows; its declines by
+# reason (logged once each) and engaged calls by rows (the first logged)
 ATTNE_HEADS = 16
 _attnE_declines: set[str] = set()
 attnE_captures: dict[int, int] = {}
 
 
 def attnE_applies(attn) -> bool:
-    """attnE's layer conditions (sm107 holds the kernel)."""
+    """attnE's layer conditions (slot attn_e; sm107 holds the kernels)."""
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+
     return (
-        arch.directory() == "sm107"
+        "attn_e" in SLOTS
+        and arch.directory() == "sm107"
         and attn.compress_ratio in (1, 2)
         and attn.n_local_heads == ATTNE_HEADS
     )
 
 
 def attnE_takes(rows: int, fb, view) -> bool:
-    """attnE's step conditions: swap-AB's but the row count, at a row count inside the
-    span SGLang's backend reports (None: attnE off, or a SGLang without it)."""
-    span = getattr(view, "attnE_rows", None)
+    """attnE's step conditions: swap-AB's but the row count, at a row count attnE
+    serves (``attnE.span``: None where the build keeps no shadow)."""
+    span = attnE.span()
     return span is not None and span[0] <= rows <= span[1] and _v4_step(fb, view)
 
 
@@ -284,13 +271,13 @@ def _attnE_decline(why: str, layer_id: int) -> None:
 
 def attnE_decode(attn, view, q, positions, fb):
     """attnE on ``q`` (wq_b's unroped BF16 query, [rows, 16, 512]): vLLM's kernel ropes
-    and quantizes it as it loads it and attends on the shadow rows of SGLang's index
-    table. None where SGLang's backend or the kernel declines this call (the caller
-    then runs swap-AB on the same query)."""
+    and quantizes it as it loads it and attends on the shadow rows of vLLM's index
+    table. None where the shadow or the kernel declines this call (the caller then runs
+    swap-AB on the same query)."""
     rows = q.shape[0]
-    inputs = view.attnE_inputs(attn, rows, fb)
+    inputs = attnE.inputs(attn, rows, fb, view)
     if inputs is None:
-        _attnE_decline(f"at {rows} rows (the backend gives no inputs)", attn.layer_id)
+        _attnE_decline(f"at {rows} rows (the shadow gives no inputs)", attn.layer_id)
         return None
     kernel = arch.kernel_module("attention.vllm_sparse_mla.sparse_mla_cute")
     if positions.dtype != torch.int64 or not positions.is_contiguous():

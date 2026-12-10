@@ -20,16 +20,7 @@ from __future__ import annotations
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41.attention import indexer, ops
-
-# The SGLang names this module reads, by file under the sglang package;
-# test/unit/test_contract.py pins them (attnE's mirror hooks: PROBED there)
-SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
-        "attnE_after_kv_store",
-        "attnE_after_sources",
-    ),
-}
+from sgl_nvidia_mega.deepseek_v41.attention import attnE, indexer, ops
 
 
 def multi_stream(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
@@ -200,7 +191,7 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     with torch.cuda.stream(stream_kv):
         if stored is None:
             q_ops.kv_to_cache(attn, x_linear, positions, fb, view, qkv_a)
-        _attnE_mirror(view, "attnE_after_kv_store", attn, x.shape[0], fb)
+        attnE.after_kv_store(attn, x.shape[0], fb, view)
     if attn.indexer is not None:
         if stream_indexer is current:
             plugin_index.topk(attn, index_q, req, view)
@@ -219,7 +210,7 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     if attn.compressor is not None or attn.indexer is not None:
         # after the compressor (its stream joined above) and the top-k
         with torch.cuda.stream(stream_sources):
-            _attnE_mirror(view, "attnE_after_sources", attn, x.shape[0], fb)
+            attnE.after_sources(attn, x.shape[0], fb, view)
     current.wait_stream(stream_kv)
     if attn.compressor is not None or attn.indexer is not None:
         if stream_indexer is not current:
@@ -276,7 +267,7 @@ def eager(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     q_lora, q_for_wqb = q_ops.normalize_q_lora(attn, q_lora)
     q = q_ops.compute_q_b(attn, q_for_wqb, positions, q_out)
     q_ops.kv_to_cache(attn, x_linear, positions, fb, view, qkv_a)
-    _attnE_mirror(view, "attnE_after_kv_store", attn, x.shape[0], fb)
+    attnE.after_kv_store(attn, x.shape[0], fb, view)
     del qkv_a
     if attn.compress_ratio in (1, 2) and (
         attn.compressor is not None or attn.indexer is not None
@@ -284,7 +275,7 @@ def eager(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
         view.low_ratio_sources(
             layer=attn, x=x, q_lora=q_lora, positions=positions, forward_batch=fb
         )
-        _attnE_mirror(view, "attnE_after_sources", attn, x.shape[0], fb)
+        attnE.after_sources(attn, x.shape[0], fb, view)
         return q
     if attn.indexer is not None:
         attn.indexer(
@@ -297,15 +288,3 @@ def eager(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     if attn.compressor is not None:
         view.core_compressor(x, fb, attn.layer_id, attn.compressor)
     return q
-
-
-def _attnE_mirror(view, hook: str, attn, rows: int, fb) -> None:
-    """attnE's shadow mirror: SGLang's backend copies the rows this layer just wrote into
-    its uniform-E4M3 shadow (ForwardView.attnE_after_kv_store / attnE_after_sources),
-    on the current stream, at every row count (so the shadow stays exact when a later
-    step's rows enter attnE's span); a no-op where attnE is off or SGLang has no such
-    hook."""
-    if attn.compress_ratio in (1, 2):
-        mirror = getattr(view, hook, None)
-        if mirror is not None:
-            mirror(attn, rows, fb)

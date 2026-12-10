@@ -30,6 +30,7 @@ NUMERICS_DEFAULT_ON = {
     "draft_lm_head_bf16",
     "attn_qnorm_defer",
     "attn_wo_b_wide",
+    "attn_e",
 }
 
 
@@ -37,8 +38,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 56
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 96
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 57
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 97
     assert runtime.TP8_DEFAULT_SLOTS <= on
     assert runtime.RUBIN_ATTN_TP8_SLOTS <= on & runtime.SM107_ONLY_SLOTS
     assert MOE_FOUR <= on & runtime.SM107_ONLY_SLOTS
@@ -233,7 +234,7 @@ MEASURED_TP4_DECODE = frozenset(
     attn_q_cluster wo_b_publish_split swapab_h8 wo_a_g1 draft_hop moe_balanced
     engram_publish
     """.split()
-) | {"attn_wo_b_wide"}  # the wide wo_b the chain took before it was a slot (B5)
+) | {"attn_wo_b_wide", "attn_e"}  # taken before they were slots (B5, attnE)
 MEASURED_TP8_C1 = frozenset(
     """
     attn attn_cluster_merge attn_compressor_priority attn_index_q_first
@@ -270,14 +271,17 @@ def _default_list(monkeypatch, directory, heads):
 
 
 def _served_on_rubin(monkeypatch, heads):
-    """A default start's slots on Rubin at ``heads`` local heads, less
-    target_lm_head_ll where its build declines at DeepSeek-V4.1-Flash's LM-head shard
-    (no pinned tactics for it)."""
+    """A default start's slots on Rubin at ``heads`` local heads, less what declines at
+    build there: target_lm_head_ll without pinned tactics for DeepSeek-V4.1-Flash's
+    LM-head shard, attn_e off attnE's 16 heads."""
+    from sgl_nvidia_mega.deepseek_v41.attention import chain
     from sgl_nvidia_mega.deepseek_v41.sm107 import mxfp8_ll
 
     here = _default_list(monkeypatch, "sm107", heads)
     if not mxfp8_ll.lm_head_tuned(VOCAB // (HEADS // heads), HIDDEN):
         here -= {"target_lm_head_ll"}
+    if heads != chain.ATTNE_HEADS:
+        here -= {"attn_e"}
     return here
 
 
