@@ -9,8 +9,8 @@ V. The set holds up to 640 columns: the 128 sliding-window rows of one KV pool,
 then the indexer's top-k rows of the compressed pool, all addressed as storage
 offsets into their pool, with -1 for an unused column and a per-token count of
 active columns. TRTLLM-gen splits a token's 640 rows over at most 3 CTAs, so at
-one or two requests (6 or 12 tokens with DSpark) its kernel runs about 10 µs
-on a GPU of 152 SMs; most of that is the latency of one CTA's serial work.
+one or two requests (6 or 12 tokens with DSpark) most of its kernel's time is
+the latency of one CTA's serial work.
 
 What this module computes. ``sparse_mla_decode`` writes, for each token ``t``
 and head ``h``, the BF16 attention output over the token's active columns ``c``
