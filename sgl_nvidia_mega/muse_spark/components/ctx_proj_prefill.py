@@ -80,9 +80,7 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    # muse_gfx95_like: dflash.py imports it from speculative/dflash_candidate_topk.py (sgl-project/sglang#55936);
-    # _muse_gfx95_like before that
-    "srt/models/dflash.py": ("DFlashDraftModel", "muse_gfx95_like|_muse_gfx95_like"),
+    "srt/models/dflash.py": ("DFlashDraftModel", "muse_gfx95_like"),
     "srt/runtime_context.py": ("get_parallel", "get_exec"),
     "srt/model_executor/forward_batch_info.py": ("CaptureHiddenMode",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
@@ -101,63 +99,14 @@ TARGET_PROJ = "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
 # with full capture, then the projection of logits_output.hidden_states), the target worker's forward signature, the
 # Muse Spark wrapper (pack, then sp_exit_gather of the taps on an SP pass, then the logits processor), the SP exit
 # gather, the logits processor's full-capture store, the taps packer and the draft's projection.
-# Second entries, SGLang daba845f: same order and calls (sp_exit_gather now gathers through all_gather_token_rows, the
-# same all_gather_into_tensor on the TP group, trimmed to num_tokens; runs_sp also takes the pass's token count); the
-# draft's projection may split fc over the TP group (fc_tp_columns), which _eligible_draft leaves to SGLang.
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": (
-        "8f82de8d666f81f3c1aa43dc651006f4182ff58593fdfe4eea28c5ee2a14bfc0",
-        "b074b893d98ea786cb3d3ad3a50e67b7905ac3852094baec208df37d92fe5779",
-        # SGLang 11249fb5: Domino-corrector and Gemma-4 additions only, all behind draft_model.corrector (None for a
-        # DFlash2 draft); the append helpers run in draft_model_scope() (no read of this path depends on it)
-        "188d567e5f709733f83b102c974b09d68ec924aa0abe2d67d95c970e239d12ee",
-        # SGLang 51d9f3de: verify / projection / fused KV append unchanged; adds the DFlash2 fused selection (draft step)
-        "337482adadd8af0693957f400c48e2a8b7e47d0694aa8123a39956933f347913",
-    ),
-    "sglang/srt/managers/tp_worker.py": (
-        "3668a19cd3f6d5e923cd4620dd32e880dc9006411402b3c95c648566a8a377e3",
-        "d561fa32a3d9f0d2ab3ca0c7aaf775cb3ba9e3860c188d12967480e5c35c6909",
-        # SGLang 11249fb5: same signature and verify early return; _delays_sample replaced by _samples_behind_barrier
-        # (sampling after the forward)
-        "f61498762ac1ec44d5ed8bcd1fe701c0f8699c2d857dc11b6a3c2ebfc333e109",
-    ),
-    "sglang/srt/models/muse_spark.py": (
-        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-        "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
-        # SGLang 11249fb5: wrapper unchanged off Hopper (pack, then sp_exit_gather); the taps packer, prefill tail and
-        # rows_out run only with the Hopper kernels
-        "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
-        # SGLang 51d9f3de: wrapper unchanged; post_load_weights keeps layer 0's input-norm weight in FP32 off Hopper
-        "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
-    ),
-    "sglang/srt/layers/layernorm_sp.py": (
-        "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
-        "9010cd91a3ddf67e53d8a576054f4bb995936e0d5af29e84107f11ab2f258fbd",
-        # SGLang 11249fb5: sp_exit_gather / runs_sp unchanged; SP turns on by default only on Hopper, the SP matmuls
-        # gain Hopper-only paths
-        "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
-    ),
-    "sglang/srt/layers/logits_processor.py": (
-        "3558330bccf3ea0e46aabdaa0dee6ae7daf294c8e15b9a4e9744dab6883c4398",
-        "d3ca1941caae5bba5894a05c10e2a7a9ca0d635686f7321b6fa8e9549a541ccc",
-        # SGLang 11249fb5: forward and the full-capture store unchanged; deferred_argmax gains a Hopper-only row gather
-        "340225e9a61aa4b3d230d65bd509854280b9d394c67556dc0a4aa7b1d49dc5d1",
-        # SGLang 51d9f3de: the aiter lm_head flag reads use_aiter() (ROCm only)
-        "f1a09f447ffe3917834fd41870ca6316eb692365a100a2641abee1e878e83556",
-    ),
-    "sglang/srt/layers/aux_hidden_states.py": (
-        "1c0b2055a5bfef2b06096ffac1fdea073cf471f0c48ccd3b4ab577118facae92",
-        "29d2f3c202a8e870d1ff230462c32dc17703ecd935730982fc4e4068ccab06b7",
-    ),
-    "sglang/srt/models/dflash.py": (
-        "b7b541368cbbb072a679d08ba5bf0f952f4a43f02b6c078562b2ea7a9ddfd01b",
-        "34caa778612fb687c067a3bcdd0d80c5fbef988a9057ddeb133ddd5b5d35fed6",
-        # SGLang 11249fb5: project_target_hidden unchanged; adds the Domino corrector, DFlash2DominoDraftModel and a
-        # replicated (Gemma-4) head in candidate_topk
-        "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
-        # SGLang 51d9f3de: replicated-fc projection unchanged (a TP-split fc steps aside); candidate top-k moved out
-        "4bb8aec43b17d702116a82f981c6f90c6ee1101330dfed85d125db6c17766d6f",
-    ),
+    "sglang/srt/speculative/dflash_worker_v2.py": "6ac4070f318b210373d880a1476e939ccd8b785fec0825bed8a1aab683b939ff",
+    "sglang/srt/managers/tp_worker.py": "f61498762ac1ec44d5ed8bcd1fe701c0f8699c2d857dc11b6a3c2ebfc333e109",
+    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
+    "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
+    "sglang/srt/layers/logits_processor.py": "77166a2b9d3f68b771356b647fa897d9482473c86f3eca78bd7e27dead0e6b3e",
+    "sglang/srt/layers/aux_hidden_states.py": "29d2f3c202a8e870d1ff230462c32dc17703ecd935730982fc4e4068ccab06b7",
+    "sglang/srt/models/dflash.py": "b41da16240caea6444a506f9cb334db6837f535467f9756e11374b3135c4dbb1",
 }
 
 ENV_MIN_ROWS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS"
@@ -204,13 +153,8 @@ def _eligible_draft(dm) -> bool:
         not isinstance(dm, DFlashDraftModel)
         or type(dm).project_target_hidden is not DFlashDraftModel.project_target_hidden
         # the stock projection is the full fc GEMM only: not a TP-split fc or the sharded gfx95 projection
-        or getattr(dm, "fc_tp_columns", None) is not None
-        or (
-            getattr(dm, "shards_context_fc", False)
-            and getattr(
-                dflash, "muse_gfx95_like", getattr(dflash, "_muse_gfx95_like", False)
-            )
-        )
+        or dm.fc_tp_columns is not None
+        or (dm.shards_context_fc and dflash.muse_gfx95_like)
     ):
         return False
     return _eligible_fc(dm)

@@ -3,8 +3,7 @@
 """Component ``draft_candidates`` (env ``MUSE_VR_DRAFT_CANDIDATES=1``, default off).
 
 The DFlash2 draft proposes its block through a candidate selector that needs, for every drafted position, the global
-top-k (k = 16) tokens of the target head. SGLang computes them in ``candidate_topk`` (``speculative/dflash_candidate_topk.py``;
-``models/dflash.py`` before sgl-project/sglang#55936): each
+top-k (k = 16) tokens of the target head. SGLang computes them in ``candidate_topk`` (``speculative/dflash_candidate_topk.py``): each
 tensor-parallel rank projects onto its vocabulary shard and takes the shard's top-k, then two NCCL all-gathers
 collect every rank's values and global ids, ``torch.topk`` picks the global top-k from the gathered ``tp * k``
 entries and ``torch.gather`` maps them to ids; ``DFlash2DraftModel._transform_unary_logits`` then applies the output
@@ -47,9 +46,7 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    # candidate_topk and its helpers: speculative/dflash_candidate_topk.py (sgl-project/sglang#55936), models/dflash.py
-    # before that
-    "srt/speculative/dflash_candidate_topk.py|srt/models/dflash.py": (
+    "srt/speculative/dflash_candidate_topk.py": (
         "get_parallel",
         "is_dense_head_weight",
         "should_apply_lm_head_quant_method",
@@ -81,31 +78,13 @@ _CUH = Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh"
 # sha256 of the SGLang sources (relative to the directory holding the ``sglang`` package) this component relies on: the
 # draft model (candidate_topk, its projection and shard top-k, the unary transform), the push plane and its
 # communicator header, and the gather kernel whose protocol the exchange follows.
-# SGLang daba845f, 11249fb5 and 51d9f3de: the kernel follows their push-plane protocol (one EpochCounter per plane, any
-# grid width), which older revisions do not share. In daba845f and 11249fb5 (the files that differ between them change
-# only ROCm gfx1250 / Gemma-4 nn.Embedding head / Domino paths this call does not take) candidate_topk,
-# _project_candidate_logits and _fused_candidate_all_gather sit in models/dflash.py; in 51d9f3de they sit in
-# speculative/dflash_candidate_topk.py (sgl-project/sglang#55936, moved unchanged).
 PINS = {
-    "sglang/srt/models/dflash.py": (
-        "34caa778612fb687c067a3bcdd0d80c5fbef988a9057ddeb133ddd5b5d35fed6",
-        "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
-        "4bb8aec43b17d702116a82f981c6f90c6ee1101330dfed85d125db6c17766d6f",
-    ),
-    "sglang/srt/speculative/dflash_candidate_topk.py": (
-        "3bbeffaadd4f56a92317ba056e8acd90abfa3e0747236498a049fbdf896a14fd",
-        "absent",
-    ),
+    "sglang/srt/models/dflash.py": "b41da16240caea6444a506f9cb334db6837f535467f9756e11374b3135c4dbb1",
+    "sglang/srt/speculative/dflash_candidate_topk.py": "3bbeffaadd4f56a92317ba056e8acd90abfa3e0747236498a049fbdf896a14fd",
     "sglang/kernels/ops/sampling/topk.py": "db7f592541574d211e4fa94622ddc6c653ffb24235aa8c2d4ea63260f4d63d3a",
-    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "2a599c86cec5dd5eb0e4d443ce9192a8db980b131f5014df66590519017f5cf0",
-        "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
-    ),
+    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
     "sglang/srt/distributed/device_communicators/symm_workspace.py": "96aa3a649b0539d87847aabaa541ce804925a25df70cf58c760f3dd56e0f7e58",
-    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": (
-        "fc38106be27066e0c691ce93e3b42435fb9b23f41830dd748104442d79c4915b",
-        "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
-    ),
+    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
     "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
 }
 # PyTorch builds whose torch.topk tie order on the gathered entries the bitwise test matched (torch.version.git_version),
@@ -311,21 +290,10 @@ def _preload(world: int, device) -> None:
     _state["loaded"].add(key)
 
 
-def _selector_module():
-    """The module holding candidate_topk and its helpers: speculative/dflash_candidate_topk.py
-    (sgl-project/sglang#55936), models/dflash.py before that."""
-    try:
-        import sglang.srt.speculative.dflash_candidate_topk as d
-    except ImportError:
-        import sglang.srt.models.dflash as d
-    return d
-
-
 def _eligible(model, hidden: torch.Tensor):
     """(reason, context): reason is None when the fused path applies; context carries what it needs."""
     import sglang.kernels.ops.sampling.topk as sampling_topk
-
-    d = _selector_module()
+    import sglang.srt.speculative.dflash_candidate_topk as d
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -348,13 +316,15 @@ def _eligible(model, hidden: torch.Tensor):
         return "quantized head", None
     if not d.is_dense_head_weight(weight):
         return "head weight", None
+    # a head tied to a plain nn.Embedding holds the whole vocabulary on every rank (no vocabulary shards to exchange)
+    if isinstance(lm_head, torch.nn.Embedding):
+        return "replicated head", None
     # the same lookups the stock path makes: tensor-parallel size as candidate_topk reads it, group as its gather does
-    tp = int(getattr(lm_head, "tp_size", 1))
-    group = getattr(lm_head, "tp_group", None)
+    tp = int(lm_head.tp_size)
+    group = lm_head.tp_group
     if (
         tp not in (2, 4, 8)
-        or group is None
-        or int(getattr(group, "world_size", 0)) != tp
+        or group.world_size != tp
         or tp != int(d.get_parallel().tp_size)
     ):
         return "tensor-parallel size", None
@@ -385,7 +355,7 @@ def _eligible(model, hidden: torch.Tensor):
 
 def _stock_tail(model, lm_head, vals, ids):
     """The rest of ``candidate_topk`` (tensor-parallel branch, pinned revision) and ``_transform_unary_logits``."""
-    d = _selector_module()
+    import sglang.srt.speculative.dflash_candidate_topk as d
 
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered = d._fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
@@ -411,7 +381,7 @@ def compute_candidates(original, model, hidden: torch.Tensor):
     if reason is not None:
         bed.count(NAME, "stock:" + reason)
         return original(model, hidden)
-    d = _selector_module()
+    import sglang.srt.speculative.dflash_candidate_topk as d
 
     lm_head, comm, tp = ctx
     shard = lm_head.shard_indices

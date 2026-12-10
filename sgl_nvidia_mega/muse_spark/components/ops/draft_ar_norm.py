@@ -33,9 +33,8 @@ LARGE_CLUSTER = 8
 
 
 def max_push_bytes(comm) -> int:
-    """Bytes one push slot holds (SGLang daba845f: ``CustomAllReduceV2._max_push_size``)."""
-    v = getattr(comm, "_max_push_size", None)
-    return int(v if v is not None else comm.max_push_size)
+    """Bytes one push slot holds (``CustomAllReduceV2._max_push_size``)."""
+    return int(comm._max_push_size)
 
 
 def cluster_for(rows: int) -> int:

@@ -61,8 +61,7 @@ COMPONENTS = (
     "ar_attn_boundary",
     "pull_bounded",
     "verify_logits_gather",
-    "ctx_proj_overlap",
-    "ctx_proj_prefill",  # after ctx_proj_overlap: its projection hook takes only the tensor its SP exit handed out
+    "ctx_proj_prefill",
     "spec_sample_split",
     "softmax_split",
     "draft_candidates",

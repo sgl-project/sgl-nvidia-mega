@@ -20,9 +20,9 @@ call it sees on the branch layout:
   ``all_gather_norm_residual(comm, local, stream, **self.jit_kernel_kwargs())``; ``MuseSpark1xDecoderLayer.forward``
   makes it through this method, otherwise unchanged; ``MuseSpark1xDecoderLayer._megakernel_capable`` = False.
 
-Installed only when the installed ``sglang/srt/models/muse_spark.py`` has a digest listed in ``MUSE_SPARK_MAIN`` (the
-revisions these splits were checked against); otherwise nothing is installed and components that depend on a boundary
-step aside through their own pins.
+Installed only when the installed ``sglang/srt/models/muse_spark.py`` has the digest ``MUSE_SPARK_MAIN`` (the revision
+these splits were checked against); otherwise nothing is installed and components that depend on a boundary step aside
+through their own pins.
 """
 
 from __future__ import annotations
@@ -32,30 +32,33 @@ import logging
 
 logger = logging.getLogger("muse_vr_plugin")
 
+# The SGLang names this module reads through importlib (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xModel",
+        "MuseSparkTextForCausalLM",
+        "MuseSpark1xAttention",
+        "MuseSpark1xDecoderLayer",
+        "forward(rows)",
+        "glue",
+        "get_forward",
+        "muse_workspace",
+        "all_gather_norm_residual",
+        "fused_norm_residual",
+        "_sp_rows",
+        "_use_split_bf16_router",
+    ),
+    "srt/layers/muse_spark/fused/glue.py": ("run_attention",),
+    "kernels/ops/layernorm/muse_spark_norm_residual.py": (
+        "FusedPostNormResidualPreNorm",
+        "jit_kernel_kwargs",
+        "jit_selected",
+    ),
+}
+
 MODEL_RELPATH = "sglang/srt/models/muse_spark.py"
-# sha256 of the main-layout revisions of MODEL_RELPATH these splits were checked against, line by line. The second entry is
-# the first one with only the two gemm_ag device-class conditions of MuseSpark1xMoE widened (__init__'s workspace reserve
-# and forward's pre-expert projection branch): a stock-path copy that both arms of a comparison may load; no statement any
-# split copies or any component hooks differs.
-MUSE_SPARK_MAIN: tuple = (
-    "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-    "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
-    # SGLang daba845f: MuseSpark1xAttention.forward unchanged; MuseSpark1xDecoderLayer.forward differs only in the
-    # gather's first argument (muse_workspace() in place of tp_group.ca_comm), which _ag_comm follows.
-    "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
-    # SGLang 11249fb5 (listed again in MUSE_SPARK_ROWS): MuseSpark1xAttention.forward and MuseSpark1xDecoderLayer.forward
-    # take ``rows`` (the logits rows of the Hopper prefill tail) and try the Hopper fused attention first; the splits for
-    # this revision are the ``*_rows`` functions below.
-    "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
-    # SGLang 51d9f3de: differs from 11249fb5 only in post_load_weights; the split forwards are unchanged
-    "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
-)
-# Revisions whose forwards have the ``rows`` argument (and glue.run_attention / _sp_ag_next); install the *_rows splits.
-MUSE_SPARK_ROWS: tuple = (
-    "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
-    # SGLang 51d9f3de: differs from 11249fb5 only in post_load_weights; the split forwards are unchanged
-    "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
-)
+# sha256 of the revision of MODEL_RELPATH these splits were checked against, line by line
+MUSE_SPARK_MAIN = "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541"
 
 _installed: list = []
 
@@ -87,17 +90,9 @@ def _gated_attention(self, positions, qkv, forward_batch, rows=None):
     return self._fused_o_norm_gate(output, o_gate)
 
 
-def _attention_forward(self, positions, hidden_states, forward_batch):
-    if hidden_states.shape[0] == 0:
-        return hidden_states
-    qkv, _ = self.qkv_proj(hidden_states)
-    output, _ = self.o_proj(self.gated_attention(positions, qkv, forward_batch))
-    return output
-
-
-def _attention_forward_rows(self, positions, hidden_states, forward_batch, rows=None):
-    """SGLang 11249fb5's MuseSpark1xAttention.forward, split at gated_attention. A call with ``rows`` (Hopper prefill
-    tail only) runs the stock statements directly, so hooks on gated_attention only ever see the three-argument call."""
+def _attention_forward(self, positions, hidden_states, forward_batch, rows=None):
+    """MuseSpark1xAttention.forward, split at gated_attention. A call with ``rows`` (Hopper prefill tail only) runs the
+    stock statements directly, so hooks on gated_attention only ever see the three-argument call."""
     ms = importlib.import_module("sglang.srt.models.muse_spark")
     if hidden_states.shape[0] == 0:
         return hidden_states
@@ -122,51 +117,10 @@ def _forward_with_ag(self, stream, local, comm):
     return ms.all_gather_norm_residual(comm, local, stream, **self.jit_kernel_kwargs())
 
 
-def _ag_comm(ms):
-    """The first argument of the layer's deferred-unpool gather: the TP workspace lease on revisions that have
-    ``muse_workspace``, the TP group's custom all-reduce otherwise."""
-    if hasattr(ms, "muse_workspace"):
-        return ms.muse_workspace()
-    return ms.get_parallel().tp_group.ca_comm
-
-
-def _decoder_layer_forward(self, positions, stream, attn_input, forward_batch):
-    """Returns the updated residual stream and the next layer's attention input."""
-    ms = importlib.import_module("sglang.srt.models.muse_spark")
-    attn_output = self.self_attn(positions, attn_input, forward_batch)
-    router_dtype = self._router_dtype
-    if router_dtype is not None and ms._use_split_bf16_router(attn_output.shape[0]):
-        router_dtype = None
-    ffn_input, stream, router_input = self._fused_attn_boundary(
-        stream,
-        attn_output,
-        branch_dtype=self.operator_dtype,
-        router_dtype=router_dtype,
-    )
-    if self.is_moe_layer:
-        ffn_output = self.mlp(ffn_input, router_input, forward_batch)
-    else:
-        ffn_output = self.mlp(ffn_input)
-    # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
-    if ffn_output.shape[-1] != stream.shape[-1]:
-        next_attn_input, stream = self._fused_ffn_boundary.forward_with_ag(
-            stream, ffn_output, _ag_comm(ms)
-        )
-        return stream, next_attn_input
-    if self._fused_ffn_boundary is None:
-        return self.post_feedforward_residual_gate(
-            stream, self.post_feedforward_layernorm(ffn_output)
-        ), None
-    next_attn_input, stream, _ = self._fused_ffn_boundary(
-        stream, ffn_output, branch_dtype=self.operator_dtype
-    )
-    return stream, next_attn_input
-
-
-def _decoder_layer_forward_rows(
+def _decoder_layer_forward(
     self, positions, stream, attn_input, forward_batch, rows=None
 ):
-    """SGLang 11249fb5's MuseSpark1xDecoderLayer.forward; the deferred-unpool gather goes through forward_with_ag."""
+    """MuseSpark1xDecoderLayer.forward; the deferred-unpool gather goes through forward_with_ag."""
     ms = importlib.import_module("sglang.srt.models.muse_spark")
     sp = ms.get_forward().sp_active
     attn_output = self.self_attn(positions, attn_input, forward_batch, rows)
@@ -192,7 +146,7 @@ def _decoder_layer_forward_rows(
     # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
     if ffn_output.shape[-1] != stream.shape[-1]:
         next_attn_input, stream = self._fused_ffn_boundary.forward_with_ag(
-            stream, ffn_output, _ag_comm(ms)
+            stream, ffn_output, ms.muse_workspace()
         )
         return stream, next_attn_input
     if self._fused_ffn_boundary is None:
@@ -233,7 +187,7 @@ def _split_forward(cls):
 
 
 def install() -> list:
-    """Install the shims once per process on main's layout at a listed revision; returns what was installed."""
+    """Install the shims once per process on main's layout at the checked revision; returns what was installed."""
     from . import bed, sgl_compat
 
     if _installed or sgl_compat.layout() != "main":
@@ -250,11 +204,6 @@ def install() -> list:
     nr = importlib.import_module(
         "sglang.kernels.ops.layernorm.muse_spark_norm_residual"
     )
-    rows_layout = bed.sha_ok(got, MUSE_SPARK_ROWS)
-    attention_forward = _attention_forward_rows if rows_layout else _attention_forward
-    decoder_layer_forward = (
-        _decoder_layer_forward_rows if rows_layout else _decoder_layer_forward
-    )
     if "_forward" not in vars(ms.MuseSpark1xModel):
         _split_forward(ms.MuseSpark1xModel)
         _installed.append("MuseSpark1xModel._forward")
@@ -266,11 +215,11 @@ def install() -> list:
         _installed.append("MuseSpark1xForCausalLM")
     if "gated_attention" not in vars(ms.MuseSpark1xAttention):
         ms.MuseSpark1xAttention.gated_attention = _gated_attention
-        ms.MuseSpark1xAttention.forward = attention_forward
+        ms.MuseSpark1xAttention.forward = _attention_forward
         _installed.append("MuseSpark1xAttention.gated_attention")
     if not hasattr(nr.FusedPostNormResidualPreNorm, "forward_with_ag"):
         nr.FusedPostNormResidualPreNorm.forward_with_ag = _forward_with_ag
-        ms.MuseSpark1xDecoderLayer.forward = decoder_layer_forward
+        ms.MuseSpark1xDecoderLayer.forward = _decoder_layer_forward
         _installed.append("FusedPostNormResidualPreNorm.forward_with_ag")
     if not hasattr(ms.MuseSpark1xDecoderLayer, "_megakernel_capable"):
         ms.MuseSpark1xDecoderLayer._megakernel_capable = False
