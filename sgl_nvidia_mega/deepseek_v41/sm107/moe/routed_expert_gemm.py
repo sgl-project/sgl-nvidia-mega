@@ -253,8 +253,8 @@ GATE_REFERENCE_TRITON = 0
 GATE_REFERENCE_WARP = 1
 GATE_REFERENCE_WARP_SUM = 2
 
-# What the probe below reads (test/unit/test_contract.py pins them where installed)
-SGLANG_OPTIONAL_READS = {
+# The SGLang names this module reads (test/unit/test_contract.py pins them)
+SGLANG_READS = {
     "kernels/ops/moe/moe_route_warp.py": (
         "moe_route_warp",
         "covered",
@@ -313,11 +313,9 @@ def _warp_reference(jit_dir: Path) -> Optional[int]:
 def gate_reference(experts: int, top_k: int) -> Optional[int]:
     """The kernel moe_fused_gate runs for this DSV4.1 router (sqrtsoftplus, fp32 logits,
     ungrouped, no fused shared expert) in the installed SGLang, or None when it is one
-    gate_topk.cuh does not reproduce. Probed from SGLang's kernels, not its version."""
-    try:
-        from sglang.kernels.ops.moe import moe_route_warp
-    except ImportError:  # SGLang before sgl-project/sglang#47641
-        return GATE_REFERENCE_TRITON
+    gate_topk.cuh does not reproduce. Read from SGLang's kernels."""
+    from sglang.kernels.ops.moe import moe_route_warp
+
     if not moe_route_warp.covered(torch.float32, experts, top_k, "sqrtsoftplus"):
         return GATE_REFERENCE_TRITON
     jit_dir = Path(moe_route_warp.__file__).resolve().parents[2] / "jit"
@@ -330,10 +328,8 @@ def gate_reference(experts: int, top_k: int) -> Optional[int]:
 def warp_bias_layout_ok(*biases) -> bool:
     """Whether SGLang's warp router takes these router biases (else it runs the Triton
     router, which a warp-reference gate_topk.cuh does not reproduce)."""
-    try:
-        from sglang.kernels.ops.moe import moe_route_warp
-    except ImportError:
-        return True
+    from sglang.kernels.ops.moe import moe_route_warp
+
     return moe_route_warp.bias_layout_ok(*biases)
 
 

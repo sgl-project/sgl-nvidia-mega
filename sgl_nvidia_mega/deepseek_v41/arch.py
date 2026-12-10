@@ -31,10 +31,8 @@ _chosen: str | None = None
 
 
 def _device_isa() -> str | None:
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import device_isa
-    except ImportError:
-        return None
+    from sglang.srt.kernel_plugins.nvidia.binding import device_isa
+
     return device_isa()
 
 

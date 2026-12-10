@@ -63,7 +63,6 @@ kernel's 2048-wide block), MXFP8 A/B with UE8M0 scales, BF16 out.
 
 from __future__ import annotations
 
-import os
 import struct
 from typing import NamedTuple, Optional, Tuple
 
@@ -100,8 +99,6 @@ WARP_CHUNKS = 32  # Triton threads per warp
 PRODUCER_WARP0 = 3  # warps 3-6: idle on FlashInfer's direct-SFB path
 PRODUCER_THREADS = 256  # warps 3-6 then the epilogue's 8-11 (idle until the MMA ends)
 PRODUCER_BARRIER = 13  # named barrier id; FlashInfer's epilogue uses 14 / 15
-# Test only: print the B / SFB stage layouts the producer writes when compiling
-LAYOUT_ENV = "SGL_NVIDIA_MEGA_PRINT_Q_NORM_GEMM_LAYOUTS"
 INV_E4M3_MAX_BITS = struct.unpack("<I", struct.pack("<f", 1.0 / 448.0))[0]
 
 
@@ -535,9 +532,6 @@ class QNormLowLatencyGemmKernel(LowLatencyBlockscaledGemmKernel):
             sfa_ptr, blockscaled_utils.tile_atom_to_shape_SF(a.shape, self.sf_vec_size)
         )
         self._setup_attributes()
-        if cutlass.const_expr(os.environ.get(LAYOUT_ENV) == "1"):
-            print("q_norm_gemm B stages", self.b_smem_layout_staged)
-            print("q_norm_gemm SFB stages", self._sfb_smem_layout_padded)
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
             self.b_dtype,
