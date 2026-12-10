@@ -174,9 +174,8 @@ class Variant(NamedTuple):
 
 
 def split_for(n: int, sms: int) -> int:
-    """The K split: two warps a tile, measured fastest on GB300 at both TP4 and TP8
-    shards (6 rows, N 32320: 30.6 vs 31.6 us unsplit; N 16160: 18.3 vs 21.1 us unsplit,
-    20.6 split four); four when a CTA has fewer tiles than a quarter of its warps."""
+    """The K split: two warps a tile, the fastest at both the TP4 and TP8 shards; four
+    when a CTA has fewer tiles than a quarter of its warps."""
     tiles = -(-n // TILE)
     per_cta = -(-tiles // min(sms, tiles))
     return 4 if per_cta <= WARPS // 4 else 2

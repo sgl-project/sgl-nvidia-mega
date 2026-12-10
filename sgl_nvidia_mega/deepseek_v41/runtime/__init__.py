@@ -92,9 +92,9 @@ TP8_DEFAULT_SLOTS = frozenset(
 )
 TP8_LOCAL_HEADS = 8
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
-# attn_wo_a_fp8's E4M3 wo_a measured about 1% per step slower served at batch 1 at
-# attention TP8 than the BF16 wo_a it recovers exactly (bitwise either way: the
-# fused wo_a widens it in shared memory before the same MMAs); hop_b_quad_trigger and
+# attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a
+# it recovers exactly (bitwise either way: the fused wo_a widens it in shared memory
+# before the same MMAs); hop_b_quad_trigger and
 # hop_final_collapse, not measured on Rubin (hop_final_collapse changes numerics);
 # listed, they run there too
 SM107_DEFAULT_OFF_SLOTS = frozenset(

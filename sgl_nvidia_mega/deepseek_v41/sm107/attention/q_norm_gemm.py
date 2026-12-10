@@ -38,7 +38,7 @@
 it (slot attn_q_norm_gemm).
 
 Problem. At 1-8 rows the chain runs wqkv_a, then ``q_norm_quant.rmsnorm_mxfp8`` (one
-Triton launch, ~0.5 us of work), then wq_b on FlashInfer's low-latency GEMM; each
+small Triton launch), then wq_b on FlashInfer's low-latency GEMM; each
 hop is a PDL wait on the whole previous grid.
 
 Kernel. FlashInfer's GEMM with its B operand (the activation rows) made in the

@@ -26,7 +26,7 @@ PINNED_TACTICS: dict[tuple[int, int, int], tuple[int, int, int, int]] = {
     (103, 8192, 1280): (256, 6, 1, 1),
     (103, 5120, 2048): (256, 4, 1, 2),
     # the indexer wq_b (on the low-latency GEMM with slot index_q_mxfp8_in): best of 80
-    # at 6 and 8 rows, 2.3 us
+    # at 6 and 8 rows
     (103, 4096, 1280): (128, 4, 1, 4),
     # Rubin (VR200): best offered tactic at 6 rows in a cold 40-layer CUDA-graph chain
     # (FlashInfer 0.7.2): TP4 wqkv_a, wq_b, wo_b, shared gate_up; the indexer wq_b (and
@@ -148,8 +148,7 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
 }
 # Attention TP8's wq_b (N 4096, K 1280): the indexer wq_b's shape, whose bucket-8 pin
 # above it keeps (TP4 serves it); the chain asks for these by consumer instead. Best of
-# 80 per row count in a 40-layer chain on GB300 (2.21 vs 2.51 us at 6 rows, 2.22 vs
-# 2.69 at 1-4, 2.53 vs 2.77 at 12-16; benchmark/sweep_deepseek_v41_tactics.py).
+# 80 per row count in a 40-layer chain (benchmark/sweep_deepseek_v41_tactics.py).
 WQ_B_TP8 = "wq_b_tp8"
 CONSUMER_TACTICS: dict[tuple[str, int, int, int, int], Tactic] = {
     (WQ_B_TP8, 103, 4096, 1280, 1): (128, 10, 1, 2),

@@ -668,12 +668,11 @@ SGL_DEVICE void wo_a_fused_kernel(
   // Before anything else: the descriptor fetch is serial with the first tile's
   // DRAM latency, which is the kernel's single largest term.
 
-  // Claim TMEM before the barrier init, not after the sync. tcgen05.alloc costs
-  // ~1.0 us (barrier init is free, ~0 us), and issuing it first lets that
-  // latency overlap the init and the sync; deferring it past the sync measured
-  // 0.43 us slower end to end. The permit is dropped immediately -- holding it
-  // is what pins the kernel to one CTA per SM (measured: 2 co-resident with the
-  // relinquish, 1 without).
+  // Claim TMEM before the barrier init, not after the sync. tcgen05.alloc has a
+  // long latency (barrier init is nearly free), and issuing it first lets that
+  // latency overlap the init and the sync; deferring it past the sync is slower
+  // end to end. The permit is dropped immediately -- holding it is what pins the
+  // kernel to one CTA per SM (2 co-resident with the relinquish, 1 without).
   if (warp_id == MMA) {
     ptx::tcgen05_alloc(ptx::to_shared(&smem.taddr), kTmemCols);
     ptx::tcgen05_relinquish();
@@ -840,7 +839,7 @@ SGL_DEVICE void wo_a_fused_kernel(
   }
 
   // ---- all warps: drain TMEM ----------------------------------------------
-  // [measured on B200] For M=64, N=16 the accumulator lands at
+  // For M=64, N=16 the accumulator lands at
   //   (lane, column) -> (m = (lane/32)*16 + lane%32, n = column)
   // with only lane%32 < 16 populated: each 32-lane band carries 16 of the 64
   // output columns. So four warps drain, and one 32-column MXFP8 block spans

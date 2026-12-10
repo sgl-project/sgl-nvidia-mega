@@ -19,7 +19,7 @@ NUM_HEADS = 16  # the MMA's head columns
 HEAD_COUNTS = (8, 16)
 HEAD_DIM = 512
 # With pdl, trigger the next kernel (wo_a_fused streams its weights before its wait) right
-# after the wait, not after the loads: faster in 7 of 9 GB300 micro-bench cases at 6-24 rows.
+# after the wait, not after the loads: faster in most micro-bench cases at 6-24 rows.
 COMBINE_EARLY_TRIGGER = True
 SOFTMAX_SCALE = HEAD_DIM**-0.5
 # per-CTA %globaltimer stamps (bench only): [rows * tiles, STAMP_SLOTS] int64
@@ -296,7 +296,7 @@ def swapab_attention(
     bd = 64 if ne else 512
     combine_warps = 4
     if narrow_combine and ne:
-        # GB300, 10 KV tiles: 2.1 vs 3.1 us at 12 rows, 2.5 vs 4.6 at 24 (BD 64 / 4 warps).
+        # 10 KV tiles: faster than BD 64 / 4 warps at 12-24 rows
         bd, combine_warps = 128, 1
     _combine[(b, h, triton.cdiv(512, bd))](
         partial,

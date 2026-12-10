@@ -548,7 +548,7 @@ __device__ __forceinline__ void PushSumStoreB(Shared& smem, uint64_t* inbox,
 // Geometry. Grid (2, N/64): split x = blockIdx.x owns spans 10x .. 10x + 9 of K = 1280,
 // column tile blockIdx.y owns 64 outputs. The clusters are (2, T, 1), the two splits of T
 // consecutive column tiles (T = 4 here: 8 CTAs); cluster CTA (x, t) has rank x + 2t. A
-// cluster runs inside one GPC; at one CTA per SM a GB300 fits only 15 clusters of 8, so the
+// cluster runs inside one GPC; at one CTA per SM the GPU fits only 15 clusters of 8, so the
 // fit build runs N = 4096 in 15 clusters (below).
 //
 // Fragments. Every split-x CTA needs spans 10x .. 10x + 9 of all eight fragment rows. Each
