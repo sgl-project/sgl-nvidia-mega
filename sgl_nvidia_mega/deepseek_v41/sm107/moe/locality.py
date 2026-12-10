@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# The weights the localized GEMM1
-# (persistent_pair_src.RoutedExpertGemm1Localized) reads, placed by locality domain.
+# The weights the localized GEMM1 (persistent_pair_src.RoutedExpertGemm1Localized)
+# reads, placed by locality domain.
 """Weights placed by locality domain on GPUs with two (VR200, SM107).
 
 SM ``s`` of a VR200 sits in locality domain ``(s >> 1) & 1``. Streaming reads of its own

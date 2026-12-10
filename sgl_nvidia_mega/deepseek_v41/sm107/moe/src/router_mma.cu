@@ -38,9 +38,8 @@
 //
 // With ROUTER_FRONT (slot draft_moe_front: the DSpark draft's router, top-FRONT_TOP_K
 // of ROUTER_N experts) this one launch is the MoE front, router + top-k + route record +
-// routed-input quant, after the internal tree's dsv41_moe_front (moe_front.cu: router CTAs post
-// per-(row, expert) words, a gate CTA of the same grid polls them and takes the top-k and the
-// record). The router CTAs are ROUTER_FIRST's (the same logits, slots and quant) and one
+// routed-input quant (router CTAs post per-(row, expert) words, a gate CTA of the same grid
+// polls them and takes the top-k and the record). The router CTAs are ROUTER_FIRST's (the same logits, slots and quant) and one
 // more cluster follows them, whose first CTA does what gate_route_quant's launch does after
 // the router (gate_route.cuh), bit for bit:
 //

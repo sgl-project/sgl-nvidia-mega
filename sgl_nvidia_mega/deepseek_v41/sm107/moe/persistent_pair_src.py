@@ -1570,8 +1570,8 @@ class RoutedExpertGemm1(RoutedExpertGemm):
     # (_gemm1_skip_zero_rows) w13's TMA view ends at ``a_rows`` (TMA fills the
     # zero rows past it). (g1view) The builds set it only where that cuts a row
     # the items read (persistent_pair.w13_view_cuts); elsewhere the view takes all ``m``
-    # rows: with the same SASS, a view ending at the last row read measured ~3 % slower
-    # per item on Rubin. Either view is bitwise, as every row from ``a_rows`` on is zero.
+    # rows: with the same SASS, a view ending at the last row read is slower per item on
+    # Rubin. Either view is bitwise, as every row from ``a_rows`` on is zero.
     cut_rows = True
 
     def __init__(

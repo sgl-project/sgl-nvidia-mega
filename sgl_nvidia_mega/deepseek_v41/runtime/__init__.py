@@ -365,8 +365,7 @@ DRAFT_SLOTS = frozenset(
 # (the draft logits stay sharded per rank as in muLLM; the kept values bitwise);
 # draft_final_collapse: with draft_hop, the last draft stage's MoE post also writes the
 # head's mHC collapse, so the draft forward skips its hc_combine (bitwise);
-# draft_moe_front (the internal tree's dsv41_moe_front,
-# SGLANG_OPT_DSV41_DRAFT_MOE_FRONT): with draft_gate, gate_route_early and
+# draft_moe_front: with draft_gate, gate_route_early and
 # gate_route_quant, the draft stages' router GEMM (gate_route_early's rebuild of SGLang's
 # tiny_mma kernel), top-k, route record and routed-input MXFP8 in one launch
 # (sm107/moe/src/router_mma.cu ROUTER_FRONT: the router CTAs post each logit's routing
@@ -374,14 +373,14 @@ DRAFT_SLOTS = frozenset(
 # place of the router GEMM and gate_route_quant's launch; the DSpark draft router (128
 # experts, top-3) at the widths the early router serves, checked bit for bit against that
 # chain at build (bitwise);
-# moe_front (the internal tree's dsv41_moe_front, as draft_moe_front): with
+# moe_front (as draft_moe_front): with
 # gate_route_early and gate_route_quant, the target layers' router GEMM (top-6 over 384
 # experts), top-k, route record and routed-input MXFP8 in one launch at the widths the
 # early router serves (sm107/moe/src/router_mma.cu ROUTER_FRONT + FRONT_ROW_CTAS: the
 # router CTAs post each logit's routing slot, a cluster of gate CTAs of the same grid,
 # one per row, polls them, takes the top-k and builds the record), in place of the
 # router GEMM and gate_route_quant's launch, so GEMM1 launches once the gate has the
-# top-k (SGL_NVIDIA_MEGA_MOE_FRONT_RELEASE); checked bit for bit against that chain on
+# top-k (router_mma.front_release); checked bit for bit against that chain on
 # each layer at build (bitwise);
 # draft_stage0_table: the first draft stage's input norm, [wq_a; wkv] GEMM, q-LoRA norm
 # and wq_b are a function of each row's token id, so one launch gathers the query rows and

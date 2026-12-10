@@ -90,7 +90,7 @@ __device__ __forceinline__ void Zero(int *__restrict__ record, int rows,
   for (int word = thread; word < record_words; word += threads)
     record[word] = 0;
   // the ready words after them: Build zeroes those of the record's CTAs (a pass
-  // here measured +0.15 us a call on the NVRTC pair at 1-8 rows)
+  // here is slower on the NVRTC pair at 1-8 rows)
 }
 
 // Build the record from `ids` (global or shared, visible to every thread of the

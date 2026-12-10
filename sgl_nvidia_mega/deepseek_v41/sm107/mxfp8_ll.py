@@ -164,7 +164,7 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic | RunnerTactic] = {
     # shared_fold_quant), at 1-16 rows: FlashInfer's low-M runner, which waits on the
     # fold under PDL (slot shared_fold_early_release), where FlashInfer's autotune may
     # pick its SM107 GEMM, which launches after the whole fold grid. Bitwise with it at
-    # any row count (K 288); 26% less time per call back to back under PDL at 6-8 rows.
+    # any row count (K 288); faster per call back to back under PDL at 6-8 rows.
     # TP4's K 576 keeps FlashInfer's pick.
     (107, 5120, 288, 1): RunnerTactic(_LOW_M, _LOW_M_N8),
     (107, 5120, 288, 2): RunnerTactic(_LOW_M, _LOW_M_N8),

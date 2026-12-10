@@ -53,7 +53,7 @@ completes. The contract, every piece needed:
 
 At the MoE TP4 shape the seam also serves 9-48 rows (SEAM_WIDE_SHAPE): there the
 pair runs GEMM1 on the ready handoff on all but WIDE_GEMM1_RESERVE SMs, so GEMM2 and then
-the finalize start while GEMM1's last items run (as the internal tree's TP4 PD decode at 9-48 rows).
+the finalize start while GEMM1's last items run.
 
 On a GPU with two locality domains
 (VR200) that wide GEMM1 is the localized build (persistent_pair_src's last docstring
@@ -92,8 +92,8 @@ PACKED_TILING = (256, 11, 128, 22)
 # MoE); GEMM2 leaves SEAM_RESERVE SMs to the polling finalize (40, as in Baseten's patch)
 SEAM_TOP_K = 6
 SEAM_RESERVE = 40
-# up to 8 rows: GEMM2 on 40 fewer SMs pays off while its tiles are few (Rubin L0, MoE + hop B
-# per layer: TP8 shape 1-8 rows -7..-8%, TP4 shape 6 rows -2.6% but 16-32 rows +1%)
+# up to 8 rows: GEMM2 on 40 fewer SMs pays off while its tiles are few (the L0 cap; past
+# it, slower at the TP4 shape)
 SEAM_MAX_ROWS = 8
 # (HOPB_B10_WIDE_MAX_ROWS=48 on the VLLM_ROUTED pair: the TP4 PD decode at 9-48
 # rows) At the MoE TP4 shape the seam also takes the 9-48-row calls, with the pair
