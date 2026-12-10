@@ -48,6 +48,7 @@ SGLANG_READS = {
         "mxfp8_dense_backend",
     ),
     "srt/layers/linear.py": (
+        "bias",
         "input_is_parallel",
         "reduce_results",
         "use_decode_attn_tp",
@@ -231,10 +232,10 @@ def why_not_pinned_down(mlp: torch.nn.Module) -> str:
     shape must have a pinned runner on this GPU."""
     down = mlp.shared_experts.down_proj
     if (
-        not getattr(down, "input_is_parallel", False)
-        or getattr(down, "reduce_results", True)
-        or getattr(down, "use_decode_attn_tp", False)
-        or getattr(down, "bias", None) is not None
+        not down.input_is_parallel
+        or down.reduce_results
+        or down.use_decode_attn_tp
+        or down.bias is not None
     ):
         return "down_proj's forward is more than its GEMM"
     major, minor = torch.cuda.get_device_capability(down.weight.device)
