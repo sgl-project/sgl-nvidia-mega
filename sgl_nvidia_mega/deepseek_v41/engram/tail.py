@@ -4,8 +4,8 @@
 
 Problem. With slot engram_publish an Engram layer runs, after hop B wrote the streams and
 in series on the main stream: the mailbox collect of the layer's WKV rows, SGLang's
-Triton gate and the attention boundary's combine + RMSNorm + MXFP8 quant (about 12.7 us
-from hop B's end to wqkv_a at layer 1, 15.9 us at layer 14).
+Triton gate and the attention boundary's combine + RMSNorm + MXFP8 quant, three launches
+between hop B's end and wqkv_a.
 
 Responsibility. :class:`EngramTail` launches ``tail.cu`` as hop B's programmatic
 dependent: before its PDL wait it polls the layer's WKV rows from this rank's mailbox
