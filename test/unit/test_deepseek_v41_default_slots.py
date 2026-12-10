@@ -13,6 +13,7 @@ from sgl_nvidia_mega.deepseek_v41 import plan, runtime
 MOE_FOUR = frozenset({"moe_persistent", "moe_seam", "moe_front", "draft_moe_front"})
 
 NUMERICS_DEFAULT_ON = {
+    "engram_split_wkv",
     "swapab_h8",
     "wo_a_g1",
     "target_lm_head",
@@ -38,8 +39,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 57
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 97
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 59
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 99
     assert runtime.TP8_DEFAULT_SLOTS <= on
     assert runtime.RUBIN_ATTN_TP8_SLOTS <= on & runtime.SM107_ONLY_SLOTS
     assert MOE_FOUR <= on & runtime.SM107_ONLY_SLOTS
@@ -61,6 +62,7 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "draft_stage0_table",
         "engram_publish",
         "engram_wkv_ll",
+        "engram_tail",
         "gemm2_pipe",
         "attn_indexer_logits_q6",
         "gemm2_reg_pool",
@@ -244,8 +246,8 @@ MEASURED_TP8_C1 = frozenset(
     draft_gate draft_hop draft_lm_head draft_moe draft_moe_front draft_post
     draft_prenorm draft_qfront draft_qkv_a draft_qkv_a_ll draft_seam draft_shared_ll
     draft_stage0_first draft_stage0_table draft_swapab draft_tail draft_wo_a
-    draft_wo_b_ll early_trigger embed engram engram_publish
-    gate gate_route gate_route_early gate_route_quant gate_wide gemm2_pipe
+    draft_wo_b_ll early_trigger embed engram engram_publish engram_split_wkv
+    engram_tail gate gate_route gate_route_early gate_route_quant gate_wide gemm2_pipe
     gemm2_reg_pool hc_coeff_fused hc_prenorm hop_a hop_a_batch2 hop_a_start_trigger
     hop_b hop_b_start_trigger hop_b_wide hop_mbar index_q_mxfp8_in kv_before_wait
     markov markov_lowlat markov_shard_logits markov_tail moe moe_balanced moe_front
@@ -302,6 +304,20 @@ def test_the_target_lm_head_ll_builds_for_the_tp8_shard_only():
 
     assert mxfp8_ll.lm_head_tuned(VOCAB // 8, HIDDEN)
     assert not mxfp8_ll.lm_head_tuned(VOCAB // 4, HIDDEN)
+
+
+def test_engram_tail_needs_engram_split_wkv_on_a_default_start(monkeypatch):
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.setattr(arch, "directory", lambda: "sm107")
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    assert runtime.default_takes("engram_tail", 8)
+    assert not runtime.default_takes("engram_tail", 16)
+    shipped = frozenset(runtime.SHIPPED_SLOTS) - {"engram_split_wkv"}
+    monkeypatch.setattr(runtime, "SLOTS", shipped)
+    assert not runtime.default_takes("engram_tail", 8)
 
 
 @pytest.mark.parametrize("slot", sorted(runtime.SM107_DEFAULT_OFF_SLOTS))
@@ -538,6 +554,41 @@ def test_a_gb300_default_start_refuses_for_no_sm107_only_slot():
     starts without them instead of refusing."""
     shipped = set(runtime.SHIPPED_SLOTS) & runtime.SM107_ONLY_SLOTS
     assert shipped <= set(runtime.DEFAULT_ON_SLOTS)
+
+
+@pytest.mark.parametrize("directory", ["sm107", "sm103"])
+def test_the_engram_tail_is_a_rubin_tp8_default(monkeypatch, directory):
+    """A default start takes the Engram tail on Rubin with engram_split_wkv, at
+    attention TP8 only; listed, it runs at TP4 too; off Rubin it declines
+    (SM107_ONLY_SLOTS). engram_publish stays a default at both head counts, on either
+    directory."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
+    slot = "engram_tail"
+    rubin = directory == "sm107"
+    assert slot in runtime.SM107_ONLY_SLOTS
+    assert (
+        "engram_publish" not in runtime.TP8_DEFAULT_SLOTS | runtime.RUBIN_ATTN_TP8_SLOTS
+    )
+    monkeypatch.setattr(arch, "directory", lambda: directory)
+    monkeypatch.setattr(runtime, "_ARCH_DECLINED", set())
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    assert runtime.default_takes(slot, 8) is rubin
+    assert not runtime.default_takes(slot, 16)
+    assert runtime.default_takes("engram_publish", 16)
+    assert runtime.default_takes("engram_publish", 8)
+    monkeypatch.setenv(runtime.SLOTS_ENV, f"engram,engram_publish,{slot}")
+    monkeypatch.setattr(runtime, "SLOTS", runtime._requested_slots())
+    assert runtime.default_takes(slot, 16) is rubin
+
+
+def test_engram_split_wkv_is_a_rubin_tp8_default():
+    """The split WKV is a default slot at attention TP8 only (labelled numerics)."""
+    assert "engram_split_wkv" in runtime.DEFAULT_ON_SLOTS
+    assert "engram_split_wkv" not in runtime.OPT_IN_SLOTS
+    assert "engram_split_wkv" in runtime.RUBIN_ATTN_TP8_SLOTS
+    assert "engram_split_wkv" in runtime.NUMERICS_CHANGE_SLOTS
 
 
 def _requested(monkeypatch, raw):
