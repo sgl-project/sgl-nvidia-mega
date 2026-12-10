@@ -21,8 +21,8 @@ def test_the_slot_runs_by_default_and_needs_engram_publish(monkeypatch):
     assert "engram_tail" in runtime.DEFAULT_ON_SLOTS
     assert "engram_tail" not in runtime.OPT_IN_SLOTS
     assert "engram_tail" not in runtime.NUMERICS_CHANGE_SLOTS
-    # a default start takes it at attention TP8 only
-    assert "engram_tail" in runtime.TP8_DEFAULT_SLOTS
+    # a default start takes it with engram_split_wkv (attention TP8 only)
+    assert "engram_split_wkv" in runtime.RUBIN_ATTN_TP8_SLOTS
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram", "engram_tail"}))
     assert any("needs slot 'engram_publish'" in r for r in runtime.slot_reasons())
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"engram_publish", "engram_tail"}))

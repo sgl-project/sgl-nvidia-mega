@@ -70,7 +70,8 @@ def build(model, ctx, group):
     else:
         publish = "engram_publish" in runtime.SLOTS
         heads = model.model.layers[model.model.start_layer].self_attn.n_local_heads
-        # a default start takes these at attention TP8 only (TP8_DEFAULT_SLOTS)
+        # a default start takes engram_split_wkv at attention TP8 only
+        # (RUBIN_ATTN_TP8_SLOTS), and engram_tail with it
         split_wkv = runtime.default_takes("engram_split_wkv", heads)
         wkv_ll = "engram_wkv_ll" in runtime.SLOTS
         fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS

@@ -123,9 +123,7 @@ DEFAULT_ON_SLOTS = (
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
 # batch 1, and seeded T=1 outputs changed (attn_cluster_merge and draft_final_collapse do
-# not build there: 8 local heads only, no draft hop); engram_tail was measured at
-# attention TP8 only (at TP4 it builds only where a WKV column quarter is SGLang's GEMM
-# bit for bit, which it is not on Rubin); listed, they run at TP4 too
+# not build there: 8 local heads only, no draft hop); listed, they run at TP4 too
 TP8_DEFAULT_SLOTS = frozenset(
     {
         "attn_wo_a_fp8",
@@ -135,13 +133,14 @@ TP8_DEFAULT_SLOTS = frozenset(
         "draft_stage0_first",
         "draft_embed",
         "draft_final_collapse",
-        "hop_a_start_trigger",
-        "target_lm_head_ll",
-        "engram_split_wkv",
-        "engram_tail",
     }
 )
 TP8_LOCAL_HEADS = 8
+# Default-on slots a default start takes on Rubin at attention TP8 (8 local heads) only:
+# Rubin attention-TP8 paths, slower at 16 local heads (cause not located); and
+# engram_split_wkv, a numerics change whose accuracy is checked at attention TP8 only.
+# Listed, they run at TP4 too
+RUBIN_ATTN_TP8_SLOTS = frozenset({"hop_a_start_trigger", "engram_split_wkv"})
 # Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
 # attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a
 # it recovers exactly (bitwise either way: the fused wo_a widens it in shared memory
@@ -558,23 +557,38 @@ def requested_unbuilt_error(missing: list, reasons: str) -> str:
     return "NVIDIA megakernel: " + "; ".join(why)
 
 
-def default_takes(slot: str, local_heads: int) -> bool:
+def default_takes(slot: str, local_heads: int | None) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
     heads: never where its code is not (SLOT_DIRECTORY); listed, always; on a default
-    start a TP8_DEFAULT_SLOTS slot at attention TP8 only, a SM107_DEFAULT_OFF_SLOTS slot
-    not on Rubin, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds
-    nothing a step could take on another layout)."""
+    start a TP8_DEFAULT_SLOTS or RUBIN_ATTN_TP8_SLOTS slot at attention TP8 only,
+    engram_tail only with engram_split_wkv (the publish it reads builds on Rubin only on
+    the split WKV quarters, which are not SGLang's GEMM bit for bit there), a
+    SM107_DEFAULT_OFF_SLOTS slot not on Rubin, and attn_core_lean only on SGLang's
+    CORE_LEAN_KV_LAYOUT (it builds nothing a step could take on another layout)."""
     if slot not in SLOTS:
         return False
-    if default_start():
-        if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
-            return False
-        if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
-            return False
-        if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
-            return False
+    if default_start() and not _default_start_takes(slot, local_heads):
+        return False
     # last, so the decline is logged only where the start would otherwise take it
     return arch_takes(slot)
+
+
+def _default_start_takes(slot: str, local_heads: int | None) -> bool:
+    if (
+        slot in TP8_DEFAULT_SLOTS | RUBIN_ATTN_TP8_SLOTS
+        and local_heads != TP8_LOCAL_HEADS
+    ):
+        return False
+    if slot == "engram_tail" and not (
+        "engram_split_wkv" in SLOTS
+        and _default_start_takes("engram_split_wkv", local_heads)
+    ):
+        return False
+    if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
+        return False
+    if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
+        return False
+    return True
 
 
 def slots_here(local_heads: int | None) -> frozenset:
