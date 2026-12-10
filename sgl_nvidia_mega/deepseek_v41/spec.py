@@ -99,6 +99,13 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or eager_steps_allowed()
 
 
+def capturing_decode_graphs() -> bool:
+    """Whether SGLang is capturing its decode CUDA graphs (their warm-up runs included)."""
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+
+    return get_is_capture_mode()
+
+
 def decode_graph_backends() -> frozenset:
     """FULL decode CUDA graphs; eager steps too under a test-only switch."""
     return frozenset({"full", "disabled"} if eager_steps_allowed() else {"full"})

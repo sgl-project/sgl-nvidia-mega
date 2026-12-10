@@ -119,6 +119,8 @@ def ops(monkeypatch):
     stub = _Ops()
     monkeypatch.setattr(arch, "kernel_module", lambda path: stub)
     monkeypatch.setattr(attnE, "_shadow", None)
+    monkeypatch.setattr(attnE, "_off", None)
+    monkeypatch.setattr(attnE, "_captured_serving", False)
     return stub
 
 
@@ -293,21 +295,23 @@ def _plan_inputs(rows, mode="verify"):
         is_decode=lambda: mode == "decode",
         is_target_verify=lambda: mode == "verify",
     )
+    fb.batch_size = max(1, rows // 6)
     return torch.zeros(rows, dtype=torch.int64), fb, view
 
 
-@pytest.mark.parametrize(
-    "rows,graph",
-    [(30, True), (24, False), (12, False)],
-    ids=["uncovered", "eager", "eager12"],
-)
-def test_a_step_sglang_runs_is_planned_then_converted_after_its_forward(
-    ops, monkeypatch, rows, graph
-):
+def _graphs(monkeypatch, capturing: bool, serves: bool):
     from sgl_nvidia_mega.deepseek_v41 import spec
 
+    monkeypatch.setattr(spec, "capturing_decode_graphs", lambda: capturing)
+    monkeypatch.setattr(spec, "serves_this_step", lambda: serves)
+
+
+@pytest.mark.parametrize("rows", [30, 24, 12])
+def test_an_eager_step_sglang_runs_is_planned_then_converted_after_its_forward(
+    ops, monkeypatch, rows
+):
     monkeypatch.setattr(backend, "DSV4AttnMetadata", _Metadata)
-    monkeypatch.setattr(spec, "serves_this_step", lambda: graph)
+    _graphs(monkeypatch, capturing=False, serves=False)
     monkeypatch.setattr(
         MegakernelDecode, "_forward", lambda *a, **k: pytest.fail("megakernel ran")
     )
@@ -340,9 +344,7 @@ def test_a_step_sglang_runs_is_planned_then_converted_after_its_forward(
 
 
 def test_a_covered_step_plans_and_runs_as_before(ops, monkeypatch):
-    from sgl_nvidia_mega.deepseek_v41 import spec
-
-    monkeypatch.setattr(spec, "serves_this_step", lambda: True)
+    _graphs(monkeypatch, capturing=True, serves=True)
     monkeypatch.setattr(MegakernelDecode, "_forward", lambda *a, **k: "megakernel")
     built = _built()
     built.prepare_side_rows(_view())
@@ -355,9 +357,7 @@ def test_a_covered_step_plans_and_runs_as_before(ops, monkeypatch):
 
 
 def test_without_a_shadow_sglangs_steps_are_left_to_sglang(ops, monkeypatch):
-    from sgl_nvidia_mega.deepseek_v41 import spec
-
-    monkeypatch.setattr(spec, "serves_this_step", lambda: True)
+    _graphs(monkeypatch, capturing=True, serves=True)
     built = _built()
     built.prepare_side_rows(_view(layout="V41"))  # declines: no shadow
     assert built.plan(*_plan_inputs(30)[:2]) is None
@@ -367,11 +367,63 @@ def test_without_a_shadow_sglangs_steps_are_left_to_sglang(ops, monkeypatch):
 
 
 def test_a_decode_step_is_watched_and_other_modes_are_not(ops, monkeypatch):
-    from sgl_nvidia_mega.deepseek_v41 import spec
-
-    monkeypatch.setattr(spec, "serves_this_step", lambda: True)
+    _graphs(monkeypatch, capturing=False, serves=False)  # an eager decode step
     built = _built()
     built.prepare_side_rows(_view())
     step = built.plan(*_plan_inputs(8, mode="decode")[:2])
     assert (step.mode, step.rows) == ("decode", 8)
     assert built.plan(*_plan_inputs(8, mode="extend")[:2]) is None
+
+
+def test_a_graph_sglang_captures_stays_sglangs_and_turns_attnE_off(
+    ops, monkeypatch, caplog
+):
+    """SGLang's own capture of a width the build does not cover: plan gives SGLang no
+    step (so SGLang counts the graph as its own), attnE is off for the server, the
+    graphs captured after it (narrower: SGLang captures the widest first) take
+    swap-AB, and nothing mirrors or syncs any more."""
+    from sgl_nvidia_mega.deepseek_v41.attention import chain
+
+    monkeypatch.setattr(backend, "DSV4AttnMetadata", _Metadata)
+    _graphs(monkeypatch, capturing=True, serves=True)
+    built = _built()
+    built.prepare_side_rows(_view())
+    with caplog.at_level("WARNING"):
+        assert built.plan(*_plan_inputs(30)[:2]) is None
+    assert (
+        "NVIDIA megakernel: attnE off: SGLang captures its own decode graph of batch "
+        "size 5 (30 rows), whose KV writes the shadow would miss (to keep attnE: set "
+        "--cuda-graph-max-bs within the megakernel's build widths, or disable slot "
+        "attn_e)" in caplog.text
+    )
+    assert attnE.span() is None and not attnE.watches(_plan_inputs(24)[1].forward_mode)
+    # a covered width is still the megakernel's, without attnE
+    input_ids, fb, view = _plan_inputs(24)
+    assert built.plan(input_ids, fb).rows == 24
+    monkeypatch.setattr(chain, "_v4_step", lambda fb, view: True)
+    assert not chain.attnE_takes(24, fb, view)
+    ops.calls.clear()
+    a = built.lm.model.layers[1].self_attn
+    attnE.after_kv_store(a, 24, fb, view)
+    attnE.after_sources(a, 24, fb, view)
+    assert attnE.inputs(a, 24, fb, view) is None and ops.calls == []
+    # an eager step SGLang runs: nothing to sync any more
+    _graphs(monkeypatch, capturing=False, serves=False)
+    assert built.plan(*_plan_inputs(30)[:2]) is None
+
+
+def test_sglangs_own_graph_after_one_that_attends_on_the_shadow_is_refused(
+    ops, monkeypatch
+):
+    monkeypatch.setattr(backend, "DSV4AttnMetadata", _Metadata)
+    _graphs(monkeypatch, capturing=True, serves=True)
+    built = _built()
+    built.prepare_side_rows(_view())
+    # a covered graph captured with attnE (SGLang capturing the narrow widths first)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    a = built.lm.model.layers[1].self_attn
+    fb, view = _step(24)
+    assert attnE.inputs(a, 24, fb, view) is not None
+    with pytest.raises(RuntimeError, match="set --cuda-graph-max-bs within"):
+        built.plan(*_plan_inputs(30)[:2])

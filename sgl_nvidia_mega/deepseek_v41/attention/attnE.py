@@ -18,10 +18,15 @@ row:
 - rows written outside the build (a prefill joining decode, a PD transfer, a mixed
   chunk), converted when SGLang reports them (``SupportsPrefixReady``:
   ``prefix_ready``);
-- rows a decode or verify step of SGLang's own forward wrote (a width the build does
-  not cover, captured in SGLang's graph, or an eager fallback): the build plans that
-  step too and converts its rows right after SGLang's forward, on its stream
-  (``after_sglang_step``), so no step the copy cannot see writes the V4 rows.
+- rows an eager decode or verify step of SGLang's own forward wrote (an eager
+  fallback): the build plans that step too and converts its rows right after SGLang's
+  forward (``after_sglang_step``).
+
+A decode graph SGLang captures with its own forward (a width the build does not cover)
+would write rows the copy cannot see on every replay, so it turns attnE off for the
+server (``stop``): SGLang captures its widest graphs first, before any graph that
+attends on the copy; one captured after such a graph is refused. No step the copy
+cannot see writes the V4 rows of a step attnE serves.
 
 The index table vLLM's kernel reads is packed once per index run and step: on the
 indexer layer after its top-k, on the layers reading that top-k after their KV store.
@@ -108,6 +113,10 @@ PDL = True
 
 # This process's shadow (None: attn_e off, not prepared, or the pool cannot keep it)
 _shadow: Optional[Shadow] = None
+# Why attnE was turned off for this server (``stop``), or None
+_off: Optional[str] = None
+# Whether a captured decode graph attends on the shadow
+_captured_serving = False
 # (path, rows) and join sizes already logged
 _engaged: set = set()
 
@@ -161,48 +170,81 @@ def allocated_bytes() -> int:
     return 0 if _shadow is None else _shadow.bytes
 
 
+def _live() -> bool:
+    return _shadow is not None and _off is None
+
+
 def span() -> Optional[tuple[int, int]]:
-    """The rows attnE serves, or None where it has no shadow."""
-    return None if _shadow is None else (MIN_ROWS, MAX_ROWS)
+    """The rows attnE serves, or None where it has no shadow or was turned off."""
+    return (MIN_ROWS, MAX_ROWS) if _live() else None
 
 
 def after_kv_store(attn, rows: int, fb, view) -> None:
     """On the stream that stored the layer's window rows, right after the store."""
-    if _shadow is not None:
+    if _live():
         _shadow.after_kv_store(attn, rows, fb, view)
 
 
 def after_sources(attn, rows: int, fb, view) -> None:
     """On the sources stream, right after the layer's compressor and top-k."""
-    if _shadow is not None:
+    if _live():
         _shadow.after_sources(attn, rows, fb, view)
 
 
 def inputs(attn, rows: int, fb, view):
     """The layer's ``AttnEInputs`` (main stream, after every side stream joined), or
     None where attnE does not take this call."""
-    return None if _shadow is None else _shadow.inputs(attn, rows, fb, view)
+    global _captured_serving
+    if not _live():
+        return None
+    got = _shadow.inputs(attn, rows, fb, view)
+    if got is not None and torch.cuda.is_available():
+        _captured_serving |= torch.cuda.is_current_stream_capturing()
+    return got
 
 
 def prefix_ready(request_rows, kv_lens, req_to_token: torch.Tensor) -> None:
     """``SupportsPrefixReady.prefix_ready``: convert these requests' rows."""
-    if _shadow is not None and len(request_rows):
+    if _live() and len(request_rows):
         _shadow.convert_prefixes(request_rows, kv_lens, req_to_token)
 
 
 def watches(forward_mode) -> bool:
     """Whether a target step of this mode that the build does not run writes rows the
-    copy holds (a decode or verify step while there is a copy)."""
-    return _shadow is not None and (
-        forward_mode.is_decode() or forward_mode.is_target_verify()
-    )
+    copy holds (a decode or verify step while attnE is on)."""
+    return _live() and (forward_mode.is_decode() or forward_mode.is_target_verify())
 
 
 def after_sglang_step(rows: int, fb, view) -> None:
-    """Right after SGLang's own forward ran a decode or verify step of ``rows`` rows
-    (on its stream; captured with it in a graph): convert every row it wrote."""
-    if _shadow is not None:
+    """Right after SGLang's own forward ran an eager decode or verify step of ``rows``
+    rows (on its stream): convert every row it wrote."""
+    if _live():
         _shadow.after_sglang_step(rows, fb, view)
+
+
+def stop(batch_size: int, rows: int) -> None:
+    """SGLang captures its own decode graph of ``batch_size`` (``rows`` rows): its
+    replays would write rows the shadow cannot see, so attnE is off for this server
+    from now on (the shadow stays allocated: SGLang charged it). Refused once a captured
+    graph attends on the shadow."""
+    global _off
+    if _off is not None:
+        return
+    why = (
+        f"SGLang captures its own decode graph of batch size {batch_size} ({rows} "
+        "rows), whose KV writes the shadow would miss"
+    )
+    fix = (
+        "set --cuda-graph-max-bs within the megakernel's build widths, or disable "
+        "slot attn_e"
+    )
+    if _captured_serving:
+        raise RuntimeError(
+            f"NVIDIA megakernel: attnE: {why}, after decode graphs that attend on the "
+            f"shadow were captured: {fix}"
+        )
+    _off = why
+    logger.warning("NVIDIA megakernel: attnE off: %s (to keep attnE: %s)", why, fix)
 
 
 class Shadow:
@@ -483,7 +525,7 @@ class Shadow:
             if self._writes_compressed(attn):
                 self._mirror_compressed(attn, rows, view, pdl=False)
         self.reset()
-        _log_engaged("converts the rows of SGLang's own step", rows)
+        _log_engaged("shadow sync only (eager)", rows)
 
     def convert_prefixes(self, request_rows, kv_lens, req_to_token) -> None:
         """Convert the requests' rows on the current (forward) stream: every complete

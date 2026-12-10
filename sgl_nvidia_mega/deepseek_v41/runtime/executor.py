@@ -296,21 +296,28 @@ class MegakernelDecodeAttnE(MegakernelDecode):
     sized, ``kv_side_bytes_allocated`` after the spec's prepare) and converts the rows
     written outside it (SupportsPrefixReady: ``prefix_ready``).
 
-    A decode or verify step it does not run (a width it does not cover, captured in
-    SGLang's graph, or an eager fallback) still writes V4 rows the shadow copies: while
-    there is a shadow it plans that step as well, runs SGLang's own forward and then
-    converts the step's rows (``attnE.after_sglang_step``). The steps it covers plan
-    and run as ``MegakernelDecode``'s."""
+    A decode or verify step it does not run still writes V4 rows the shadow copies. An
+    eager one (a fallback) it plans as well, runs SGLang's own forward and then converts
+    the step's rows (``attnE.after_sglang_step``). A graph SGLang captures with its own
+    forward (a width it does not cover) stays SGLang's, so SGLang counts it as its own,
+    and turns attnE off for the server (``attnE.stop``). The steps it covers plan and run
+    as ``MegakernelDecode``'s."""
 
     def plan(
         self, input_ids, forward_batch, input_embeds=None, pp_proxy_tensors=None
     ) -> Step | None:
+        from sgl_nvidia_mega.deepseek_v41.spec import capturing_decode_graphs
+
         step = super().plan(input_ids, forward_batch, input_embeds, pp_proxy_tensors)
         mode = forward_batch.forward_mode
-        if step is None and pp_proxy_tensors is None and attnE.watches(mode):
-            kind = "target_verify" if mode.is_target_verify() else "decode"
-            return Step(mode=kind, rows=int(input_ids.shape[0]))
-        return step
+        if step is not None or pp_proxy_tensors is not None or not attnE.watches(mode):
+            return step
+        rows = int(input_ids.shape[0])
+        if capturing_decode_graphs():
+            attnE.stop(int(forward_batch.batch_size), rows)
+            return None
+        kind = "target_verify" if mode.is_target_verify() else "decode"
+        return Step(mode=kind, rows=rows)
 
     def forward(
         self,
