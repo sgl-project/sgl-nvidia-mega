@@ -38,6 +38,7 @@ import importlib.util
 import logging
 
 try:
+    import sglang.kernels.plugin_kernels.nvidia.spec as _host_spec
     from sglang.kernels.plugin_kernels.nvidia.spec import (
         Feature,
         MegakernelSpec,
@@ -46,6 +47,7 @@ try:
         Requirements,
     )
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+    import sglang.srt.megakernels.spec as _host_spec
     from sglang.srt.megakernels.spec import (
         Feature,
         MegakernelSpec,
@@ -55,6 +57,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE, ll
+from sgl_nvidia_mega.glm5_3.dp import MAX_ROWS as DP_MAX_ROWS
+from sgl_nvidia_mega.glm5_3.dp import TP_SIZES as DP_TP_SIZES
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
 from sgl_nvidia_mega.glm5_3.profile import ACCEPTED
 from sgl_nvidia_mega.glm5_3.profile import MAX_ROWS as SPEC_MAX_ROWS
@@ -139,12 +143,27 @@ SGLANG_READS = {
         "disable_cuda_graph",
         "disable_decode_cuda_graph",
         "speculative_use_rejection_sampling",
+        # ep_reasons
+        "ep_size",
     ),
 }
 
 ARCHITECTURE = "GlmMoeDsaForCausalLM"
-# the SGLang megakernel contract this spec is written against
-API_VERSION = 4
+# The SGLang megakernel contract this spec is written against: API 4 changed
+# VerifySamplingView.logit_bias to Optional[VerifyLogitBiasView] and API 3 added
+# VerifyPenaltiesView; GB300 steps do not read either and sm107 checks via getattr,
+# so API 2 and 3 hosts remain compatible alongside API 4 (main).
+API_VERSION = (
+    4
+    if hasattr(_host_spec, "VerifyLogitBiasView")
+    or (
+        hasattr(_host_spec, "SpeculativeRuntimeHooks")
+        and not hasattr(_host_spec, "PostVerifyStrategy")
+    )
+    else 3
+    if hasattr(_host_spec, "VerifyPenaltiesView")
+    else 2
+)
 
 # The co-resident cooperative grid the served kernels need at one CTA per SM: the
 # 9-16-row MoE fold hop (sm103/hop/moe_fold.py, MoeFoldArBsum) launches rows x CLUSTER
@@ -274,7 +293,7 @@ REQUIREMENTS = Requirements(
     # ones on SM107, picked by targets.py);
     # TP16 runs glm5_3/sm107, on SM107 only
     isas=frozenset({"sm_103", "sm_107"}),
-    tp_sizes=frozenset(tp for tp, _ in ACCEPTED) | {SM107_TP_SIZE},
+    tp_sizes=frozenset(tp for tp, _ in ACCEPTED) | {SM107_TP_SIZE} | DP_TP_SIZES,
     resident_blocks=RESIDENT_BLOCKS,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=decode_graph_backends(),
@@ -485,19 +504,22 @@ def draft_capture_reasons() -> list[str]:
     ]
 
 
-def deadline_reasons(cfg) -> list[str]:
-    """The hops' compiled wait bound must fit SGLang's wait deadline."""
+def deadline_reasons(
+    cfg, wait_s: float = HOP_WAIT_S, waits: str = "the hops'"
+) -> list[str]:
+    """A compiled cross-GPU wait bound (``wait_s``; default: the hops') must fit
+    SGLang's wait deadline."""
     try:
         from sglang.srt.kernel_plugins.nvidia.binding import deadline_s
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         from sglang.srt.megakernels.guards import deadline_s
 
     deadline = deadline_s(cfg.watchdog_timeout)
-    if deadline < HOP_WAIT_S:
+    if deadline < wait_s:
         return [
             f"--watchdog-timeout {cfg.watchdog_timeout:g} s leaves a wait deadline of "
-            f"{deadline:g} s, under the hops' {HOP_WAIT_S:g} s; pass at least "
-            f"{2 * HOP_WAIT_S:g}"
+            f"{deadline:g} s, under {waits} {wait_s:g} s; pass at least "
+            f"{2 * wait_s:g}"
         ]
     return []
 
@@ -528,16 +550,30 @@ def pd_reasons(cfg) -> list[str]:
     ]
 
 
+def ep_reasons(cfg) -> list[str]:
+    """Expert parallelism is served only with DP attention (glm5_3/dp)."""
+    ep = int(getattr(cfg, "ep_size", None) or 1)
+    if ep > 1:
+        return [f"expert parallelism (EP {ep}) is served with DP attention only"]
+    return []
+
+
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    # before the TP-size branches: DP attention runs at TP sizes they also use
+    if dp.is_dp_attention(cfg):
+        return dp.config_reasons(cfg, hf_config)
     if cfg.tp_size == SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
-        return sm107.config_reasons(cfg, hf_config)
+        return ep_reasons(cfg) + sm107.config_reasons(cfg, hf_config)
     from sgl_nvidia_mega.glm5_3 import runtime
 
     env_set = set_flag_env(ENV)
     reasons = (
-        pinned_reasons(cfg, SERVER_ARGS, ENV)
+        ep_reasons(cfg)
+        + pinned_reasons(cfg, SERVER_ARGS, ENV)
         + toolchain_reasons()
         + binding_reasons()
         + runtime.slot_reasons()
@@ -568,6 +604,10 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 
 
 def _model_disable_reasons(model, hf_config) -> list[str]:
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        return dp.model_reasons(model)
     if _tp_size() == SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -578,6 +618,10 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        return dp.build_target(model, hf_config, ctx)
     if _tp_size() == SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -599,14 +643,21 @@ SPEC = MegakernelSpec(
             Feature.MULTI_NODE_TP,
             # HiCache: the covered steps read only the running requests' device KV pages
             Feature.KV_OFFLOAD,
-            # the TP4 and TP8 decode roles of a PD-disaggregated deployment (pd_reasons)
+            # the TP4 and TP8 decode roles of a PD-disaggregated deployment (pd_reasons),
+            # and the DP-attention decode role (glm5_3/dp)
             Feature.PD_DISAGGREGATION,
+            # DP attention with an expert-parallel MoE (glm5_3/dp; the TP branches
+            # refuse expert parallelism: ep_reasons)
+            Feature.DP_ATTENTION,
+            Feature.EXPERT_PARALLEL,
         }
     ),
     numerics=NUMERICS,
     # the widest verify step of any accepted profile: whole requests up to 16 verify
-    # rows at TP8 (plan.supported_rows), up to 48 at TP4 (profile.UNITS); 8 at TP16
-    max_rows=SPEC_MAX_ROWS,
+    # rows at TP8 (plan.supported_rows), up to 48 at TP4 (profile.UNITS); 8 at TP16;
+    # under DP attention up to dp.MAX_ROWS (each TP path clips SGLang's widths to its
+    # own envelope)
+    max_rows=max(SPEC_MAX_ROWS, DP_MAX_ROWS),
     build=_build,
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,

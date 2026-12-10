@@ -51,6 +51,7 @@ LL_SLOTS = (
     "ll.attention",
     "ll.attention.kv_norm_fold",
     "ll.sparse_mla_fd",
+    "ll.uv_proj",
     "ll.hops",
     "ll.moe.nvfp4",
     "ll.moe",
@@ -62,13 +63,73 @@ LL_SLOTS = (
     "ll.gemm.eh_proj",
     "ll.gemm.lm_head",
     "ll.gemm.q_b",
+    "ll.gemm.wq_b",
+    "ll.gemm.shared_gate_up",
+    "ll.gemm.shared_down",
 )
 SHIPPED_SLOTS += LL_SLOTS
+# The DP-attention verify step's kernels (glm5_3/dp): the MoE dispatch and combine by
+# one-way pushes over symmetric memory, and the MoE router GEMM on the tiny GEMM up to
+# dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
+DP_SLOTS = (
+    "dp.push_a2a",
+    # the push dispatch quantizes the MoE input itself (dp.moe)
+    "dp.push_fused_quant",
+    # the CuTe DSL MoE's finalize and the push combine as one kernel (dp.push_tail),
+    # which also adds the shared experts' output, and the dispatch writing the expert
+    # body's routing
+    "dp.push_fused_tail",
+    "dp.push_fused_shared_add",
+    "dp.push_fused_recv",
+    # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
+    "dp.shared_gate_up_silu",
+    "dp.router_tiny_gemm",
+    # the router masks the CUDA graph's padded rows in its own launch (dp.router)
+    "dp.router_mask_padded_rows",
+    # at attention TP > 1 (dp.hops.TpHops): the attention-TP reduce-scatters and
+    # all-gathers on push kernels over the group's symmetric workspace (dp.attn_tp), and
+    # the MLP input's reduce-scatter, residual add and RMSNorm in one of them
+    "dp.attn_tp_push",
+    "dp.attn_tp_fused_rs_norm",
+    # at attention TP > 1 (dp.attention.TpAttention): uk_qpack (W_UK absorb, RoPE, FP8
+    # query and KV write in one kernel) and kmla (sparse MLA over 8 or 4 KV splits),
+    # each at up to 16 attention heads a rank unless SLOTS_ENV lists it
+    "dp.attn_tp_uk_qpack",
+    "dp.attn_tp_kmla",
+    # at attention TP > 1: the o_proj GEMM pushing its rows into the fused
+    # reduce-scatter
+    "dp.attn_tp_oproj_push",
+    # at attention TP > 1: the indexer's top-k on the build that drops its scores from
+    # L2 after their last read
+    "dp.attn_tp_topk_discard",
+    # the NextN draft decode's top-1 reduced from the LM head's vocabulary shards and
+    # exchanged as keys, in place of the logits all-gather (dp.draft_top1)
+    "dp.draft_top1_vocab_shards",
+)
+SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
 # MoE's shared expert on a stream of the greatest priority at <= 6 rows; it gains with
 # FlashInfer's small-batch routing kernel and loses on stock FlashInfer 0.7.2 (+1.2%
 # decode step at 5 rows, TP4 EAGLE 4/1/5).
 OPT_IN_SLOTS = ("ll.moe.alt_stream_priority",)
+# The DP-attention step's opt-in slots, at attention TP > 1: the qkv_a projection of the
+# layer's slice of the rows gathered after the GEMM with the indexer's key / gate
+# (dp.qkv_a; its weights move into one storage per layer at build) and the GEMM pushing
+# its rows into the gather. Measured faster across nodes only, with the acceptance
+# length still to be checked, so they run only when listed in SLOTS_ENV. The push
+# layer's input add + RMSNorm letting the push GEMM launch at its start
+# (sm103/attn_tp/rmsnorm_early, dp.hops.TpHops) needs the push, so it is listed too.
+DP_OPT_IN_SLOTS = (
+    "dp.attn_tp_qkv_a_gather",
+    "dp.attn_tp_qkv_a_push",
+    "dp.attn_tp_input_norm_early",
+    # the indexer's top-k computed on each rank's share of the verify rows and gathered
+    # (dp.indexer_split, from MIN_ROWS rows a DP group). MIN_ROWS was tuned at 100k-190k
+    # token contexts and the gain depends on the context length, so the split runs only
+    # when listed until MIN_ROWS is derived from it
+    "dp.attn_tp_indexer_split",
+)
+OPT_IN_SLOTS += DP_OPT_IN_SLOTS
 # the draft's slots, which build with the draft spec
 DRAFT_SLOTS = frozenset({"draft", "draft_rowselect"})
 # A test and bisect override, not a setting: the slots to run in place of
@@ -81,6 +142,15 @@ SLOT_NEEDS = (
     ("dnorm", "hops"),
     ("draft_rowselect", "draft"),
     ("ll.attention.kv_norm_fold", "ll.attention"),
+    ("dp.push_fused_quant", "dp.push_a2a"),
+    ("dp.push_fused_tail", "dp.push_a2a"),
+    ("dp.push_fused_shared_add", "dp.push_fused_tail"),
+    ("dp.push_fused_recv", "dp.push_fused_tail"),
+    ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
+    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
+    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
+    ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
+    ("dp.attn_tp_input_norm_early", "dp.attn_tp_qkv_a_push"),
 )
 
 
@@ -94,6 +164,12 @@ def _requested_slots() -> frozenset:
 
 
 SLOTS = _requested_slots()
+
+
+def listed(slot: str) -> bool:
+    """Whether SLOTS_ENV names ``slot``: a slot's opt-in forms run only then."""
+    return os.environ.get(SLOTS_ENV) is not None and slot in SLOTS
+
 
 # Opt-in for nodes without NVLink multicast, where SGLang's FlashInfer all-reduce +
 # RMSNorm fusion does not apply: the covered steps run anyway, the stock residual
@@ -197,6 +273,36 @@ def target_hops(weight):
     if entry is None or entry[0]() is not weight:
         return None
     return entry[1]()
+
+
+class LazyZeroAllocator:
+    """SGLang's ``BumpAllocator`` (``srt/utils/common.py``: slices of one zeroed fp32
+    buffer) with the buffer made at the first ``allocate``, not at construction.
+
+    A captured step builds one per forward, and only the FP8 ``w_kc`` / ``w_vc`` absorb
+    paths of the stock attention bodies allocate from it; GLM-5.2's are BF16, so the
+    eager zero fill only recorded a memset node per graph forward. A kernel node after a
+    memset node waits for it with a plain edge, which cost 5-15 us of idle GPU per node
+    on GB300 (measured: 15 us at the target-verify graph's start, 5-6 us before each draft
+    forward's front kernel). Without the node, each first kernel follows a non-PDL
+    launch (the graph's input copies, ``_small_copy_kernel``, the embedding gather), so
+    its grid-dependency wait still orders it after all earlier work."""
+
+    def __init__(self, buffer_size: int, dtype, device) -> None:
+        self._size = int(buffer_size)
+        self._dtype, self._device = dtype, device
+        self._buffer: Optional[torch.Tensor] = None
+        self._pointer = 0
+
+    def allocate(self, size: int) -> torch.Tensor:
+        if self._buffer is None:
+            self._buffer = torch.zeros(
+                (self._size,), dtype=self._dtype, device=self._device
+            )
+        assert self._pointer + size <= self._size
+        output = self._buffer[self._pointer : self._pointer + size]
+        self._pointer += size
+        return output
 
 
 def tp_gather(obj) -> list:
@@ -565,17 +671,29 @@ def _hops_for_draft(model, family) -> None:
     registered for the draft under the shared embedding table."""
     import cutlass.cute as cute
 
-    from sgl_nvidia_mega.glm5_3.draft_step import SITE_NAMES
+    from sgl_nvidia_mega.glm5_3.draft_step import SITE_NAMES, draft_front_mode
     from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
     from sgl_nvidia_mega.glm5_3.sm103.hop import api as hop_api
 
-    unit = {s.name: s for s in hop_api.unit_specs(plain_allreduce=True)}["allreduce"]
-    family.kernels.compiled.setdefault(
-        "allreduce",
-        compile_cached(
-            unit.obj, unit.constexprs, lambda: cute.compile(unit.obj, *unit.args)
-        ),
-    )
+    # DRAFT_FRONT_ENV=rowpar: also the residual-free all-reduce + RMSNorm (the
+    # row-parallel eh_proj sum through the draft layer's input norm)
+    names = ("allreduce", "allreduce_rmsnorm") if draft_front_mode() else ("allreduce",)
+    units = {
+        s.name: s
+        for s in hop_api.unit_specs(
+            plain_allreduce=True, allreduce_rmsnorm="allreduce_rmsnorm" in names
+        )
+    }
+    for name in names:
+        unit = units[name]
+        family.kernels.compiled.setdefault(
+            name,
+            compile_cached(
+                unit.obj,
+                unit.constexprs,
+                lambda unit=unit: cute.compile(unit.obj, *unit.args),
+            ),
+        )
     family.register_sites(SITE_NAMES)
     register_target_hops(model.model.embed_tokens.weight, family.kernels)
 
