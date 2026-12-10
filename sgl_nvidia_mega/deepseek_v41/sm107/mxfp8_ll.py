@@ -43,6 +43,17 @@ PINNED_TACTICS: dict[tuple[int, int, int], tuple[int, int, int, int]] = {
 _GEMM_MODULE = "flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm"
 
 
+# The target LM head's row buckets (slot target_lm_head_ll serves 1-8 rows)
+LM_HEAD_BUCKETS = (1, 2, 4, 8)
+
+
+def lm_head_tuned(n: int, k: int) -> bool:
+    """Whether BUCKET_TACTICS pins Rubin tactics for an LM-head shard (N, K) at every
+    row bucket of the target LM head (slot target_lm_head_ll builds only for such a
+    shard)."""
+    return all((107, n, k, bucket) in BUCKET_TACTICS for bucket in LM_HEAD_BUCKETS)
+
+
 @lru_cache(maxsize=1)
 def supported() -> bool:
     try:

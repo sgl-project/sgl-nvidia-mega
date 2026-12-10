@@ -276,9 +276,11 @@ def build(model, ctx, group):
         pinned="lm_head_pinned_tactic" in SLOTS,
         mxfp8=copy,
         xload="target_lm_head_xload" in SLOTS,
-        # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
-        ll=default_takes("target_lm_head_ll", _local_heads(model))
-        and arch.kernels("mxfp8_ll").supported(),
+        # on Rubin, for an LM-head shard whose low-latency tactics are pinned
+        ll=copy is not None
+        and default_takes("target_lm_head_ll", _local_heads(model))
+        and arch.kernels("mxfp8_ll").supported()
+        and arch.kernels("mxfp8_ll").lm_head_tuned(*copy.shape),
     )
     head.quant_method.tune()
     error = check_against_sglang(model, head)

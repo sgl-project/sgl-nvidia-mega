@@ -14,11 +14,12 @@ from sgl_nvidia_mega.deepseek_v41 import logits, runtime
 N, K = 16160, 5120
 
 
-def test_slot_is_a_tp8_default_needs_the_mxfp8_copy_and_is_a_numerics_change(
+def test_slot_is_a_default_needs_the_mxfp8_copy_and_is_a_numerics_change(
     monkeypatch,
 ):
     assert "target_lm_head_ll" in runtime.DEFAULT_ON_SLOTS
-    assert "target_lm_head_ll" in runtime.TP8_DEFAULT_SLOTS
+    # built for an LM-head shard with pinned tactics (sm107 mxfp8_ll.lm_head_tuned)
+    assert "target_lm_head_ll" in runtime.SM107_ONLY_SLOTS
     assert "target_lm_head_ll" not in runtime.OPT_IN_SLOTS
     assert "target_lm_head_ll" in runtime.NUMERICS_CHANGE_SLOTS
     monkeypatch.setattr(
