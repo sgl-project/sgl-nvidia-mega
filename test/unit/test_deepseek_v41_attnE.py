@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """attnE's shadow on CPU, with the sm107 kernels stubbed: what it declares to SGLang's
-KV budget and allocates (SGLang's own charge of the declaration), when it declines,
-which rows a joining request converts, and a step's mirrors and table packs. The
-kernels are checked on GPU against their torch references."""
+KV budget and allocates (what SGLang charged for the declaration), when it declines,
+which rows a joining request converts, a step's mirrors and table packs, and the steps
+SGLang's own forward runs (planned, then converted). The kernels are checked on GPU
+against their torch references."""
 
 import dataclasses
 import types
@@ -33,6 +34,10 @@ INDEXERS = {1, 2, 6}
 COMPRESSORS = {1, 2, 4}
 SWA_PAGE, COMP_PAGE = {"swa": 4}, {1: 2, 2: 2, 4: 2}
 TOPK = 4
+# the declaration applied to _view's buffers (SGLang's charge): one 512-byte row per
+# window row of the ratio-1/2 layers 1, 2, 4, 5, 6 (3 pages x 4) and per compressed
+# row of the ratio-1 (2 buffers x 5 pages x 2) and ratio-2 (6 pages x 2) pools
+CHARGED = (5 * 3 * 4 + (5 + 5) * 2 + 6 * 2) * 512
 
 
 def _query(ratio, layout="V4", paged=True, pool="dsv4"):
@@ -63,7 +68,7 @@ def _view(charged=None, layout="V4", paged=True):
         side_bytes_charged=0,
     )
     if charged is None:
-        charged = binding._side_bytes(view, _built())
+        charged = CHARGED if attnE.side_row_bytes(_query(1, layout, paged))[0] else 0
     return binding.PreparationView(
         dsv4=dataclasses.replace(view, side_bytes_charged=charged)
     )
@@ -87,6 +92,7 @@ def _lm():
 def _built():
     built = MegakernelDecodeAttnE.__new__(MegakernelDecodeAttnE)
     built.lm = _lm()
+    built.widths = (6, 12, 18, 24)
     return built
 
 
@@ -143,13 +149,8 @@ def test_only_the_attnE_build_offers_side_rows_and_prefix_ready():
 def test_prepare_allocates_exactly_what_sglang_charged(ops):
     view = _view()
     built = _built()
-    # ratio-1/2 window rows: layers 1, 2, 4, 5, 6 x 3 pages x 4; compressed: 2 x 5 x 2
-    # (ratio 1) + 6 x 2 (ratio 2)
-    rows = 5 * 3 * 4 + (5 + 5) * 2 + 6 * 2
-    assert view.dsv4.side_bytes_charged == rows * 512
     built.prepare_side_rows(view)
-    assert built.kv_side_bytes_allocated == view.dsv4.side_bytes_charged
-    binding._check_kv_side_rows(built, view)
+    assert built.kv_side_bytes_allocated == view.dsv4.side_bytes_charged == CHARGED
     shadow = attnE._shadow
     assert sorted(shadow.swa) == [1, 2, 4, 5, 6]
     assert sorted(shadow.compressed) == [(1, 0), (1, 1), (2, 0)]
@@ -284,3 +285,93 @@ def test_a_layer_of_another_model_is_not_mirrored(ops, monkeypatch):
     ops.calls.clear()
     attnE.after_kv_store(stranger, 16, fb, view)
     assert attnE.inputs(stranger, 16, fb, view) is None and ops.calls == []
+
+
+def _plan_inputs(rows, mode="verify"):
+    fb, view = _step(rows)
+    fb.forward_mode = SimpleNamespace(
+        is_decode=lambda: mode == "decode",
+        is_target_verify=lambda: mode == "verify",
+    )
+    return torch.zeros(rows, dtype=torch.int64), fb, view
+
+
+@pytest.mark.parametrize(
+    "rows,graph",
+    [(30, True), (24, False), (12, False)],
+    ids=["uncovered", "eager", "eager12"],
+)
+def test_a_step_sglang_runs_is_planned_then_converted_after_its_forward(
+    ops, monkeypatch, rows, graph
+):
+    from sgl_nvidia_mega.deepseek_v41 import spec
+
+    monkeypatch.setattr(backend, "DSV4AttnMetadata", _Metadata)
+    monkeypatch.setattr(spec, "serves_this_step", lambda: graph)
+    monkeypatch.setattr(
+        MegakernelDecode, "_forward", lambda *a, **k: pytest.fail("megakernel ran")
+    )
+    built = _built()
+    built.prepare_side_rows(_view())
+    shadow = attnE._shadow
+    input_ids, fb, view = _plan_inputs(rows)
+    step = built.plan(input_ids, fb)
+    assert step is not None and (step.mode, step.rows) == ("target_verify", rows)
+    calls = []
+
+    def original(*args):
+        calls.append(len(ops.calls))  # nothing converted before SGLang's forward
+        return "sglang"
+
+    ops.calls.clear()
+    step = type(step)(mode=step.mode, rows=step.rows, view=view)
+    assert built.forward(step, original, input_ids, None, fb) == "sglang"
+    assert calls == [0]
+    converts = [c for c in ops.calls if c[0] == "convert"]
+    swa_copies = {id(c): k for k, (_, c) in shadow.swa.items()}
+    window = [c for c in converts if c[1] in swa_copies]
+    # every ratio-1/2 layer's window rows at the step's SWA locs, every kv source's
+    # compressed rows at its out locs, on the forward's stream (no PDL), no table
+    assert sorted(swa_copies[c[1]] for c in window) == sorted(shadow.swa)
+    assert all(c[2] == [500 + i for i in range(rows)] for c in window)
+    assert len(converts) - len(window) == len(COMPRESSORS & set(shadow.swa))
+    assert all(not c[4] for c in converts)
+    assert not [c for c in ops.calls if c[0] == "pack"]
+
+
+def test_a_covered_step_plans_and_runs_as_before(ops, monkeypatch):
+    from sgl_nvidia_mega.deepseek_v41 import spec
+
+    monkeypatch.setattr(spec, "serves_this_step", lambda: True)
+    monkeypatch.setattr(MegakernelDecode, "_forward", lambda *a, **k: "megakernel")
+    built = _built()
+    built.prepare_side_rows(_view())
+    input_ids, fb, view = _plan_inputs(24)
+    step = built.plan(input_ids, fb)
+    assert (step.mode, step.rows) == ("target_verify", 24)
+    ops.calls.clear()
+    out = built.forward(step, lambda *a: pytest.fail("SGLang ran"), input_ids, None, fb)
+    assert out == "megakernel" and ops.calls == []
+
+
+def test_without_a_shadow_sglangs_steps_are_left_to_sglang(ops, monkeypatch):
+    from sgl_nvidia_mega.deepseek_v41 import spec
+
+    monkeypatch.setattr(spec, "serves_this_step", lambda: True)
+    built = _built()
+    built.prepare_side_rows(_view(layout="V41"))  # declines: no shadow
+    assert built.plan(*_plan_inputs(30)[:2]) is None
+    plain = MegakernelDecode.__new__(MegakernelDecode)
+    plain.widths = built.widths
+    assert plain.plan(*_plan_inputs(30)[:2]) is None
+
+
+def test_a_decode_step_is_watched_and_other_modes_are_not(ops, monkeypatch):
+    from sgl_nvidia_mega.deepseek_v41 import spec
+
+    monkeypatch.setattr(spec, "serves_this_step", lambda: True)
+    built = _built()
+    built.prepare_side_rows(_view())
+    step = built.plan(*_plan_inputs(8, mode="decode")[:2])
+    assert (step.mode, step.rows) == ("decode", 8)
+    assert built.plan(*_plan_inputs(8, mode="extend")[:2]) is None

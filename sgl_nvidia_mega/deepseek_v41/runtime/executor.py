@@ -294,7 +294,52 @@ class MegakernelDecodeAttnE(MegakernelDecode):
     """The build where slot attn_e builds: it keeps attnE's shadow beside SGLang's KV
     pool (SGLang's SupportsKvSideRows: ``kv_side_row_bytes`` before the pools are
     sized, ``kv_side_bytes_allocated`` after the spec's prepare) and converts the rows
-    written outside it (SupportsPrefixReady: ``prefix_ready``)."""
+    written outside it (SupportsPrefixReady: ``prefix_ready``).
+
+    A decode or verify step it does not run (a width it does not cover, captured in
+    SGLang's graph, or an eager fallback) still writes V4 rows the shadow copies: while
+    there is a shadow it plans that step as well, runs SGLang's own forward and then
+    converts the step's rows (``attnE.after_sglang_step``). The steps it covers plan
+    and run as ``MegakernelDecode``'s."""
+
+    def plan(
+        self, input_ids, forward_batch, input_embeds=None, pp_proxy_tensors=None
+    ) -> Step | None:
+        step = super().plan(input_ids, forward_batch, input_embeds, pp_proxy_tensors)
+        mode = forward_batch.forward_mode
+        if step is None and pp_proxy_tensors is None and attnE.watches(mode):
+            kind = "target_verify" if mode.is_target_verify() else "decode"
+            return Step(mode=kind, rows=int(input_ids.shape[0]))
+        return step
+
+    def forward(
+        self,
+        step: Step,
+        original,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors=None,
+    ):
+        if (
+            MegakernelDecode.plan(
+                self, input_ids, forward_batch, input_embeds, pp_proxy_tensors
+            )
+            is not None
+        ):
+            return super().forward(
+                step,
+                original,
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds,
+                pp_proxy_tensors,
+            )
+        out = original(input_ids, positions, forward_batch, input_embeds)
+        attnE.after_sglang_step(step.rows, forward_batch, step.view)
+        return out
 
     def kv_side_row_bytes(self, query) -> tuple[int, int]:
         return attnE.side_row_bytes(query)

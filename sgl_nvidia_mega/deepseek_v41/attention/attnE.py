@@ -17,7 +17,11 @@ row:
   is exact when a later step enters attnE's rows;
 - rows written outside the build (a prefill joining decode, a PD transfer, a mixed
   chunk), converted when SGLang reports them (``SupportsPrefixReady``:
-  ``prefix_ready``).
+  ``prefix_ready``);
+- rows a decode or verify step of SGLang's own forward wrote (a width the build does
+  not cover, captured in SGLang's graph, or an eager fallback): the build plans that
+  step too and converts its rows right after SGLang's forward, on its stream
+  (``after_sglang_step``), so no step the copy cannot see writes the V4 rows.
 
 The index table vLLM's kernel reads is packed once per index run and step: on the
 indexer layer after its top-k, on the layers reading that top-k after their KV store.
@@ -184,6 +188,21 @@ def prefix_ready(request_rows, kv_lens, req_to_token: torch.Tensor) -> None:
     """``SupportsPrefixReady.prefix_ready``: convert these requests' rows."""
     if _shadow is not None and len(request_rows):
         _shadow.convert_prefixes(request_rows, kv_lens, req_to_token)
+
+
+def watches(forward_mode) -> bool:
+    """Whether a target step of this mode that the build does not run writes rows the
+    copy holds (a decode or verify step while there is a copy)."""
+    return _shadow is not None and (
+        forward_mode.is_decode() or forward_mode.is_target_verify()
+    )
+
+
+def after_sglang_step(rows: int, fb, view) -> None:
+    """Right after SGLang's own forward ran a decode or verify step of ``rows`` rows
+    (on its stream; captured with it in a graph): convert every row it wrote."""
+    if _shadow is not None:
+        _shadow.after_sglang_step(rows, fb, view)
 
 
 class Shadow:
@@ -446,6 +465,25 @@ class Shadow:
             q_scale_inv=self.q_scale_inv,
             softmax_scale=attn.softmax_scale,
         )
+
+    def after_sglang_step(self, rows: int, fb, view) -> None:
+        """The conversions a covered step mirrors layer by layer, for a step SGLang's
+        own forward ran: every ratio-1/2 layer's window rows, every kv source's
+        compressed rows (on the current stream, after the forward)."""
+        from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
+
+        mode = fb.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()) or not isinstance(
+            view.metadata.core_attn_metadata, DSV4AttnMetadata
+        ):
+            return
+        for layer_id in sorted(self.attn):
+            attn = self.attn[layer_id]
+            self._mirror_window(attn, fb, view, pdl=False)
+            if self._writes_compressed(attn):
+                self._mirror_compressed(attn, rows, view, pdl=False)
+        self.reset()
+        _log_engaged("converts the rows of SGLang's own step", rows)
 
     def convert_prefixes(self, request_rows, kv_lens, req_to_token) -> None:
         """Convert the requests' rows on the current (forward) stream: every complete
