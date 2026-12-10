@@ -73,6 +73,7 @@ SGLANG_READS = {
         "alt_streams",
     ),
     "srt/layers/layernorm.py": ("weight", "variance_epsilon"),
+    "srt/layers/linear.py": ("bias",),
     "kernels/ops/attention/dsv4/__init__.py": ("fused_q_norm_rope",),
     "srt/layers/quantization/mxfp8_input.py": ("Mxfp8SwizzledInput",),
     "srt/layers/attention/deepseek_v4_backend.py": (

@@ -442,6 +442,10 @@ def test_shared_down_ll_built_slots_and_width_gating(monkeypatch):
                 weight=torch.zeros((5120, 288), dtype=torch.uint8),
                 weight_scale_inv_swizzled=torch.zeros(16, dtype=torch.uint8),
                 bias=None,
+                # its forward is more than its GEMM (no pinned down_proj)
+                input_is_parallel=False,
+                reduce_results=True,
+                use_decode_attn_tp=False,
             ),
             swiglu_limit=7.0,
         )
