@@ -61,7 +61,7 @@ def _wo_b_split_default_takes(m, runtime) -> bool:
 
     wo_b_split = arch.kernels("attention.wo_b_split")
 
-    if not runtime.default_gates("wo_b_publish_split"):
+    if not runtime.default_start():
         return True
     k = m.layers[m.start_layer].self_attn.wo_b.weight.shape[1]
     if k <= wo_b_split.DEFAULT_MAX_INPUTS:

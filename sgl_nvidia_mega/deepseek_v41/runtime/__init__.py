@@ -103,7 +103,7 @@ SM107_DEFAULT_OFF_SLOTS = frozenset(
 # Slots served on Rubin (the sm107 kernel directory) alone: their implementation is a
 # build argument, function or module sm103's lacks, or a Rubin path of the shared
 # modules that GB300's serving leaves as it was. Off Rubin a default start declines them
-# (default_takes / takes, one log each), and a listed or "+slot" one fails the start
+# (default_takes / takes, one log each), and a listed one fails the start
 # (slot_reasons: a listed slot must build), so a GB300 start never reaches them. A new
 # slot that needs sm107-only code goes here.
 SM107_ONLY_SLOTS = frozenset()
@@ -380,63 +380,22 @@ OPT_IN_COVERAGE = ("sm148",)
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 
 
-def _slot_names(raw: str) -> list[str]:
-    return [name.strip() for name in raw.split(",") if name.strip()]
-
-
-def _extras_form(raw: str | None) -> bool:
-    """``SLOTS_ENV`` names only extras to the default start: every entry is "+slot"."""
-    names = _slot_names(raw) if raw is not None else []
-    return bool(names) and all(name.startswith("+") for name in names)
-
-
-def _mixed_form(raw: str | None) -> bool:
-    """``SLOTS_ENV`` mixes "+slot" extras with bare slot names (refused at startup)."""
-    names = _slot_names(raw) if raw is not None else []
-    return any(n.startswith("+") for n in names) and not _extras_form(raw)
-
-
 def _requested_slots() -> frozenset:
-    """``SLOTS_ENV``: the slots to run, comma-separated (for tests and bisecting: ""
-    runs every step function's stock code), or only "+slot" entries: every shipped slot
-    plus those (opt-in slots on a default start); unset, every shipped slot."""
+    """``SLOTS_ENV`` (comma-separated; for tests and bisecting: "" runs every step
+    function's stock code), else every shipped slot."""
     raw = os.environ.get(SLOTS_ENV)
     if raw is None:
         return frozenset(SHIPPED_SLOTS)
-    if _extras_form(raw):
-        return frozenset(SHIPPED_SLOTS) | _extra_slots()
-    return frozenset(_slot_names(raw))
-
-
-def _extra_slots() -> frozenset:
-    """The "+slot" extras ``SLOTS_ENV`` adds to a default start (none otherwise)."""
-    raw = os.environ.get(SLOTS_ENV)
-    if not _extras_form(raw):
-        return frozenset()
-    return frozenset(name[1:].strip() for name in _slot_names(raw))
+    return frozenset(name.strip() for name in raw.split(",")) - {""}
 
 
 SLOTS = _requested_slots()
 
 
-def named_slots() -> frozenset:
-    """The slots ``SLOTS_ENV`` names: every listed slot, or on a default start its
-    "+slot" extras (none when it is unset)."""
-    return _extra_slots() if default_start() else SLOTS
-
-
 def default_start() -> bool:
-    """No ``SLOTS_ENV``, or only "+slot" extras in it: the default slots, each left off
-    where it has nothing to serve (or, as wo_b_publish_split at TP4, where it measured
-    slower), and the extras as listed."""
-    raw = os.environ.get(SLOTS_ENV)
-    return raw is None or _extras_form(raw)
-
-
-def default_gates(slot: str) -> bool:
-    """Whether a default start decides where slot ``slot`` runs: on a default start,
-    except for a "+slot" extra, which runs wherever it builds."""
-    return default_start() and slot not in _extra_slots()
+    """No ``SLOTS_ENV``: the default slots, each left off where it has nothing to serve
+    (or, as wo_b_publish_split at TP4, where it measured slower)."""
+    return os.environ.get(SLOTS_ENV) is None
 
 
 def kv_layout() -> str:
@@ -528,22 +487,18 @@ def row_tile_layers(attention: dict, slots: frozenset) -> frozenset:
 def slot_reasons() -> list[str]:
     """Why the requested slots cannot be served ([] when they can)."""
     known = (*SHIPPED_SLOTS, *OPT_IN_SLOTS, *OPT_IN_COVERAGE)
-    if _mixed_form(os.environ.get(SLOTS_ENV)):
-        return [
-            f"{SLOTS_ENV}: either list the slots to run, or only '+slot' extras to the "
-            "default start (every entry with '+'), not both"
-        ]
     reasons = [
         f"{SLOTS_ENV}: unknown slot {name!r} (known: {', '.join(known)})"
         for name in sorted(SLOTS - set(known))
     ]
-    # a listed or "+slot" slot must build: one whose code is in another kernel
+    # a listed slot must build: one whose code is in another kernel
     # directory alone fails the start (a default start declines it instead, in
     # arch_takes)
     here = arch.directory()
     reasons += [
         f"{SLOTS_ENV}: slot {slot} is {SLOT_DIRECTORY[slot]}-only; this GPU is {here}"
-        for slot in sorted(named_slots() & SLOT_DIRECTORY.keys())
+        for slot in sorted(SLOTS & SLOT_DIRECTORY.keys())
+        if not default_start()
         if SLOT_DIRECTORY[slot] != here
     ]
     for slot, needs in (
@@ -992,10 +947,9 @@ def build(model, ctx):
     ):
         moot.add("attn_cluster_merge")
     # a default start leaves off the default-on slots with nothing to serve here (for
-    # example hc_coeff_fused where the prenorm cannot run, as in batch-invariant mode);
-    # a "+slot" extra must build, as a listed slot must
+    # example hc_coeff_fused where the prenorm cannot run, as in batch-invariant mode)
     declined = sorted(
-        s for s in DEFAULT_ON_SLOTS if s in built and not built[s] and default_gates(s)
+        s for s in DEFAULT_ON_SLOTS if s in built and not built[s] and default_start()
     )
     moot.update(declined)
     # every package's build agrees across ranks, so this raises on every rank alike

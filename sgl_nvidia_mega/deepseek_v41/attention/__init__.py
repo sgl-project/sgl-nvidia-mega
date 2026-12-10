@@ -60,7 +60,7 @@ def _q_cluster_default_takes(attn) -> bool:
     q_cluster = arch.kernels("attention.q_cluster")
 
     if (
-        not runtime.default_gates("attn_q_cluster")
+        not runtime.default_start()
         or attn.n_local_heads <= q_cluster.DEFAULT_MAX_HEADS
     ):
         return True
