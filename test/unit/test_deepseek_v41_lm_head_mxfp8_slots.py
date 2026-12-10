@@ -19,6 +19,13 @@ from sgl_nvidia_mega.deepseek_v41 import arch, logits, plan, runtime, sampler
 # sampler read it, so the stream fixture's stand-ins replace the kernels they call
 lh = arch.kernels("lm_head_mxfp8")
 
+
+def _wide():
+    """Whether this directory's lm_head_mxfp8 streams 9-48 rows (matmul_wide): sm103's
+    only (logits.WIDE_DIRECTORIES); on Rubin those rows keep SGLang's matmul."""
+    return arch.directory() in logits.WIDE_DIRECTORIES
+
+
 DIM, VOCAB = 256, 200
 
 
@@ -136,7 +143,8 @@ def stream(monkeypatch):
         return (x.float() @ lh.dequantize(q).float().T).to(torch.bfloat16)
 
     monkeypatch.setattr(lh, "matmul", matmul)
-    monkeypatch.setattr(lh, "matmul_wide", matmul_wide)
+    if _wide():
+        monkeypatch.setattr(lh, "matmul_wide", matmul_wide)
     monkeypatch.setattr(lh, "precompile", lambda *a, **k: None)
     monkeypatch.setattr(logits, "low_m_lm_head_supported", lambda: True)
     monkeypatch.setitem(
@@ -188,10 +196,11 @@ def test_the_target_streams_1_to_8_rows_and_sglangs_matmul_above(stream, rows):
     ours = model.logits_processor._compute_lm_head(x, head)
     theirs = model.logits_processor._compute_lm_head(x, model.lm_head)
     want = (x.float() @ lh.dequantize(lh.shared(w)).float().T).to(torch.bfloat16)
+    assert head.quant_method.wide is _wide()
     if rows <= 8:
         assert stream == [rows] and stream.wide == []
         assert torch.equal(ours, want)
-    elif rows <= logits.TARGET_MXFP8_WIDE_MAX_ROWS:
+    elif _wide() and rows <= logits.TARGET_MXFP8_WIDE_MAX_ROWS:
         assert stream == [] and stream.wide == [rows]
         assert torch.equal(ours, want)
     else:
@@ -217,7 +226,8 @@ def test_on_rubin_the_target_streams_1_to_8_rows_only(stream, monkeypatch, rows)
     else:
         assert stream == [] and torch.equal(ours, theirs)
     wide = []
-    monkeypatch.setattr(lh, "precompile_wide", lambda q: wide.append(q))
+    # sm107's module has no precompile_wide: the stand-in records a call that must not come
+    monkeypatch.setattr(lh, "precompile_wide", lambda q: wide.append(q), raising=False)
     head.quant_method.tune()
     assert wide == []
 

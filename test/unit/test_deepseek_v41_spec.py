@@ -419,11 +419,17 @@ def test_shared_down_ll_built_slots_and_width_gating(monkeypatch):
     )
     monkeypatch.setattr(shared_ll, "why_not_quant_fold", lambda mlp: "")
     monkeypatch.setattr(shared_ll.mxfp8_ll, "supported", lambda: True)
-    monkeypatch.setattr(
-        shared_ll.mxfp8_ll,
-        "pad_weight_k_128",
-        lambda w, s: pad_calls.append(1) or (w, s),
-    )
+    if arch.directory() == "sm103":
+        monkeypatch.setattr(
+            shared_ll.mxfp8_ll,
+            "pad_weight_k_128",
+            lambda w, s: pad_calls.append(1) or (w, s),
+        )
+    else:
+        # shared_down_ll is sm103-only (SM103_ONLY_SLOTS): elsewhere the slot declines
+        # before any width is read, and this directory's mxfp8_ll has no K-128 pad
+        assert not runtime.takes("shared_down_ll")
+        assert not hasattr(shared_ll.mxfp8_ll, "pad_weight_k_128")
     monkeypatch.setattr(
         shared_ll,
         "SwigluFold",
