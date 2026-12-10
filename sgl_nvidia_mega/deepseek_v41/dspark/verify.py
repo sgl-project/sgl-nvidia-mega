@@ -323,7 +323,8 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         temperatures = params.temperatures[:bs]
         forked = []
         side = (
-            self.simulated_num_correct_drafts is not None and self._sim_parts is not None
+            self.simulated_num_correct_drafts is not None
+            and self._sim_parts is not None
         )
 
         def fork_sim_bonus_partials() -> None:

@@ -217,7 +217,10 @@ def test_verify_step_commits_round_data(
             out=lens if relay == "launch" else lens.clone(), source=torch.zeros(4)
         )
         bonus_relay = torch.zeros(4, dtype=torch.int64)
-        draft_input.seq_lens_relay, draft_input.bonus_relay = seq_lens_relay, bonus_relay
+        draft_input.seq_lens_relay, draft_input.bonus_relay = (
+            seq_lens_relay,
+            bonus_relay,
+        )
         draft_input.future_indices = torch.tensor([3, 0])
     batch.req_pool_indices = torch.tensor([1, 2])
     batch.reqs = [object(), object()]
@@ -731,8 +734,12 @@ def test_the_sim_bonus_temperatures_are_staged_once_while_the_requests_repeat(
 
 @pytest.mark.parametrize(
     "written, raw_bs, ragged, skipped",
-    [(True, 2, False, True), (False, 2, False, False), (True, 1, False, False),
-     (True, 2, True, False)],
+    [
+        (True, 2, False, True),
+        (False, 2, False, False),
+        (True, 1, False, False),
+        (True, 2, True, False),
+    ],
 )
 def test_the_draft_replay_skips_the_slots_the_step_input_launch_wrote(
     monkeypatch, written, raw_bs, ragged, skipped

@@ -401,7 +401,10 @@ def test_cpu_sim_bonus_partials_fork_after_the_stats_launch(monkeypatch):
             ("main", "tail"),
         ]
     part_val, part_idx = epi._sim_parts
-    assert part_val.shape == (max_bs, dspark_verify.simulated_bonus_partials_width(vocab))
+    assert part_val.shape == (
+        max_bs,
+        dspark_verify.simulated_bonus_partials_width(vocab),
+    )
     assert part_val.dtype == torch.float32 and part_idx.dtype == torch.int32
     assert len(tails) == 2
     for got_val, got_idx, got_vocab in tails:
