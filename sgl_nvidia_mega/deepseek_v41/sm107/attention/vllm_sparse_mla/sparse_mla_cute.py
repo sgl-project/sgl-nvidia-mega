@@ -108,7 +108,6 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from . import envs
 from .cute_utils import _tcgen05
 from .cute_utils import mbarrier as mbar_ops
 from .cute_utils import recast_val
@@ -829,8 +828,9 @@ class SparseMlaDecodeCute:
         assert 1 <= chunks <= MAX_CHUNKS
         assert heads in QUERY_HEADS
         self.heads = heads
-        # An 8-head query's chunk softmax: 16 threads a head, 8 rows each.
-        self.split_softmax = heads < HEADS and envs.VLLM_DSV41_SD_TP8_MLA_SPLIT_SOFTMAX
+        # An 8-head query's chunk softmax: 16 threads a head, 8 rows each. Off:
+        # vLLM's VLLM_DSV41_SD_TP8_MLA_SPLIT_SOFTMAX, unset by default.
+        self.split_softmax = False
         assert not local or chunks == MAX_CHUNKS
         self.n = chunks
         self.has_sinks = has_sinks
