@@ -34,7 +34,7 @@
 #
 # The epilogue is FlashInfer's LowLatencyBlockscaledGemmKernel.epilog_warp
 # (flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py, flashinfer-python
-# 0.7.3) up to its split-K reduction; what follows the reduction is new.
+# 0.7.6.post1) up to its split-K reduction; what follows the reduction is new.
 
 """The shared expert's gate_up on the low-latency MXFP8 GEMM, writing SwiGLU.
 
@@ -77,6 +77,8 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
+import flashinfer.cute_dsl.utils as fi_cute_utils
+import flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm as fi_ll_gemm
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import tcgen05
@@ -426,6 +428,10 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
             if k_tile_count == 0:
                 tDrAcc.fill(0.0)
 
+        # publishes the retired tcgen05.ld to the MMA warp's TMEM dealloc. FlashInfer
+        # 0.7.6's helpers are looked up when the kernel is traced (the spec admits only
+        # that GEMM), so importing this module does not need them.
+        fi_ll_gemm._tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
 
         m_base = work_tile_info.M_idx * self.cta_m
@@ -460,7 +466,7 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
                             cutlass.Int32(peer),
                         )
 
-            cute.arch.mbarrier_wait(mailbox_mbar, 0)
+            fi_cute_utils.mbarrier_wait_acquire_cluster(mailbox_mbar, cutlass.Int32(0))
 
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):
@@ -487,7 +493,10 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
 
         if split_rank == 0:
             if cutlass.const_expr(self.split_k > 1):
-                cute.arch.mbarrier_wait(gather_bar, 0)
+                # the peers' st.async complete it, as the mailbox's
+                fi_cute_utils.mbarrier_wait_acquire_cluster(
+                    gather_bar, cutlass.Int32(0)
+                )
             cute.arch.barrier(barrier_id=14, number_of_threads=128)
             self.swiglu_tile(
                 tile, mC_mnl, work_tile_info.M_idx, work_tile_info.N_idx, epi_tid

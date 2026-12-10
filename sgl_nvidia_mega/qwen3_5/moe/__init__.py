@@ -79,7 +79,12 @@ SGLANG_MIRRORS = {
         "80c4b54b62df6e29",
         "c5771a8dc2275b07",
     ),
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": "afae959064cc8cd7",
+    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": (
+        "afae959064cc8cd7",
+        # sgl-project/sglang#52989: no shared-input clone for non-inplace experts; this
+        # mirror keeps the clone
+        "560f51e4dc981b23",
+    ),
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
 }
 

@@ -10,7 +10,7 @@ Larger verify steps, prefill and extend run SGLang's standard path. The draft sp
 ## Requirements
 
 - 4 x GB300, or 4 x 148-SM B300 (SM103) with `sm148` in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`; at TP8 + EP2, 8 x GB300 on two trays of one NVLink domain
-- FlashInfer with its low-latency block-scaled GEMM as in 0.7.0 to 0.7.3
+- FlashInfer with its low-latency block-scaled GEMM as in 0.7.6.post1
 - Waits on another GPU have a deadline below SGLang's watchdog. A rank that misses it faults at address 0x0, so no token from a failed step is returned.
 
 ## Launch

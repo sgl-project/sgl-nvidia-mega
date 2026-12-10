@@ -228,7 +228,12 @@ SGLANG_MIRRORS = {
         "5973e131d911edc8",
         "b277c982a10a5b4a",
     ),
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "7573fd747d4d3016",
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": (
+        "7573fd747d4d3016",
+        # sgl-project/sglang#56491: an in-place paged prefill for a saved KV (same output);
+        # this prefill keeps its own packed path
+        "2f340b1c851b0e0e",
+    ),
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",
         "1fce533c92103213",

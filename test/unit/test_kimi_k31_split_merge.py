@@ -1704,7 +1704,12 @@ class K31VerifyQ5(unittest.TestCase):
     def test_q5_breq3_runs_four_ctas_per_kda_head(self):
         scope = _load(
             "sm103/k3/kda/verify.py",
-            {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
+            {
+                "SM103_TP8_HEADS",
+                "SM103_TP8_VERIFY",
+                "early_schedule",
+                "verify_schedule",
+            },
             torch=torch,
         )
         schedule = scope["verify_schedule"]
