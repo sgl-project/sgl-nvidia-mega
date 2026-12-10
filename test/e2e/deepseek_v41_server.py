@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The DeepSeek-V4.1-Flash servers the serving tests launch: GB300, TP4, DSpark
-(verify steps of 6 rows a request). The megakernel switch is set per launch, so a
+(verify steps of 6 rows a request), and the same launch on Rubin (VR200) at the
+layout its defaults were measured at. The megakernel switch is set per launch, so a
 test can launch the normal path too."""
 
 import os
@@ -43,4 +44,17 @@ ARGS = COMMON + [
     "16",
     "--max-running-requests",
     "16",
+]
+# Rubin (VR200): TP4 EP1, DSpark block 5, up to 8 requests, the measured PD decode's
+# layout (aggregated here, on one host); deepseek_v41_vr200_server.py
+VR200_REQUESTS = 8
+VR200_TP4_ARGS = COMMON + [
+    "--speculative-algorithm",
+    "DSPARK",
+    "--speculative-dspark-block-size",
+    "5",
+    "--cuda-graph-max-bs-decode",
+    str(VR200_REQUESTS),
+    "--max-running-requests",
+    str(VR200_REQUESTS),
 ]

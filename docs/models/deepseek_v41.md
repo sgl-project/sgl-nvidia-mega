@@ -4,12 +4,15 @@
 | --- | --- | --- |
 | GB300 (SM103); 148-SM B300 (SM103) with `sm148` | 4 | DSpark target verify steps of 1 to 384 rows (batch 1 to 64 at 6 rows a request); on B300, speed was measured at one request only, serving passed a GSM8K canary at client concurrency 12 and 16 with decode CUDA graphs up to batch 16 (DSpark block 5), and larger batches and other block sizes rely on the kernel tests |
 | GB300 (SM103) | 8, with the MoE at TP4 x EP2 (two trays, one NVLink domain) | The same verify widths and the DSpark draft step; served and measured at one request (DSpark block 5); larger batches rely on the world-8 kernel tests. See [TP8 + EP2](#tp8--ep2) |
+| VR200 (SM107) | 4 (EP1), aggregated or as the PD decode | The same verify widths; the Rubin defaults were measured at up to 8 requests (DSpark block 5), as the PD decode. See [Rubin (VR200)](#rubin-vr200) |
+| VR200 (SM107) | 8, with the MoE at TP8 (EP1; two trays, one NVLink domain) | The same verify widths and the DSpark draft step; served and measured at one request (DSpark block 5). TP8 x EP2 is admitted too, not measured on Rubin. See [Rubin (VR200)](#rubin-vr200) |
 
 Larger verify steps, prefill and extend run SGLang's standard path. The draft spec provides the DSpark proposal. At TP4 and TP8 the package owns the DSpark round through SGLang's whole-round binding, selecting fused acceptance, deferred KV and metadata paths from the build's capabilities. A batch whose padded verify step the target build does not cover (above 384 rows, or above 48 rows with a slot list that leaves out `two_shot`) runs SGLang's DSpark round without CUDA graphs; TP rank 0 logs the reason once. A draft forward of more than 48 rows (above 9 requests at DSpark block 5) runs SGLang's draft forward instead of the draft megakernel, which has no point to join the forked deferred KV stores; the round waits for them before the forward, measured 0.12 % slower than before the move at 16 requests. Extending the draft megakernel's widths removes it. Disaggregated PD decode (`--disaggregation-mode decode`) is also admitted when prefill and decode match TP size per SGLang's DeepSeek-V4.1 DSpark PD requirement.
 
 ## Requirements
 
 - 4 x GB300, or 4 x 148-SM B300 (SM103) with `sm148` in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`; at TP8 + EP2, 8 x GB300 on two trays of one NVLink domain
+- Or 4 x VR200 (SM107); at TP8, 8 x VR200 on two trays of one NVLink domain
 - FlashInfer with its low-latency block-scaled GEMM as in 0.7.6.post1
 - Waits on another GPU have a deadline below SGLang's watchdog. A rank that misses it faults at address 0x0, so no token from a failed step is returned.
 
@@ -145,6 +148,30 @@ Optionally also pass `--ep-num-redundant-experts 384`: with the trivial placemen
 So the one-request configuration is the launch above with `--max-running-requests 1`, optionally `--ep-num-redundant-experts 384`, and no slot list. Setting `SGLANG_DSV4_KV_LAYOUT` yourself, or listing `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` without `attn_core_lean` and `attn_core_lean_window_split`, keeps your choice.
 
 SGLang fuses its all-reduce + mHC posts only at TP2 and TP4. At TP8 the target's posts run on the plugin's hops (hop A, hop B and the two-shot) and the draft's posts on a Lamport mailbox of their own (slot `draft_hop`, shipped; it builds nothing at TP4). At startup the draft logs each requested draft slot as built, declined (with the reason) or not needed.
+
+## Rubin (VR200)
+
+On VR200 (SM107) the kernels come from `sm107/`, and a default start serves the layouts the Rubin defaults were measured at, with the slots marked *Rubin* in the tables above (the *TP8* ones at attention TP8):
+
+- TP4 EP1, DSpark block 5, up to 8 running requests: the [launch](#launch) above with `--max-running-requests 8 --cuda-graph-max-bs-decode 8`, aggregated or as the PD decode (`--disaggregation-mode decode`). Its prefill (TP2 EP2) runs SGLang's path; set `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` on it explicitly.
+- TP8 with the MoE at TP8, one request at a time, on each tray (`--node-rank 0` and `1`). The plugin picks the `v41_new` KV layout for it, as in [One request at TP8](#one-request-at-tp8):
+
+```bash
+SGLANG_SPEC_TP_SYNC=rng,-dspark-accept-sample \
+NCCL_CUMEM_ENABLE=1 NCCL_MNNVL_ENABLE=1 \
+python -m sglang.launch_server \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+  --tp 8 --ep-size 1 --nnodes 2 --node-rank 0 --dist-init-addr <tray-0 host>:<port> \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsv4-attn-backend flashmla \
+  --engram-config '{"placement": "cpu"}' \
+  --speculative-algorithm DSPARK \
+  --speculative-dspark-block-size 5 \
+  --max-running-requests 1 --cuda-graph-max-bs-decode 1 \
+  --enable-nvidia-megakernel
+```
+
+The E2E tests `test_deepseek_v41_vr200_acc.py`, `_perf.py` and `_switch.py` (CI key `deepseek_v41_vr200`) compare the TP4 layout with native SGLang on one host of four VR200. The TP8 and PD layouts do not fit one host: launch each arm by hand with `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` set (both arms run SGLang's runtime optimizations), the baseline without `--enable-nvidia-megakernel` and the candidate with it, and run the acc and perf tests against each arm in turn with `SGLANG_NVIDIA_MEGAKERNEL_E2E_LAYOUT=tp8` (or `pd`) and the hand-run variables `deepseek_v41_vr200_server.py` lists; the run that finds both arms recorded prints the verdicts.
 
 ## Manual tests
 
