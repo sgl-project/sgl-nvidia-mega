@@ -5,7 +5,7 @@ Rubin at the TP4 decode shape (TP4_DECODE_DEFAULT_SLOTS), needing draft_gate,
 gate_route_early and gate_route_quant; the MoE slot takes it only where the
 early router and the top-k's routed-input quant would, hands the call to the pair's
 front_and_gemms, and binds it only on layers whose check passes; the startup summary
-states it. The launch itself is tested bitwise in test/kernels/test_deepseek_v41_moe_front.py."""
+states it. The launch is checked bit for bit against that chain at build."""
 
 from types import SimpleNamespace
 

@@ -5,8 +5,7 @@
 (ATOMS.OR), a 64-bit one a compare-and-swap loop (ATOMS.CAST.SPIN.64) that
 serializes the slots of an expert. route_wide.cu (gate_topk + route_wide past 8
 rows) and gate_route_wide.cuh (the fused 9-16-row build) hold no 64-bit mask,
-atomic or population count; the record they write is checked word for word on a
-GPU (test/kernels/test_deepseek_v41_route_masks.py)."""
+atomic or population count."""
 
 import re
 from pathlib import Path

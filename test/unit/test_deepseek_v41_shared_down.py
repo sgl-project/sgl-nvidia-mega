@@ -5,8 +5,7 @@ down_proj's GEMM at its loads only on FlashInfer's cute-dsl MXFP8 GEMM from a re
 for the kernel directory, and says once (not per layer) when it does not. On Rubin TP8
 down_proj's GEMM runs on the FlashInfer runner and tactic pinned in sm107's table at
 1-16 rows, launched without autotune state; a missing or renamed runner list, runner or
-tactic keeps FlashInfer's own pick, said once. The GPU race on the installed release is
-test/kernels/test_deepseek_v41_shared_down_release.py."""
+tactic keeps FlashInfer's own pick, said once."""
 
 import logging
 from types import SimpleNamespace
