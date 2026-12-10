@@ -287,9 +287,9 @@ def swapab_attention(
     maximum = torch.empty((b, nt, h), dtype=torch.float32, device=q.device)
     sums = torch.empty_like(maximum)
     out = torch.empty((b, h, 512), dtype=q.dtype, device=q.device)
-    oasis = async_takes(b, h, pdl)
+    async_launch = async_takes(b, h, pdl)
     merge = narrow_combine and (
-        (oasis and nt == ASYNC_TILES) or window_merge_takes(b, h, pdl, nt)
+        (async_launch and nt == ASYNC_TILES) or window_merge_takes(b, h, pdl, nt)
     )
     groups = async_merge_shape(b, nt)[1] if merge else 1
     if stamps is not None:
@@ -298,7 +298,7 @@ def swapab_attention(
             and stamps.numel() >= b * groups * nt * STAMP_SLOTS
         )
     cluster = (
-        not oasis
+        not async_launch
         and cluster_merge
         and narrow_combine
         and (
@@ -358,7 +358,7 @@ def swapab_attention(
         ),
         **({"STAMPS": True, "STAMP": stamps} if stamps is not None else {}),
     )
-    if oasis:
+    if async_launch:
         kwargs.update(num_warps=ASYNC_WARPS, NUM_WARPS=ASYNC_WARPS, PV_ONE_ROUND=True)
         if q_rope is not None:
             kwargs.update(ROPE_SPLIT=True)
