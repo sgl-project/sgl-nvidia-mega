@@ -61,7 +61,7 @@ SGLANG_READS = {
 
 SGLANG_REQUIRES = {
     "srt/layers/attention/deepseek_v4_backend.py:forward_low_ratio_sources(compressor_ops)": (
-        "sglang#TBD"
+        "sglang#56899"
     ),
 }
 
