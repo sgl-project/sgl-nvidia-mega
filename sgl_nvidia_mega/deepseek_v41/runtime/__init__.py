@@ -343,22 +343,15 @@ OPT_IN_SLOTS = (
 # the target spec's resident blocks)
 OPT_IN_COVERAGE = ("sm148",)
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
-DISABLED_SLOTS_ENV = "SGL_MEGA_DISABLED_SLOTS"
 
 
 def _requested_slots() -> frozenset:
     """``SLOTS_ENV`` (comma-separated; for tests and bisecting: "" runs every step
-    function's stock code), else every shipped slot, minus ``DISABLED_SLOTS_ENV``."""
+    function's stock code), else every shipped slot."""
     raw = os.environ.get(SLOTS_ENV)
-    base = (
-        frozenset(SHIPPED_SLOTS)
-        if raw is None
-        else frozenset(name.strip() for name in raw.split(",")) - {""}
-    )
-    disabled = os.environ.get(DISABLED_SLOTS_ENV)
-    if not disabled:
-        return base
-    return base - (frozenset(name.strip() for name in disabled.split(",")) - {""})
+    if raw is None:
+        return frozenset(SHIPPED_SLOTS)
+    return frozenset(name.strip() for name in raw.split(",")) - {""}
 
 
 SLOTS = _requested_slots()

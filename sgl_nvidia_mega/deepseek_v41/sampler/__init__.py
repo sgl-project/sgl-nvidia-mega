@@ -161,13 +161,9 @@ class DraftLmHead:
         if bf16_fused and self.low_m and self.mxfp8 is None and norm is not None:
             from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
 
-            norm_w = getattr(norm, "weight", None)
-            eps = getattr(norm, "variance_epsilon", None)
-            reason = (
-                "missing RMSNorm weight or variance_epsilon"
-                if norm_w is None or eps is None
-                else lm_head_bf16.unsupported_reason(lm_head.weight, norm_w)
-            )
+            norm_w = norm.weight
+            eps = norm.variance_epsilon
+            reason = lm_head_bf16.unsupported_reason(lm_head.weight, norm_w)
             if reason:
                 logger.warning(
                     "NVIDIA megakernel: slot draft_lm_head_bf16 not built: %s", reason

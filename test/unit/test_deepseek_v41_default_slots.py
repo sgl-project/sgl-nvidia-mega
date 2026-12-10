@@ -167,13 +167,3 @@ def test_where_a_default_start_takes_a_slot(
     monkeypatch.setattr(runtime, "kv_layout", lambda: layout)
     assert runtime.default_takes(slot, heads) is takes
     assert (slot in runtime.slots_here(heads)) is takes
-
-
-def test_disabled_slots_env_subtracts_from_default(monkeypatch):
-    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
-    monkeypatch.setenv(runtime.DISABLED_SLOTS_ENV, "hop_final_collapse, engram_wkv_ll")
-    slots = runtime._requested_slots()
-    assert "hop_final_collapse" not in slots
-    assert "engram_wkv_ll" not in slots
-    assert "attn_compressor_fast" in slots
-    assert runtime.default_start() is True

@@ -171,38 +171,6 @@ def test_the_column_quarters_sum_to_sglangs_wkv(wkv, rows, tp):
     assert torch.equal(total.bfloat16(), want)
 
 
-@needs_engram
-@pytest.mark.parametrize("tp", [4, 8], ids=["tp4", "tp8"])
-@pytest.mark.parametrize("rows", [1, 2, 4, 6, 8])
-def test_wkv_ll_quarters_are_bitwise_with_sglangs_wkv(wkv, rows, tp):
-    from sglang.srt.layers.quantization.fp8_utils import (
-        flashinfer_mxfp8_blockscaled_linear,
-    )
-
-    from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
-
-    if not mxfp8_ll.supported():
-        pytest.skip("cutedsl_low_latency MXFP8 GEMM not supported")
-    gen = torch.Generator(device="cuda").manual_seed(rows + 100 * tp)
-    emb = torch.randn((rows, HASH_COLS, K // HASH_COLS), device="cuda", generator=gen)
-    emb = emb.to(torch.bfloat16)
-    want = flashinfer_mxfp8_blockscaled_linear(
-        input=emb.flatten(-2),
-        weight=wkv.weight,
-        weight_scale=wkv.weight_scale_inv_swizzled,
-        backend="cute-dsl",
-        pin_tactic=True,
-    )
-    engram = SimpleNamespace(wkv=wkv)
-    for rank in range(tp):
-        layer = ep._Layer(engram, rank, tp, wkv_ll=True)
-        got = layer.quarter(emb)
-        torch.cuda.synchronize()
-        assert torch.equal(
-            got.view(torch.int16), want[:, layer.cols].contiguous().view(torch.int16)
-        )
-
-
 # ----------------------------------------------------------------------- aux_mean_stats
 
 needs_aux_mean = pytest.mark.skipif(

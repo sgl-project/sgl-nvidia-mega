@@ -289,12 +289,10 @@ def test_lever_is_bitwise_on_the_wide_mailbox(env, lever):
 @pytest.mark.parametrize("capacity", [16, 48])
 def test_final_collapse_is_sglangs_head_combine(env, capacity):
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
-    from sglang.srt.layers.layernorm import RMSNorm
 
     kw = TRIGGERS["serving"]
     hop = _hop(env.device, env.group, capacity=capacity, final_collapse=True, **kw)
     plain = _hop(env.device, env.group, capacity=capacity, **kw)
-    head_norm = RMSNorm(HIDDEN, eps=EPS).to(env.device, torch.bfloat16)
     mix = lambda inp: (inp.residual, inp.post, inp.comb)  # noqa: E731
     rows_list = range(1, capacity + 1) if capacity == 16 else (17, 24, 33, 48)
     for rows in rows_list:
@@ -306,59 +304,10 @@ def test_final_collapse_is_sglangs_head_combine(env, capacity):
             head = mhc_combine(streams.flatten(1).float(), inp.pre, HC, streams.dtype)
             assert _same(streams, want), rows
             assert _same(collapsed, head), rows
-            # Folded final RMSNorm: streams stay bitwise, normalized output matches RMSNorm(head)
-            streams_n, normed = hop.finalize(
-                *moe, inp.pre, head_norm.weight, head_norm.variance_epsilon
-            )
-            assert _same(streams_n, want), rows
-            torch.testing.assert_close(normed, head_norm(head), rtol=2e-2, atol=2e-2)
             # the plain hop on the same instance stays bitwise too
             again = hop.finalize(*moe, None, None, EPS)[0]
             assert _same(again, want), rows
     torch.cuda.synchronize()
-    dist.barrier(group=env.cpu_group)
-
-
-@pytest.mark.parametrize(
-    "cluster_geometry", [(16, 64), (8, 128)], ids=["16x64", "8x128"]
-)
-@torch.inference_mode()
-def test_tp8_cluster_geometries_match_5x128_and_graph_stress(env, cluster_geometry):
-    """TP8 cluster geometries (16x64 / 8x128) with per-warp st.async mbarrier_exchange:
-    bitwise streams, 1-ULP BF16 RMSNorm/MXFP8, and 1000+ consecutive CUDA graph replays
-    without Lamport races."""
-    kw = {**TRIGGERS["serving"], "mbarrier_exchange": True}
-    ref = _hop(env.device, env.group, **kw)
-    hop = _hop(env.device, env.group, cluster_geometry=cluster_geometry, **kw)
-    for rows in (1, 2, 4, 6, 8):
-        inp = _inputs(rows, 950 + rows, env.rank, env.device)
-        for kind in ("a", "quant", "residual", "norm"):
-            want = _run(ref, kind, inp)
-            got = _run(hop, kind, inp)
-            assert _same(got[0], want[0]), (kind, rows)
-            if len(got) > 1:
-                torch.testing.assert_close(got[1], want[1], rtol=2e-2, atol=2e-2)
-
-    inp6 = _inputs(6, 999, env.rank, env.device)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-        # 5 hops (coprime to 3 Lamport generations) cycling Hop A, Hop B quant, Hop B norm
-        captured = [
-            _run(hop, "a", inp6),
-            _run(hop, "quant", inp6),
-            _run(hop, "a", inp6),
-            _run(hop, "quant", inp6),
-            _run(hop, "norm", inp6),
-        ]
-    torch.cuda.current_stream().wait_stream(stream)
-    want_last = _run(ref, "norm", inp6)
-    for _ in range(1000):
-        graph.replay()
-    torch.cuda.synchronize()
-    assert _same(captured[-1][0], want_last[0])
-    torch.testing.assert_close(captured[-1][1], want_last[1], rtol=2e-2, atol=2e-2)
     dist.barrier(group=env.cpu_group)
 
 

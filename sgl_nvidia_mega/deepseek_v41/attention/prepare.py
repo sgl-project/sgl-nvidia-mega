@@ -91,17 +91,20 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
         stream_compressor.wait_stream(current)
         with torch.cuda.stream(stream_compressor):
             fast_compressor = getattr(q_ops, "compressor", None)
-            if fast_compressor is None or not fast_compressor.run(
-                attn, x, positions, fb, view
-            ):
-                view.low_ratio_sources(
-                    layer=attn,
-                    x=x,
-                    q_lora=None,
-                    positions=positions,
-                    forward_batch=fb,
-                    run_indexer=False,
-                )
+            kw = (
+                {"compressor_ops": fast_compressor}
+                if fast_compressor is not None
+                else {}
+            )
+            view.low_ratio_sources(
+                layer=attn,
+                x=x,
+                q_lora=None,
+                positions=positions,
+                forward_batch=fb,
+                run_indexer=False,
+                **kw,
+            )
         if not first and stream_compressor is not stream_sources:
             stream_sources.wait_stream(stream_compressor)
     weights_bf16 = None

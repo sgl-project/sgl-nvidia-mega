@@ -36,8 +36,6 @@ BUILDS = {
     "pipe": {"gemm2_pipe": True},
     "pool": {"gemm2_pipe": True, "gemm2_registers": reg.GEMM2_POOL_REGISTERS},
     "k128": {"gemm2_pipe": True, "gemm2_k128": True},
-    "gemm1_2cta": {"gemm1_2cta": True},
-    "gemm1_2cta_k128": {"gemm1_2cta": True, "gemm2_pipe": True, "gemm2_k128": True},
 }
 
 
@@ -173,7 +171,8 @@ def test_gemm2_k128_dynamic_tiles_and_counter_reset(target_layer):
 @needs_moe
 def test_gemm2_k128_concurrent_graphs_and_overflow_captures(target_layer):
     """Independently captured CUDA graphs on the same RoutedExpertGemm instance
-    must stay isolated when replayed concurrently on separate streams."""
+    (including beyond the 64-slot pre-allocated counter pool) must stay isolated
+    when replayed concurrently on separate streams."""
     rows, top_k = 6, 6
     default, slot = _pairs(target_layer, top_k, "k128")
     ctas = reg.max_ctas(rows, top_k, 384)
@@ -194,12 +193,16 @@ def test_gemm2_k128_concurrent_graphs_and_overflow_captures(target_layer):
     out_b = torch.empty_like(out_a)
     torch.cuda.synchronize()
 
+    # Capture two in-range K128 graphs to exercise concurrent K128 queues, then
+    # a third capture past the pool limit to exercise fallback to gemm2_pipe.
+    slot._gemm2_k128_capture_idx = reg.GEMM2_K128_CAPTURE_SLOTS - 2
     g_a = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_a):
         slot._gemms(xq_a, xs_a, rec_a, ctas, gemm2_rows=out_a)
     g_b = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_b):
         slot._gemms(xq_b, xs_b, rec_b, ctas, gemm2_rows=out_b)
+    assert slot._gemm2_k128_capture_idx == reg.GEMM2_K128_CAPTURE_SLOTS
     out_c = torch.empty_like(out_a)
     g_c = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_c):
@@ -221,53 +224,4 @@ def test_gemm2_k128_concurrent_graphs_and_overflow_captures(target_layer):
         _assert_bitwise(ref_b, _gathered(out_b, perm_b), "concurrent K128 graph B")
         g_c.replay()
         torch.cuda.synchronize()
-        _assert_bitwise(ref_a, _gathered(out_c, perm_a), "third K128 graph C")
-
-
-@needs_moe
-@pytest.mark.parametrize("n_exp", [1, 15, 16, 17, 18, 24, 35, 36])
-def test_gemm1_2cta_direct_intermediate_and_output_bitwise(target_layer, n_exp):
-    """Slot gemm1_2cta produces bit-identical intermediate (H, HS) and GEMM2 output
-    across both Wave-1 and Wave-2 active expert counts."""
-    import ctypes
-
-    rows, top_k = 6, 6
-    gen = torch.Generator().manual_seed(300 + n_exp)
-    default, slot = _pairs(target_layer, top_k, "gemm1_2cta")
-    assert slot.gemm1_2cta is not None
-    ids = single._routing(rows, n_exp, gen, 384, top_k).cuda()
-    x_q, x_s = single._quantized_rows(rows, gen)
-    ctas = reg.max_ctas(rows, top_k, 384)
-    perm_ref, rec_ref = default._route(ids, rows, ctas)
-    perm_got, rec_got = slot._route(ids, rows, ctas)
-    padded_rows = reg.TILE * ctas
-    hs_numel = (padded_rows + 127) // 128 * 128 * reg.PADDED // 32
-    h_ref = torch.zeros((padded_rows, reg.PADDED), dtype=torch.uint8, device="cuda")
-    hs_ref = torch.zeros(hs_numel, dtype=torch.uint8, device="cuda")
-    h_got = torch.zeros_like(h_ref)
-    hs_got = torch.zeros_like(hs_ref)
-    words = ctypes.c_int32(reg.cta_words(ctas))
-    stream = torch.cuda.current_stream().cuda_stream
-    (g1_ref, grid1), _ = default._gemm_launches(ctas)
-    (g1_got, _), _ = slot._gemm_launches(ctas)
-    default._launch_gemm1(
-        g1_ref, grid1, x_q, x_s, rec_ref, h_ref, hs_ref, words, stream
-    )
-    slot._launch_gemm1(g1_got, grid1, x_q, x_s, rec_got, h_got, hs_got, words, stream)
-    out_ref = torch.full(
-        (rows * top_k * reg.TILE, reg.HIDDEN),
-        float("nan"),
-        dtype=torch.bfloat16,
-        device="cuda",
-    )
-    out_got = torch.full_like(out_ref, float("nan"))
-    default._gemms(x_q, x_s, rec_ref, ctas, gemm2_rows=out_ref)
-    slot._gemms(x_q, x_s, rec_got, ctas, gemm2_rows=out_got)
-    torch.cuda.synchronize()
-    assert torch.equal(h_ref, h_got), f"n_exp={n_exp}: H differs"
-    assert torch.equal(hs_ref, hs_got), f"n_exp={n_exp}: HS differs"
-    _assert_bitwise(
-        _gathered(out_ref, perm_ref),
-        _gathered(out_got, perm_got),
-        f"gemm1_2cta n_exp={n_exp}",
-    )
+        _assert_bitwise(ref_a, _gathered(out_c, perm_a), "overflow fallback graph C")

@@ -176,6 +176,33 @@ class _Layer:
             if self.wkv_ll
             else None
         )
+        if self.wkv_ll:
+            self._check_wkv_ll()
+
+    def _check_wkv_ll(self) -> None:
+        """Verify slot engram_wkv_ll bit for bit against SGLang's CuTe-DSL WKV GEMM."""
+        from sglang.srt.layers.quantization.fp8_utils import (
+            flashinfer_mxfp8_blockscaled_linear,
+        )
+
+        device = self.weight.device
+        gen = torch.Generator(device=device).manual_seed(53)
+        k = self.weight.size(1)
+        for rows in (1, 6, MAX_ROWS):
+            emb = torch.randn((rows, 1, k), device=device, generator=gen).bfloat16()
+            want = flashinfer_mxfp8_blockscaled_linear(
+                input=emb.flatten(-2),
+                weight=self.weight,
+                weight_scale=self.scale,
+                backend="cute-dsl",
+                pin_tactic=True,
+            )
+            got = self.quarter(emb)
+            torch.cuda.synchronize(device)
+            if not torch.equal(got.view(torch.int16), want.view(torch.int16)):
+                raise RuntimeError(
+                    f"slot engram_wkv_ll differs from SGLang WKV at {rows} rows"
+                )
 
     def quarter(self, emb: torch.Tensor) -> torch.Tensor:
         """This rank's columns of SGLang's ``wkv(emb)`` [rows, n / tp]."""

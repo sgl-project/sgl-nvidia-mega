@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot attn_compressor_fast on CPU: gating, reason checks, and fallback dispatch."""
+"""Slot attn_compressor_fast on CPU: gating, reason checks, LowRatioCompressorOps
+hooks, and prepare.low_ratio dispatch."""
 
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 
 from sgl_nvidia_mega.deepseek_v41 import runtime
@@ -64,7 +66,7 @@ def test_compressor_reason_checks():
     )
 
 
-def _run_low_ratio(handled: bool):
+def _run_low_ratio(fast_compressor):
     log = []
     current = _Stream("main", log)
     streams = [_Stream(n, log) for n in ("kv", "query", "sources")]
@@ -76,12 +78,9 @@ def _run_low_ratio(handled: bool):
         compress_ratio=2,
     )
     stream_of = {"cur": current}
-    fast = SimpleNamespace(
-        run=lambda *a: log.append(("fast", stream_of["cur"].name)) or handled
-    )
     q_ops = SimpleNamespace(
         compressor_stream=_Stream("hi", log),
-        compressor=fast,
+        compressor=fast_compressor,
         compute_q_a=lambda attn, x, qkv_a: log.append("q_a") or ("q_lora", "q"),
         compute_q_b=lambda *a: log.append("q_b") or "q",
         index_q_input=lambda attn, q_lora, q: "index_input",
@@ -93,6 +92,7 @@ def _run_low_ratio(handled: bool):
             (
                 "sglang_compressor" if not kw.get("run_indexer", True) else "indexer",
                 stream_of["cur"].name,
+                kw.get("compressor_ops"),
             )
         ),
     )
@@ -120,16 +120,44 @@ def _run_low_ratio(handled: bool):
     return log
 
 
-def test_prepare_low_ratio_uses_fast_compressor_and_falls_back_when_declined():
-    log_fast = _run_low_ratio(True)
-    assert ("fast", "hi") in log_fast
-    assert ("sglang_compressor", "hi") not in log_fast
-    assert ("indexer", "sources") in log_fast
+def test_prepare_low_ratio_forwards_compressor_ops_to_sglang_binding():
+    fast = object()
+    log_fast = _run_low_ratio(fast)
+    assert ("sglang_compressor", "hi", fast) in log_fast
+    assert ("indexer", "sources", None) in log_fast
 
-    log_fallback = _run_low_ratio(False)
-    assert ("fast", "hi") in log_fallback
-    assert ("sglang_compressor", "hi") in log_fallback
-    assert ("indexer", "sources") in log_fallback
+    log_stock = _run_low_ratio(None)
+    assert ("sglang_compressor", "hi", None) in log_stock
+    assert ("indexer", "sources", None) in log_stock
+
+
+def test_project_declines_out_of_range_or_non_bf16():
+    layer = SimpleNamespace(
+        compress_ratio=2,
+        compressor=SimpleNamespace(
+            wkv_gate=SimpleNamespace(weight=torch.empty(1024, 16, dtype=torch.bfloat16))
+        ),
+    )
+    assert (
+        compressor.StepCompressor.project(
+            layer, torch.empty(0, 16, dtype=torch.bfloat16)
+        )
+        is None
+    )
+    assert (
+        compressor.StepCompressor.project(
+            layer, torch.empty(compressor.MAX_ROWS + 1, 16, dtype=torch.bfloat16)
+        )
+        is None
+    )
+    assert (
+        compressor.StepCompressor.project(
+            layer, torch.empty(6, 16, dtype=torch.float32)
+        )
+        is None
+    )
+    non_contig = torch.empty(12, 16, dtype=torch.bfloat16)[::2]
+    assert compressor.StepCompressor.project(layer, non_contig) is None
 
 
 def test_fused_compress_index_k_supports_and_layout_id():
@@ -177,11 +205,10 @@ def test_prepare_low_ratio_index_q_first_stream_placement():
             ),
             topk=lambda *a: log.append(("topk", stream_of["cur"].name)),
         )
+        fast = object()
         q_ops = SimpleNamespace(
             compressor_stream=hi,
-            compressor=SimpleNamespace(
-                run=lambda *a: log.append(("comp", stream_of["cur"].name)) or True
-            ),
+            compressor=fast,
             indexer=plugin,
             wq_b_ll=True,
             index_q_first=True,
@@ -193,7 +220,12 @@ def test_prepare_low_ratio_index_q_first_stream_placement():
             compute_q_b=lambda *a: torch.zeros(1),
             kv_to_cache=lambda *a: log.append(("kv", stream_of["cur"].name)),
         )
-        view = SimpleNamespace(metadata=SimpleNamespace())
+        view = SimpleNamespace(
+            metadata=SimpleNamespace(),
+            low_ratio_sources=lambda **kw: log.append(
+                ("comp", stream_of["cur"].name, kw.get("compressor_ops"))
+            ),
+        )
 
         def stream_ctx(s):
             prev = stream_of["cur"]
@@ -219,14 +251,22 @@ def test_prepare_low_ratio_index_q_first_stream_placement():
             prepare.low_ratio(
                 attn, torch.zeros(6, 4), torch.zeros(6), _fb(), view, None, None, q_ops
             )
-        return log
+        return log, fast
 
-    log_with = run(with_compressor=True)
-    assert ("comp", "hi") in log_with
+    log_with, fast = run(with_compressor=True)
+    assert ("comp", "hi", fast) in log_with
     assert ("topk", "hi") in log_with
     assert ("wait", "sources", "hi") not in log_with
 
-    log_without = run(with_compressor=False)
+    log_without, _ = run(with_compressor=False)
     assert ("topk", "main") in log_without
     assert ("wait", "sources", "main") not in log_without
     assert ("wait", "main", "sources") not in log_without
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM103 CUDA device")
+def test_step_compressor_build_check_on_cuda():
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) < (10, 3):
+        pytest.skip(f"requires SM103, got sm_{major}{minor}")
+    compressor.StepCompressor(torch.cuda.current_device())

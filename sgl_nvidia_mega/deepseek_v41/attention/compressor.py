@@ -1,34 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Adapted from SGLang (Apache-2.0, SGLang Team):
-# python/sglang/srt/layers/attention/deepseek_v4_backend.py (_low_ratio_compress_fused).
 """Slot attn_compressor_fast: low-latency ratio-1 / -2 compressor + index-K cache write
 for decode and static target-verify steps (1-24 rows).
 
-SGLang's fused ratio-2 compressor runs 5 serial kernels on the compressor stream:
-cuBLAS ``nvjet_sm103`` + ``splitKreduce`` for ``wkv_gate`` ([M, 5120] @ [1024, 5120]^T),
-``c2_decode_norm_rope_store``, ``tiny_gemm_bf16`` for ``wk`` ([M, 512] @ [128, 512]^T),
-and ``index_k_norm_rope_pack_store``. Here:
+Plugs into SGLang's ``DeepseekV4AttnBackend.forward_low_ratio_sources`` via the
+``compressor_ops`` binding so SGLang retains all skip checks (idle, encoder SWA replay,
+tail-source layer, CP, prefill graph, ragged verify, split index-K) and fallbacks:
 
-- ``wkv_gate`` / ``wkv`` run on SGLang's ``tiny_gemm_bf16`` (one SM103 tensor-core
-  cluster launch with PDL, no ``splitKreduce``; not bitwise with cuBLAS due to FP32
-  summation order, ~2e-6 relative error);
-- when ``owns_k`` and the KV layout is ``V41_NEW`` or ``V41_FP4_NEW``, the compressor
-  (pair-pool + RMSNorm + main-KV RoPE/quant/paged store) and index-K branch (``wk`` +
-  ``k_norm`` + RoPE + two-stage FP4 pack + 68B cache store) run in one zero-cluster
-  SM103 kernel (``sm103/attention/fused_compress_index_k.py``; bitwise identical to
-  ``c1/c2_decode_norm_rope_store`` + ``fused_index_k``), with PDL weight preloads
-  overlapping ``wkv`` / ``wkv_gate``; otherwise ``c1`` / ``c2_decode_norm_rope_store``
-  chains into ``sm103/attention/fused_index_k.py``.
+- ``project`` runs ``wkv`` / ``wkv_gate`` on SGLang's ``tiny_gemm_bf16`` (one SM103
+  tensor-core cluster launch with PDL, no ``splitKreduce``; not bitwise with cuBLAS due
+  to FP32 summation order, ~2e-6 relative error);
+- ``fused_compress_and_index_k`` fuses pair-pool + RMSNorm + main-KV RoPE/quant/paged
+  store and index-K ``wk`` + ``k_norm`` + RoPE + two-stage FP4 pack + 68B cache store
+  into one zero-cluster SM103 kernel (``sm103/attention/fused_compress_index_k.py``,
+  bitwise identical to ``c1/c2_decode_norm_rope_store`` + ``fused_index_k`` on
+  ``KVLayout.V41_NEW`` and ``KVLayout.V41_FP4_NEW``);
+- ``fused_index_k`` fuses ``wk`` + ``k_norm`` + RoPE + FP4 pack + 68B store on other
+  layouts (``sm103/attention/fused_index_k.py``, bitwise identical to
+  ``index_k_norm_rope_pack_store(tiny_gemm_bf16(latent, wk), ...)``).
 
-Any shape, mode, or buffer layout outside the fast path returns ``False`` so
-``prepare.low_ratio`` falls back to SGLang's ``view.low_ratio_sources``."""
+Build checks both fused kernels bit for bit against SGLang's kernels.
+"""
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
-from sgl_nvidia_mega.deepseek_v41.attention import indexer as indexer_mod
 from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
     fused_compress_index_k,
     fused_index_k,
@@ -47,13 +46,7 @@ SGLANG_READS = {
         "c2_decode_norm_rope_store",
     ),
     "srt/layers/attention/deepseek_v4_backend.py": (
-        "core_metadata",
-        "raw_out_loc",
-        "c1_out_loc",
-        "c2_out_loc",
-        "tail_source_kv_layer_id",
-        "is_dspark_draft",
-        "speculative_num_draft_tokens",
+        "forward_low_ratio_sources(compressor_ops)",
     ),
     "srt/layers/attention/dsv4/dsv41_sparse.py": (
         "use_fused_compress",
@@ -61,47 +54,29 @@ SGLANG_READS = {
         "wkv_gate",
         "wkv",
         "norm",
-        "owns_k",
         "wk",
         "k_norm",
-        "forward_wk",
     ),
-    "srt/mem_cache/deepseek_v4_memory_pool.py": (
-        "get_extra_key_buffer",
-        "get_extra_key_page_size",
-        "get_extra_key_layout",
-        "get_attention_compress_states",
-        "get_index_k_with_scale_buffer",
-        "low_ratio_index_k_is_split",
-        "uniform_fp8",
-    ),
-    "srt/mem_cache/deepseek_v4_compress_state.py": (
-        "kv_score_buffer",
-        "kv_score",
-        "ring_size",
-    ),
-    "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "srt/model_executor/forward_batch_info.py": ("encoder_swa_replay",),
-    "srt/speculative/ragged_verify.py": ("RaggedVerifyMode", "read_ragged_verify_mode"),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
-        "metadata",
-        "kv_pool",
-        "pool",
+}
+
+SGLANG_REQUIRES = {
+    "srt/layers/attention/deepseek_v4_backend.py:forward_low_ratio_sources(compressor_ops)": (
+        "sglang#TBD"
     ),
 }
 
 
 def reason(attn) -> str:
     """Why slot attn_compressor_fast cannot take this layer's compressor, or ""."""
-    comp = getattr(attn, "compressor", None)
+    comp = attn.compressor
     if comp is None:
         return "no compressor"
     if attn.compress_ratio not in (1, 2):
         return f"compress ratio {attn.compress_ratio}"
-    if not getattr(comp, "use_fused_compress", False):
+    if not comp.use_fused_compress:
         return "fused compressor disabled"
     if attn.compress_ratio == 2:
-        if not getattr(comp, "use_fused_gate", False):
+        if not comp.use_fused_gate:
             return "compressor has no fused wkv_gate"
         w = comp.wkv_gate
     else:
@@ -112,16 +87,18 @@ def reason(attn) -> str:
 
 
 class StepCompressor:
-    """Fast decode/verify compressor + fused index-K cache writer."""
+    """Fast decode/verify compressor + fused index-K cache writer implementing SGLang's
+    ``LowRatioCompressorOps`` protocol."""
 
     def __init__(self, device_index: int, page_size: int = DEFAULT_INDEX_K_PAGE_SIZE):
         fused_index_k.precompile(device_index, page_size=page_size, ratios=(1, 2))
         fused_compress_index_k.precompile(device_index, ratios=(1, 2))
+        self.check(device_index, page_size=page_size)
 
     @staticmethod
-    def run(attn, x, positions, fb, view) -> bool:
-        """Run the fast compressor + index-K path. Returns ``True`` if handled,
-        ``False`` to fall back to SGLang's ``view.low_ratio_sources``."""
+    def check(device_index: int, page_size: int = DEFAULT_INDEX_K_PAGE_SIZE) -> None:
+        """Verify ``fused_index_k`` and ``fused_compress_index_k`` bit for bit against
+        SGLang's reference kernels across ratios 1 and 2 and supported KV layouts."""
         from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
             index_k_norm_rope_pack_store,
         )
@@ -131,19 +108,156 @@ class StepCompressor:
             c2_decode_norm_rope_store,
         )
         from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
-        from sglang.srt.model_executor.forward_context import get_attn_backend
-        from sglang.srt.speculative.ragged_verify import (
-            RaggedVerifyMode,
-            read_ragged_verify_mode,
-        )
 
-        if fb.forward_mode.is_idle():
-            return True
-        if getattr(fb, "encoder_swa_replay", False):
-            return True
-        backend = get_attn_backend()
-        if attn.layer_id == getattr(backend, "tail_source_kv_layer_id", None):
-            return True
+        dev = torch.device("cuda", device_index)
+        gen = torch.Generator(device=dev).manual_seed(43)
+        rows = 6
+        norm_w = (1.0 + 0.1 * torch.randn(512, device=dev, generator=gen)).bfloat16()
+        knorm_w = (1.0 + 0.1 * torch.randn(128, device=dev, generator=gen)).bfloat16()
+        wk = (torch.randn(128, 512, device=dev, generator=gen) * 0.1).bfloat16()
+        freqs = torch.randn(256, 64, dtype=torch.float32, device=dev, generator=gen)
+        pos = torch.arange(100, 100 + rows, dtype=torch.int64, device=dev)
+        req = torch.zeros(rows, dtype=torch.int64, device=dev)
+        ring_size = 8
+
+        for ratio in (1, 2):
+            if ratio == 1:
+                proj = (
+                    torch.randn(rows, 512, device=dev, generator=gen) * 0.3
+                ).bfloat16()
+                raw_loc = torch.tensor(
+                    [20, 21, 22, 23, 24, 0], dtype=torch.int64, device=dev
+                )
+                ik_loc = raw_loc
+            else:
+                proj = (
+                    torch.randn(
+                        rows, 1024, dtype=torch.float32, device=dev, generator=gen
+                    )
+                    * 0.3
+                )
+                raw_loc = torch.tensor(
+                    [-1, 202, -1, 206, -1, 0], dtype=torch.int64, device=dev
+                )
+                ik_loc = torch.tensor(
+                    [-1, 101, -1, 103, -1, 0], dtype=torch.int64, device=dev
+                )
+
+            st_init = (
+                torch.randn(
+                    (2 * ring_size, 1024),
+                    dtype=torch.float32,
+                    device=dev,
+                    generator=gen,
+                )
+                * 0.2
+            )
+            for kv_layout, kv_bytes in (
+                (KVLayout.V41_NEW, 528),
+                (KVLayout.V41_FP4_NEW, 288),
+            ):
+                kv_ref = torch.full(
+                    (4, page_size * kv_bytes), 0x5A, dtype=torch.uint8, device=dev
+                )
+                kv_opt = kv_ref.clone()
+                ik_sgl = torch.full(
+                    (4, page_size * fused_index_k.SLOT_BYTES),
+                    0xA5,
+                    dtype=torch.uint8,
+                    device=dev,
+                )
+                ik_ref = ik_sgl.clone()
+                ik_opt = ik_sgl.clone()
+                st_ref = st_init.clone()
+                st_opt = st_init.clone()
+
+                if ratio == 1:
+                    lat_ref = c1_decode_norm_rope_store(
+                        proj,
+                        norm_w,
+                        pos,
+                        raw_loc,
+                        1e-6,
+                        freqs,
+                        kv_ref,
+                        page_size=page_size,
+                        layout=kv_layout,
+                    )
+                else:
+                    lat_ref = c2_decode_norm_rope_store(
+                        proj,
+                        st_ref,
+                        norm_w,
+                        pos,
+                        req,
+                        raw_loc,
+                        1e-6,
+                        freqs,
+                        kv_ref,
+                        page_size=page_size,
+                        ring_size=ring_size,
+                        draft_len=rows,
+                        layout=kv_layout,
+                    )
+                index_k_norm_rope_pack_store(
+                    tiny_gemm_bf16(lat_ref, wk),
+                    knorm_w,
+                    1e-6,
+                    freqs,
+                    pos,
+                    ik_loc,
+                    ik_sgl,
+                    ratio=ratio,
+                )
+                fused_index_k.fused_index_k(
+                    lat_ref, wk, knorm_w, 1e-6, freqs, pos, ik_loc, ik_ref, ratio=ratio
+                )
+                fused_compress_index_k.fused_compress_index_k(
+                    proj,
+                    norm_w,
+                    1e-6,
+                    freqs,
+                    pos,
+                    raw_loc,
+                    kv_opt,
+                    wk,
+                    knorm_w,
+                    1e-6,
+                    ik_loc,
+                    ik_opt,
+                    ratio=ratio,
+                    kv_page_size=page_size,
+                    kv_layout=kv_layout,
+                    kv_state=st_opt if ratio == 2 else None,
+                    req=req if ratio == 2 else None,
+                    ring_size=ring_size if ratio == 2 else 1,
+                    draft_len=rows if ratio == 2 else 1,
+                )
+                torch.cuda.synchronize(dev)
+                if not torch.equal(ik_ref, ik_sgl):
+                    raise RuntimeError(
+                        f"NVIDIA megakernel: slot attn_compressor_fast: fused_index_k "
+                        f"differs from SGLang at ratio={ratio}, layout={kv_layout}"
+                    )
+                if not torch.equal(kv_opt, kv_ref) or not torch.equal(ik_opt, ik_ref):
+                    raise RuntimeError(
+                        f"NVIDIA megakernel: slot attn_compressor_fast: "
+                        f"fused_compress_index_k differs from SGLang at ratio={ratio}, "
+                        f"layout={kv_layout}"
+                    )
+                if ratio == 2 and not torch.equal(
+                    st_opt.view(torch.int32), st_ref.view(torch.int32)
+                ):
+                    raise RuntimeError(
+                        f"NVIDIA megakernel: slot attn_compressor_fast: "
+                        f"fused_compress_index_k state differs at layout={kv_layout}"
+                    )
+
+    @staticmethod
+    def project(layer, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """Project ``x`` with ``tiny_gemm_bf16`` for 1-MAX_ROWS BF16 contiguous inputs,
+        else return ``None`` to fall back to SGLang's projection."""
+        from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 
         rows = x.shape[0]
         if (
@@ -152,178 +266,123 @@ class StepCompressor:
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
         ):
-            return False
+            return None
+        comp = layer.compressor
+        if layer.compress_ratio == 1:
+            return tiny_gemm_bf16(x, comp.wkv.weight)
+        if layer.compress_ratio == 2:
+            return tiny_gemm_bf16(x, comp.wkv_gate.weight, out_dtype=torch.float32)
+        return None
 
-        ratio = attn.compress_ratio
-        comp = attn.compressor
-        if ratio not in (1, 2) or not getattr(comp, "use_fused_compress", False):
-            return False
-
-        if fb.forward_mode.is_decode():
-            draft_len = 1
-        elif (
-            fb.forward_mode.is_target_verify()
-            and not getattr(backend, "is_dspark_draft", False)
-            and read_ragged_verify_mode() is not RaggedVerifyMode.COMPACT
-            and getattr(backend, "speculative_num_draft_tokens", None) is not None
-            and backend.speculative_num_draft_tokens > 1
-            and rows == fb.batch_size * backend.speculative_num_draft_tokens
+    @staticmethod
+    def fused_compress_and_index_k(
+        *,
+        layer,
+        projected: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        pos: torch.Tensor,
+        req: torch.Tensor,
+        raw_out_loc: torch.Tensor,
+        out_loc: torch.Tensor,
+        kv_cache: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        page_size: int,
+        kv_layout,
+        kv_score: Optional[torch.Tensor],
+        ring_size: int,
+        draft_len: int,
+    ) -> bool:
+        """Run the single-launch fused compressor + index-K kernel when supported."""
+        rows = projected.shape[0]
+        ratio = layer.compress_ratio
+        comp = layer.compressor
+        indexer = layer.indexer
+        ik_page_bytes = index_k_cache.shape[1]
+        lid = fused_compress_index_k.layout_id(kv_layout)
+        if not (
+            0 < rows <= MAX_ROWS
+            and projected.is_contiguous()
+            and ik_page_bytes % fused_index_k.SLOT_BYTES == 0
+            and kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+            and kv_cache.is_contiguous()
+            and indexer.wk.bias is None
+            and indexer.wk.weight.dtype == torch.bfloat16
+            and fused_compress_index_k.supports(
+                rows,
+                tuple(indexer.wk.weight.shape),
+                ratio,
+                page_size,
+                kv_layout,
+            )
+            and (
+                not torch.cuda.is_current_stream_capturing()
+                or fused_compress_index_k.is_loaded(projected.device.index, ratio, lid)
+            )
         ):
-            draft_len = backend.speculative_num_draft_tokens
-        else:
             return False
-
-        pool = view.kv_pool.pool
-        layer_id = attn.layer_id
-        indexer = getattr(attn, "indexer", None)
-        owns_k = indexer is not None and indexer.owns_k
-        if owns_k and pool.low_ratio_index_k_is_split(layer_id):
-            return False
-
-        kv_cache = pool.get_extra_key_buffer(layer_id)
-        if kv_cache is None:
-            return False
-        page_size = pool.get_extra_key_page_size(layer_id)
-        kv_layout = (
-            KVLayout.UNIFORM_FP8
-            if pool.uniform_fp8
-            else pool.get_extra_key_layout(layer_id)
+        fused_compress_index_k.fused_compress_index_k(
+            projected,
+            comp.norm.weight.data,
+            comp.norm.eps,
+            freqs_cis,
+            pos,
+            raw_out_loc,
+            kv_cache,
+            indexer.wk.weight,
+            indexer.k_norm.weight.data,
+            indexer.k_norm.eps,
+            out_loc,
+            index_k_cache,
+            ratio=ratio,
+            kv_page_size=page_size,
+            kv_layout=kv_layout,
+            kv_state=kv_score,
+            req=req if kv_score is not None else None,
+            ring_size=ring_size,
+            draft_len=draft_len,
         )
-        core = view.metadata.core_metadata
-        req, pos = indexer_mod.request_rows(view, fb, rows)
-        pos = indexer_mod.positions_for(pos, positions)
-        if pos.shape[0] < rows:
-            n = pos.shape[0]
-            x, req, pos = x[:n], req[:n], pos[:n]
-            rows = n
-        freqs_cis = torch.view_as_real(attn.freqs_cis).flatten(-2)
+        return True
 
-        if ratio == 1:
-            proj = tiny_gemm_bf16(x, comp.wkv.weight)
-            out_loc = core.c1_out_loc
-            state = None
-        else:
-            state = pool.get_attention_compress_states(layer_id)
-            proj = tiny_gemm_bf16(x, comp.wkv_gate.weight, out_dtype=torch.float32)
-            out_loc = core.c2_out_loc
-
-        if owns_k:
-            assert out_loc is not None
-            index_k_cache = pool.get_index_k_with_scale_buffer(layer_id)
-            ik_page_bytes = index_k_cache.shape[1]
-            ik_page_size = ik_page_bytes // fused_index_k.SLOT_BYTES
-            lid = fused_compress_index_k.layout_id(kv_layout)
-            use_fused_compress_ik = (
-                ik_page_bytes % fused_index_k.SLOT_BYTES == 0
-                and kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
-                and kv_cache.is_contiguous()
-                and indexer.wk.bias is None
-                and indexer.wk.weight.dtype == torch.bfloat16
-                and fused_compress_index_k.supports(
-                    rows,
-                    tuple(indexer.wk.weight.shape),
-                    ratio,
-                    page_size,
-                    kv_layout,
-                )
-                and (
-                    not torch.cuda.is_current_stream_capturing()
-                    or fused_compress_index_k.is_loaded(proj.device.index, ratio, lid)
+    @staticmethod
+    def fused_index_k(
+        *,
+        layer,
+        latent: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        pos: torch.Tensor,
+        out_loc: torch.Tensor,
+        index_k_cache: torch.Tensor,
+    ) -> bool:
+        """Run the fused index-K projection + norm + RoPE + FP4 pack + store kernel."""
+        rows = latent.shape[0]
+        ratio = layer.compress_ratio
+        indexer = layer.indexer
+        ik_page_bytes = index_k_cache.shape[1]
+        ik_page_size = ik_page_bytes // fused_index_k.SLOT_BYTES
+        pos_i64 = pos.dtype == torch.int64
+        if not (
+            0 < rows <= MAX_ROWS
+            and ik_page_bytes % fused_index_k.SLOT_BYTES == 0
+            and indexer.wk.bias is None
+            and indexer.wk.weight.dtype == torch.bfloat16
+            and fused_index_k.supports(rows, tuple(indexer.wk.weight.shape), ratio)
+            and (
+                not torch.cuda.is_current_stream_capturing()
+                or fused_index_k.is_loaded(
+                    latent.device.index, ik_page_size, ratio, pos_i64
                 )
             )
-            if use_fused_compress_ik:
-                fused_compress_index_k.fused_compress_index_k(
-                    proj,
-                    comp.norm.weight.data,
-                    comp.norm.eps,
-                    freqs_cis,
-                    pos,
-                    core.raw_out_loc,
-                    kv_cache,
-                    indexer.wk.weight,
-                    indexer.k_norm.weight.data,
-                    indexer.k_norm.eps,
-                    out_loc,
-                    index_k_cache,
-                    ratio=ratio,
-                    kv_page_size=page_size,
-                    kv_layout=kv_layout,
-                    kv_state=state.kv_score_buffer.kv_score
-                    if state is not None
-                    else None,
-                    req=req if state is not None else None,
-                    ring_size=state.ring_size if state is not None else 1,
-                    draft_len=draft_len,
-                )
-                return True
-
-        if ratio == 1:
-            latent = c1_decode_norm_rope_store(
-                proj,
-                comp.norm.weight.data,
-                pos,
-                core.raw_out_loc,
-                comp.norm.eps,
-                freqs_cis,
-                kv_cache,
-                page_size=page_size,
-                layout=kv_layout,
-            )
-        else:
-            assert state is not None
-            latent = c2_decode_norm_rope_store(
-                proj,
-                state.kv_score_buffer.kv_score,
-                comp.norm.weight.data,
-                pos,
-                req,
-                core.raw_out_loc,
-                comp.norm.eps,
-                freqs_cis,
-                kv_cache,
-                page_size=page_size,
-                ring_size=state.ring_size,
-                draft_len=draft_len,
-                layout=kv_layout,
-            )
-
-        if owns_k:
-            pos_i64 = pos.dtype == torch.int64
-            use_fused = (
-                ik_page_bytes % fused_index_k.SLOT_BYTES == 0
-                and indexer.wk.bias is None
-                and indexer.wk.weight.dtype == torch.bfloat16
-                and fused_index_k.supports(
-                    latent.shape[0], tuple(indexer.wk.weight.shape), ratio
-                )
-                and (
-                    not torch.cuda.is_current_stream_capturing()
-                    or fused_index_k.is_loaded(
-                        latent.device.index, ik_page_size, ratio, pos_i64
-                    )
-                )
-            )
-            if use_fused:
-                fused_index_k.fused_index_k(
-                    latent,
-                    indexer.wk.weight,
-                    indexer.k_norm.weight.data,
-                    indexer.k_norm.eps,
-                    freqs_cis,
-                    pos,
-                    out_loc,
-                    index_k_cache,
-                    ratio=ratio,
-                )
-            else:
-                index_k_norm_rope_pack_store(
-                    indexer.forward_wk(latent),
-                    indexer.k_norm.weight.data,
-                    indexer.k_norm.eps,
-                    freqs_cis,
-                    pos,
-                    out_loc,
-                    index_k_cache,
-                    ratio=ratio,
-                )
+        ):
+            return False
+        fused_index_k.fused_index_k(
+            latent,
+            indexer.wk.weight,
+            indexer.k_norm.weight.data,
+            indexer.k_norm.eps,
+            freqs_cis,
+            pos,
+            out_loc,
+            index_k_cache,
+            ratio=ratio,
+        )
         return True

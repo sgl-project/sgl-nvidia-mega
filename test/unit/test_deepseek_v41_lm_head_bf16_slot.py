@@ -164,3 +164,28 @@ def test_draft_slots_reports_draft_lm_head_bf16():
     )
     table = draft_slots.states(built, frozenset({"draft_lm_head_bf16"}))
     assert table["draft_lm_head_bf16"][0] == draft_slots.BUILT
+
+
+def test_rmsnorm_matmul_matches_bf16_reference_on_cuda():
+    import pytest
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires SM103 CUDA device")
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) < (10, 3):
+        pytest.skip(f"requires SM103, got sm_{major}{minor}")
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(61)
+    n, k = 16160, 5120
+    w = (torch.randn((n, k), device=dev, generator=gen) * 0.02).bfloat16()
+    nw = (1.0 + 0.1 * torch.randn((k,), device=dev, generator=gen)).bfloat16()
+    for rows in (1, 5, 8):
+        x = (torch.randn((rows, k), device=dev, generator=gen) * 0.5).bfloat16()
+        rstd = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        ref = ((x.float() * rstd * nw.float()).bfloat16().float() @ w.float().t()).to(
+            torch.bfloat16
+        )
+        got = lh.rmsnorm_matmul(x, nw, w, eps=1e-6)
+        torch.cuda.synchronize(dev)
+        torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)

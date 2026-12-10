@@ -1110,6 +1110,120 @@ class RoutedExpertGemm:
             router.cluster,
             ws_cand,
         )
+        self._check_router_2stage(router)
+
+    def _check_router_2stage(self, router) -> None:
+        """Verify 2-stage router+quant+route bit for bit against router(x) +
+        gate_route_quant_kernel across every served width."""
+        (
+            stage1_kernel,
+            stage2_zbw_kernel,
+            _,
+            grid_ctas,
+            launch_cluster,
+            ws_cand,
+        ) = self.router_2stage_spec
+        device = router.weight.device
+        stream = torch.cuda.current_stream(device).cuda_stream
+        gen = torch.Generator(device=device).manual_seed(47)
+        bias = torch.randn(router.n, dtype=torch.float32, device=device, generator=gen)
+        scale = 2.5
+        for rows in range(router.min_rows, router.max_rows + 1):
+            x = (
+                torch.randn(rows, HIDDEN, device=device, generator=gen) * 0.5
+            ).bfloat16()
+            ctas = max_ctas(rows, self.top_k, self.experts)
+            rec_words = route_words(ctas)
+            logits = router(x)
+
+            ref_w = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+            ref_ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+            ref_perm = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+            ref_rec = torch.empty(rec_words, dtype=torch.int32, device=device)
+            ref_q = torch.empty((rows, HIDDEN), dtype=torch.uint8, device=device)
+            ref_s = torch.empty((rows, HIDDEN // 32), dtype=torch.uint8, device=device)
+            _launch(
+                self.gate_route_quant_kernel,
+                (rows, 1, 1),
+                [
+                    _pointer(logits),
+                    _pointer(bias),
+                    _null_or_pointer(None),
+                    _null_or_pointer(None),
+                    ctypes.c_int32(0),
+                    ctypes.c_int64(-1),
+                    _null_or_pointer(None),
+                    _pointer(ref_w),
+                    _pointer(ref_ids),
+                    ctypes.c_float(scale),
+                    ctypes.c_float(0.0),
+                    _pointer(ref_perm),
+                    _pointer(ref_rec),
+                    ctypes.c_int32(self.experts),
+                    ctypes.c_int32(self.route_offset),
+                    _pointer(x),
+                    _pointer(ref_q),
+                    _pointer(ref_s),
+                ],
+                stream,
+                cluster=(rows, 1, 1),
+            )
+
+            got_w = torch.empty_like(ref_w)
+            got_ids = torch.empty_like(ref_ids)
+            got_perm = torch.empty_like(ref_perm)
+            got_rec = torch.empty_like(ref_rec)
+            got_q = torch.empty_like(ref_q)
+            got_s = torch.empty_like(ref_s)
+            _launch(
+                stage1_kernel,
+                (grid_ctas, 1, 1),
+                [
+                    _pointer(x),
+                    _pointer(router.weight),
+                    ctypes.c_int64(x.stride(0)),
+                    ctypes.c_uint32(rows),
+                    _pointer(bias),
+                    _null_or_pointer(None),
+                    _null_or_pointer(None),
+                    ctypes.c_int32(0),
+                    ctypes.c_int64(-1),
+                    _pointer(got_q),
+                    _pointer(got_s),
+                    _pointer(ws_cand),
+                ],
+                stream,
+                cluster=(launch_cluster, 1, 1) if launch_cluster > 1 else None,
+            )
+            _launch(
+                stage2_zbw_kernel,
+                (1, 1, 1),
+                [
+                    _pointer(ws_cand),
+                    ctypes.c_uint32(rows),
+                    _null_or_pointer(None),
+                    _pointer(got_w),
+                    _pointer(got_ids),
+                    ctypes.c_float(scale),
+                    ctypes.c_float(0.0),
+                    _pointer(got_perm),
+                    _pointer(got_rec),
+                    ctypes.c_int32(self.experts),
+                    ctypes.c_int32(self.route_offset),
+                ],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            if not (
+                torch.equal(got_ids, ref_ids)
+                and torch.equal(got_w.view(torch.int32), ref_w.view(torch.int32))
+                and torch.equal(got_perm, ref_perm)
+                and torch.equal(got_q, ref_q)
+                and torch.equal(got_s, ref_s)
+            ):
+                raise RuntimeError(
+                    f"slot router_2stage_quant differs from gate_route_quant at {rows} rows"
+                )
 
     def _router_2stage_record(self, stream: int, words: int) -> Optional[torch.Tensor]:
         device = self._router_2stage_rec_capture_pool.device

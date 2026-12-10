@@ -88,11 +88,13 @@ SGLANG_READS = {
     "srt/models/deepseek_v2.py": (
         "tp_size",
         "_shared_expert_tp1",
+        "num_fused_shared_experts",
         "MoEOutput",
         "routed",
         "shared",
         "shared_is_replicated",
     ),
+    "srt/layers/layernorm.py": ("weight", "variance_epsilon"),
     "srt/layers/quantization/mxfp8_input.py": ("Mxfp8SwizzledInput",),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
         "gemm2_out",
@@ -178,10 +180,7 @@ class Boundaries:
         self.final_collapse = final_collapse and self.hop_b
         self._head_norm = (
             head_norm
-            if head_norm is not None
-            and isinstance(getattr(head_norm, "weight", None), torch.Tensor)
-            and head_norm.weight.dtype == torch.bfloat16
-            and hasattr(head_norm, "variance_epsilon")
+            if head_norm is not None and head_norm.weight.dtype == torch.bfloat16
             else None
         )
         self._served: set = set()
@@ -489,10 +488,7 @@ class Boundaries:
 
         if not self.prenorm:
             return "SGLang's"
-        fs = prenorm.fused_slices()
-        st = prenorm.fused_stages()
-        extra = f", fused {fs} slices/{st} stages" if prenorm.fused() else ""
-        return f"DeepGEMM TF32 at 1-{prenorm.MAX_ROWS} rows ({prenorm.SLICES} slices{extra})"
+        return f"DeepGEMM TF32 at 1-{prenorm.MAX_ROWS} rows ({prenorm.SLICES} slices)"
 
     def _aux_mean(self, streams, stream, st: BoundaryState) -> torch.Tensor:
         """The draft head's capture of a layer's attention input: on the stats stream
@@ -688,15 +684,9 @@ class Boundaries:
         if not self._attn_mxfp8.get(layer.layer_id, False):
             return None
         norm = layer.input_layernorm
-        w = getattr(norm, "weight", None)
-        eps = getattr(norm, "variance_epsilon", None)
-        if (
-            not isinstance(w, torch.Tensor)
-            or eps is None
-            or w.dtype != torch.bfloat16
-            or not w.is_contiguous()
-            or w.shape != (5120,)
-        ):
+        w = norm.weight
+        eps = norm.variance_epsilon
+        if w.dtype != torch.bfloat16 or not w.is_contiguous() or w.shape != (5120,):
             return None
         return w, float(eps)
 

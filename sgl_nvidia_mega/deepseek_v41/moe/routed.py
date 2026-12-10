@@ -9,7 +9,6 @@ SGLang's FlashInfer routed MoE does (``local_expert_offset``)."""
 from __future__ import annotations
 
 import logging
-import os
 
 import msgspec
 import torch
@@ -540,7 +539,6 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
 
     skipped = {}
     release = gate_route_release()
-    force_target_2stage = os.environ.get("SGL_MEGA_ROUTER_2STAGE_TARGET") == "1"
     for i, slot in slots.items():
         if not slot.gate or slot.gemm.gate_route_kernel is None:
             skipped[i] = "no gate_route launch follows the router"
@@ -554,7 +552,7 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
                 cands = (slot.router.n // TILE_N) * slot.gemm.top_k
                 if (
                     router_2stage
-                    and (cands <= 32 or force_target_2stage)
+                    and cands <= 32
                     and slot.gemm.gate_route_quant_kernel is not None
                     and slot.gemm.router_experts == slot.router.n
                     and slot.router.k == HIDDEN

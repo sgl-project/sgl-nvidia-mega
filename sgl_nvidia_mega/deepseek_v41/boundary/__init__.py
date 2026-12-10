@@ -116,7 +116,7 @@ def build(model, ctx, group) -> Boundaries:
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
         final_collapse="hop_final_collapse" in runtime.SLOTS,
-        head_norm=getattr(m, "norm", None),
+        head_norm=m.norm,
     )
 
 
