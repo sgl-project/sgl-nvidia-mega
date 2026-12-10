@@ -495,16 +495,16 @@ def test_a_listed_sm107_only_slot_says_why_the_start_refuses_off_rubin(monkeypat
 
 
 def test_the_sm103_only_slots_are_slots_and_no_slot_has_two_directories():
-    """Every SM103_ONLY_SLOTS entry is a default-on or opt-in slot, and SLOT_DIRECTORY
-    gives each arch-only slot one kernel directory."""
+    """Every SM103_ONLY_SLOTS entry is a default-on or opt-in slot, and each arch-only
+    slot serves one kernel directory (slot_arches)."""
     assert runtime.SM103_ONLY_SLOTS <= set(runtime.DEFAULT_ON_SLOTS) | set(
         runtime.OPT_IN_SLOTS
     )
     assert not runtime.SM103_ONLY_SLOTS & runtime.SM107_ONLY_SLOTS
-    assert runtime.SLOT_DIRECTORY == {
-        **dict.fromkeys(runtime.SM107_ONLY_SLOTS, "sm107"),
-        **dict.fromkeys(runtime.SM103_ONLY_SLOTS, "sm103"),
-    }
+    for slot in runtime.SM107_ONLY_SLOTS:
+        assert runtime.slot_arches(slot) == {"sm107"}
+    for slot in runtime.SM103_ONLY_SLOTS:
+        assert runtime.slot_arches(slot) == {"sm103"}
 
 
 @pytest.mark.parametrize("slot", sorted(runtime.SM103_ONLY_SLOTS))

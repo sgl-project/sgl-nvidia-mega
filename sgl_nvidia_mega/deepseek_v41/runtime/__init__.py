@@ -196,11 +196,118 @@ SM103_ONLY_SLOTS = frozenset(
         "attn_core_lean_window_split",
     }
 )
-# The kernel directory that alone holds a slot of SM107_ONLY_SLOTS / SM103_ONLY_SLOTS
-SLOT_DIRECTORY = {
-    **{slot: "sm107" for slot in SM107_ONLY_SLOTS},
-    **{slot: "sm103" for slot in SM103_ONLY_SLOTS},
+# The slots of GB300's kernels that Rubin serves too: the sm107 kernel directory holds
+# their Rubin kernels, or their code is the same on both, and a default start on Rubin
+# takes them wherever they build. Each slot lists the kernel directories that serve it
+# (SLOT_ARCHES): these serve both, SM107_ONLY_SLOTS Rubin alone, and a slot listed in
+# neither serves GB300 (sm103) alone, as SM103_ONLY_SLOTS do. A new slot therefore
+# reaches Rubin only once it is listed here or in SM107_ONLY_SLOTS.
+SM107_TOO_SLOTS = frozenset(
+    {
+        "attn",
+        "attn_cluster_merge",
+        "attn_compressor_priority",
+        "attn_core_lean",
+        "attn_index_q_first",
+        "attn_index_weights_bf16",
+        "attn_indexer",
+        "attn_indexer_fused",
+        "attn_indexer_logits_q6",
+        "attn_indexer_narrow",
+        "attn_q_cluster",
+        "attn_q_norm_gemm",
+        "attn_qkv_a",
+        "attn_qkv_a_bf16",
+        "attn_wo_a_fp8",
+        "aux_mean_stats",
+        "draft",
+        "draft_attn",
+        "draft_embed",
+        "draft_final_collapse",
+        "draft_gate",
+        "draft_hop",
+        "draft_lm_head",
+        "draft_lm_head_mxfp8",
+        "draft_moe",
+        "draft_post",
+        "draft_prenorm",
+        "draft_qfront",
+        "draft_qkv_a",
+        "draft_qkv_a_ll",
+        "draft_seam",
+        "draft_shared_ll",
+        "draft_stage0_first",
+        "draft_stage0_table",
+        "draft_swapab",
+        "draft_tail",
+        "draft_wo_a",
+        "draft_wo_b_ll",
+        "early_trigger",
+        "embed",
+        "engram",
+        "engram_publish",
+        "gate",
+        "gate_route",
+        "gate_route_early",
+        "gate_route_quant",
+        "gate_wide",
+        "gemm2_pipe",
+        "gemm2_reg_pool",
+        "hc_coeff_fused",
+        "hc_prenorm",
+        "hop_a",
+        "hop_a_batch2",
+        "hop_b",
+        "hop_b_cap16",
+        "hop_b_quad_trigger",
+        "hop_b_start_trigger",
+        "hop_b_wide",
+        "hop_final_collapse",
+        "hop_mbar",
+        "index_q_mxfp8_in",
+        "kv_before_wait",
+        "lm_head_pinned_tactic",
+        "markov",
+        "markov_lowlat",
+        "markov_shard_logits",
+        "markov_tail",
+        "moe",
+        "moe_balanced",
+        "prologue_fork",
+        "req_pos_once",
+        "sched_ahead",
+        "shared_fold",
+        "shared_fold_early_release",
+        "shared_fold_quant",
+        "shared_ll",
+        "swapab_h8",
+        "target_lm_head",
+        "target_lm_head_mxfp8",
+        "target_lm_head_xload",
+        "two_shot",
+        "wo_a_g1",
+        "wo_b_publish_split",
+    }
+)
+GB300_ONLY = frozenset({"sm103"})
+# The kernel directories that serve each listed slot (an unlisted slot: GB300_ONLY)
+SLOT_ARCHES = {
+    **{slot: frozenset({"sm103", "sm107"}) for slot in SM107_TOO_SLOTS},
+    **{slot: frozenset({"sm107"}) for slot in SM107_ONLY_SLOTS},
 }
+
+
+def slot_arches(slot: str) -> frozenset:
+    """The kernel directories whose kernels serve slot ``slot`` (SLOT_ARCHES; a slot not
+    listed there serves GB300's sm103 alone)."""
+    return SLOT_ARCHES.get(slot, GB300_ONLY)
+
+
+def _arch_only(slot: str) -> str:
+    """``slot_arches`` as the refusals name it ("sm107", or "sm103/sm107")."""
+    return "/".join(sorted(slot_arches(slot)))
+
+
 _ARCH_DECLINED: set = set()
 # The SGLang KV layout slot attn_core_lean reads; a default start takes the slot only on it
 CORE_LEAN_KV_LAYOUT = "v41_new"
@@ -515,21 +622,20 @@ def kv_layout() -> str:
 
 
 def arch_takes(slot: str) -> bool:
-    """Whether this GPU's kernel directory holds slot ``slot``'s code: a slot of
-    SLOT_DIRECTORY only on its directory (declined elsewhere, logged once; a named one
-    has already failed the start in slot_reasons)."""
-    home = SLOT_DIRECTORY.get(slot)
-    if home is None or arch.directory() == home:
+    """Whether this GPU's kernel directory serves slot ``slot`` (``slot_arches``):
+    declined elsewhere, logged once (a listed one has already failed the start in
+    slot_reasons)."""
+    if arch.directory() in slot_arches(slot):
         return True
     if slot not in _ARCH_DECLINED:
         import logging
 
         _ARCH_DECLINED.add(slot)
         logging.getLogger(__name__).info(
-            "NVIDIA megakernel: slot %s declined: its kernels are in the %s kernel "
-            "directory only, this GPU's kernel directory is %s",
+            "NVIDIA megakernel: slot %s declined: the %s kernel directory alone serves "
+            "it, this GPU's kernel directory is %s",
             slot,
-            home,
+            _arch_only(slot),
             arch.directory(),
         )
     return False
@@ -548,7 +654,7 @@ def requested_unbuilt_error(missing: list, reasons: str) -> str:
     off = [s for s in missing if not arch_takes(s)]
     failed = [s for s in missing if s not in off]
     why = [
-        f"slot {s} is {SLOT_DIRECTORY[s]}-only; this GPU is {arch.directory()} (a "
+        f"slot {s} is {_arch_only(s)}-only; this GPU is {arch.directory()} (a "
         f"listed slot must build: leave it out of {SLOTS_ENV} here)"
         for s in off
     ]
@@ -559,7 +665,7 @@ def requested_unbuilt_error(missing: list, reasons: str) -> str:
 
 def default_takes(slot: str, local_heads: int | None) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
-    heads: never where its code is not (SLOT_DIRECTORY); listed, always; on a default
+    heads: never on a GPU it does not serve (slot_arches); listed, always; on a default
     start a TP8_DEFAULT_SLOTS or RUBIN_ATTN_TP8_SLOTS slot at attention TP8 only,
     engram_tail only with engram_split_wkv (the publish it reads builds on Rubin only on
     the split WKV quarters, which are not SGLang's GEMM bit for bit there), a
@@ -661,10 +767,10 @@ def slot_reasons() -> list[str]:
     # arch_takes)
     here = arch.directory()
     reasons += [
-        f"{SLOTS_ENV}: slot {slot} is {SLOT_DIRECTORY[slot]}-only; this GPU is {here}"
-        for slot in sorted(SLOTS & SLOT_DIRECTORY.keys())
+        f"{SLOTS_ENV}: slot {slot} is {_arch_only(slot)}-only; this GPU is {here}"
+        for slot in sorted(SLOTS & {*SHIPPED_SLOTS, *OPT_IN_SLOTS})
         if not default_start()
-        if SLOT_DIRECTORY[slot] != here
+        if here not in slot_arches(slot)
     ]
     for slot, needs in (
         ("gate", "moe"),
