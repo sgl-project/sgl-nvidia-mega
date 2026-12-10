@@ -1125,7 +1125,7 @@ def wo_b_wide(attn, rows: int) -> bool:
     """wo_b's TP-partial runs on the low-latency GEMM's wide tile at these rows (9-48,
     where the shape has a wide tactic) in place of SGLang's MXFP8 GEMM: a numerics
     change (the low-latency kernel's K order; bitwise with its row-tile path)."""
-    return getattr(attn.wo_b, "bias", None) is None and (
+    return attn.wo_b.bias is None and (
         wide_tactic(attn.wo_b, rows) is not None
     )
 

@@ -357,8 +357,8 @@ def fused_head_takes(method, residual, pre, norm) -> bool:
         and pre.shape == (residual.shape[0], 4)
         and pre.stride(1) == 1
         and norm.weight.dtype == torch.bfloat16
-        and not getattr(norm, "cast_x_before_out_mul", False)
-        and getattr(norm, "variance_size_override", None) is None
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
     )
 
 

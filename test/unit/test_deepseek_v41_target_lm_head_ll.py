@@ -41,7 +41,10 @@ def test_without_the_mxfp8_copy_the_slot_does_not_engage():
 
 def _norm():
     return SimpleNamespace(
-        weight=torch.ones(K, dtype=torch.bfloat16), variance_epsilon=1e-6
+        weight=torch.ones(K, dtype=torch.bfloat16),
+        variance_epsilon=1e-6,
+        cast_x_before_out_mul=False,
+        variance_size_override=None,
     )
 
 
@@ -101,6 +104,8 @@ def test_head_writes_the_quant_the_ll_head_reads(rows, monkeypatch):
     norm = SimpleNamespace(
         weight=(1 + 0.1 * torch.randn(K, device="cuda")).to(torch.bfloat16),
         variance_epsilon=1e-6,
+        cast_x_before_out_mul=False,
+        variance_size_override=None,
     )
     st = SimpleNamespace(
         model=SimpleNamespace(norm=norm, hc_mult=4),
