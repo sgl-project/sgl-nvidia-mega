@@ -101,8 +101,8 @@ def reason(engram, norm) -> str:
         w.dtype != torch.bfloat16
         or tuple(w.shape) != (HIDDEN,)
         or not w.is_contiguous()
-        or getattr(norm, "cast_x_before_out_mul", False)
-        or getattr(norm, "variance_size_override", None) is not None
+        or norm.cast_x_before_out_mul
+        or norm.variance_size_override is not None
     ):
         return "the attention norm is not the fused combine's BF16 [5120] RMSNorm"
     return ""
