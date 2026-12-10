@@ -209,21 +209,14 @@ def _sm107():
     return reg, router_mma
 
 
-def test_the_target_router_has_a_front_build_and_its_own_release(monkeypatch):
+def test_the_target_router_has_a_front_build_and_its_own_release():
     _, router_mma = _sm107()
     assert {(384, 6), (128, 3)} <= router_mma.FRONT_VARIANTS
-    monkeypatch.delenv(router_mma.TARGET_FRONT_RELEASE_ENV, raising=False)
-    monkeypatch.delenv(router_mma.FRONT_RELEASE_ENV, raising=False)
     assert router_mma.front_release(384, 6) == 3 and router_mma.front_release() == 4
-    monkeypatch.setenv(router_mma.TARGET_FRONT_RELEASE_ENV, "1")
-    assert router_mma.front_release(384, 6) == 1 and router_mma.front_release() == 4
-    monkeypatch.setenv(router_mma.FRONT_RELEASE_ENV, "0")
-    assert (
-        router_mma.front_release(384, 6) == 1 and router_mma.front_release(128, 3) == 0
+    assert all(
+        router_mma.front_release(*v) in router_mma.FRONT_RELEASES
+        for v in router_mma.FRONT_VARIANTS
     )
-    monkeypatch.setenv(router_mma.TARGET_FRONT_RELEASE_ENV, "5")
-    with pytest.raises(ValueError, match=router_mma.TARGET_FRONT_RELEASE_ENV):
-        router_mma.front_release(384, 6)
 
 
 class _Router:
@@ -250,12 +243,10 @@ def _gemm(experts, top_k, quant=True, early=True):
 def test_bind_front_builds_the_router_variant(monkeypatch, variant):
     reg, router_mma = _sm107()
     monkeypatch.setattr(reg, "gate_reference", lambda e, k: 2)
-    monkeypatch.setenv(router_mma.TARGET_FRONT_RELEASE_ENV, "1")
-    monkeypatch.setenv(router_mma.FRONT_RELEASE_ENV, "3")
     gemm, router = _gemm(*variant), _Router()
     assert reg.RoutedExpertGemm.bind_front(gemm, router) == ""
     assert gemm.front_router is router
-    assert router.calls == [(2, variant[1], 1 if variant == (384, 6) else 3)]
+    assert router.calls == [(2, variant[1], 3 if variant == (384, 6) else 4)]
 
 
 def test_bind_front_declines(monkeypatch):

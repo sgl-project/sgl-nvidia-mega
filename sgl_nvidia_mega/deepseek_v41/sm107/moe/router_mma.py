@@ -18,7 +18,6 @@ otherwise.
 from __future__ import annotations
 
 import ctypes
-import os
 from functools import cache
 from pathlib import Path
 from typing import Optional
@@ -46,53 +45,34 @@ SGLANG_READS = {
 
 SOURCE = Path(__file__).resolve().parent / "src" / "router_mma.cu"
 # Where the one-launch top-k behind the early router releases GEMM1 (gate_route.cuh
-# GATE_ROUTE_RELEASE): 3 = after the row's top-k (default; GEMM1's CTAs then no longer
-# take the SMs ahead of the layer's shared expert chain), 1 = after its grid-dependency
-# wait, 2 = at its completion (TensorRT-LLM's one-cluster route), 0 = at entry
-# (gate_route's own release, which also launches GEMM1 early and lets its CTAs hold SMs
-# while the router still runs). GEMM1 reads the top-k's outputs only after its own
+# GATE_ROUTE_RELEASE): after the row's top-k, so GEMM1's CTAs do not take the SMs ahead
+# of the layer's shared expert chain. GEMM1 reads the top-k's outputs only after its own
 # grid-dependency wait, so every release point is bitwise.
-RELEASE_ENV = "SGL_NVIDIA_MEGA_GATE_ROUTE_EARLY_RELEASE"
+GATE_ROUTE_RELEASE = 3
 
 
 def gate_route_release() -> int:
-    value = os.environ.get(RELEASE_ENV, "3")
-    if value not in ("0", "1", "2", "3"):
-        raise ValueError(f"{RELEASE_ENV} must be 0, 1, 2 or 3, got {value!r}")
-    return int(value)
+    return GATE_ROUTE_RELEASE
 
 
-# slot draft_moe_front: where its launch releases GEMM1. 4 (default): the router
-# CTAs after their cluster reduction (SGLang's router kernel's point) and the gate CTA at
-# entry, so GEMM1 launches while the gate polls and takes the top-k and its launch hides
-# under them, yet after the shared expert's fork at hop A's end has its SMs; the gate CTA
-# (router CTAs at their weight loads, router_mma.cu FRONT_RELEASE) after the top-k (3:
-# gate_route_early's point, which measured ~0.3 us later at L0: the front completes too
-# soon after its top-k to hide GEMM1's launch), after its grid-dependency wait (1), at entry
-# (0) or never (2, GEMM1 at the grid's completion). Every point is bitwise.
-FRONT_RELEASE_ENV = "SGL_NVIDIA_MEGA_DRAFT_MOE_FRONT_RELEASE"
-# slot moe_front: the same points for the target's front (its own variable). 3
-# (default), the gate CTAs after the top-k: the one point that measured no slower than the
-# router GEMM + gate_route_quant chain at any of rows 1-8 with or without an HBM-streaming
-# side stream at L0 (4 measured near flat; 1 and 0 measured fastest at most widths but
-# slower at 4 rows without the side stream)
-TARGET_FRONT_RELEASE_ENV = "SGL_NVIDIA_MEGA_MOE_FRONT_RELEASE"
+# Where a front's launch releases GEMM1 (router_mma.cu FRONT_RELEASE): 4 = the router
+# CTAs after their cluster reduction and the gate CTA at entry, 3 = the gate CTAs after
+# the top-k, 1 = after the gate's grid-dependency wait, 0 = at entry, 2 = never (GEMM1
+# at the grid's completion). Every point is bitwise.
 FRONT_RELEASES = (0, 1, 2, 3, 4)
-# router (experts, top_k) -> (its release variable, the default point)
+# router (experts, top_k) -> its release point, the one the L0 sweep chose: the DSpark
+# draft's (draft_moe_front) releases while its gate polls, so GEMM1's launch hides under
+# the top-k; the target's (moe_front) after its top-k
 _FRONT_RELEASE = {
-    (128, 3): (FRONT_RELEASE_ENV, 4),  # the DSpark draft's router (draft_moe_front)
-    (384, 6): (TARGET_FRONT_RELEASE_ENV, 3),  # the target's (moe_front)
+    (128, 3): 4,
+    (384, 6): 3,
 }
 
 
 def front_release(experts: int = 128, top_k: int = 3) -> int:
     """Where the front of the (``experts``, top-``top_k``) router releases GEMM1 (default:
     the DSpark draft's)."""
-    env, default = _FRONT_RELEASE[(experts, top_k)]
-    value = os.environ.get(env, str(default))
-    if value not in tuple(str(r) for r in FRONT_RELEASES):
-        raise ValueError(f"{env} must be one of {FRONT_RELEASES}, got {value!r}")
-    return int(value)
+    return _FRONT_RELEASE[(experts, top_k)]
 
 
 SYMBOL = "dsv41_router_mma"
