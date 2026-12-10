@@ -18,12 +18,11 @@ from sgl_nvidia_mega.deepseek_v41.moe import routed
 SLOT = "draft_moe_front"
 
 
-def test_the_slot_is_a_bitwise_default_draft_slot_at_the_tp4_decode_shape():
+def test_the_slot_is_a_bitwise_default_draft_slot_on_rubin():
     assert SLOT in runtime.DEFAULT_ON_SLOTS and SLOT in runtime.SHIPPED_SLOTS
-    assert SLOT in runtime.DRAFT_SLOTS and SLOT in runtime.TP4_DECODE_DEFAULT_SLOTS
-    # also at attention TP8 with the MoE at TP8, not at attention TP8 alone
-    assert SLOT in runtime.TP8_MOE_TP8_DEFAULT_SLOTS
-    assert SLOT not in runtime.TP8_DEFAULT_SLOTS
+    assert SLOT in runtime.DRAFT_SLOTS and SLOT in runtime.SM107_ONLY_SLOTS
+    # at any attention width it builds at
+    assert SLOT not in runtime.TP8_DEFAULT_SLOTS | runtime.RUBIN_ATTN_TP8_SLOTS
     assert SLOT not in runtime.OPT_IN_SLOTS
     assert SLOT not in runtime.NUMERICS_CHANGE_SLOTS
 

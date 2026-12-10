@@ -55,7 +55,7 @@ def build(model, ctx, group) -> routed.Bound:
     its fast top-k); the result is ``st.bound["moe"]``."""
     from sgl_nvidia_mega.deepseek_v41.runtime import (
         SLOTS,
-        decode_shape,
+        decode_heads,
         default_takes,
         target_layers,
     )
@@ -65,11 +65,9 @@ def build(model, ctx, group) -> routed.Bound:
     if "moe" not in SLOTS:
         return routed.Bound(reason="stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     # slot moe_front: the target layers' router, top-k, route record and
-    # routed-input quant in one launch (default_takes: a default start takes it on Rubin
-    # at the TP4 decode shape and at attention TP8 with the MoE at TP8,
-    # TP4_DECODE_DEFAULT_SLOTS and TP8_MOE_TP8_DEFAULT_SLOTS)
+    # routed-input quant in one launch (default_takes: on Rubin, wherever it builds)
     front = "moe_front" in SLOTS and default_takes(
-        "moe_front", *decode_shape(target_layers(model))
+        "moe_front", decode_heads(target_layers(model))
     )
     bound = routed.build(
         model,

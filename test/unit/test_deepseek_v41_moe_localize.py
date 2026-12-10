@@ -81,7 +81,7 @@ def env(monkeypatch):
     gemms = _Gemms()
     monkeypatch.setattr(routed.arch, "kernel_module", lambda name: gemms)
     monkeypatch.setattr(runtime, "default_takes", lambda slot, *shape: True)
-    monkeypatch.setattr(runtime, "decode_shape", lambda layers: (16, 640))
+    monkeypatch.setattr(runtime, "decode_heads", lambda layers: 16)
     model = SimpleNamespace(weight_cache_mode="off")
     features = SimpleNamespace(
         enable_memory_saver=False, enable_weights_cpu_backup=False
@@ -201,7 +201,7 @@ def test_an_error_declines_on_every_rank(env, caplog):
     def broken(*a):
         raise RuntimeError("no context")
 
-    env.monkeypatch.setattr(runtime, "decode_shape", lambda layers: (16, 640))
+    env.monkeypatch.setattr(runtime, "decode_heads", lambda layers: 16)
     import sglang.srt.runtime_context as context
 
     env.monkeypatch.setattr(context, "get_model", broken)

@@ -110,11 +110,11 @@ class DraftDecode(DraftProposal):
 
         attn = getattr(stages[0], "self_attn", None) if len(stages) else None
         if attn is not None:
-            shape = runtime.decode_shape(stages)
+            heads = runtime.decode_heads(stages)
             slots = frozenset(
                 s
                 for s in slots
-                if s not in runtime.SLOTS or runtime.default_takes(s, *shape)
+                if s not in runtime.SLOTS or runtime.default_takes(s, heads)
             )
         moe_bound = moe.routed.Bound(reason="stock (slot draft_moe off)")
         if "draft_moe" in slots:

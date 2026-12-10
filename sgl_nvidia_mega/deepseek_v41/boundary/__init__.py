@@ -83,12 +83,8 @@ def build(model, ctx, group) -> Boundaries:
 
     m = model.model
     heads = m.layers[m.start_layer].self_attn.n_local_heads
-    # slot moe_seam: a default start takes it on Rubin at the TP4 decode shape
-    # and at attention TP8 with the MoE at TP8 only (TP4_DECODE_DEFAULT_SLOTS,
-    # TP8_MOE_TP8_DEFAULT_SLOTS; runtime.build binds the GEMM2 side alike)
-    seam = runtime.default_takes(
-        "moe_seam", *runtime.decode_shape(runtime.target_layers(model))
-    )
+    # slot moe_seam (runtime.build binds the GEMM2 side alike)
+    seam = runtime.default_takes("moe_seam", heads)
     final_collapse = runtime.default_takes("hop_final_collapse", heads)
     hop, reason = None, "stock (slot off)"
     if "hop_a" in runtime.SLOTS:
@@ -99,7 +95,7 @@ def build(model, ctx, group) -> Boundaries:
             hop_b="hop_b" in runtime.SLOTS,
             early_trigger="early_trigger" in runtime.SLOTS,
             hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS,
-            # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS); never
+            # a default start takes it at attention TP8 only (RUBIN_ATTN_TP8_SLOTS); never
             # off Rubin (SM107_ONLY_SLOTS)
             hop_a_start_trigger=runtime.default_takes("hop_a_start_trigger", heads),
             seam=seam,

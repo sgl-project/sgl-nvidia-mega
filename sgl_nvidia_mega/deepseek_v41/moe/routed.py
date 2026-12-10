@@ -544,7 +544,7 @@ def localize(layers, group) -> None:
     the wide GEMM1 then takes its localized build (sm107 persistent_pair.py). Same
     bytes, new addresses, the old copies back to the driver. Every rank agrees, or none
     places; one log line either way. Not on the draft: its MoE is not on the wide pair."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import decode_shape, default_takes
+    from sgl_nvidia_mega.deepseek_v41.runtime import decode_heads, default_takes
 
     gemms = arch.kernel_module("moe.routed_expert_gemm")
     place = getattr(gemms, "localize_w13", None)
@@ -564,11 +564,10 @@ def localize(layers, group) -> None:
         and layer.mlp.alt_stream is not None
         and not layer.mlp.num_fused_shared_experts
     ]
-    shape = decode_shape(layers)
+    heads = decode_heads(layers)
     try:
         if not (
-            default_takes("moe_persistent", *shape)
-            and default_takes("moe_seam", *shape)
+            default_takes("moe_persistent", heads) and default_takes("moe_seam", heads)
         ):
             reason = "no wide pair at this shape (moe_persistent, moe_seam)"
         else:
@@ -625,17 +624,14 @@ def build_layers(
     FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
     draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
     False or "" for none."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, decode_shape, default_takes
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, decode_heads, default_takes
 
     gate_route = "gate_route" in SLOTS
     gate_route_quant = "gate_route_quant" in SLOTS
     gate_route_early = "gate_route_early" in SLOTS
     router_2stage_quant = "router_2stage_quant" in SLOTS
     deal = "moe_balanced" in SLOTS
-    # a default start takes it on Rubin at the TP4 decode shape and at attention TP8 with
-    # the MoE at TP8 only (TP4_DECODE_DEFAULT_SLOTS, TP8_MOE_TP8_DEFAULT_SLOTS); listed,
-    # wherever it builds
-    persistent = default_takes("moe_persistent", *decode_shape(layers))
+    persistent = default_takes("moe_persistent", decode_heads(layers))
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,
     )
