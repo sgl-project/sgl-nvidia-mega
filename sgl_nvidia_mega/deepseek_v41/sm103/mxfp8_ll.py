@@ -28,6 +28,9 @@ PINNED_TACTICS: dict[tuple[int, int, int], tuple[int, int, int, int]] = {
     # the indexer wq_b (on the low-latency GEMM with slot index_q_mxfp8_in): best of 80
     # at 6 and 8 rows, 2.3 us
     (103, 4096, 1280): (128, 4, 1, 4),
+    # DSpark commit KV: main projection and stacked wkv.
+    (103, 5120, 15360): (128, 12, 1, 2),
+    (103, 1536, 5120): (128, 12, 1, 4),
 }
 _GEMM_MODULE = "flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm"
 
