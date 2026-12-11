@@ -27,6 +27,7 @@ with it; every other step runs SGLang's own code, and every rank logs
 | Qwen3.8-Flash-Next (NVFP4) | Rubin | 1; 4 with every op on SGLang's module | Target verify, decode and MTP draft-extend; prefill and extend | [qwen3_8](docs/models/qwen3_8.md) |
 | Muse Spark | GB300 | 4; 8 (one request, `verify_mk`) | DFlash target verify | [muse_spark](sgl_nvidia_mega/muse_spark/PORT-NOTES-sm103.md) |
 | MiniMax-M3.1-Flash (NVFP4) | GB300, Rubin | 4 | DSpark target verify at 1 to 16 requests and the draft's Markov proposal | [minimax_m31](docs/models/minimax_m31.md) |
+| ERNIE 5.5 Flash (MXFP4) | GB300; B200, GB200 | 4 | Captured decode and DSpark/MTP verify up to 16 rows | [ernie55](docs/models/ernie55.md) |
 
 B300, B200 and GB200 (148 SMs) are admitted with `sm148`; the model pages give
 the exact row widths, batch sizes and what was validated on each.

@@ -143,6 +143,8 @@ def test_sglang_provides_what_the_plugin_reads(path):
         pytest.skip(f"{NO_K31_HOST}: {_id(path)}")
     if _id(path).startswith(M31_PACKAGE) and not _has_m31_host():
         pytest.skip(f"{NO_M31_HOST}: {_id(path)}")
+    if _id(path).startswith(ERNIE55_PACKAGE) and not _files(ERNIE55_HOST):
+        pytest.skip(f"{NO_ERNIE55_HOST}: {_id(path)}")
     missing, unchecked = [], []
     required = _declared(path)
     optional = _declared(path, "SGLANG_OPTIONAL_READS")
@@ -302,6 +304,13 @@ NO_M31_HOST = "this SGLang predates the MiniMax-M3.1 support the megakernel is b
 def _has_m31_host() -> bool:
     pattern, name = M31_HOST
     return name in frozenset().union(*map(_provided, _files(pattern)))
+
+
+# ERNIE's construction and weight-loading callbacks require the paired SGLang
+# migration. Older pinned SGLang versions skip its reads, naming each file.
+ERNIE55_PACKAGE = "sgl_nvidia_mega/ernie55/"
+ERNIE55_HOST = "srt/kernel_plugins/nvidia/ernie55_low_latency_binding.py"
+NO_ERNIE55_HOST = "this SGLang has no ERNIE 5.5 low-latency binding"
 
 
 def _has_draft_check() -> bool:
@@ -742,13 +751,6 @@ def _module_level_names(module: str) -> Optional[frozenset]:
 
 PLUGIN_IMPORTS = _plugin_imports_in_sglang()
 
-# Package modules SGLang main already imports whose Mega PR has not merged yet. Each
-# entry is temporary: the test fails once the module exists, so that PR removes it.
-PENDING_PLUGIN_MODULES = {
-    # sgl-project/sglang#56208 merged first
-    "sgl_nvidia_mega.ernie55": "sgl-project/sgl-nvidia-mega#164",
-}
-
 
 # SGLang's host bindings (the Kimi K3.1 ones) import package modules by path: a move
 # or rename here fails at a GPU server's first covered step, so pin each name.
@@ -769,18 +771,5 @@ PENDING_PLUGIN_MODULES = {
 )
 def test_the_package_defines_what_sglang_imports_from_it(site, module, name):
     names = _module_level_names(module)
-    pending = next(
-        (
-            pr
-            for prefix, pr in PENDING_PLUGIN_MODULES.items()
-            if module.startswith(prefix)
-        ),
-        None,
-    )
-    if pending is not None:
-        assert names is None, (
-            f"{module} exists now: remove its PENDING_PLUGIN_MODULES entry ({pending})"
-        )
-        pytest.skip(f"SGLang {site} imports {module}, which {pending} adds")
     assert names is not None, f"SGLang {site} imports the missing module {module}"
     assert name in names, f"SGLang {site} imports {module}.{name}, which is not defined"

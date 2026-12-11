@@ -46,6 +46,9 @@ SPECS = (
     # only in the proposal head (selector, or the Domino transformer corrector).
     ("DFlash2DraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
     ("DFlash2DominoDraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
+    ("Ernie5_5_MoeForCausalLM", "sgl_nvidia_mega.ernie55.spec:SPEC"),
+    ("Ernie5_5_MoeForCausalLMDSpark", "sgl_nvidia_mega.ernie55.spec:SPEC"),
+    ("Ernie5_5_MoeForCausalLMNextN", "sgl_nvidia_mega.ernie55.spec:SPEC"),
 )
 
 # Test only: with SGLANG_NVIDIA_MEGAKERNEL_PARITY_SORT_TOPK=1, the composition check
@@ -90,6 +93,9 @@ def register() -> None:
     from sgl_nvidia_mega.deepseek_v41 import serving
 
     serving.register()
+    from sgl_nvidia_mega.ernie55 import serving as ernie55_serving
+
+    ernie55_serving.register()
     # Muse Spark's kernels hook SGLang's own forward rather than replacing a
     # whole step; each is opt-in and default off, so this is a no-op unless a
     # MUSE_VR_* switch is set.
