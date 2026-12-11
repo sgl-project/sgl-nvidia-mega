@@ -51,16 +51,9 @@ TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
 _CUH = Path(__file__).resolve().parent / "csrc" / "final_norm.cuh"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": (
-        "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
-        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-        "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
-    ),
-    "sglang/srt/layers/muse_spark_layers.py": "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",
-    "sglang/srt/layers/layernorm_sp.py": (
-        "ffdde97e6282103614d7cec20cc29fb3cf0157d051778e315b03a99bb8e81090",
-        "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
-    ),
+    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
+    "sglang/srt/layers/muse_spark_layers.py": "db0e136f91df2c1d1459ad5a2fff6eb9ac58b7d50e19b4ff8cac9803308d32f4",
+    "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
 }
 # PyTorch builds whose row-wise RMSNorm summation order the bitwise test matched (torch.version.git_version), with the
 # vector width of that order: consecutive elements a thread sums per step (measured with tests/test_final_norm.py).
@@ -197,6 +190,9 @@ def _eligible(model, forward_batch) -> str | None:
     mode = forward_batch.forward_mode
     if not (mode.is_decode() or mode.is_target_verify()):
         return "not decode/verify"
+    if model.hopper_kernels:
+        # SGLang's Hopper path applies the final norm inside the last layer instead
+        return "hopper kernels"
     if layernorm_sp.runs_sp(mode):
         return "sequence parallel"
     last = model.layers[-1]

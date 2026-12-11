@@ -51,19 +51,9 @@ logger = logging.getLogger("muse_vr_plugin")
 NAME = "prefill_qkn"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 PINS = {
-    "sglang/srt/models/muse_spark.py": (
-        "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
-        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-        "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
-    ),
-    "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": (
-        "99ed08f1f35bbd4174c4a40becfc7978b7a5ba0a055818e79470254e5c8a2b67",
-        "af4a5bb8de205a99761e6959447748e2e00af0831e58e37fa0f862ce9e964a25",
-    ),
-    "sglang/srt/layers/radix_attention.py": (
-        "df6e94b67b61feb4f8e3a7b1fdb0c0444cc56e4bf9d90a622e028bddff31619e",
-        "56a6acb0aaeb78c7c9bb8d1d78e5a23ac51fa35436b993aeb5a630cc9f285ff0",
-    ),
+    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
+    "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
+    "sglang/srt/layers/radix_attention.py": "ebb5a505ff3ac10433a360511c64bfaba2b8efb0dfdfa381bec4b71c96515ce5",
 }
 # The arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
 # (ops/swa_verify_attn.py, QK_ARITH / qk_arith); other releases keep the stock call.
@@ -82,21 +72,11 @@ TARGET_EXTEND = (
 )
 STORE_KW = "muse_vr_pqk_store"
 STORE_PINS = {
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": (
-        "07223cbf82ab5ac14fcbaa9a47a8351132991016bae66c122bf09762ed8ed646",
-    ),
-    "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": (
-        "88755d730cec527a7135aabff1c57779d11752ea7b286343c47c285a0be39fa3",
-    ),
-    "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": (
-        "1e28bbf79d380275353a7275f2d4ab7b77d15c102d8eb8677537637bafcea130",
-    ),
-    "sglang/srt/layers/attention/graph_utils.py": (
-        "01b178e4c1248d19ce782aa7d8f8c4f292b87fbb7a5a20e250427a3eb1edf764",
-    ),
-    "sglang/srt/layers/attention/base_attn_backend.py": (
-        "3ed449219c73b146bc3e6472390c933cdd1da18c88edcd6bfbb7d530cf4dafe0",
-    ),
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "a8f47c0d9bf015271169a9fd591c9fb31139f9c3335e240de8fa459f34fa43e2",
+    "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": "966f4e2bfd5b1c8c80dc203375d112e449a9a133db12033cdfbdafe772a0036e",
+    "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": "9f416d1a67cf9cf6fb8a92316b78574eb7e87daf0f1155881abbb2c1167649e8",
+    "sglang/srt/layers/attention/graph_utils.py": "da50329d973b506ea748890eff015c993cf2e62da04d1ad6d06f4bd8de560785",
+    "sglang/srt/layers/attention/base_attn_backend.py": "95bb8a6516a1ff769284b9a338d11c106570b39bafc50f4f33fd8580b930019c",
 }
 _store_state = {"engaged": False}
 
@@ -444,8 +424,12 @@ def _extend_hook(original, *args, **kwargs):
     with _store_view(backend, layer):
         reason = _store_reason(backend, layer, forward_batch, save_kv_cache)
         if reason is None:
-            cache_loc = backend._get_layer_cache_loc(layer, forward_batch)
             k_cache, v_cache = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+            # HND pages [pages, heads, page, D]: the fused store writes slot rows only
+            if k_cache.dim() == 4:
+                reason = "HND pages"
+        if reason is None:
+            cache_loc = backend._get_layer_cache_loc(layer, forward_batch)
             kv_dim = spec.num_kv_heads * op.HEAD_DIM
             q8 = torch.empty(
                 (n, spec.num_q_heads * op.HEAD_DIM),

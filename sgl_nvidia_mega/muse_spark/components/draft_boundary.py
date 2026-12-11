@@ -4,8 +4,8 @@
 
 Each DFlash draft decoder layer ends both of its sublayers the same way: the row-parallel projection (attention
 ``o_proj``, MLP ``down_proj``) is all-reduced (custom all-reduce, one-shot push), the output side of the layer's
-grouped two-tap block convolution is applied (``DFlashGroupedConv.finish``, a compiled elementwise kernel), and the
-residual add + RMSNorm of the next sublayer runs (FlashInfer fused add + RMSNorm; after the MLP of the last layer this
+grouped two-tap block convolution is applied (``DFlashGroupedConv.finish``, the Triton grouped convolution), and the
+residual add + RMSNorm of the next sublayer runs (SGLang's JIT fused add + RMSNorm; after the MLP of the last layer this
 is the model's final norm). That is three kernels per boundary, ten boundaries per draft step.
 
 This component runs the draft model's forward (an AROUND hook on ``DFlashDraftModel.forward``) with the projections'
@@ -15,9 +15,10 @@ arithmetic and residual rounding, and the norm. Every other part of the forward 
 convolution, attention, MLP projections) is SGLang's own code, called in the same order.
 
 Numerics: the all-reduced values, the convolution output and the updated residual are bit-identical to the stock
-sequence; the norm's sum of squares is accumulated in a different order (per thread, warp, then cluster), so the
-normalized output can differ in the last bf16 place (tests/test_draft_ar_norm.py: about 1e-5 of the elements, at most
-one bf16 unit, error against fp64 equal to stock's). The draft's dtype and work are unchanged.
+sequence. The norm reproduces SGLang's JIT fused add + RMSNorm decode schedule (H = 8192, 32-byte vectors, 512 threads
+per row): it normalizes the bf16-rounded residual with the same sum-of-squares order and the same output expression,
+so the normalized output is bit-identical as well. Engaged only where the stock norm takes that schedule
+(``_jit_norm_schedule_ok``). The draft's dtype and work are unchanged.
 
 ``MUSE_VR_DRAFT_GEMV=1`` (default off; only with this component) also replaces, for row blocks of at most
 ``MUSE_VR_DRAFT_GEMV_MAX_M`` rows (default 16; tunable, tests/test_draft_gemv.py --bench), each block convolution's
@@ -46,7 +47,9 @@ Engaged per forward only for at most ``MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS`` rows (d
 tests/dist_draft_boundary.py --bench) and only when every layer has both block convolutions and plain (bf16,
 unfused) residual RMSNorms, the row count is a whole number of 8-token request blocks, the projections' stock
 all-reduce would be the custom all-reduce's one-shot push on a 2/4/8-rank group, no sequence-parallel or reduce
-override is active, the push slot holds the rows and the grid fits the plane's block counters. The decision depends only on facts every rank shares,
+override is active, the push slot holds the rows and one cluster fits the plane's default width (the push plane uses
+SGLang's single-EpochCounter protocol). Layers with the optional post-attention / post-feed-forward norms, MLA draft
+attention, the ROCm fused convolution and attention without KV-cache writes keep the stock forward. The decision depends only on facts every rank shares,
 so all ranks take the same path. Kernels are built and loaded on the first eager call (warm-up before graph capture);
 a capture that finds them unloaded runs the stock forward.
 """
@@ -63,7 +66,9 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("DFlashAttention", "_is_npu"),
+    "srt/models/dflash.py": ("DFlashAttention", "_is_npu", "muse_gfx95_like"),
+    "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
+    "srt/layers/linear.py": ("ReplicatedLinear",),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/layers/layernorm.py": ("RMSNorm",),
     "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
@@ -89,36 +94,24 @@ BLOCK = 8
 # dispatch, the RMSNorm module, the custom all-reduce (plane, protocol, kernel), the convolution's compiled source and
 # the draft QK-norm + RoPE kernel.
 PINS = {
-    "sglang/srt/models/dflash.py": (
-        "59ae9eab87fd3416828604018c36ad6a57be07c4ff6d17f699bb9c0be8c719ff",
-        "b7b541368cbbb072a679d08ba5bf0f952f4a43f02b6c078562b2ea7a9ddfd01b",
-    ),
-    "sglang/srt/layers/linear.py": "3ce31df0a8aab09ed8afa0ada8c0ce30ca207a748c02c3073d7f53648b9b7c3c",
-    "sglang/srt/distributed/parallel_state.py": (
-        "49f4ecb8627b469d1e6972ba6eba0c54412ea5eec756da587b3ad375f607a5c7",
-        "b6c0cd98a81e884c7c4677bd783b3b0cb4eb1438c93540a520296595e8a2ff2d",
-    ),
-    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "277da88e2837e585f3ebdf4122906d29ea7a96cc30b981f7a028f6f63b6cf001",
-        "f7b23a55019734be7b2f1958e20cc1f78a31251a035f2d75885911aa4a46e6b5",
-    ),
-    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": (
-        "ec14bbf6b02c481daad053dce6246d684a957cc66aa58a464a15ef117a094258",
-        "693fc6e5b73478bab41a6ea93c1636b180c0e2ddb733794d80f370efa9427c9a",
-    ),
-    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "30d5c75e86e86da7ce99cd6eab85212fdbc71f83a8e3c715c4e9f2c6c1d8986f",
-    "sglang/srt/layers/layernorm.py": (
-        "98072d836e0c77312058521ee1015c80177b2c370da7408fd066eec61015ff21",
-        "253ff80cef7def9af6caa4b4d700c1aaa7d133cf7c26f50da7d855a6a2ea0c21",
-    ),
-    "sglang/srt/layers/moe/utils.py": (
-        "dd4bc85f40ee72622631b8dee52ed8a6368bf4dc257a4a78228901d283a63dd0",
-        "a0c0cc2eaa112e3b3e79db07814735f99c099ab9d80c6fd5cfa10f8890d26ce6",
-    ),
-    "sglang/srt/speculative/dflash_utils.py": (
-        "6e0423578bade4a8c58b921430df678840c6fa2de6ea411fe58eb77c98d5a820",
-        "35e885f930e95ed82a1f47a0dfa2dab583225d170c6cabe54f6c7bb4e3abbf79",
-    ),
+    "sglang/srt/models/dflash.py": "b41da16240caea6444a506f9cb334db6837f535467f9756e11374b3135c4dbb1",
+    "sglang/srt/layers/linear.py": "4a649b5bc37674a1bef9ba2e76f8d1caf9cd2d77af35b6c3844447ecd7d5ae71",
+    "sglang/srt/distributed/parallel_state.py": "b6269116bc5e428fcd1e06af2fad31ed57ba4ff155086ef66c3aae647c919c61",
+    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
+    "sglang/srt/distributed/device_communicators/symm_workspace.py": "96aa3a649b0539d87847aabaa541ce804925a25df70cf58c760f3dd56e0f7e58",
+    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
+    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
+    "sglang/kernels/jit/include/sgl_kernel/vec.cuh": "d8a34fa6bdf7bce6c3d68345aa5cda97fa793187365a57767ce29a5625ecf7f1",
+    "sglang/kernels/jit/include/sgl_kernel/warp.cuh": "264e64c3f386a70de938ed831f05f7a5f3c4b3ed9cfea58e1fbad433a8f860db",
+    "sglang/srt/layers/layernorm.py": "5a2104c36720fa07e11b4e9e8f5c64109165993141dbe3b611727ceb168796b0",
+    "sglang/kernels/ops/layernorm/norm.py": "69f1aa9fa8cf9cd085f68953ce39949e40dd213963fc25210a1a778b507b50fa",
+    "sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh": "7258cf021d9a9cfb2384bdeba20e01f254fd9d0b111a24c3d5828aaec8d2e9ac",
+    "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
+    "sglang/kernels/ops/attention/table_qk_norm_rope.py": "4ddfcb4fedf04af4c15d700b68fcc1b56964df866411e553e288ad8c805551d9",
+    "sglang/srt/layers/moe/utils.py": "8f99d433a91690a59aeab976e2727cd1d1b0e7c0a794efdf0d0f4c72aaf31442",
+    "sglang/srt/speculative/dflash_utils.py": "f0c8ead6c08ff3b8b9440a123ee1d1de17ae4afa1d11e651cbc19b843d8ad5e3",
+    "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
+    "sglang/srt/layers/quantization/unquant.py": "69ceecffc0584079a8f00edccb0726e71f56c5ede11ab4939c1032e4cb1a0884",
 }
 
 _state: dict = {"loaded": set()}
@@ -160,9 +153,27 @@ def _plain_residual_norm(norm) -> bool:
         and not getattr(norm, "fp32_residual", False)
         and norm.variance_size_override is None
         and getattr(norm, "_quant_linear", None) is None
+        and norm.override_orig_dtype is None
+        # the boundary kernel reproduces the JIT fused add + RMSNorm the stock norm takes when this is set
+        and norm.use_jit_rmsnorm
         and norm.weight.dtype == torch.bfloat16
         and norm.weight.is_contiguous()
         and not is_batch_invariant_mode_enabled()
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _jit_norm_schedule_ok(hdim: int, rows: int) -> bool:
+    """The stock fused add + RMSNorm takes the JIT decode schedule (32-byte vectors, 512 threads per row, one row per
+    CTA) at this row count, with H = 8192: the reduction order the boundary kernel reproduces."""
+    from sglang.kernels.ops.layernorm.norm import _schedule_rmsnorm
+
+    decode, _prefill, threshold = _schedule_rmsnorm(int(hdim), 2, True)
+    return (
+        int(hdim) == 8192
+        and int(rows) <= int(threshold)
+        and (decode.vec_bytes, decode.threads_per_row, decode.rows_per_cta)
+        == (32, 512, 1)
     )
 
 
@@ -206,7 +217,17 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "hidden dtype", None
     if get_forward().sp_active:
         return "sequence parallel", None
+    if not _jit_norm_schedule_ok(hdim, m):
+        return "norm schedule", None
+    if model.draft_config.is_mla:
+        return "mla draft", None
     layers = list(model.layers)
+    for ly in layers:
+        if (
+            ly.post_self_attn_layernorm is not None
+            or ly.post_feedforward_layernorm is not None
+        ):
+            return "post sublayer norm", None
     norms = (
         [ly.input_layernorm for ly in layers]
         + [ly.post_attention_layernorm for ly in layers]
@@ -224,6 +245,7 @@ def _model_eligible(model, hidden: torch.Tensor):
                 or conv.group_size != 16
                 or conv.block_size != BLOCK
                 or conv.base_kernel.dtype != torch.bfloat16
+                or conv.fused
             ):
                 return "convolution shape", None
         for lin in (ly.self_attn.o_proj, ly.mlp.down_proj):
@@ -243,7 +265,7 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "stock all-reduce not one-shot push", None
     cluster = op.cluster_for(m)
     if (
-        m * hdim * 2 > int(comm.max_push_size)
+        m * hdim * 2 > op.max_push_bytes(comm)
         or int(comm.config.num_push_blocks) < cluster
     ):
         return "rows above push plane capacity", None
@@ -331,10 +353,21 @@ def _gemv_eligible(model, m: int) -> bool:
     for ly in model.layers:
         for conv in (ly.attention_conv, ly.mlp_conv):
             kp = conv.kernel_projection
+            # SGLang builds it as a ReplicatedLinear (unquantized: one [out, in] bf16 weight, no bias); only the
+            # weight is read
+            if type(kp) is torch.nn.Linear:
+                kp_ok = True
+            else:
+                from sglang.srt.layers.linear import ReplicatedLinear
+
+                kp_ok = type(kp) is ReplicatedLinear and isinstance(
+                    getattr(kp, "quant_method", None), UnquantizedLinearMethod
+                )
             if (
-                type(kp) is not torch.nn.Linear
-                or kp.bias is not None
+                not kp_ok
+                or getattr(kp, "bias", None) is not None
                 or kp.weight.dtype != torch.bfloat16
+                or not kp.weight.is_contiguous()
             ):
                 return False
         gu = ly.mlp.gate_up_proj
@@ -376,7 +409,8 @@ def _qk_eligible(model, flag_name: str = "draft_qk") -> bool:
     import sglang.srt.models.dflash as d
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-    if d._is_npu:
+    # the ROCm Muse path writes K / V into rows of their own (kv_out), which this query/key call does not
+    if d._is_npu or d.muse_gfx95_like:
         return False
     for ly in model.layers:
         a = ly.self_attn
@@ -385,6 +419,8 @@ def _qk_eligible(model, flag_name: str = "draft_qk") -> bool:
             or not a.use_table_qk_norm_rope
             or a.v_scale is not None
             or (a.attention_sink_bias is not None)
+            # without KV-cache writes the stock call passes save_kv_cache=False, which this path does not
+            or not a.save_kv_cache
         ):
             return False
         qp = a.qkv_proj

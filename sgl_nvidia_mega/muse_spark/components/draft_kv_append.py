@@ -47,15 +47,9 @@ TARGET = (
 _CUH = Path(__file__).resolve().parent / "csrc" / "draft_kv_append.cuh"
 
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": (
-        "7d462f5f175828bcc3b4d47fcdfa33cb6af4b14669ef016eeb79b1a5191eec8c",
-        "8f82de8d666f81f3c1aa43dc651006f4182ff58593fdfe4eea28c5ee2a14bfc0",
-    ),
-    "sglang/srt/mem_cache/memory_pool.py": (
-        "b439441448d1112952876cd5f814ea47fcd561ece1a9aa0e7d2080d5f4874106",
-        "f3e12b293f3bdce21604ca5e5b473c07dcb6c8e4a34b582c4498d0bd45a10900",
-    ),
-    "sglang/kernels/ops/speculative/fused_kv_materialize.py": "b8dd985b7764d3212e9e3045b2daa5be0c481215346ab28f2513f8201e9cbfeb",
+    "sglang/srt/speculative/dflash_worker_v2.py": "6ac4070f318b210373d880a1476e939ccd8b785fec0825bed8a1aab683b939ff",
+    "sglang/srt/mem_cache/memory_pool.py": "f5afbce4c17f24db3da964b975f99fd10bd2eefe6c20ec933d3418d039928f8e",
+    "sglang/kernels/ops/speculative/fused_kv_materialize.py": "dd7de6b5755854e2e5891bf9fc9bc944ba41ef7690b36be6dcf727b2883b7805",
 }
 
 _tables: dict = {}
@@ -161,7 +155,13 @@ def append_fused(original, worker, *args, **kw):
     loc_2d, commit_lens = kw.get("ctx_cache_loc_2d"), kw.get("commit_lens")
     pool = worker.draft_model_runner.token_to_kv_pool
     helper = worker._fused_kv_helper
-    if args or loc_2d is None or commit_lens is None or helper is None:
+    if (
+        args
+        or loc_2d is None
+        or commit_lens is None
+        or helper is None
+        or kw.get("ctx_swa_cache_loc") is not None  # SGLang's own windowed draft pool
+    ):
         bed.count(NAME, "stock:call form")
         return original(worker, *args, **kw)
     # A draft pool kept in the target's sliding-window slots (kv_draftwin) holds its layers in its sliding-window

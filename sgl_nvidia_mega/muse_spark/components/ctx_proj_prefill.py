@@ -80,7 +80,7 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("DFlashDraftModel",),
+    "srt/models/dflash.py": ("DFlashDraftModel", "muse_gfx95_like"),
     "srt/runtime_context.py": ("get_parallel", "get_exec"),
     "srt/model_executor/forward_batch_info.py": ("CaptureHiddenMode",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
@@ -100,13 +100,13 @@ TARGET_PROJ = "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
 # Muse Spark wrapper (pack, then sp_exit_gather of the taps on an SP pass, then the logits processor), the SP exit
 # gather, the logits processor's full-capture store, the taps packer and the draft's projection.
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": "8f82de8d666f81f3c1aa43dc651006f4182ff58593fdfe4eea28c5ee2a14bfc0",
-    "sglang/srt/managers/tp_worker.py": "3668a19cd3f6d5e923cd4620dd32e880dc9006411402b3c95c648566a8a377e3",
-    "sglang/srt/models/muse_spark.py": "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-    "sglang/srt/layers/layernorm_sp.py": "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
-    "sglang/srt/layers/logits_processor.py": "3558330bccf3ea0e46aabdaa0dee6ae7daf294c8e15b9a4e9744dab6883c4398",
-    "sglang/srt/layers/aux_hidden_states.py": "1c0b2055a5bfef2b06096ffac1fdea073cf471f0c48ccd3b4ab577118facae92",
-    "sglang/srt/models/dflash.py": "b7b541368cbbb072a679d08ba5bf0f952f4a43f02b6c078562b2ea7a9ddfd01b",
+    "sglang/srt/speculative/dflash_worker_v2.py": "6ac4070f318b210373d880a1476e939ccd8b785fec0825bed8a1aab683b939ff",
+    "sglang/srt/managers/tp_worker.py": "f61498762ac1ec44d5ed8bcd1fe701c0f8699c2d857dc11b6a3c2ebfc333e109",
+    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
+    "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
+    "sglang/srt/layers/logits_processor.py": "77166a2b9d3f68b771356b647fa897d9482473c86f3eca78bd7e27dead0e6b3e",
+    "sglang/srt/layers/aux_hidden_states.py": "29d2f3c202a8e870d1ff230462c32dc17703ecd935730982fc4e4068ccab06b7",
+    "sglang/srt/models/dflash.py": "b41da16240caea6444a506f9cb334db6837f535467f9756e11374b3135c4dbb1",
 }
 
 ENV_MIN_ROWS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS"
@@ -146,11 +146,15 @@ def pins_match() -> tuple[bool, str]:
 
 
 def _eligible_draft(dm) -> bool:
+    import sglang.srt.models.dflash as dflash
     from sglang.srt.models.dflash import DFlashDraftModel
 
     if (
         not isinstance(dm, DFlashDraftModel)
         or type(dm).project_target_hidden is not DFlashDraftModel.project_target_hidden
+        # the stock projection is the full fc GEMM only: not a TP-split fc or the sharded gfx95 projection
+        or dm.fc_tp_columns is not None
+        or (dm.shards_context_fc and dflash.muse_gfx95_like)
     ):
         return False
     return _eligible_fc(dm)
