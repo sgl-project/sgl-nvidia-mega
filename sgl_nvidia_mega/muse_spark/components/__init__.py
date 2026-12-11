@@ -154,7 +154,7 @@ SM107_PACKAGE = "sgl_nvidia_mega.muse_spark.sm107"
 
 # The GB300-only set: components whose code lives in muse_spark/sm103, built for the architectures spec.COMPONENT_ISAS
 # lists for it. verify_mk runs TensorRT-LLM's decode megakernel built for sm_103a there.
-SM103 = frozenset({"verify_mk"})
+SM103 = frozenset({"verify_mk", "ctx_kv_counter", "draft_attn", "draft_topk"})
 SM103_PACKAGE = "sgl_nvidia_mega.muse_spark.sm103"
 
 # spec.COMPONENT_ISAS key -> (members, package, name in the loader's reports)
