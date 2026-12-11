@@ -75,18 +75,19 @@ def build(model, ctx, group):
         split_wkv = runtime.default_takes("engram_split_wkv", heads)
         wkv_ll = "engram_wkv_ll" in runtime.SLOTS
         fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS
-        bound = Bound(
-            *prefetch.build(
-                model,
-                ctx,
-                group,
-                publish=publish,
-                split_wkv=split_wkv,
-                tail=runtime.default_takes("engram_tail", heads),
-                wkv_ll=wkv_ll,
-                fused_gate=fused_gate,
-            )
+        built, why = prefetch.build(
+            model,
+            ctx,
+            group,
+            publish=publish,
+            split_wkv=split_wkv,
+            tail=runtime.default_takes("engram_tail", heads),
+            wkv_ll=wkv_ll,
+            fused_gate=fused_gate,
         )
+        if built is not None:
+            built.split_wkv = split_wkv
+        bound = Bound(built, why)
     if "prologue_fork" in runtime.SLOTS and model.model.engram_hasher is not None:
         stream = bound.prefetch.stream if bound.prefetch else torch.cuda.Stream()
         bound = bound._replace(stream=stream)

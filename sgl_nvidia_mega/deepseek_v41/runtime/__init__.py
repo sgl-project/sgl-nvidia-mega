@@ -974,9 +974,8 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         "engram": bound["engram"].prefetch is not None,
-        # slot engram_split_wkv: the prefetch built on the column quarters
-        "engram_split_wkv": bound["engram"].prefetch is not None
-        and not bound["engram"].prefetch.whole,
+        # slot engram_split_wkv: the prefetch took the column quarters within tolerance
+        "engram_split_wkv": getattr(bound["engram"].prefetch, "split_wkv", False),
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
         is not None,

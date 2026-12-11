@@ -265,6 +265,7 @@ class EngramPrefetch:
     tail = None
     tail_reason = "stock (slot off)"
     whole = False  # every rank runs all the WKV columns
+    split_wkv = False  # slot engram_split_wkv taken (the quarters within tolerance)
     # why every rank runs all the WKV columns ("": the quarters), for the summary
     whole_reason = ""
     wkv_ll = False  # slot engram_wkv_ll: low-latency MXFP8 GEMM with PDL quant
