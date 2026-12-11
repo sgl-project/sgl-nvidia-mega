@@ -76,7 +76,9 @@ sgl-nvidia-mega/
 │   ├── plugin.py      # registers each model's spec with SGLang
 │   ├── common/        # shared build, launch and sync helpers
 │   └── <model>/       # one package per model: spec, plan, runtime, step code, sm103/ kernels
-├── docs/models/       # one page per model
+├── docs/
+│   ├── developer_guide.md  # plugin API and a worked model example
+│   └── models/            # one page per model
 ├── benchmark/         # measurement tools
 └── test/
     ├── unit/          # CPU tests, run on this repository's CI
@@ -89,6 +91,9 @@ sgl-nvidia-mega/
 Read [AGENTS.md](AGENTS.md): the dev guide (what belongs in this repository and
 how to write it), the contribution guide (the flow with SGLang and the PR) and
 the CI test guide (unit and E2E tests and the comparison protocol).
+
+See the [developer guide](docs/developer_guide.md) for the plugin API, what a
+covered step gets, and a worked example of adding a model.
 
 ## License
 
