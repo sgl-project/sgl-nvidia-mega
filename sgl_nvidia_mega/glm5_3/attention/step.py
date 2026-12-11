@@ -194,6 +194,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#49161: K-only short prefill with prefill CP;
         # the served verify and draft steps have prefill CP off
         "2aca10d9002ec2d2",
+        # sgl-project/sglang#52590: x reaches the ragged top-k of an eager prefill
+        # only; the served verify and draft steps take the paged top-k
+        "b6b7bc6c35a72e2e",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
         "6ac8fd1c71413a93",

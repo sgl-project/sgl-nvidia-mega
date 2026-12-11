@@ -88,6 +88,9 @@ SGLANG_MIRRORS = {
         "3934190b77b77393",
         # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
         "a82384cecc5a41da",
+        # sgl-project/sglang#56861: verify_scratch_rows picks the verify writer rows;
+        # it is None unless a pool keeps verify scratch per request unit, and none does
+        "73547e07b363c8f9",
     ),
     "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
 }

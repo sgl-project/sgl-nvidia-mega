@@ -145,10 +145,19 @@ SGLANG_MIRRORS = {
         "3934190b77b77393",
         # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
         "a82384cecc5a41da",
+        # sgl-project/sglang#56861: verify_scratch_rows picks the verify writer rows;
+        # it is None unless a pool keeps verify scratch per request unit, and none does
+        "73547e07b363c8f9",
     ),
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "2aec3b7168214c1d",
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": (
+        "2aec3b7168214c1d",
+        # sgl-project/sglang#55046: an SM100/SM103 CUDA kernel behind
+        # SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA (off by default); the Triton
+        # kernel this slot mirrors is unchanged
+        "e195d2f3671bc407",
+    ),
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
         "1d5fb1eabbb87ec4",
