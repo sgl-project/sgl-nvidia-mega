@@ -156,6 +156,9 @@ logger = logging.getLogger(__name__)
 # and stage 2a: the draft graph's proposal (candidate top-k over the target lm_head + the selector walk, greedy
 # or sampled per request); both run through the K3.1 DFlash runtime, so both build with it.
 ROWS = 8  # one DFlash block per request; stage 1 serves B1
+# The chain's hidden width (sm103/draft/kernels.py HIDDEN, K3.1's): another target's
+# DFlash2 draft (Muse Spark's is 8192 wide) keeps its own forward
+HIDDEN = 7168
 # The head-space rings take 1600 x 2 B x (window + 16) per request row of req_to_token and per draft layer (16.6 MB
 # per request for K3.1's drafter). Above this budget per rank (a few percent of the KV cache at large
 # max-running-requests) the one-launch absorbed attention runs instead.
@@ -837,6 +840,7 @@ SPEC = MegakernelSpec(
         isas=target.SPEC.requires.isas,
         tp_sizes=frozenset({16}),
         decode_graph_backends=frozenset({"full"}),
+        hf_config={"hidden_size": HIDDEN},
     ),
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
