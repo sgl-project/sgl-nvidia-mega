@@ -629,6 +629,26 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
     )
 
 
+DSPARK_BINDING = "srt/kernel_plugins/nvidia/dspark_runtime_binding.py"
+DSPARK_RUNTIMES = [
+    path
+    for path in sorted(PACKAGE.rglob("*.py"))
+    if _assigned(_tree(path), "DSPARK_BINDINGS") is not None
+]
+
+
+@pytest.mark.parametrize("path", DSPARK_RUNTIMES, ids=_id)
+def test_the_dspark_binding_exports_what_the_runtime_declares(path):
+    files = _files(DSPARK_BINDING)
+    if not files:
+        pytest.skip(f"this SGLang has no DSpark runtime binding ({DSPARK_BINDING})")
+    binding, runtime = _tree(files[0]), _tree(path)
+    missing = _strings(_assigned(runtime, "DSPARK_BINDINGS")) - _strings(
+        _assigned(binding, "BINDINGS")
+    )
+    assert not missing, f"{_id(path)}: SGLang does not bind {sorted(missing)}"
+
+
 def _built_classes() -> dict:
     """Each package class SGLang may hold as a built megakernel (one with plan,
     forward and summary, its own or a package base's), with what it assigns."""

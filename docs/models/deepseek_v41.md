@@ -5,7 +5,7 @@
 | GB300 (SM103); 148-SM B300 (SM103) with `sm148` | 4 | DSpark target verify steps of 1 to 384 rows (batch 1 to 64 at 6 rows a request); on B300, speed was measured at one request only, serving passed a GSM8K canary at client concurrency 12 and 16 with decode CUDA graphs up to batch 16 (DSpark block 5), and larger batches and other block sizes rely on the kernel tests |
 | GB300 (SM103) | 8, with the MoE at TP4 x EP2 (two trays, one NVLink domain) | The same verify widths and the DSpark draft step; served and measured at one request (DSpark block 5); larger batches rely on the world-8 kernel tests. See [TP8 + EP2](#tp8--ep2) |
 
-Larger verify steps, prefill and extend run SGLang's standard path. The draft spec provides the DSpark proposal. Disaggregated PD decode (`--disaggregation-mode decode`) is also admitted when prefill and decode match TP size per SGLang's DeepSeek-V4.1 DSpark PD requirement.
+Larger verify steps, prefill and extend run SGLang's standard path. The draft spec provides the DSpark proposal. At TP4 and TP8 the package owns the DSpark round through SGLang's whole-round binding, selecting fused acceptance, deferred KV and metadata paths from the build's capabilities. A batch whose padded verify step the target build does not cover (above 384 rows, or above 48 rows with a slot list that leaves out `two_shot`) runs SGLang's DSpark round without CUDA graphs; TP rank 0 logs the reason once. Disaggregated PD decode (`--disaggregation-mode decode`) is also admitted when prefill and decode match TP size per SGLang's DeepSeek-V4.1 DSpark PD requirement.
 
 ## Requirements
 
@@ -132,7 +132,7 @@ python -m sglang.launch_server \
   --enable-nvidia-megakernel
 ```
 
-The default slot list serves this layout; `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` turns on SGLang's own DSpark runtime optimizations for megakernel serving (fused accept tail, deferred draft KV store and others in SGLang's `environ.py`); the TP8 numbers on this page were measured with it. Each rank keeps its own Engram host table (`per_rank`), as at TP4.
+The default slot list serves this layout. `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` turns on SGLang's own runtime optimizations for megakernel serving (`SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST`, `SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE`, `SGLANG_OPT_DSV41_DSPARK_MID_FOLD` and others in SGLang's `environ.py`). The TP8 numbers on this page were measured with it, before the package owned the DSpark round; TP8 inter-token latency since that move has not been measured yet. Each rank keeps its own Engram host table (`per_rank`), as at TP4.
 
 `swapab_h8` and `wo_a_g1` change the arithmetic against stock SGLang at TP8, which runs the decode attention as FlashMLA with the 8 local heads padded to 64 and wo_a as inverse RoPE, a BF16 einsum and wo_b's MXFP8 quantize. The two slots run TP4's kernels instead: swap-AB on the 8 local heads and the fused wo_a on the 1 local group, each bit for bit the TP4 kernel on the same heads or group. The fused wo_a writes the same MXFP8 codes as stock TP8 at 1 and 6 rows; at 16 rows 0.012 % of codes move by at most one eighth of a block step. GSM8K with the two slots matched stock TP8. Without them TP8 still serves, on SGLang's FlashMLA and einsum, at about 4.0 ms per verify step instead of 3.2 ms (one request, DSpark acceptance length forced to 3.51).
 

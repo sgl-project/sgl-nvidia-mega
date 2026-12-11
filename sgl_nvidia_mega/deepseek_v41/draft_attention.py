@@ -330,7 +330,9 @@ def stage0_takes(attn, kernels: Optional[Kernels], rows: int, fb, view) -> bool:
     )
 
 
-def forward(attn, x, positions, fb, *, kernels: Kernels, view, stage0=None):
+def forward(
+    attn, x, positions, fb, *, kernels: Kernels, view, stage0=None, before_kv=None
+):
     """``DSparkAttention.forward(..., defer_all_reduce=True)`` with ``kernels``; ``view``:
     the draft forward's ``ForwardView`` (its KV pool, metadata and attention).
     ``stage0`` (slot draft_stage0_table, where ``stage0_takes``): ``(q, kv)`` gathered
@@ -371,6 +373,8 @@ def forward(attn, x, positions, fb, *, kernels: Kernels, view, stage0=None):
             kv = stage0[1]
         else:
             kv = attn.kv_proj_only(x) if qkv_a is None else kernels.qkv_a.kv(qkv_a)
+        if before_kv is not None:
+            before_kv()
         # DSparkAttention._store_block_kv (the SWA window; unified-KV declines at build)
         pool.set_swa_key_buffer_radix_fused_norm_rope(
             layer_id=attn.layer_id,
