@@ -738,6 +738,13 @@ def _module_level_names(module: str) -> Optional[frozenset]:
 
 PLUGIN_IMPORTS = _plugin_imports_in_sglang()
 
+# Package modules SGLang main already imports whose Mega PR has not merged yet. Each
+# entry is temporary: the test fails once the module exists, so that PR removes it.
+PENDING_PLUGIN_MODULES = {
+    # sgl-project/sglang#56208 merged first
+    "sgl_nvidia_mega.ernie55": "sgl-project/sgl-nvidia-mega#164",
+}
+
 
 # SGLang's host bindings (the Kimi K3.1 ones) import package modules by path: a move
 # or rename here fails at a GPU server's first covered step, so pin each name.
@@ -758,5 +765,18 @@ PLUGIN_IMPORTS = _plugin_imports_in_sglang()
 )
 def test_the_package_defines_what_sglang_imports_from_it(site, module, name):
     names = _module_level_names(module)
+    pending = next(
+        (
+            pr
+            for prefix, pr in PENDING_PLUGIN_MODULES.items()
+            if module.startswith(prefix)
+        ),
+        None,
+    )
+    if pending is not None:
+        assert names is None, (
+            f"{module} exists now: remove its PENDING_PLUGIN_MODULES entry ({pending})"
+        )
+        pytest.skip(f"SGLang {site} imports {module}, which {pending} adds")
     assert names is not None, f"SGLang {site} imports the missing module {module}"
     assert name in names, f"SGLang {site} imports {module}.{name}, which is not defined"
