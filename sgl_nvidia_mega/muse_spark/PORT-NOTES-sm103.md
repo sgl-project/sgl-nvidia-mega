@@ -1,6 +1,6 @@
 # Muse Spark kernels on GB300 (sm_103)
 
-This line serves GB300 (sm_103) only: `spec.REQUIREMENTS.isas` is `{"sm_103"}`. It carries the components of the
+This line serves GB300 (sm_103) only: `spec.REQUIREMENTS.device_targets` is `{"sm_103"}`. It carries the components of the
 Muse Spark kernel half that a GB300 TP4 DFLASH server with NVFP4 KV engages (listed below); components written for
 other configurations are not included.
 

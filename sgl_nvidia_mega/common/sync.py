@@ -11,7 +11,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int32, Int64, Uint16, Uint32
+from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
 from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor
@@ -43,17 +43,23 @@ def load_global_u32x4(
     pointer: cute.Pointer,
     *,
     volatile: cutlass.Constexpr[bool] = False,
+    relaxed_sys: cutlass.Constexpr[bool] = False,
     loc=None,
     ip=None,
 ):
     address = pointer.toint(loc=loc, ip=ip)
-    opcode = "ld.volatile.global.v4.u32" if volatile else "ld.global.v4.u32"
+    if relaxed_sys:
+        opcode = "ld.relaxed.sys.global.v4.b32"
+    elif volatile:
+        opcode = "ld.volatile.global.v4.u32"
+    else:
+        opcode = "ld.global.v4.u32"
     loaded = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [address.ir_value(loc=loc, ip=ip)],
         f"{opcode} {{$0, $1, $2, $3}}, [$4];",
         "=r,=r,=r,=r,l",
-        side_effects=volatile,
+        side_effects=volatile or relaxed_sys,
         loc=loc,
         ip=ip,
     )
@@ -244,13 +250,10 @@ def bf16x8_to_packed_u32x4(values, *, loc=None, ip=None):
 
 @cute.jit
 def sanitize_negative_zero_u32(word: Uint32) -> Uint32:
-    low = Uint16(word & Uint32(0xFFFF))
-    high = Uint16(word >> Uint32(16))
-    if low == Uint16(NEGATIVE_ZERO_BF16_BITS):
-        word = word & Uint32(0xFFFF0000)
-    if high == Uint16(NEGATIVE_ZERO_BF16_BITS):
-        word = word & Uint32(0x0000FFFF)
-    return word
+    x = word ^ Uint32(NEGATIVE_ZERO_BF16_PAIR)
+    y = x & Uint32(0x7FFF7FFF)
+    z = (y + Uint32(0x7FFF7FFF)) | x
+    return word & (z | Uint32(0x7FFF7FFF))
 
 
 @cute.jit
@@ -270,16 +273,24 @@ def sanitize_negative_zero_u32x2(packed):
 
 
 @cute.jit
-def fragment_has_negative_zero(packed):
-    dirty = False
+def word_neg_zero_mask(word: Uint32) -> Uint32:
+    x = word ^ Uint32(NEGATIVE_ZERO_BF16_PAIR)
+    return (x - Uint32(0x00010001)) & (x ^ Uint32(0xFFFFFFFF))
+
+
+@cute.jit
+def fragment_neg_zero_mask(packed) -> Uint32:
+    mask = Uint32(0)
     for index in cutlass.range_constexpr(4):
-        word = packed[index]
-        dirty = (
-            dirty
-            | (Uint16(word & Uint32(0xFFFF)) == Uint16(NEGATIVE_ZERO_BF16_BITS))
-            | (Uint16(word >> Uint32(16)) == Uint16(NEGATIVE_ZERO_BF16_BITS))
-        )
-    return dirty
+        mask = mask | word_neg_zero_mask(packed[index])
+    return mask
+
+
+@cute.jit
+def fragment_has_negative_zero(packed):
+    return (fragment_neg_zero_mask(packed) & Uint32(NEGATIVE_ZERO_BF16_PAIR)) != Uint32(
+        0
+    )
 
 
 @dsl_user_op

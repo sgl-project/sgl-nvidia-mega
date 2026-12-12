@@ -26,7 +26,8 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd_1pass_kernel": "80c8989ca591478d",
+    # sgl-project/sglang#47973: int64 row offsets, ported above
+    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd_1pass_kernel": "cf491c30046f2e4b",
     "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd": "01a3c1896f273538",
 }
 
@@ -63,7 +64,8 @@ def _layer_norm_fwd_1pass_kernel(
         if EARLY_DEPENDENTS:
             tl.extra.cuda.gdc_launch_dependents()
 
-    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    # int64: rows * stride overflows int32.
+    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
     group = tl.program_id(1)
     rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
     cols = tl.arange(0, BLOCK_N)

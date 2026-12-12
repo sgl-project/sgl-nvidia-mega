@@ -42,8 +42,8 @@ from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
+from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.minimax_m31 import ROWS, attention, boundary, logits, moe
 from sgl_nvidia_mega.minimax_m31.runtime import parity
 from sgl_nvidia_mega.minimax_m31.runtime.state import StepState

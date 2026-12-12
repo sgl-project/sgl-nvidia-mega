@@ -72,7 +72,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": ("get_server_args",),
     "srt/arg_groups/fields/*.py": ("model_path", "speculative_draft_model_path"),
-    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
+    "srt/kernel_plugins/nvidia/binding.py": ("get_device_target|device_isa",),
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
 }
 
@@ -96,14 +96,17 @@ def artifact_reasons() -> list[str]:
 
 def config_reasons(cfg, hf_config) -> list[str]:
     """Every reason the TP16 setup cannot be served, at argument resolution."""
-    from sglang.srt.kernel_plugins.nvidia.binding import device_isa
+    import sglang.srt.kernel_plugins.nvidia.binding as binding
 
     from sgl_nvidia_mega.glm5_3.spec import pinned_reasons
 
     reasons = []
-    isa = device_isa()
-    if isa != ISA:
-        reasons.append(f"TP{TP_SIZE} runs on {ISA} (Rubin) only, not {isa}")
+    get_device_target = getattr(binding, "get_device_target", None)
+    if get_device_target is None:
+        get_device_target = binding.device_isa
+    target = get_device_target()
+    if target != ISA:
+        reasons.append(f"TP{TP_SIZE} runs on {ISA} (Rubin) only, not {target}")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
     for module, what in (
         ("cutlass", "CuTe DSL (nvidia-cutlass-dsl)"),
@@ -132,10 +135,8 @@ def model_reasons(model) -> list[str]:
 
 @functools.lru_cache(maxsize=None)
 def _step_class():
-    try:
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.spec import Step
+    from sgl_nvidia_mega._sglang_spec import Step
+
     return Step
 
 

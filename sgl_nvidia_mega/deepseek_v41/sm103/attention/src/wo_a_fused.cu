@@ -37,6 +37,13 @@
 // outputs are bit for bit the BF16 build's. The widening is derived from the wo_a
 // weight conversion of muLLM v0.4.1 (NVIDIA Corporation, Apache-2.0; its BF16 wo_a
 // weight path).
+// WO_A_SKIP_ROPE (default 0): bypass the inverse-RoPE pass when the attention output is
+// already inverse-roped (slot attn_core_lean). TMA_X loads all stages directly into
+// x_ready and freqs/positions are not dereferenced.
+#ifndef WO_A_SKIP_ROPE
+#define WO_A_SKIP_ROPE 0
+#endif
+
 #ifndef WO_A_FP8
 #define WO_A_FP8 0
 #endif
@@ -310,6 +317,15 @@ SGL_DEVICE void tcgen05_wait_ld() {
 }
 
 // 32 lanes x 16 TMEM columns -> 16 b32 per lane (one per token).
+SGL_DEVICE void tcgen05_ld_32x32b_x8(uint32_t taddr, void* dst) {
+  auto const d = static_cast<uint32_t*>(dst);
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7])
+      : "r"(taddr));
+}
+
 SGL_DEVICE void tcgen05_ld_32x32b_x16(uint32_t taddr, void* dst) {
   const auto d = static_cast<uint32_t*>(dst);
   asm volatile(
@@ -437,7 +453,9 @@ namespace sglang::wo_a_fused {
  */
 template <int kMaxTokens, int kGroups = 2>
 struct WoATrait {
-  static_assert(kMaxTokens == 16 || kMaxTokens == 32 || kMaxTokens == 48, "only x16/x32/x32+x16 TMEM loads are wired up");
+  static_assert(
+      kMaxTokens == 8 || kMaxTokens == 16 || kMaxTokens == 32 || kMaxTokens == 48,
+      "only x8/x16/x32/x32+x16 TMEM loads are wired up");
   static_assert(kGroups == 1 || kGroups == 2, "TP8 (1 local group) and TP4 (2) only");
 
   static constexpr int kMMax = kMaxTokens;
@@ -688,9 +706,12 @@ SGL_DEVICE void wo_a_fused_kernel(
 #if WO_A_FP8
         ptx::mbar_init(&smem.w_raw[lane_id], 1);
 #endif
-        ptx::mbar_init(&smem.x_ready[lane_id], lane_id == kStages - 1 ? kRopeThreads : 1);
+        ptx::mbar_init(
+            &smem.x_ready[lane_id], (!WO_A_SKIP_ROPE && lane_id == kStages - 1) ? kRopeThreads : 1);
       }
+#if !WO_A_SKIP_ROPE
       if (lane_id < kHeadsPerCta) ptx::mbar_init(&smem.x_landed[lane_id], 1);
+#endif
       if (lane_id == 31) {
         ptx::mbar_init(&smem.mma_done, 1);
         ptx::mbar_init(&smem.reduce_done, 1);
@@ -738,14 +759,15 @@ SGL_DEVICE void wo_a_fused_kernel(
       // need the PDL wait; freqs and positions were written long before.
       PDLWaitPrimary<true>();
 #pragma unroll
-      for (int s = 0; s < kStages; ++s) {
-        if (is_rope_stage(s)) continue;
+      for (int32_t s = 0; s < kStages; ++s) {
+        if (!WO_A_SKIP_ROPE && is_rope_stage(s)) continue;
         ptx::cp_async_bulk_tensor_2d(
             ptx::to_shared(smem.x[s]), &x_map, group * kGroupK + k0 + s * kBlockK, 0, &smem.x_ready[s]);
         ptx::mbar_arrive_expect_tx(&smem.x_ready[s], kXTile);
       }
     }
   } else if (warp_id == TMA_ROPE) {
+#if !WO_A_SKIP_ROPE
     if (warp::elect_one_lane()) {
       PDLWaitPrimary<true>();
 #pragma unroll
@@ -756,6 +778,7 @@ SGL_DEVICE void wo_a_fused_kernel(
         ptx::mbar_arrive_expect_tx(&smem.x_landed[h], kXTile);
       }
     }
+#endif
     ptx::barrier_arrive(BAR_MBAR_MMA, 64);
   } else if (warp_id == MMA) {
     ptx::barrier_sync(BAR_MBAR_MMA, 64);
@@ -782,9 +805,12 @@ SGL_DEVICE void wo_a_fused_kernel(
       ptx::tcgen05_commit_arrive(&smem.mma_done);
     }
   } else if (warp_id >= ROPE) {
-    const uint32_t rope_tx = tx - ROPE * 32;
-    const uint32_t pair = rope_tx % kWarpThreads;
-    const uint32_t phase = rope_tx / kWarpThreads;
+#if !WO_A_SKIP_ROPE || WO_A_FP8
+    uint32_t const rope_tx = tx - ROPE * 32;
+#endif
+#if !WO_A_SKIP_ROPE
+    uint32_t const pair = rope_tx % kWarpThreads;
+    uint32_t const phase = rope_tx / kWarpThreads;
     // Prefetch the rotation table BEFORE issuing the tiles: neither positions
     // nor freqs is producer output, and __shfl_sync reconverges the warp, so
     // ordering this after lane 0's PDL wait would stall all 32 lanes on it. Read inside the
@@ -797,6 +823,7 @@ SGL_DEVICE void wo_a_fused_kernel(
       const uint32_t t = phase + i * kRopeWarps;
       if (t < m) rot[i] = reinterpret_cast<const float2*>(freqs + static_cast<size_t>(positions[t]) * kRopeDim)[pair];
     }
+#endif
 #if WO_A_FP8
     // Slot attn_wo_a_fp8: widen every stage's FP8 weight tile before the attention's
     // output lands (these warps wait for it next). Row block (n0 + rope_tx / 2) / 32,
@@ -817,6 +844,7 @@ SGL_DEVICE void wo_a_fused_kernel(
       }
     }
 #endif
+#if !WO_A_SKIP_ROPE
 #pragma unroll
     for (int h = 0; h < kHeadsPerCta; ++h) {
       const int s = (h + 1) * kHeadStages - 1;
@@ -837,6 +865,7 @@ SGL_DEVICE void wo_a_fused_kernel(
       ptx::fence_proxy_async_shared();
       ptx::mbar_arrive(&smem.x_ready[s]);
     }
+#endif
   }
 
   // ---- all warps: drain TMEM ----------------------------------------------
@@ -856,7 +885,9 @@ SGL_DEVICE void wo_a_fused_kernel(
   if (warp_id < kDrainWarps) {
     const uint32_t col = warp_id * kBandCols + lane_id;
     const uint32_t band = taddr + ((warp_id * 32) << 16);
-    if constexpr (kMMax == 16) {
+    if constexpr (kMMax == 8) {
+      ptx::tcgen05_ld_32x32b_x8(band, acc);
+    } else if constexpr (kMMax == 16) {
       ptx::tcgen05_ld_32x32b_x16(band, acc);
     } else if constexpr (kMMax == 32) {
       ptx::tcgen05_ld_32x32b_x32(band, acc);

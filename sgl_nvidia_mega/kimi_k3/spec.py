@@ -21,35 +21,17 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sglang.srt.runtime_context import get_model
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        BuildContext,
-        BuiltMegakernel,
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-except ModuleNotFoundError as error:  # SGLang before sgl-project/sglang#45389
-    if error.name not in (
-        "sglang.kernels",
-        "sglang.kernels.plugin_kernels",
-        "sglang.kernels.plugin_kernels.nvidia",
-        "sglang.kernels.plugin_kernels.nvidia.spec",
-    ):
-        raise
-    from sglang.srt.megakernels.spec import (
-        BuildContext,
-        BuiltMegakernel,
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
+from sgl_nvidia_mega._sglang_spec import (
+    BuildContext,
+    BuiltMegakernel,
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    Step,
+    launch_options,
+    make_requirements,
+    provider_api_version,
+)
 
 from .shape_policy import (
     DECODE_WIDTHS,
@@ -75,16 +57,13 @@ if TYPE_CHECKING:
 
 WIDTHS = DECODE_WIDTHS
 # Keep this independent of the host constant so find_spec rejects incompatibility.
-REQUIRED_MEGAKERNEL_API_VERSION = 4
+REQUIRED_MEGAKERNEL_API_VERSION = provider_api_version()
 
 # Names read from SGLang internals. A contract test checks these before GPU use.
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
         "BuildContext",
         "BuiltMegakernel",
-        "Feature",
-        "MULTI_NODE_TP",
-        "SPECULATIVE_DECODING",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -435,27 +414,30 @@ def build_with_capture_widths(
 
 SPEC = MegakernelSpec(
     name="Kimi K3 packed-MXFP4",
-    requires=Requirements(
-        # sm_100: GB200/B200; the kernels JIT for the live arch (sm_100a), no kernel change
-        isas=frozenset({"sm_100", "sm_103"}),
-        tp_sizes=frozenset({8}),
-        resident_blocks=resident_blocks(),  # 152, or 148 with "sm148" in SGLANG_NVIDIA_MEGAKERNEL_SLOTS
-        dtypes=frozenset({"bfloat16"}),
-        decode_graph_backends=frozenset({"full"}),
-        server_args={
-            "kv_cache_dtype": frozenset({"fp8_e4m3"}),
-            "moe_runner_backend": frozenset({"flashinfer_mxfp4"}),
-            "flashinfer_mxfp4_moe_precision": frozenset({"default"}),
-            "prefill_attention_backend": frozenset({"trtllm_mla"}),
-            "decode_attention_backend": frozenset({"trtllm_mla"}),
-            "page_size": frozenset({64}),
-            "dp_size": frozenset({1}),
-            "enable_unified_memory": frozenset({False}),
-            "enable_page_major_kv_layout": frozenset({False}),
-        },
-        hf_config={"language_only": True, "encoder_only": False},
+    **launch_options(
+        make_requirements(
+            # sm_100: GB200/B200; the kernels JIT for the live arch (sm_100a), no kernel change
+            device_targets=frozenset({"sm_100", "sm_103"}),
+            tp_sizes=frozenset({8}),
+            resident_blocks=resident_blocks(),  # 152, or 148 with "sm148" in SGLANG_NVIDIA_MEGAKERNEL_SLOTS
+            dtypes=frozenset({"bfloat16"}),
+            decode_graph_backends=frozenset({"full"}),
+            server_args={
+                "kv_cache_dtype": frozenset({"fp8_e4m3"}),
+                "moe_runner_backend": frozenset({"flashinfer_mxfp4"}),
+                "flashinfer_mxfp4_moe_precision": frozenset({"default"}),
+                "prefill_attention_backend": frozenset({"trtllm_mla"}),
+                "decode_attention_backend": frozenset({"trtllm_mla"}),
+                "page_size": frozenset({64}),
+                "dp_size": frozenset({1}),
+                "enable_unified_memory": frozenset({False}),
+                "enable_page_major_kv_layout": frozenset({False}),
+            },
+            hf_config={"language_only": True, "encoder_only": False},
+        ),
+        "nnodes",
+        "speculative_algorithm",
     ),
-    features=frozenset({Feature.MULTI_NODE_TP, Feature.SPECULATIVE_DECODING}),
     numerics=Numerics(
         kind=NumericsKind.TOLERANCE,
         tolerances={"forward.selected_logprobs.max_abs": 0.5},

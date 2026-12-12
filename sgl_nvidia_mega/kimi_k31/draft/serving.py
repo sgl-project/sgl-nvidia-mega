@@ -39,25 +39,15 @@ from typing import Optional
 
 import torch
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    Step,
+    get_device_targets,
+    launch_options,
+    make_requirements,
+)
 from sgl_nvidia_mega.common import cute_cache
 from sgl_nvidia_mega.kimi_k31 import spec as target
 from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
@@ -65,7 +55,6 @@ from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -209,14 +198,17 @@ class DraftLayersOnChain:
         group = get_tp_group()
         self.model = model
         device = model.norm.weight.device
+        weights = [self._layer_weights(layer) for layer in model.layers]
         shapes = DraftShapes(
             tp=group.world_size,
             rank=group.rank_in_group,
+            # per-rank widths from the loaded shards, not TP16's defaults
+            inter=int(weights[0].down.shape[1]),
+            heads=int(weights[0].o_proj.shape[1]) // 128,
             eps=float(hf_config.rms_norm_eps),
             # the head box; a default of 16 against a K 32 selector raises in attach_draft_head (walk K check)
             topk=int(getattr(getattr(model, "candidate_selector", None), "top_k", 16)),
         )
-        weights = [self._layer_weights(layer) for layer in model.layers]
         comm = DraftComm(group.device_group, device, shapes, layers=len(weights))
         cos_sin = model.layers[0].self_attn.rotary_emb.cos_sin_cache
         if not INSTANCES:
@@ -833,12 +825,14 @@ def _build(model, hf_config, ctx) -> DraftLayersOnChain:
 SPEC = MegakernelSpec(
     name="kimi_k31_dflash2_draft_chain_nvidia",
     # the target's devices: the draft shares its GPUs; stage 1 is built for TP16 full decode graphs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
-        tp_sizes=frozenset({16}),
-        decode_graph_backends=frozenset({"full"}),
+    **launch_options(
+        make_requirements(
+            device_targets=get_device_targets(target.SPEC.requires),
+            tp_sizes=frozenset({16}),
+            decode_graph_backends=frozenset({"full"}),
+        ),
+        "speculative_algorithm",
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     max_rows=ROWS,
     build=_build,

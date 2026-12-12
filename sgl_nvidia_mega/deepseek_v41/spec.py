@@ -3,7 +3,7 @@
 """The DeepSeek-V4.1 megakernel's spec: the setups it serves and its build.
 
 SGLang checks the requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on every rank,
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on every rank,
 listing every reason. This module stays light: SGLang imports it in the launcher.
 """
 
@@ -14,23 +14,14 @@ import importlib.util
 import os
 from pathlib import Path
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    launch_options,
+    make_requirements,
+    provider_api_version,
+)
 from sgl_nvidia_mega.deepseek_v41 import HF_CONFIG
 from sgl_nvidia_mega.deepseek_v41.plan import max_rows
 from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
@@ -38,10 +29,6 @@ from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "EXPERT_PARALLEL",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -75,7 +62,7 @@ SGLANG_READS = {
 
 ARCHITECTURE = "DeepseekV4ForCausalLM"
 # the SGLang megakernel contract this spec is written against
-API_VERSION = 4
+API_VERSION = provider_api_version()
 # The FlashInfer low-latency GEMM file the wo_b publish and shared-expert SwiGLU
 # epilogues subclass, by the sha256 of its source. The epilogues follow 0.7.6.post1's
 # synchronization (the scale read after the PDL wait, the tcgen05 fence before the
@@ -168,8 +155,8 @@ def engram_reasons(cfg) -> list[str]:
     ]
 
 
-REQUIREMENTS = Requirements(
-    isas=frozenset({"sm_103"}),
+REQUIREMENTS = make_requirements(
+    device_targets=frozenset({"sm_103"}),
     tp_sizes=frozenset(tp for tp, _ in TOPOLOGIES),
     resident_blocks=resident_blocks(),
     dtypes=frozenset({"bfloat16"}),
@@ -363,16 +350,14 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="DeepSeek-V4.1",
-    requires=REQUIREMENTS,
-    # TP8 spans two trays; its MoE runs TP4 x EP2 (topology_reasons admits only that)
-    features=frozenset(
-        {
-            Feature.SPECULATIVE_DECODING,
-            Feature.MULTI_NODE_TP,
-            Feature.EXPERT_PARALLEL,
-            Feature.PD_DISAGGREGATION,
-        }
+    **launch_options(
+        REQUIREMENTS,
+        "speculative_algorithm",
+        "nnodes",
+        "ep_size",
+        "disaggregation_mode",
     ),
+    # TP8 spans two trays; its MoE runs TP4 x EP2 (topology_reasons admits only that)
     numerics=NUMERICS,
     # the two-shot slot alone covers the widths past the routed-expert pair
     max_rows=max_rows("two_shot" in SLOTS),

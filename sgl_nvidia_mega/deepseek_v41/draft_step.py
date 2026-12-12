@@ -140,7 +140,6 @@ class DraftDecode(DraftProposal):
                     slot_plan.HOP_A_BATCH1_ROWS if "hop_b_quad_trigger" in slots else 0
                 ),
                 mbarrier_exchange="hop_mbar" in slots,
-                tp8_cluster_tuning="hop_tp8_cluster" in slots,
             )
         self._bound = {
             # slot draft_post: SGLang's fused all-reduce + mHC posts on the stages;
@@ -230,11 +229,7 @@ class DraftDecode(DraftProposal):
         )
 
     def plan(self, input_ids, forward_batch, *args, **kwargs):
-        try:
-            from sglang.kernels.plugin_kernels.nvidia.spec import Step
-        except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-            from sglang.srt.megakernels.spec import Step
-
+        from sgl_nvidia_mega._sglang_spec import Step
         from sgl_nvidia_mega.deepseek_v41.spec import serves_this_step
 
         if not forward_batch.forward_mode.is_target_verify() or not serves_this_step():
@@ -337,7 +332,13 @@ class DraftDecode(DraftProposal):
                                 )
                                 if side is not None:
                                     x.record_stream(main)
-                                    main.wait_stream(side)
+                                    # When boundary.pre opened a stats_stream on side,
+                                    # boundary.post joins side transitively via
+                                    # side -> stats_stream -> main; a second
+                                    # main.wait_stream(side) here breaks the PDL edge
+                                    # between wo_b_split and LamportMHC on stage 0.
+                                    if boundary.open_stats_stream(st) is None:
+                                        main.wait_stream(side)
                             else:
                                 a_in = boundary.pre(stage, "attn", st)
                                 part = attention_step(stage, a_in, st, self._attn, view)

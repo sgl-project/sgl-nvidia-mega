@@ -2,11 +2,11 @@
   "gemm1": {
     "symbol": "dsv41_routed_expert_gemm1",
     "block": [
-      512,
+      224,
       1,
       1
     ],
-    "shared_memory_bytes": 216832,
+    "shared_memory_bytes": 219136,
     "cluster_dimensions": null,
     "use_pdl": true,
     "function_attributes": [],

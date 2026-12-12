@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The MiniMax-M3.1 specs through SGLang's registry and startup checks on CPU, as the
-plugin registers them: both load under megakernel API v3 and their built objects offer
+plugin registers them: both load through the shared contract and their built objects offer
 SGLang no optional entry; the documented setup passes, and every other setup is
 refused at argument resolution with each reason named."""
 
@@ -11,17 +11,19 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding as guards
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega._sglang_spec import get_device_targets, load_spec
 from sgl_nvidia_mega.minimax_m31 import HF_CONFIG, SPARSE_CONFIG, draft, kernels, spec
 
 # the nvcc helper of the kernel directory this host runs (sm103/ on GB300 and on CPU)
 nvcc = kernels.module("nvcc")
+
+registry = load_spec()
 
 # the documented launch (README.md)
 DOCUMENTED = dict(
@@ -68,7 +70,13 @@ def _refusal(
     with (
         contextlib.ExitStack() as stack,
         patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(guards, "device_isa", return_value=isa),
+        patch.object(
+            guards,
+            "get_device_target"
+            if hasattr(guards, "get_device_target")
+            else "device_isa",
+            return_value=isa,
+        ),
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "toolchain_reasons", return_value=list(toolchain)),
     ):
@@ -98,7 +106,8 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
     from sgl_nvidia_mega.minimax_m31.draft_step import DraftStep
     from sgl_nvidia_mega.minimax_m31.runtime.executor import MegakernelDecode
 
-    assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION == 4
+    assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION
+    assert spec.SPEC.api_version in (4, 5)
     assert spec.SPEC.max_rows == 128  # 8 verify rows a request, 16 requests
     assert spec.SPEC.requires.server_args["speculative_num_draft_tokens"] == {8}
     for architecture, want, cls in (
@@ -109,7 +118,10 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
         assert found is want, why
         # the draft shares the target's GPUs and contract version
         assert found.api_version == spec.API_VERSION
-        for field in ("isas", "dtypes", "decode_graph_backends"):
+        assert get_device_targets(found.requires) == get_device_targets(
+            spec.SPEC.requires
+        )
+        for field in ("dtypes", "decode_graph_backends"):
             assert getattr(found.requires, field) == getattr(spec.SPEC.requires, field)
         # the draft backbone is TP4's; the target also serves TP8, without it
         assert found.requires.tp_sizes <= spec.SPEC.requires.tp_sizes
