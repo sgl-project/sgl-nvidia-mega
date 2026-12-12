@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """CPU checks of slot moe_lowbatch of the MiniMax M3.1 megakernel
-(moe/moe_lowbatch.py), on the fake MoE pieces of moe_nofill's CPU test.
+(moe/moe_lowbatch.py), on the fake MoE pieces of minimax_m31_moe_fakes.py.
 
 The slot's MoE step against SGLang's MiniMaxM3MoE.forward: SGLang's shared expert and
 router GEMM on SGLang's streams, the kernels in place of the rest of the routed chain
@@ -24,8 +24,7 @@ import torch
 
 pytest.importorskip("sglang.srt.layers.quantization.minimax_m3_nvfp4")
 
-# the MoE fakes of the sibling slot's CPU test
-import test_minimax_m31_moe_nofill_slot as nofill_tests  # noqa: E402
+import minimax_m31_moe_fakes as fakes  # noqa: E402
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (  # noqa: E402
     MoeDeferredFinalize,
 )
@@ -36,11 +35,10 @@ from sgl_nvidia_mega.minimax_m31 import moe as m31_moe  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import plan as m31_plan  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import spec as m31_spec  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.moe import moe_lowbatch as ml  # noqa: E402
-from sgl_nvidia_mega.minimax_m31.moe import moe_nofill as mn  # noqa: E402
 
-Trace, Streams = nofill_tests.Trace, nofill_tests.Streams
-rows = nofill_tests.rows
-H, TOP_K = nofill_tests.H, nofill_tests.TOP_K
+Trace, Streams = fakes.Trace, fakes.Streams
+rows = fakes.rows
+H, TOP_K = fakes.H, fakes.TOP_K
 LOWBATCH = m31_plan.Slots(moe_lowbatch=True)
 
 
@@ -82,11 +80,11 @@ class TestLowBatchMoe(CustomTestCase):
         for path in ("stock", "slot"):
             trace = Trace()
             streams = Streams(trace)
-            fi = nofill_tests.FakeFlashInfer(trace, streams)
-            mlp = nofill_tests.Moe(trace, streams, alt=alt, overlap=overlap)
+            fi = fakes.FakeFlashInfer(trace, streams)
+            mlp = fakes.Moe(trace, streams, alt=alt, overlap=overlap)
             routed = Routed(trace, streams)
             x = rows(m)
-            with fi.installed(), nofill_tests.runtime(streams, capturing=capturing):
+            with fi.installed(), fakes.runtime(streams, capturing=capturing):
                 if path == "stock":
                     result = mlp(x, forward_batch=None)
                 else:
@@ -162,7 +160,7 @@ class TestLowBatchMoe(CustomTestCase):
         finalize of the triple plus the shared expert's output."""
         trace = Trace()
         streams = Streams(trace)
-        mlp = nofill_tests.Moe(trace, streams)
+        mlp = fakes.Moe(trace, streams)
         routed = Routed(trace, streams)
         x = rows(8)
         seen = {}
@@ -172,9 +170,9 @@ class TestLowBatchMoe(CustomTestCase):
             return "finalized"
 
         with (
-            nofill_tests.runtime(streams, capturing=False),
+            fakes.runtime(streams, capturing=False),
             patch.object(
-                nofill_tests.fit,
+                fakes.fit,
                 "finalize_flashinfer_trtllm_deferred_output",
                 finalize,
             ),
@@ -202,7 +200,7 @@ class TestMoeStep(CustomTestCase):
     def _step(self, *, slots=LOWBATCH, x=None, defer=True, server="", bound="built"):
         trace = Trace()
         streams = Streams(trace)
-        model = nofill_tests.fake_model(trace, streams)
+        model = fakes.fake_model(trace, streams)
         layer = model.model.layers[1]
         moe = [layer for layer in model.model.layers if layer.is_layer_sparse]
         built = ml.Bound(
@@ -222,7 +220,7 @@ class TestMoeStep(CustomTestCase):
         forward = Mock(return_value="lowbatch")
         logged = Mock(wraps=ml.log_fallback)
         with (
-            nofill_tests.runtime(streams, defer=defer),
+            fakes.runtime(streams, defer=defer),
             patch.object(ml, "forward", forward),
             patch.object(ml, "log_fallback", logged),
             patch.object(ml, "server_reason", return_value=server),
@@ -280,7 +278,7 @@ class TestMoeStep(CustomTestCase):
     def test_a_replaced_or_hooked_module_is_not_the_one_built_for(self):
         trace = Trace()
         streams = Streams(trace)
-        model = nofill_tests.fake_model(trace, streams)
+        model = fakes.fake_model(trace, streams)
         layer = model.model.layers[1]
         bound = ml.Bound(
             widths=(8,),
@@ -288,11 +286,11 @@ class TestMoeStep(CustomTestCase):
             routed={1: Routed(trace, streams)},
         )
         with (
-            nofill_tests.runtime(streams),
+            fakes.runtime(streams),
             patch.object(ml, "server_reason", return_value=""),
         ):
             self.assertEqual(ml.fallback_reason(bound, layer, rows(8)), "")
-            other = SimpleNamespace(layer_id=1, mlp=nofill_tests.Moe(trace, streams))
+            other = SimpleNamespace(layer_id=1, mlp=fakes.Moe(trace, streams))
             self.assertIn(
                 "not the module checked at build",
                 ml.fallback_reason(bound, other, rows(8)),
@@ -499,7 +497,7 @@ class TestBuild(CustomTestCase):
     def _build(self, widths=(8, 16, 24, 32, 40, 48), *, ranks=None, shape=(), **kw):
         trace = Trace()
         streams = Streams(trace)
-        model = nofill_tests.fake_model(trace, streams, **kw)
+        model = fakes.fake_model(trace, streams, **kw)
         ffn = SimpleNamespace(
             compile_kernels=Mock(return_value=SimpleNamespace(columns=32)),
             Buffers=Mock(
@@ -518,11 +516,11 @@ class TestBuild(CustomTestCase):
                 layer.mlp.e_score_correction_bias = torch.nn.Parameter(torch.zeros(8))
                 layer.mlp.routed_scaling_factor = 2.5
         with (
-            nofill_tests.runtime(streams),
+            fakes.runtime(streams),
             patch.object(ml, "_ffn", lambda: ffn),
             patch.object(ml, "layer_reasons", lambda layer: list(shape)),
             patch.object(
-                mn, "_gather", lambda mine: [mine] if ranks is None else ranks(mine)
+                ml, "_gather", lambda mine: [mine] if ranks is None else ranks(mine)
             ),
         ):
             return ml.build(model, widths), model, ffn
@@ -579,7 +577,7 @@ class TestBuild(CustomTestCase):
         self.assertIn("rank 0: layer 1: the router has no routing bias", built.reason)
         self.assertIn("slot moe_lowbatch serves no width", logs.output[0])
         ffn.compile_kernels.assert_not_called()
-        # the chain the kernels replace is moe_nofill's check: a padded weight
+        # the chain the kernels replace (chain_reasons): a padded weight
         with self.assertLogs(ml.logger, level=logging.WARNING):
             built, _, _ = self._build(weight_hidden=2 * H)
         self.assertIn("padded past hidden size", built.reason)
@@ -593,13 +591,13 @@ class TestBuild(CustomTestCase):
     def test_a_compile_error_is_a_reason_not_a_crash(self):
         trace = Trace()
         streams = Streams(trace)
-        model = nofill_tests.fake_model(trace, streams)
+        model = fakes.fake_model(trace, streams)
         ffn = SimpleNamespace(compile_kernels=Mock(side_effect=RuntimeError("ptxas")))
         with (
-            nofill_tests.runtime(streams),
+            fakes.runtime(streams),
             patch.object(ml, "_ffn", lambda: ffn),
             patch.object(ml, "layer_reasons", lambda layer: []),
-            patch.object(mn, "_gather", lambda mine: [mine]),
+            patch.object(ml, "_gather", lambda mine: [mine]),
             self.assertLogs(ml.logger, level=logging.WARNING),
         ):
             built = ml.build(model, (8, 16))

@@ -32,13 +32,13 @@ launches for the routed experts: the shared expert on the current stream and, wh
 SGLang captures, the router and the launches on ``mlp.alt_stream``. It does not
 launch SGLang's routed-input quantize beside the router: the front quantizes.
 
-``build`` checks every MoE layer for the chain the slot replaces
-(``moe_nofill.layer_reasons``) and for the shapes, routing and activation the kernels
-hard-code (``layer_reasons``), compiles the kernels and allocates each layer's
-buffers. It serves every built width of at most 32 rows when every rank finds all of
-it, else none. ``fallback_reason`` checks one step: a step that misses a precondition
-(a server feature that needs the expert ids the kernels do not return, an input the
-buffers do not take) runs SGLang's module for that layer.
+``build`` checks every MoE layer for the chain the slot replaces (``chain_reasons``)
+and for the shapes, routing and activation the kernels hard-code (``layer_reasons``),
+compiles the kernels and allocates each layer's buffers. It serves every built width
+of at most 32 rows when every rank finds all of it, else none. ``fallback_reason``
+checks one step: a step that misses a precondition (a server feature that needs the
+expert ids the kernels do not return, an input the buffers do not take) runs SGLang's
+module for that layer.
 
 Under the parity switch (test only, eager steps) ``forward`` also runs SGLang's
 routed chain on the same input and logs how far the finalized outputs are apart.
@@ -46,6 +46,7 @@ routed chain on the same input and logs how far the finalized outputs are apart.
 
 from __future__ import annotations
 
+import importlib
 import logging
 from typing import Any, Optional
 
@@ -78,6 +79,12 @@ SGLANG_READS = {
         "start_layer",
         "end_layer",
         "layers",
+        "MiniMaxM3MoE",
+        "forward",
+        "forward_normal",
+        "_forward_router_experts",
+        "supports_deferred_finalize",
+        "get_moe_a2a_backend",
     ),
     "srt/models/minimax_m3_vl.py": ("model",),
     "srt/runtime_context.py": (
@@ -103,11 +110,13 @@ SGLANG_READS = {
         "gemm1_beta",
         "gemm1_clamp_limit",
         "swiglu_limit",
+        "activation",
     ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
         "_make_deferred_finalize_output",
         "_make_deferred_finalize_output(top_k)",
         "finalize_flashinfer_trtllm_deferred_output",
+        "fused_experts_none_to_flashinfer_trtllm_routed",
     ),
     "srt/layers/moe/fused_moe_triton/layer.py": (
         "forward_deferred_finalize",
@@ -115,6 +124,15 @@ SGLANG_READS = {
         "num_local_experts",
         '"w13_weight"',
         '"w2_weight"',
+        "FusedMoE",
+        "_dispatch_with_pre_quant",
+        "run_moe_core",
+        "supports_deferred_finalize",
+        "moe_ep_size",
+        "num_experts",
+        "quant_method",
+        "scheme",
+        "hidden_size",
     ),
     "srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py": (
         "g1_alphas",
@@ -122,7 +140,10 @@ SGLANG_READS = {
         "w13_weight_scale",
         "w2_weight_scale",
     ),
-    "srt/layers/moe/utils.py": ("sum_post_experts_output",),
+    "srt/layers/moe/utils.py": (
+        "sum_post_experts_output",
+        "is_none",
+    ),
     "srt/layers/layer_boundary/fusions/*.py": (
         "from_flashinfer",
         "from_flashinfer(gated_shared_output)",
@@ -145,9 +166,34 @@ SGLANG_READS = {
         "enable_lora",
     ),
     "srt/environ.py": ("envs", "FLASHINFER_NVFP4_4OVER6"),
+    # the stock chain chain_reasons checks
+    "srt/layers/moe/moe_runner/runner.py": (
+        "MoeRunner",
+        "lora_enabled",
+        "fused_func",
+        "config",
+        "run",
+    ),
+    "srt/layers/quantization/compressed_tensors/compressed_tensors.py": (
+        "CompressedTensorsFusedMoEMethod",
+        "apply",
+    ),
+    "srt/layers/quantization/minimax_m3_nvfp4.py": (
+        "MiniMaxM3Nvfp4MoE",
+        "apply_weights",
+        "requantizes_experts",
+        "use_marlin",
+        "use_flashinfer_trtllm",
+        "use_mega_moe_prefill",
+        "runner",
+    ),
 }
 
 logger = logging.getLogger(__name__)
+
+# The activations the stock chain serves (_SUPPORTED_FP4_ACTIVATIONS of
+# fused_experts_none_to_flashinfer_trtllm_fp4)
+FP4_ACTIVATIONS = frozenset({"silu", "relu2", "gelu", "situ"})
 
 # The widest step the kernels serve, importable without the kernel directory
 MAX_ROWS = 32
@@ -296,9 +342,178 @@ class Bound(msgspec.Struct):
         return rows in self.widths
 
 
+def _flashinfer_trtllm():
+    """SGLang's FlashInfer TRT-LLM MoE runner module. The stock chain resolves its
+    helpers there at call time, and so does the slot (patches included)."""
+    # The quantization package first: the reverse order is a circular import on CUDA.
+    importlib.import_module("sglang.srt.layers.quantization.minimax_m3_nvfp4")
+    return importlib.import_module("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm")
+
+
+def _overridden(obj, cls, names) -> list[str]:
+    return [
+        f"{type(obj).__name__}.{name} replaces {cls.__name__}.{name}"
+        for name in names
+        if getattr(type(obj), name, None) is not getattr(cls, name)
+        or name in getattr(obj, "__dict__", {})
+    ]
+
+
+def call_reason(module: torch.nn.Module) -> str:
+    """Why calling ``module`` would run more than its class's ``forward`` (hooks, a
+    compiled or replaced forward), "" when it would not: the slot calls the MoE's
+    pieces in place of ``mlp(x)``, so it would skip them."""
+    import torch.nn.modules.module as nn_module
+
+    if type(module).__call__ is not torch.nn.Module.__call__:
+        return f"{type(module).__name__} replaces __call__"
+    if (
+        "forward" in module.__dict__
+        or getattr(module, "_compiled_call_impl", None) is not None
+    ):
+        return "the module's forward is replaced or compiled"
+    if (
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or nn_module._global_forward_hooks
+        or nn_module._global_forward_pre_hooks
+        or nn_module._global_backward_hooks
+        or nn_module._global_backward_pre_hooks
+    ):
+        return (
+            "the module has forward or backward hooks, which the slot would skip "
+            "(--enable-layerwise-nvtx-marker and --debug-tensor-dump-output-folder "
+            "register them at load)"
+        )
+    return ""
+
+
+def chain_reasons(layer) -> list[str]:
+    """Why ``layer``'s MoE does not take the stock chain the slot replaces ([] when
+    it does): ``MiniMaxM3MoE.forward_normal`` over
+    ``FusedMoE.forward_deferred_finalize``, the packed NVFP4 experts on
+    ``MiniMaxM3Nvfp4MoE``'s TRT-LLM routed runner (per-token activations), its
+    weights unpadded, at EP 1.
+
+    Hooks on the MoE module count too (``call_reason``). The ones present here were
+    registered at load and are never removed, so with them the slot could only skip
+    them or fall back at every step; it serves no width instead:
+    ``--enable-layerwise-nvtx-marker`` and ``--debug-tensor-dump-output-folder`` do
+    not combine with it."""
+    fit = _flashinfer_trtllm()
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsFusedMoEMethod,
+    )
+    from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
+    from sglang.srt.models.minimax_m3 import MiniMaxM3MoE
+
+    mlp = layer.mlp
+    if not isinstance(mlp, MiniMaxM3MoE):
+        return [f"the MLP is {type(mlp).__name__}, not MiniMaxM3MoE"]
+    reasons = _overridden(
+        mlp, MiniMaxM3MoE, ("forward", "forward_normal", "_forward_router_experts")
+    )
+    if why := call_reason(mlp):
+        reasons.append(why)
+    if not mlp.supports_deferred_finalize:
+        reasons.append("the MoE does not defer its finalize")
+    experts = mlp.experts
+    if not isinstance(experts, FusedMoE):
+        return reasons + [f"the experts are {type(experts).__name__}, not FusedMoE"]
+    reasons += _overridden(
+        experts,
+        FusedMoE,
+        ("forward_deferred_finalize", "_dispatch_with_pre_quant", "run_moe_core"),
+    )
+    if not experts.supports_deferred_finalize:
+        reasons.append("the experts do not defer their finalize")
+    if experts.moe_ep_size != 1 or experts.num_local_experts != experts.num_experts:
+        reasons.append(
+            f"expert parallelism (EP {experts.moe_ep_size}, "
+            f"{experts.num_local_experts} of {experts.num_experts} experts local)"
+        )
+    method = experts.quant_method
+    if not isinstance(method, CompressedTensorsFusedMoEMethod):
+        reasons.append(
+            f"the experts run on {type(method).__name__}, not "
+            "CompressedTensorsFusedMoEMethod"
+        )
+    else:
+        reasons += _overridden(method, CompressedTensorsFusedMoEMethod, ("apply",))
+    scheme = getattr(experts, "scheme", None)
+    if not isinstance(scheme, MiniMaxM3Nvfp4MoE):
+        return reasons + [
+            f"the experts' scheme is {type(scheme).__name__}, not MiniMaxM3Nvfp4MoE"
+        ]
+    reasons += _overridden(scheme, MiniMaxM3Nvfp4MoE, ("apply_weights",))
+    if (
+        getattr(scheme, "requantizes_experts", False)
+        or scheme.use_marlin
+        or not scheme.use_flashinfer_trtllm
+        or scheme.use_mega_moe_prefill
+    ):
+        reasons.append(
+            "the NVFP4 experts do not run on the TRT-LLM routed runner alone "
+            f"(use_flashinfer_trtllm {scheme.use_flashinfer_trtllm}, marlin "
+            f"{scheme.use_marlin}, MegaMoE prefill {scheme.use_mega_moe_prefill}, "
+            f"requantized {getattr(scheme, 'requantizes_experts', False)})"
+        )
+    runner = getattr(scheme, "runner", None)
+    if not isinstance(runner, MoeRunner):
+        reasons.append(f"the scheme's runner is {type(runner).__name__}")
+    else:
+        reasons += _overridden(runner, MoeRunner, ("run",))
+        routed = fit.fused_experts_none_to_flashinfer_trtllm_routed
+        if runner.lora_enabled or runner.fused_func is not routed:
+            reasons.append(
+                "the runner does not run fused_experts_none_to_flashinfer_trtllm_routed"
+            )
+        if runner.config.activation not in FP4_ACTIVATIONS:
+            reasons.append(f"the activation {runner.config.activation!r}")
+    hidden = experts.hidden_size
+    if (
+        experts.w13_weight.shape[-1] * 2 != hidden
+        or experts.w2_weight.shape[-2] != hidden
+    ):
+        reasons.append(
+            f"the experts' weights {tuple(experts.w13_weight.shape)} / "
+            f"{tuple(experts.w2_weight.shape)} are padded past hidden size {hidden}"
+        )
+    return reasons
+
+
+def _gather(obj) -> list:
+    """``obj`` from every TP rank, through the megakernel's startup gather."""
+    from sgl_nvidia_mega.minimax_m31.runtime.agree import gather_tp
+
+    return gather_tp(obj)
+
+
+def module_reason(bound: Optional[Bound], layer) -> str:
+    """The part of ``fallback_reason`` that holds whatever the step's input (the slot
+    is built, the layer's MoE is the module checked at build, unhooked, no a2a
+    backend): "" when it holds."""
+    from sglang.srt.models.minimax_m3 import get_moe_a2a_backend
+
+    if bound is None or not bound.widths:
+        return "the slot is not built"
+    mlp = layer.mlp
+    if bound.mlps.get(layer.layer_id) is not mlp:
+        return "the layer's MoE is not the module checked at build"
+    if why := call_reason(mlp):
+        return why
+    if not get_moe_a2a_backend().is_none():
+        return "the MoE a2a backend is set"
+    return ""
+
+
 def layer_reasons(layer) -> list[str]:
     """Why the kernels cannot run ``layer``'s routed experts ([] when they can), past
-    the chain ``moe_nofill.layer_reasons`` checks: the shapes, the routing and the
+    the chain ``chain_reasons`` checks: the shapes, the routing and the
     activation they hard-code, and the weight layout they read in place."""
     from sglang.srt.environ import envs
 
@@ -390,8 +605,6 @@ def build(model, widths: tuple[int, ...]) -> Bound:
     """The slot at every width of ``widths`` of at most 32 rows when every rank finds
     the chain and the shapes on every MoE layer of ``model`` and compiles the kernels,
     else at none; a collective on the TP group."""
-    from sgl_nvidia_mega.minimax_m31.moe import moe_nofill
-
     m = model.model
     layers = [m.layers[i] for i in range(m.start_layer, m.end_layer)]
     moe = [layer for layer in layers if layer.is_layer_sparse]
@@ -405,7 +618,7 @@ def build(model, widths: tuple[int, ...]) -> Bound:
         if not moe:
             reasons.append("the model has no MoE layer")
         for layer in moe:
-            why = moe_nofill.layer_reasons(layer)
+            why = chain_reasons(layer)
             # the shape checks read the chain the first ones establish
             why = why or layer_reasons(layer)
             reasons += [f"layer {layer.layer_id}: {r}" for r in why]
@@ -420,7 +633,7 @@ def build(model, widths: tuple[int, ...]) -> Bound:
         reasons.append(f"{type(e).__name__}: {e}")
     failed = [
         f"rank {rank}: {why}"
-        for rank, rank_reasons in enumerate(moe_nofill._gather(reasons))
+        for rank, rank_reasons in enumerate(_gather(reasons))
         for why in rank_reasons
     ]
     if failed:
@@ -488,9 +701,7 @@ def fallback_reason(bound: Optional[Bound], layer, x) -> str:
     it): host state only, alike on every rank."""
     from sglang.srt.models.minimax_m3 import get_forward
 
-    from sgl_nvidia_mega.minimax_m31.moe import moe_nofill
-
-    if why := moe_nofill.step_reason(bound, layer):
+    if why := module_reason(bound, layer):
         return why
     routed = bound.routed.get(layer.layer_id)
     if routed is None:
