@@ -95,6 +95,7 @@ SGLANG_READS = {
         "adjust",
         "greedy_accept",
         "commit_block",
+        "draft_graph_tail_hook",
     ),
     "srt/layers/dp_attention.py": ("require_mlp_sync",),
     "srt/lora/layers.py": ("unwrap_lora_layer",),
@@ -107,7 +108,10 @@ SGLANG_READS = {
         "enable_num_token_non_padded",
     ),
     "srt/model_executor/forward_mode.py": ("CaptureHiddenMode", "ForwardMode"),
-    "srt/model_executor/model_runner.py": ("req_to_token_pool",),
+    "srt/model_executor/model_runner.py": (
+        "req_to_token_pool",
+        "decode_cuda_graph_runner",
+    ),
     "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec"),
     "srt/environ.py": ("envs", "SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER"),
     "srt/arg_groups/fields/*.py": (
@@ -116,7 +120,10 @@ SGLANG_READS = {
         "speculative_use_block_verification",
         "speculative_domino_candidate_pool_size",
     ),
-    "srt/model_executor/runner/decode_cuda_graph_runner.py": ('"forward_embed"',),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": (
+        '"forward_embed"',
+        "buffers",
+    ),
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
     "srt/speculative/dflash_utils.py": ("pure_draft_prefix_len",),
     "srt/speculative/dflash_worker_v2.py": (
@@ -248,8 +255,6 @@ class K31DFlashRuntime:
         | (DFLASH_POOL_HEAD_BINDINGS if _SERVES_POOL_HEAD else frozenset())
     )
     guards = DFLASH_GUARDS
-    # SGLang's DFlashRuntime member: no draft graph tail hook of its own.
-    draft_graph_tail_hook = None
 
     def __init__(self, binding: Any, built: Any) -> None:
         pull = binding.pull
@@ -305,6 +310,8 @@ class K31DFlashRuntime:
             "captures one for a selector or corrector draft)"
         )
         self._declined = set()
+        # Batch sizes whose draft graph writes the verify block (draft_graph_tail_hook).
+        self._draft_tokens_in_graph: set = set()
         # Why SGLang's sampled accept served a batch the megakernel's was built for, logged once each.
         self._sampled_declined: set = set()
         # SGLang sets a batch's decode-graph flag only under MLP sync.
@@ -786,7 +793,39 @@ class K31DFlashRuntime:
                 torch.empty((cap, block), dtype=torch.long, device=device),
                 torch.empty((cap,), dtype=torch.int32, device="cpu"),
             )
-        return tuple(buf[:bs] for buf in bufs)
+        out = [buf[:bs] for buf in bufs]
+        if bs in self._draft_tokens_in_graph:
+            out[3] = self._verify_block_buffer(bs)
+        return tuple(out)
+
+    def _verify_block_buffer(self, bs: int) -> Optional[torch.Tensor]:
+        """The verify graph's input_ids buffer as [bs, block], or None (no verify graph)."""
+        runner = self._target_worker.model_runner.decode_cuda_graph_runner
+        block_size = int(self.block_size)
+        if runner is None or runner.buffers.input_ids.shape[0] < bs * block_size:
+            return None
+        return runner.buffers.input_ids[: bs * block_size].view(bs, block_size)
+
+    def draft_graph_tail_hook(self, runner, out, forward_batch, num_tokens) -> None:
+        """Captured at the end of each draft graph, after the sampler's: writes the verify
+        block [bonus, draft tokens] into the verify graph's input_ids buffer, which the
+        round then uses as its draft_tokens."""
+        del runner, out
+        block_size = int(self.block_size)
+        bs = num_tokens // block_size
+        dst = self._verify_block_buffer(bs)
+        if dst is None:
+            return
+        bonus = forward_batch.input_ids.view(bs, block_size)[:, 0]
+        draft_next = (
+            self._draft_sampler().out[: bs * (block_size - 1)].view(bs, block_size - 1)
+        )
+        if not try_small_copy([dst[:, 0], dst[:, 1:]], [bonus, draft_next]):
+            dst[:, 0].copy_(bonus)
+            dst[:, 1:].copy_(draft_next)
+        if not self._draft_tokens_in_graph and self._target_tp_rank == 0:
+            logger.info("DFLASH draft graph writes the verify block in place")
+        self._draft_tokens_in_graph.add(bs)
 
     def _scaled(self, embedding: torch.Tensor) -> torch.Tensor:
         if self._noise_embed_scale != 1.0:
@@ -953,6 +992,8 @@ class K31DFlashRuntime:
         selector_sample = (
             (sampler.candidate_out[:bs], sampler.q_out[:bs]) if sampled else None
         )
+        if bs in self._draft_tokens_in_graph:
+            return selector_sample  # the draft graph wrote the verify block
         draft_tokens, block_ids = block.draft_tokens, block.block_ids
         # try_small_copy declines what it cannot copy in one launch.
         if not (

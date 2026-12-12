@@ -560,6 +560,32 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 torch.zeros(self.BLOCK + 1, dtype=torch.long)
             )
 
+    def test_the_draft_graph_writes_the_verify_block_in_place(self):
+        # The draft graph's tail hook writes [bonus, the draft's tokens] into the verify
+        # graph's input_ids buffer; the round's draft_tokens is that buffer, no eager copy.
+        if "draft_sampler" not in self.bindings:
+            self.skipTest(
+                "this SGLang binds no draft sampler (the worker installs no tail hook)"
+            )
+        verify_ids = torch.full((32,), -1, dtype=torch.int64)
+        self.bindings[
+            "target_worker"
+        ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
+            buffers=types.SimpleNamespace(input_ids=verify_ids)
+        )
+        runtime = self._runtime()
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1)])
+        runtime.draft_graph_tail_hook(
+            None, None, types.SimpleNamespace(input_ids=ids.flatten()), self.BLOCK
+        )
+        out = self.bindings["draft_sampler"].out
+        want = [5] + out[: self.BLOCK - 1].tolist()
+        self.assertEqual(verify_ids[: self.BLOCK].tolist(), want)
+        self.assertEqual(runtime._draft_tokens_in_graph, {1})
+        draft_tokens = runtime._block_buffers(1)[3]
+        self.assertEqual(draft_tokens.data_ptr(), verify_ids.data_ptr())
+        self.assertEqual(tuple(draft_tokens.shape), (1, self.BLOCK))
+
     def test_a_sampled_round_runs_the_measured_order(self):
         runtime = self._runtime()
         del self.calls[:]
