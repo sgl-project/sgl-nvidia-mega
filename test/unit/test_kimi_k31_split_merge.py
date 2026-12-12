@@ -328,6 +328,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             # no corrector draft (K31DFlashRuntimeCorrector binds one)
             "corrector": None,
             "corrector_context": None,
+            # the corrector's sampler, which the runtime may give the MK pool head
+            "corrector_sampler": None,
         }
         self.graphs = graphs = types.SimpleNamespace(
             graph=types.SimpleNamespace(
@@ -1807,3 +1809,51 @@ class K31DcpQueryGather(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state.comm_buff.item(), 0)  # the padding heads start zero
         self.assertEqual(made[-1], (_CP_MAX_ROWS, 128 * 576 // 2))
+
+
+class K31CorrectorPoolReference(unittest.TestCase):
+    """The per-shard pool (kimi_k31/draft/pool_reference.py) against SGLang's
+    full-gather pool: the same id set and the same slot scores at every id."""
+
+    def _sglang(self, full, k):
+        ids = torch.topk(full.amax(dim=1), k=k, dim=-1, sorted=False).indices
+        scores = torch.gather(full, 2, ids[:, None, :].expand(-1, full.shape[1], -1))
+        return ids, scores
+
+    def _check(self, full, widths, k):
+        from sgl_nvidia_mega.kimi_k31.draft.pool_reference import pool_from_shards
+
+        shards = list(torch.split(full, widths, dim=-1))
+        ids, scores = pool_from_shards(shards, k)
+        ref_ids, ref_scores = self._sglang(full.float(), k)
+        for b in range(full.shape[0]):
+            order = torch.argsort(ref_ids[b])
+            self.assertTrue(torch.equal(ids[b], ref_ids[b][order]))
+            self.assertTrue(torch.equal(scores[b], ref_scores[b][:, order]))
+        self.assertTrue(torch.all(ids[:, 1:] > ids[:, :-1]))
+
+    def test_tp16_shards_bf16(self):
+        torch.manual_seed(0)
+        full = torch.randn(2, 7, 16 * 640).to(torch.bfloat16)  # bf16: many exact ties
+        # without boundary ties the set is unique; force a clean boundary per batch
+        self._check_unique_boundary(full, [640] * 16, 256)
+
+    def _check_unique_boundary(self, full, widths, k):
+        score = full.float().amax(dim=1)
+        top = score.topk(k + 1).values
+        if torch.any(top[:, k - 1] == top[:, k]):
+            full = full.float() + torch.arange(full.shape[-1]) * 1e-6  # break ties
+        self._check(full, widths, k)
+
+    def test_uneven_shards_and_small_k(self):
+        torch.manual_seed(1)
+        full = torch.randn(1, 3, 1000)
+        self._check(full, [300, 300, 250, 150], 7)
+
+    def test_boundary_ties_go_to_the_smallest_ids(self):
+        from sgl_nvidia_mega.kimi_k31.draft.pool_reference import pool_from_shards
+
+        full = torch.zeros(1, 2, 12)
+        full[0, 0, 3] = 5.0  # the clear winner; then 11 tied zeros for 3 places
+        ids, _ = pool_from_shards(list(torch.split(full, [4, 4, 4], dim=-1)), 4)
+        self.assertEqual(ids[0].tolist(), [0, 1, 2, 3])
