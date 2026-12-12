@@ -208,30 +208,19 @@ SGLANG_READS = {
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
     # sgl-project/sglang#55052 reads the a2a backend resolved for the model, the same one on the target.
-    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": (
-        "db9f516620b93c18",
-        "34ac56b81a5b2309",
-        # sgl-project/sglang#55423 (MegaMoE branch only, which the spec excludes)
-        "b33b2e5601e97f2b",
-    ),
+    # sgl-project/sglang#55423 (MegaMoE branch only, which the spec excludes)
+    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": "b33b2e5601e97f2b",
     # sgl-project/sglang#51596 overlaps the routed input's quantize with the router
-    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": (
-        "1a64464f8e449287",
-        "52fb1eb9769989e7",
-    ),
-    "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_router_experts": (
-        "411b6f22751cf714",
-        "dd78b9f69260d2da",
-    ),
+    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": "52fb1eb9769989e7",
+    "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_router_experts": "dd78b9f69260d2da",
     "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_shared_experts": "ea4847bab4f90d8a",
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_deferred_finalize": (
         "af4b474cbaf33493"
     ),
+    # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1 on ROCm
+    # passes)
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
-        "dcdefc28cf643081",
-        # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1
-        # on ROCm passes)
-        "066065864dbe2a0b",
+        "066065864dbe2a0b"
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.run_moe_core": "7791bbcf5a6441c8",
     "srt/layers/quantization/compressed_tensors/compressed_tensors.py:"
@@ -240,19 +229,13 @@ SGLANG_MIRRORS = {
         "022f63bb0f5b24b8"
     ),
     # sgl-project/sglang#47588 passes a permute platform that only the SAIL backend sets.
-    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": (
-        "23230fc181ea929e",
-        "53b7c5006253cdba",
-    ),
+    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": "53b7c5006253cdba",
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
     # path too; the routed-top-k path the slot follows already passed it
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "0dfa54f6aadafdb9",
-        "96b22ce858ed7e46",
-    ),
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "96b22ce858ed7e46",
 }
 
 logger = logging.getLogger(__name__)

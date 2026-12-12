@@ -179,13 +179,13 @@ def questions(n: int) -> list:
     return rows
 
 
-def chat(url: str, text: str, max_tokens: int) -> str:
+def chat(url: str, text: str, max_tokens: int, temperature: float = 0) -> str:
     r = requests.post(
         url + "/v1/chat/completions",
         json={
             "model": "default",
             "messages": [{"role": "user", "content": text}],
-            "temperature": 0,
+            "temperature": temperature,
             "max_tokens": max_tokens,
         },
         timeout=900,

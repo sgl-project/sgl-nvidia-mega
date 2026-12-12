@@ -91,42 +91,12 @@ SGLANG_READS = {
     ),
 }
 
-# The SGLang code a step stands in for, by the digest of its code
-# (test/unit/test_contract.py recomputes them on the installed SGLang): the hook's call
-# with its buffers; the stock block the step replaces (base logits, then the Markov
-# block, its per-step bias, sample and token sync, and the noise counter's advance); and
-# the partial kernel whose Philox draw and selection keys the chain reproduces
-SGLANG_MIRRORS = {
-    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy": (
-        "c4c795cadf9d1e69"
-    ),
-    # sgl-project/sglang#52593: the base logits run in the draft's resolved TP
-    # layout, a no-op context without attention DP or context parallelism, which
-    # the spec refuses
-    "srt/speculative/dspark_components/dspark_draft_sampler.py:"
-    "DsparkDraftSampler._markov_block": ("043aea5cbc7f483a", "547b47e00faa8479"),
-    "srt/models/dspark.py:DSparkDraftMixin.compute_base_logits": "151cd4b4e14a868b",
-    "srt/speculative/dspark_components/dspark_draft.py:draft_markov_block": (
-        "c769d1e609a182fe",
-        "f2374c9c9bac3cf1",
-    ),
-    # sgl-project/sglang#51298, #51236, #50187 add step softcap, vocab limit,
-    # logits activation and folded-bias paths (all None on VanillaMarkov, which the chain serves).
-    # sgl-project/sglang#53303 adds an SM120 fold; VanillaMarkov.fold_gemv is None.
-    "srt/speculative/dspark_components/dspark_draft.py:_draft_step": (
-        "27fc59a8d7a008e1",
-        "53062d9843686ab7",
-    ),
-    "kernels/ops/speculative/dspark/markov_sample.py:_markov_sample_partial_kernel": (
-        "f737cbcf38bd8cd2"
-    ),
-}
-
 # Test only: inside each captured proposal, also run SGLang's own base logits + Markov
 # block on the same inputs into scratch buffers and count the tokens and kept logits
 # that differ, with the kept logits' differences in BF16 ulps; every rank logs the
-# counts every 30 s
-PARITY = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_MARKOV_PARITY", "0") == "1"
+# counts every 30 s (parity_message), which test/e2e/test_minimax_m31_parity.py reads
+PARITY_ENV = "SGLANG_NVIDIA_MEGAKERNEL_MARKOV_PARITY"
+PARITY = os.environ.get(PARITY_ENV, "0") == "1"
 
 # The chain serves at most MAX_REQUESTS requests (the megakernel's coverage); wider draft
 # steps keep SGLang's proposal.
@@ -144,6 +114,7 @@ def head_reason(lm, *, gamma: int, world: int) -> str:
         return "the draft has no Markov head"
     if type(head) is not VanillaMarkov:
         # the chain computes VanillaMarkov's bias: markov_w2 . markov_w1[previous]
+        # (its step softcap, vocab limit, logits activation and folds are None)
         return f"a {type(head).__name__} Markov head (needs VanillaMarkov)"
     if head.markov_w2.weight.dtype != torch.bfloat16:
         # SGLang's FP32 bias path rounds differently from the kernel's BF16 table
@@ -248,6 +219,8 @@ class DraftLmHead:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from sglang.srt.models.dspark import project_through_lm_head
 
+        # SGLang computes the base logits under draft_tp_context, a null context
+        # without DP attention or context parallelism (the spec refuses both)
         return project_through_lm_head(x, self.lm_head)
 
 
