@@ -75,18 +75,10 @@ SGLANG_READS = {
         "_resolve_tactic",
         "_run_tgv",
     ),
-    "srt/models/qwen3_5.py": (
-        "_forward_input_proj",
-        "_fused_in_proj_weight",
-        "_fused_in_proj_qkvz_width",
-    ),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/models/qwen2_moe.py": (
         "can_run_silu_fp4_quant_fusion",
         "silu_and_mul_fp4_quant",
-        "gate_up_proj",
-        "down_proj",
-        "act_fn",
     ),
     "srt/layers/logits_processor.py": (
         "LogitsProcessor",
@@ -102,59 +94,19 @@ SGLANG_READS = {
         "flydsl_hc_mix_supported",
         "fused_hc_mix",
         "fused_hc_mix_supported",
-        "_flydsl_mix_ok",
         "_fused_hc_ok",
-        "_jit_mix_ok",
-        "_mix_up_weight_padded",
-        "_gate_stream",
-        "hc_norm",
         "hc_count",
         "hidden_size",
-        "params_dtype",
         "input_mix_weight_down",
         "input_mix_weight_up",
-        "block_inject_weight",
         "hc_lowrank",
         "hc_per_branch_norm",
     ),
     "kernels/ops/gemm/hc_mix_splitk.py": ("hc_mix", "permute_pad_up_weight"),
     "kernels/ops/elementwise/hc_combine_decode.py": ("hc_combine_gate",),
-    "srt/models/qwen4_exp.py": (
-        "_add_ple_embedding",
-        "_hc_norms",
-        "attn_input",
-        "ffn_input",
-        "ple",
-        "attn_hyper_connection",
-        "mlp_hyper_connection",
-    ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member", "set_member"),
 }
 
-# What in_proj, mlp, logits_processor, gated_mix, attn_mix, ffn_mix and MixStreams mirror;
-# _pinned_mix_compute mirrors GatedResidual.__init__'s nested _mix_compute.
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet._forward_input_proj": (
-        "5269f43d28e6f303",
-        # sgl-project/sglang#55193: a row-major GEMM on gfx950 only; CUDA is unchanged
-        "b1f9dcacdb758eca",
-    ),
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
-    "srt/layers/logits_processor.py:LogitsProcessor._compute_lm_head": (
-        "b4fe8c96270053f7",
-        "d6485ed1c8a88abe",
-        "c29d4961b4727ff4",
-        # sgl-project/sglang#56465: the mm out-dtype test moved to a helper (same test)
-        "4c0f2bea04efcc36",
-    ),
-    "srt/layers/hyperconnection.py:GatedResidual.mix": (
-        "0c29cc57ab308f11",
-        # sgl-project/sglang#55191: a BLAS prefill mix on HIP only; CUDA is unchanged
-        "b51dc73d657abe29",
-    ),
-    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "c7b8a9994049394f",
-    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "72f0a0d8ae06d42a",
-    "srt/models/qwen4_exp.py:_MixStreams.__call__": "ce8ab88fd77307b5",
-}
 
 FILE_ENV = "SGLANG_BF16_GEMM_PIN_FILE"
 SHA256_ENV = "SGLANG_BF16_GEMM_PIN_FILE_SHA256"
@@ -448,17 +400,19 @@ def in_proj(gdn, x: torch.Tensor):
     """``gdn._forward_input_proj(x)``, its packed (qkvz | ba) GEMM on the pinned kernel
     or the SM107 small-M route where one serves (the CUDA branch that runs it through
     ``bf16_gemm_dispatch``)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if (
         routed()
-        and gdn._fused_in_proj_weight is not None
+        and member(gdn, "gdn.fused_in_proj_weight") is not None
         and x.dtype == torch.bfloat16
         and x.shape[0] <= _PACKED_IN_PROJ_MAX_ROWS
     ):
-        out = _dispatch(x, gdn._fused_in_proj_weight)
+        out = _dispatch(x, member(gdn, "gdn.fused_in_proj_weight"))
         if out is not None:
-            split = gdn._fused_in_proj_qkvz_width
+            split = member(gdn, "gdn.fused_in_proj_qkvz_width")
             return out[:, :split], out[:, split:]
-    return gdn._forward_input_proj(x)
+    return member(gdn, "gdn.forward_input_proj")(x)
 
 
 def build(model, call_sites: dict) -> str:
@@ -499,16 +453,19 @@ def build(model, call_sites: dict) -> str:
 
 def mlp(module, x: torch.Tensor) -> torch.Tensor:
     """``Qwen2MoeMLP.forward`` (a shared expert), its projections through ``linear``."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.models.qwen2_moe import (
         can_run_silu_fp4_quant_fusion,
         silu_and_mul_fp4_quant,
     )
 
-    gate_up = linear(module.gate_up_proj, x)
+    gate_up = linear(member(module, "mlp.gate_up_proj"), x)
     if can_run_silu_fp4_quant_fusion(module, gate_up):
-        x, _ = module.down_proj(silu_and_mul_fp4_quant(module, gate_up))
+        x, _ = member(module, "mlp.down_proj")(silu_and_mul_fp4_quant(module, gate_up))
         return x
-    return linear(module.down_proj, module.act_fn(gate_up))
+    return linear(
+        member(module, "mlp.down_proj"), member(module, "mlp.act_fn")(gate_up)
+    )
 
 
 def _lm_head_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -634,6 +591,8 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
     """``gr.mix(hyper_input, prepared_norm=...)`` (an HC read, ``GatedResidual``);
     with the pins routed and gr's mix shapes in the table, the source's pinned
     _mix_compute where SGLang's mix runs _mix_compute."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member, set_member
+
     from sgl_nvidia_mega.qwen3_8.runtime import hc_mix_tuned
 
     # slot hc: the source's row-aware HC mix tactics serve its split-K mix rows (<= 32;
@@ -642,11 +601,11 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
         hyper_input.is_cuda
         and hyper_input.dtype in (torch.bfloat16, torch.float16)
         and 0 < hyper_input.shape[0] <= hc_mix_tuned.MAX_ROWS
-        and gr._jit_mix_ok
+        and member(gr, "hc.jit_mix_ok")
         and hc_mix_tuned.enabled()
     )
     if not (tuned or (_routed and _mix_gemms_pinned(gr))):
-        return gr.mix(hyper_input, prepared_norm=prepared_norm)
+        return member(gr, "hc.mix")(hyper_input, prepared_norm=prepared_norm)
     from sglang.srt.layers.hyperconnection import (
         flydsl_hc_mix_supported,
         fused_hc_mix,
@@ -659,23 +618,30 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
         and flydsl_hc_mix_supported(hyper_input, True)
     ):
         # This path's prepared norm is FP32 sum-of-squares, not normalized rows.
-        return gr.mix(hyper_input, prepared_norm=prepared_norm)
-    assert hyper_input.shape[-1] == gr.hc_count * gr.hidden_size
+        return member(gr, "hc.mix")(hyper_input, prepared_norm=prepared_norm)
+    assert hyper_input.shape[-1] == member(gr, "hc.hc_count") * member(
+        gr, "hc.hidden_size"
+    )
     if hyper_input.shape[0] == 0:
-        return gr.mix(hyper_input, prepared_norm=prepared_norm)
+        return member(gr, "hc.mix")(hyper_input, prepared_norm=prepared_norm)
     if prepared_norm is not None:
-        assert gr.config.hc_per_branch_norm
+        assert member(gr, "hc.config").hc_per_branch_norm
         assert prepared_norm.shape == hyper_input.shape
         hyper_input_normed = prepared_norm
-    elif gr.config.hc_per_branch_norm:
-        hyper_input_normed = gr.hc_norm(hyper_input)
+    elif member(gr, "hc.config").hc_per_branch_norm:
+        hyper_input_normed = member(gr, "hc.hc_norm")(hyper_input)
     else:
-        hyper_input_normed = gr.hc_norm(
-            hyper_input.unflatten(-1, (gr.hc_count, gr.hidden_size))
+        hyper_input_normed = member(gr, "hc.hc_norm")(
+            hyper_input.unflatten(
+                -1, (member(gr, "hc.hc_count"), member(gr, "hc.hidden_size"))
+            )
         ).flatten(-2)
-    down, up = gr.input_mix_weight_down.weight, gr.input_mix_weight_up.weight
+    down, up = (
+        member(gr, "hc.input_mix_weight_down").weight,
+        member(gr, "hc.input_mix_weight_up").weight,
+    )
     if (
-        gr._jit_mix_ok
+        member(gr, "hc.jit_mix_ok")
         and hyper_input_normed.is_cuda
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and hyper_input_normed.shape[0] <= (hc_mix_tuned.MAX_ROWS if tuned else 24)
@@ -687,27 +653,41 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
 
         if tuned:
             hc_mix = hc_mix_tuned.hc_mix
-        if gr._mix_up_weight_padded is None:
-            gr._mix_up_weight_padded = permute_pad_up_weight(up, gr.hc_count)
+        if member(gr, "hc.mix_up_weight_padded") is None:
+            set_member(
+                gr,
+                "hc.mix_up_weight_padded",
+                permute_pad_up_weight(up, member(gr, "hc.hc_count")),
+            )
         mixed_input = hc_mix(
             hyper_input_normed,
             down.data,
-            gr._mix_up_weight_padded,
-            gr.hc_count,
-            gr.hidden_size,
-        ).to(gr.params_dtype)
-    elif flydsl_hc_mix_supported(hyper_input_normed, gr._flydsl_mix_ok()):
-        return gr.mix(hyper_input, prepared_norm=prepared_norm)  # ROCm only
+            member(gr, "hc.mix_up_weight_padded"),
+            member(gr, "hc.hc_count"),
+            member(gr, "hc.hidden_size"),
+        ).to(member(gr, "hc.params_dtype"))
+    elif flydsl_hc_mix_supported(hyper_input_normed, member(gr, "hc.flydsl_mix_ok")()):
+        return member(gr, "hc.mix")(
+            hyper_input, prepared_norm=prepared_norm
+        )  # ROCm only
     elif fused_hc_mix_supported(hyper_input_normed, down, up):
         mixed_input = fused_hc_mix(
-            hyper_input_normed, down, up, gr.hc_count, gr.hidden_size
-        ).to(gr.params_dtype)
+            hyper_input_normed,
+            down,
+            up,
+            member(gr, "hc.hc_count"),
+            member(gr, "hc.hidden_size"),
+        ).to(member(gr, "hc.params_dtype"))
     else:
         mixed_input = _pinned_mix_compute()(
-            hyper_input_normed, down, up, gr.hc_count, gr.hidden_size
-        ).to(gr.params_dtype)
+            hyper_input_normed,
+            down,
+            up,
+            member(gr, "hc.hc_count"),
+            member(gr, "hc.hidden_size"),
+        ).to(member(gr, "hc.params_dtype"))
     partials = None
-    stream = gr._gate_stream
+    stream = member(gr, "hc.gate_stream")
     if (
         stream is not None
         and hyper_input.shape[0] == 1
@@ -719,7 +699,7 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             partials = hc_combine_gate(
-                hyper_input_normed, gr.block_inject_weight.weight
+                hyper_input_normed, member(gr, "hc.block_inject_weight").weight
             )
         hyper_input_normed.record_stream(stream)
     return mixed_input, (hyper_input, hyper_input_normed, partials)
@@ -727,24 +707,37 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
 
 def attn_mix(layer, residual: torch.Tensor):
     """``layer._attn_mix(residual)``, through ``gated_mix`` with the pins routed."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if not _routed:
-        return layer._attn_mix(residual)
-    if layer.ple is not None:
-        residual = layer._add_ple_embedding(residual)
+        return member(layer, "extension.attn_mix")(residual)
+    if member(layer, "extension.ple") is not None:
+        residual = member(layer, "extension.add_ple_embedding")(residual)
     prepared_norm = (
-        layer._hc_norms.attn_input
-        if layer._hc_norms is not None and layer.ple is None
+        member(member(layer, "extension.hc_norms_state"), "hc_norms.attn_input")
+        if member(layer, "extension.hc_norms_state") is not None
+        and member(layer, "extension.ple") is None
         else None
     )
-    return gated_mix(layer.attn_hyper_connection, residual, prepared_norm)
+    return gated_mix(
+        member(layer, "extension.attn_hyper_connection"), residual, prepared_norm
+    )
 
 
 def ffn_mix(layer, residual: torch.Tensor):
     """``layer._ffn_mix(residual)``, through ``gated_mix`` with the pins routed."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if not _routed:
-        return layer._ffn_mix(residual)
-    prepared_norm = layer._hc_norms.ffn_input if layer._hc_norms is not None else None
-    return gated_mix(layer.mlp_hyper_connection, residual, prepared_norm)
+        return member(layer, "extension.ffn_mix")(residual)
+    prepared_norm = (
+        member(member(layer, "extension.hc_norms_state"), "hc_norms.ffn_input")
+        if member(layer, "extension.hc_norms_state") is not None
+        else None
+    )
+    return gated_mix(
+        member(layer, "extension.mlp_hyper_connection"), residual, prepared_norm
+    )
 
 
 class MixStreams:

@@ -145,6 +145,13 @@ the installed SGLang:
   it.
 - A DFlash runtime lists the worker names it binds in `DFLASH_BINDINGS`, which
   SGLang's binding must provide, and sets `DFLASH_GUARDS = {}`.
+- The Qwen3.5 and Qwen3.8 steps read the members of SGLang's Qwen classes by key,
+  `member(obj, "key")` from SGLang's
+  `python/sglang/srt/kernel_plugins/nvidia/qwen_binding.py`, whose `BINDINGS` must
+  name every key. Their steps split SGLang methods to insert slots, so they keep no
+  `SGLANG_MIRRORS`: the CPU step tests (`test_qwen3_5_steps.py`,
+  `test_qwen3_8_steps.py`) run SGLang's own methods beside them, and the GPU parity
+  tests compare them bit for bit.
 - CI runs these checks against SGLang `main`, so a change that needs a new
   SGLang binding merges after the SGLang PR.
 

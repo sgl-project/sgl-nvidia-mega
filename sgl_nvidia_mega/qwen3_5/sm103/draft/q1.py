@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adapted from SGLang's python/sglang/srt/layers/attention/trtllm_mha_backend.py (branch
 # nvidia/qwen35-agentx-gb300): the SKV2-Q1 arm of TRTLLMHAAttnBackend._run_fixed_q_len_decode,
-# _run_q1 and the _q1_enabled check, with _get_bmm_scales, _reshape_paged_kv_cache
-# and SGLang's paged_kv_view (srt/mem_cache/layout/paged_view.py).
+# _run_q1 and the _q1_enabled check, with _get_bmm_scales and _reshape_paged_kv_cache.
 """The MTP draft's q1 decode attention on SKV2-Q1 (``q1_kernel``): FP8 paged KV,
 trtllm-gen's KV split (one CTA per SM, contiguous 256-token steps) and its rounding
 points, the CTAs merged in fp32 by a small Triton kernel. Only the fp32 association
@@ -27,8 +26,9 @@ import torch
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/ops/attention/utils.py": ("canonicalize_stride",),
+    "srt/mem_cache/layout/paged_view.py": ("paged_kv_view",),
     "srt/environ.py": ("envs", "SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR"),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "AttnStepMetadata",
         "KvPoolBuffers",
         "page_table",
@@ -39,15 +39,6 @@ SGLANG_READS = {
     ),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang); SGLang branch
-# nvidia/qwen35-agentx-gb300 has the same digests
-SGLANG_MIRRORS = {
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "90a1387e8f561611",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._reshape_paged_kv_cache": "53ae20937769b99a",
-    "srt/mem_cache/layout/paged_view.py:paged_kv_view": "e73ce9ff261c4a9b",
-    "srt/mem_cache/layout/paged_view.py:paged_view": "5fd2565ec50e2620",
-}
 
 PAGE_SIZE = 64
 HEAD_DIM = 256
@@ -82,32 +73,6 @@ def max_context_len_bound(page_table: torch.Tensor, page_size: int = PAGE_SIZE) 
     return int(page_table.shape[1]) * page_size
 
 
-def paged_view(flat: torch.Tensor, page_size: int) -> torch.Tensor:
-    """SGLang's ``paged_view``: ``[slots, ...]`` -> ``[slots // page_size, page_size,
-    ...]`` from the buffer's own strides."""
-    num_slots = int(flat.shape[0])
-    assert num_slots % page_size == 0, (num_slots, page_size)
-    slot_stride = flat.stride(0)
-    return flat.as_strided(
-        (num_slots // page_size, page_size, *flat.shape[1:]),
-        (slot_stride * page_size, slot_stride, *flat.stride()[1:]),
-    )
-
-
-def paged_kv_view(
-    buf: torch.Tensor, page_size: int, head_num: int, head_dim: int
-) -> torch.Tensor:
-    """SGLang's ``paged_kv_view``: an MHA pool buffer (slot-major or HND) as
-    ``[num_pages, page_size, head_num, head_dim]``."""
-    if buf.dim() <= 3:
-        return paged_view(buf.view(buf.shape[0], head_num, head_dim), page_size)
-    assert tuple(buf.shape[1:]) == (head_num, page_size, head_dim), (
-        f"expected an HND buffer [pages, {head_num}, {page_size}, {head_dim}], "
-        f"got {tuple(buf.shape)}"
-    )
-    return buf.permute(0, 2, 1, 3)
-
-
 def paged_kv_cache(
     k_buffer: torch.Tensor,
     v_buffer: torch.Tensor,
@@ -120,6 +85,7 @@ def paged_kv_cache(
     ``[pages, heads, page_size, head_dim]`` views, a single head's stride made
     canonical."""
     from sglang.kernels.ops.attention.utils import canonicalize_stride
+    from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 
     k_cache = paged_kv_view(k_buffer, page_size, head_num, head_dim).permute(0, 2, 1, 3)
     v_cache = paged_kv_view(v_buffer, page_size, head_num, head_dim).permute(0, 2, 1, 3)

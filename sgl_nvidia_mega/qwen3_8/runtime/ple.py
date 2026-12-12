@@ -72,47 +72,17 @@ SGLANG_READS = {
         "_use_qwen4_varlen_prefill",
         "_shards_rows_over_cp",
         "Qwen4ExpPinnedHostEmbedding",
-        "_add_ple_embedding",
-        "_ple_forward_batch",
-        "_ple_batch",
         "ple",
         "has_ple",
-        "ple_ngram_size",
-        "ple_ngram_eos_token_id",
-        "start_prefetch",
         "forward_idle",
-        "_short_conv",
-        "_prefetch_stream",
         "_prefetch_state",
-        "_get_prefetch_buffer",
-        "_consume_prefetched_embeddings",
-        "_apply_ple_norm",
         "ple_embedding",
         "ngram_embedding",
-        "ngram_heads",
-        "gather_dp_tokens",
         "enable_ple_fusion",
-        "compute_ngram_ids",
-        "_prepare_embedding_lookup",
-        "_finish_embedding_lookup",
-        "key_proj",
-        "value_proj",
-        "norm_key",
-        "norm_query",
-        "norm_conv",
-        "conv1d",
-        "conv_channels",
-        "short_conv_dilation",
-        "short_conv_state_len",
         "hidden_size",
         "hc_count",
-        "layer_id",
-        "_file_prefetcher",
         "_stages_on_host",
-        "_block_d",
         '"weight_scale"',
-        "reduce",
-        "allocate_output",
         "ple_window_cache",
     ),
     "srt/layers/vocab_parallel_embedding.py": (
@@ -121,11 +91,7 @@ SGLANG_READS = {
         "org_vocab_start_index",
         "org_vocab_end_index",
     ),
-    "srt/mem_cache/ple_state_pool.py": (
-        "NGRAM_PART",
-        "SHORT_CONV_PART",
-        "context",
-    ),
+    "srt/mem_cache/ple_state_pool.py": ("NGRAM_PART", "SHORT_CONV_PART", "context"),
     "srt/mem_cache/kv/router.py": ("part_view", "wait_for_part", "read"),
     "srt/layers/attention/hybrid_attn_backend.py": ("forward_state_slots",),
     "srt/layers/attention/mamba/mamba2_metadata.py": ("working",),
@@ -166,41 +132,14 @@ SGLANG_READS = {
         "fused_qwen4_gate_value",
     ),
     "kernels/ops/mamba/qwen4_short_conv.py": ("can_fuse_qwen4_verify_conv",),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member", "set_member"),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:_prepare_ple_batch": "3dba351d882d47bc",
-    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._add_ple_embedding": "5e9187867c87d802",
-    # Before and after sglang#43048, whose sequence-parallel branch config_reasons refuses
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "29188f42635321ee",
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer._short_conv": "cfab796bac9d7505",
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.start_prefetch": "439fc52bdbea4660",
-    "srt/models/qwen4_exp.py:Qwen4ExpNGramEmbedding.forward": "655a10aade52c518",
-    "srt/models/qwen4_exp.py:Qwen4ExpNGramEmbedding._embed_ngram_ids": "6d557fdc52f6d0a9",
-    "srt/models/qwen4_exp.py:Qwen4ExpPinnedHostEmbedding.forward": "20c0ac5384c5bf8d",
-    # Before and after sglang#50318, whose host gather of a file table model_reasons refuses
-    "srt/models/qwen4_exp.py:Qwen4ExpPinnedHostEmbedding.gather": (
-        "d1b3188e18e1980e",
-        "326ba34843d749f7",
-        "d3b5355e9f11b512",
-    ),
-    "kernels/ops/mamba/qwen4_short_conv.py:fused_qwen4_verify_conv": "9efdf656b60253ae",
-}
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
 # contract test skips each, naming the change, only where the installed SGLang lacks it.
 SGLANG_REQUIRES = {
     "srt/models/qwen4_exp.py:_use_qwen4_varlen_prefill": "sglang#43032",
-    "srt/models/qwen4_exp.py:_prepare_ple_batch": (
-        "sglang#49309",
-        ("96091d8d8cb398c7", "22f0ccb94876ccb6"),
-    ),
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer._short_conv": (
-        "sglang#43032",
-        ("463d39a6efea82fc",),
-    ),
     "srt/models/qwen4_exp.py:_stages_on_host": "sglang#50318",
 }
 
@@ -336,13 +275,17 @@ def model_reasons(model) -> list[str]:
 def prepare(st, input_ids, *, options: Optional[Options] = None):
     """``_prepare_ple_batch(input_ids, st.fb, ngram_size=..., ngram_eos_token_id=...)``
     for the model's PLE (the caller checks ``has_ple``)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.models.qwen4_exp import _prepare_ple_batch
 
     m, fb = st.model, st.fb
     batch = None
     if options is not None and options.verify_prepare:
         batch = prepare_verify(
-            input_ids, fb, m.ple_ngram_size, m.ple_ngram_eos_token_id
+            input_ids,
+            fb,
+            member(m, "qwen4_model.ple_ngram_size"),
+            member(m, "qwen4_model.ple_ngram_eos_token_id"),
         )
     if batch is not None:
         st.ran("ple.prepare", "verify_layout")
@@ -351,8 +294,8 @@ def prepare(st, input_ids, *, options: Optional[Options] = None):
     return _prepare_ple_batch(
         input_ids=input_ids,
         forward_batch=fb,
-        ngram_size=m.ple_ngram_size,
-        ngram_eos_token_id=m.ple_ngram_eos_token_id,
+        ngram_size=member(m, "qwen4_model.ple_ngram_size"),
+        ngram_eos_token_id=member(m, "qwen4_model.ple_ngram_eos_token_id"),
     )
 
 
@@ -496,13 +439,17 @@ def _offloaded(ple) -> bool:
 def gather(embedding, input_ids, options, out=None):
     """``Qwen4ExpPinnedHostEmbedding.gather`` with the source's multi-row kernel
     (``options.gather_rows`` > 0)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     from sgl_nvidia_mega.qwen3_8.kernels.ops.embeddings.qwen4_ple_gather import (
         gather_rows,
     )
 
     expected_shape = (*input_ids.shape, embedding.embedding_dim)
     if out is None:
-        output = embedding.allocate_output(expected_shape, input_ids.device)
+        output = member(embedding, "host_embedding.allocate_output")(
+            expected_shape, input_ids.device
+        )
     else:
         if tuple(out.shape) != expected_shape:
             raise ValueError(
@@ -515,8 +462,8 @@ def gather(embedding, input_ids, options, out=None):
 
     flat_ids = input_ids.reshape(-1).long()
     if flat_ids.numel():
-        if embedding._file_prefetcher is not None:
-            embedding._file_prefetcher.enqueue(
+        if member(embedding, "host_embedding.file_prefetcher") is not None:
+            member(embedding, "host_embedding.file_prefetcher").enqueue(
                 flat_ids,
                 vocab_start=embedding.shard_indices.org_vocab_start_index,
                 vocab_end=embedding.shard_indices.org_vocab_end_index,
@@ -529,7 +476,7 @@ def gather(embedding, input_ids, options, out=None):
             tp_vocab_start=embedding.shard_indices.org_vocab_start_index,
             tp_vocab_end=embedding.shard_indices.org_vocab_end_index,
             is_fp8=embedding.weight.dtype == torch.float8_e4m3fn,
-            block_d=embedding._block_d,
+            block_d=member(embedding, "host_embedding.block_d"),
             rows=options.gather_rows,
             programs=options.gather_programs,
         )
@@ -539,45 +486,49 @@ def gather(embedding, input_ids, options, out=None):
 def prefetch(layer, batch, st, *, options: Optional[Options] = None) -> None:
     """``layer.ple.start_prefetch(batch=batch, forward_batch=st.fb)``: the next PLE
     layer's table rows gathered on the PLE's side stream while this layer runs."""
-    ple, fb = layer.ple, st.fb
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member, set_member
+
+    ple, fb = member(layer, "extension.ple"), st.fb
     if (
         options is None
         or not options.gather_rows
-        or ple._prefetch_stream is None
+        or member(ple, "ple.prefetch_stream") is None
         or not _offloaded(ple)
     ):
         st.ran("ple.prefetch", STOCK)
-        ple.start_prefetch(batch=batch, forward_batch=fb)
+        member(ple, "ple.start_prefetch")(batch=batch, forward_batch=fb)
         return
-    if ple._prefetch_state is not None:
+    if member(ple, "ple.prefetch_state") is not None:
         raise RuntimeError("PLE prefetch state was not consumed before reuse")
+    ngram = member(ple, "ple.ple_embedding")
+    heads = member(ngram, "ngram.ngram_heads")
     if batch is None:
-        if not ple.ple_embedding.gather_dp_tokens:
+        if not member(ngram, "ngram.gather_dp_tokens"):
             return
         physical_tokens = fb.input_ids.numel()
-        ngram_ids = fb.input_ids.new_zeros(
-            (physical_tokens, ple.ple_embedding.ngram_heads)
-        )
+        ngram_ids = fb.input_ids.new_zeros((physical_tokens, heads))
     else:
-        physical_tokens = batch.physical_tokens
-        ngram_ids = ple.ple_embedding.compute_ngram_ids(batch)
+        physical_tokens = member(batch, "ple_batch.physical_tokens")
+        ngram_ids = member(ngram, "ngram.compute_ngram_ids")(batch)
 
-    lookup_ids, semantic_tokens = ple.ple_embedding._prepare_embedding_lookup(
+    lookup_ids, semantic_tokens = member(ngram, "ngram.prepare_embedding_lookup")(
         ngram_ids, fb, physical_tokens
     )
     lookup_tokens = lookup_ids.shape[0]
     if lookup_tokens == 0:
         return
-    prefetched = ple._get_prefetch_buffer(lookup_tokens, lookup_ids)
-    output_view = prefetched.view(lookup_tokens, ple.ple_embedding.ngram_heads, -1)
-    offloaded_embedding = ple.ple_embedding.ngram_embedding
+    prefetched = member(ple, "ple.get_prefetch_buffer")(lookup_tokens, lookup_ids)
+    output_view = prefetched.view(lookup_tokens, heads, -1)
+    offloaded_embedding = member(ngram, "ngram.ngram_embedding")
 
-    stream = ple._prefetch_stream
+    stream = member(ple, "ple.prefetch_stream")
     stream.wait_stream(torch.get_device_module().current_stream())
     lookup_ids.record_stream(stream)
     with torch.get_device_module().stream(stream):
         gather(offloaded_embedding, lookup_ids, options, out=output_view)
-    ple._prefetch_state = prefetched, semantic_tokens, physical_tokens
+    set_member(
+        ple, "ple.prefetch_state", (prefetched, semantic_tokens, physical_tokens)
+    )
     st.ran("ple.prefetch", "gather_rows")
 
 
@@ -585,16 +536,20 @@ def _embed(ple, batch, fb, options):
     """``ple.ple_embedding(batch, fb)`` on an offloaded table, with ``gather``:
     ``Qwen4ExpNGramEmbedding.forward`` through ``_embed_ngram_ids`` and
     ``Qwen4ExpPinnedHostEmbedding.forward``."""
-    ngram = ple.ple_embedding
-    ngram_ids = ngram.compute_ngram_ids(batch)
-    lookup_ids, semantic_tokens = ngram._prepare_embedding_lookup(
-        ngram_ids, fb, batch.physical_tokens
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
+    ngram = member(ple, "ple.ple_embedding")
+    ngram_ids = member(ngram, "ngram.compute_ngram_ids")(batch)
+    lookup_ids, semantic_tokens = member(ngram, "ngram.prepare_embedding_lookup")(
+        ngram_ids, fb, member(batch, "ple_batch.physical_tokens")
     )
-    table = ngram.ngram_embedding
-    embeddings = table.reduce(gather(table, lookup_ids, options))
+    table = member(ngram, "ngram.ngram_embedding")
+    embeddings = member(table, "host_embedding.reduce")(
+        gather(table, lookup_ids, options)
+    )
     embeddings = embeddings * table.weight_scale
-    embeddings = ngram._finish_embedding_lookup(
-        embeddings, semantic_tokens, fb, batch.physical_tokens
+    embeddings = member(ngram, "ngram.finish_embedding_lookup")(
+        embeddings, semantic_tokens, fb, member(batch, "ple_batch.physical_tokens")
     )
     return embeddings.flatten(start_dim=-2)
 
@@ -642,15 +597,21 @@ def served(options, layer, batch, fb, *, in_break=False) -> str:
 def add(layer, residual, batch, st, *, options: Optional[Options] = None):
     """``layer._add_ple_embedding(residual)`` with the layer's PLE batch ``batch``:
     ``residual`` plus the PLE embedding of the step's tokens."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member, set_member
+
     fb = st.fb
     if not served(options, layer, batch, fb):
         st.ran("ple.add", STOCK)
-        layer._ple_forward_batch, layer._ple_batch = fb, batch
+        set_member(layer, "extension.ple_forward_batch", fb)
+        set_member(layer, "extension.ple_batch", batch)
         try:
-            return layer._add_ple_embedding(residual)
+            return member(layer, "extension.add_ple_embedding")(residual)
         finally:
-            layer._ple_forward_batch = layer._ple_batch = None
-    return residual + forward(options, layer.ple, residual, fb, batch, st)
+            set_member(layer, "extension.ple_forward_batch", None)
+            set_member(layer, "extension.ple_batch", None)
+    return residual + forward(
+        options, member(layer, "extension.ple"), residual, fb, batch, st
+    )
 
 
 def forward(options, ple, hidden_states, fb, batch, st):
@@ -659,23 +620,24 @@ def forward(options, ple, hidden_states, fb, batch, st):
         can_fuse_qwen4_gate_reduce,
         fused_qwen4_gate_reduce,
     )
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.mem_cache.ple_state_pool import SHORT_CONV_PART
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
     from sglang.srt.models.qwen4_exp import _pad_token_rows
 
-    hidden_states = hidden_states[: batch.processed_tokens]
-    if ple._prefetch_state is not None:
-        embeddings = ple._consume_prefetched_embeddings(fb)
+    hidden_states = hidden_states[: member(batch, "ple_batch.processed_tokens")]
+    if member(ple, "ple.prefetch_state") is not None:
+        embeddings = member(ple, "ple.consume_prefetched_embeddings")(fb)
     elif options.gather_rows and _offloaded(ple):
         embeddings = _embed(ple, batch, fb, options)
         st.ran("ple.gather", "gather_rows")
     else:
-        embeddings = ple.ple_embedding(batch, fb)
-    key, _ = ple.key_proj(embeddings)
-    value, _ = ple.value_proj(embeddings)
+        embeddings = member(ple, "ple.ple_embedding")(batch, fb)
+    key, _ = member(ple, "ple.key_proj")(embeddings)
+    value, _ = member(ple, "ple.value_proj")(embeddings)
     token_count = hidden_states.shape[0]
-    hidden_size = ple.hidden_size
-    hc_count = ple.hc_count
+    hidden_size = member(ple, "ple.hidden_size")
+    hc_count = member(ple, "ple.hc_count")
     if hidden_states.shape[-1] != hc_count * hidden_size:
         raise RuntimeError(
             "PLE hidden size does not match its hyper-connection layout: "
@@ -683,12 +645,14 @@ def forward(options, ple, hidden_states, fb, batch, st):
         )
     key = key.reshape(token_count, hc_count, hidden_size)
     query = hidden_states.reshape(token_count, hc_count, hidden_size)
-    key_normed = ple._apply_ple_norm(ple.norm_key, key)
-    query_normed = ple._apply_ple_norm(ple.norm_query, query)
+    key_normed = member(ple, "ple.apply_ple_norm")(member(ple, "ple.norm_key"), key)
+    query_normed = member(ple, "ple.apply_ple_norm")(
+        member(ple, "ple.norm_query"), query
+    )
 
     fused_gate_reduce = (
-        ple.ple_embedding.enable_ple_fusion
-        and batch.mode.is_target_verify()
+        member(member(ple, "ple.ple_embedding"), "ngram.enable_ple_fusion")
+        and member(batch, "ple_batch.mode").is_target_verify()
         and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
     )
     fused_gate_post = False
@@ -696,7 +660,7 @@ def forward(options, ple, hidden_states, fb, batch, st):
         gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
     else:
         gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
-        if not batch.use_decode_fast_path and options.fused_gate:
+        if not member(batch, "ple_batch.use_decode_fast_path") and options.fused_gate:
             from sgl_nvidia_mega.qwen3_8.kernels.ops.elementwise.qwen4_gate_post import (
                 can_fuse_qwen4_gate_post,
                 is_qwen4_gate_post_ready,
@@ -719,7 +683,7 @@ def forward(options, ple, hidden_states, fb, batch, st):
     if not fused_gate_reduce and not fused_gate_post:
         gate = gate / math.sqrt(hidden_size)
         fused_gate_value = False
-        if batch.use_decode_fast_path:
+        if member(batch, "ple_batch.use_decode_fast_path"):
             from sglang.kernels.ops.elementwise.qwen4_gate import (
                 can_fuse_qwen4_gate_value,
                 fused_qwen4_gate_value,
@@ -732,10 +696,15 @@ def forward(options, ple, hidden_states, fb, batch, st):
             gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
             gate = torch.sigmoid(gate)
             gated_value = gate * value.unsqueeze(-2)
-    gated_value_normed = ple._apply_ple_norm(ple.norm_conv, gated_value)
+    gated_value_normed = member(ple, "ple.apply_ple_norm")(
+        member(ple, "ple.norm_conv"), gated_value
+    )
     gated_value = gated_value.flatten(-2)
     gated_value_normed = gated_value_normed.flatten(-2)
-    if ple.ple_embedding.enable_ple_fusion and batch.mode.is_target_verify():
+    if (
+        member(member(ple, "ple.ple_embedding"), "ngram.enable_ple_fusion")
+        and member(batch, "ple_batch.mode").is_target_verify()
+    ):
         from sglang.kernels.ops.mamba.qwen4_short_conv import (
             can_fuse_qwen4_verify_conv,
         )
@@ -744,41 +713,46 @@ def forward(options, ple, hidden_states, fb, batch, st):
             fused_qwen4_verify_conv,
         )
 
-        part = get_token_to_kv_pool().layer_router.read(ple.layer_id, SHORT_CONV_PART)
+        part = get_token_to_kv_pool().layer_router.read(
+            member(ple, "ple.layer_id"), SHORT_CONV_PART
+        )
         conv_args = (
             gated_value_normed,
             gated_value,
-            ple.conv1d.weight,
+            member(ple, "ple.conv1d").weight,
             part.view.layer_cache(part.view_layer_id),
-            batch.state_indices,
-            batch.valid_tokens,
-            batch.tokens_per_seq,
-            ple.short_conv_dilation,
+            member(batch, "ple_batch.state_indices"),
+            member(batch, "ple_batch.valid_tokens"),
+            member(batch, "ple_batch.tokens_per_seq"),
+            member(ple, "ple.short_conv_dilation"),
             part.view.layer_intermediate_cache(part.view_layer_id),
         )
         if can_fuse_qwen4_verify_conv(*conv_args):
             output = fused_qwen4_verify_conv(
                 *conv_args,
                 one_kernel=options.verify_conv,
-                intermediate_state_indices=batch.intermediate_state_indices,
+                intermediate_state_indices=member(
+                    batch, "ple_batch.intermediate_state_indices"
+                ),
             )
             st.ran("ple.conv", "verify_conv" if options.verify_conv else STOCK)
-            return _pad_token_rows(output, batch.physical_tokens)
+            return _pad_token_rows(output, member(batch, "ple_batch.physical_tokens"))
     conv_output = short_conv(options, ple, gated_value_normed, fb, batch, st)
     output = gated_value + conv_output
-    if not batch.use_decode_fast_path:
+    if not member(batch, "ple_batch.use_decode_fast_path"):
         output = torch.where(
-            batch.valid_tokens.unsqueeze(-1),
+            member(batch, "ple_batch.valid_tokens").unsqueeze(-1),
             output,
             torch.zeros_like(output),
         )
-    return _pad_token_rows(output, batch.physical_tokens)
+    return _pad_token_rows(output, member(batch, "ple_batch.physical_tokens"))
 
 
 def short_conv(options, ple, x, fb, batch, st):
     """``Qwen4ExpPLELayer._short_conv``: SGLang's decode kernel and target-verify path
     first, then the source's extend conv over the token rows, then SGLang's varlen
     kernel, then the source's chunked conv, else SGLang's padded conv."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.mem_cache.ple_state_pool import SHORT_CONV_PART
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
     from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -792,99 +766,123 @@ def short_conv(options, ple, x, fb, batch, st):
 
     if x.shape[0] == 0:
         return x
-    part = get_token_to_kv_pool().layer_router.read(ple.layer_id, SHORT_CONV_PART)
+    part = get_token_to_kv_pool().layer_router.read(
+        member(ple, "ple.layer_id"), SHORT_CONV_PART
+    )
     conv_state = part.view.layer_cache(part.view_layer_id)
-    if batch.use_decode_fast_path or batch.mode.is_target_verify():
+    if (
+        member(batch, "ple_batch.use_decode_fast_path")
+        or member(batch, "ple_batch.mode").is_target_verify()
+    ):
         st.ran("ple.conv", STOCK)
-        return ple._short_conv(x, fb, batch)
+        return member(ple, "ple.short_conv")(x, fb, batch)
 
     # The source's extend conv runs ahead of SGLang's varlen kernel (faster at prefill sizes)
     if options.extend_conv:
         from sgl_nvidia_mega.qwen3_8.kernels.ops.mamba import qwen4_ple_fused as fused
 
-        weight = ple.conv1d.weight.to(dtype=x.dtype)
+        weight = member(ple, "ple.conv1d").weight.to(dtype=x.dtype)
         if fused.conv_engages(
             x,
             batch,
             fb.extend_seq_lens_cpu,
             weight=weight,
             conv_state=conv_state,
-            channels=ple.conv_channels,
-            state_len=ple.short_conv_state_len,
+            channels=member(ple, "ple.conv_channels"),
+            state_len=member(ple, "ple.short_conv_state_len"),
             cudnn_shapes=options.extend_conv_cudnn,
         ):
             # Stock's conv bytes from the token rows, without the padded [B, C, S + W] input.
-            state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
+            state = conv_state.index_select(
+                0, member(batch, "ple_batch.state_indices")
+            ).to(dtype=x.dtype)
             track = _ple_track_targets(fb, batch)
-            offsets = (batch.lengths,) if track is None else (batch.lengths, track[1])
+            offsets = (
+                (member(batch, "ple_batch.lengths"),)
+                if track is None
+                else (member(batch, "ple_batch.lengths"), track[1])
+            )
             conv_tokens, states = fused.fused_short_conv_extend(
                 x,
                 state,
                 weight,
                 batch,
-                dilation=ple.short_conv_dilation,
+                dilation=member(ple, "ple.short_conv_dilation"),
                 state_offsets=offsets,
             )
             del state
-            conv_state[batch.state_indices] = states[0].to(dtype=conv_state.dtype)
+            conv_state[member(batch, "ple_batch.state_indices")] = states[0].to(
+                dtype=conv_state.dtype
+            )
             if track is not None:
                 conv_state[track[0]] = states[1].to(dtype=conv_state.dtype)
             st.ran("ple.conv", "extend_conv")
             return F.silu(conv_tokens)
 
     if _use_qwen4_varlen_prefill(
-        batch.mode,
-        batch.query_start_loc,
+        member(batch, "ple_batch.mode"),
+        member(batch, "ple_batch.query_start_loc"),
         x,
-        ple.conv1d.weight,
+        member(ple, "ple.conv1d").weight,
         conv_state,
-        batch.state_indices,
-        batch.req_indices,
-        batch.token_offsets,
-        ple.short_conv_dilation,
+        member(batch, "ple_batch.state_indices"),
+        member(batch, "ple_batch.req_indices"),
+        member(batch, "ple_batch.token_offsets"),
+        member(ple, "ple.short_conv_dilation"),
     ):
         st.ran("ple.conv", STOCK)
-        return ple._short_conv(x, fb, batch)
+        return member(ple, "ple.short_conv")(x, fb, batch)
 
     conv_chunk_size = options.conv_chunk_size
     conv_lengths = fb.extend_seq_lens_cpu if conv_chunk_size > 0 else None
     chunked = (
         conv_chunk_size > 0
-        and batch.tokens_per_seq > conv_chunk_size
+        and member(batch, "ple_batch.tokens_per_seq") > conv_chunk_size
         and x.dtype == torch.bfloat16
-        and batch.mode.is_extend_without_speculative()
+        and member(batch, "ple_batch.mode").is_extend_without_speculative()
         # A fully captured graph must not bake in host request boundaries.
         and (not get_is_capture_mode() or is_in_breakable_cuda_graph())
         and conv_lengths is not None
-        and len(conv_lengths) == batch.lengths.shape[0]
-        and all(0 <= length <= batch.tokens_per_seq for length in conv_lengths)
+        and len(conv_lengths) == member(batch, "ple_batch.lengths").shape[0]
+        and all(
+            0 <= length <= member(batch, "ple_batch.tokens_per_seq")
+            for length in conv_lengths
+        )
         and sum(conv_lengths) == x.shape[0]
     )
     if not chunked:
         st.ran("ple.conv", STOCK)
-        return ple._short_conv(x, fb, batch)
+        return member(ple, "ple.short_conv")(x, fb, batch)
     from sgl_nvidia_mega.qwen3_8.kernels.ops.mamba.ple_short_conv import (
         chunked_packed_short_conv,
     )
 
     # _short_conv's padded path (not a target verify) with the chunked conv
-    state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
-    padded_seq = x.new_zeros(
-        (batch.lengths.shape[0], batch.tokens_per_seq, ple.conv_channels)
+    state = conv_state.index_select(0, member(batch, "ple_batch.state_indices")).to(
+        dtype=x.dtype
     )
-    padded_seq[batch.req_indices, batch.token_offsets] = x
+    padded_seq = x.new_zeros(
+        (
+            member(batch, "ple_batch.lengths").shape[0],
+            member(batch, "ple_batch.tokens_per_seq"),
+            member(ple, "ple.conv_channels"),
+        )
+    )
+    padded_seq[
+        member(batch, "ple_batch.req_indices"), member(batch, "ple_batch.token_offsets")
+    ] = x
     conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
     # conv_input owns the history and padding needed by state commits.
     del padded_seq
     conv_output = chunked_packed_short_conv(
         conv_input,
-        ple.conv1d.weight.to(dtype=x.dtype),
+        member(ple, "ple.conv1d").weight.to(dtype=x.dtype),
         conv_lengths,
-        dilation=ple.short_conv_dilation,
+        dilation=member(ple, "ple.short_conv_dilation"),
         chunk_size=conv_chunk_size,
     )
     state_cols = torch.arange(
-        ple.short_conv_state_len, device=x.device, dtype=torch.long
+        member(ple, "ple.short_conv_state_len"), device=x.device, dtype=torch.long
     )
 
     def _gather_at(offsets: torch.Tensor) -> torch.Tensor:
@@ -892,11 +890,13 @@ def short_conv(options, ple, x, fb, batch, st):
             2,
             (offsets.unsqueeze(1) + state_cols.unsqueeze(0))
             .unsqueeze(1)
-            .expand(-1, ple.conv_channels, -1),
+            .expand(-1, member(ple, "ple.conv_channels"), -1),
         )
 
-    next_state = _gather_at(batch.lengths)
-    conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+    next_state = _gather_at(member(batch, "ple_batch.lengths"))
+    conv_state[member(batch, "ple_batch.state_indices")] = next_state.to(
+        dtype=conv_state.dtype
+    )
 
     # Same boundary mamba uses, into the slot the radix tree reads.
     track = _ple_track_targets(fb, batch)

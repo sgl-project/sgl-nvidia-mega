@@ -68,13 +68,7 @@ MOE_OP = "flashinfer::trtllm_fp4_block_scale_moe"  # the stock call's autotuner 
 DYNBLOCK_MAX_ROWS = 16
 
 SGLANG_READS = {
-    "srt/models/qwen2_moe.py": (
-        "gate",
-        "topk",
-        "experts",
-        "alt_stream",
-        "enable_shared_expert_fusion",
-    ),
+    "srt/models/qwen2_moe.py": ("topk", "experts", "enable_shared_expert_fusion"),
     "srt/layers/moe/topk.py": (
         "topk_config",
         "router_logits",
@@ -132,38 +126,10 @@ SGLANG_READS = {
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/environ.py": ("envs", "SGLANG_EXPERIMENTAL_LORA_OPTI"),
-    "srt/utils/triton_utils.py|srt/utils/common.py": ("next_power_of_2",),
+    "srt/utils/triton_utils.py": ("next_power_of_2",),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
-    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_deferred_finalize": "af4b474cbaf33493",
-    # sglang#51596 changes only per-token quantization, refused by layer_reasons.
-    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "9cf153ccc3beee6f",
-        "0dfa54f6aadafdb9",
-        "96b22ce858ed7e46",
-    ),
-    "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": (
-        "1dc4978c61c40ba6",
-        "42c4bf5a25d06447",
-    ),
-}
-
-# Reads and mirrors that need an SGLang change newer than the unit job's pin: the
-# contract test skips each, naming the change, only where the installed SGLang lacks it.
-SGLANG_REQUIRES = {
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": (
-        "sglang#48366",
-        ("32d09f01b77d76b5",),
-    ),
-    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "sglang#48468",
-        ("339d95256df67c5a",),
-    ),
-}
 
 # The FlashInfer releases whose sources the tuner-key mirror, default tile and PDL default
 # follow: 0.7.4 leaves every file below, the launcher and the routing kernels as in 0.7.3.
@@ -303,17 +269,18 @@ def routed(executor, mlp, x, st):
     """What ``mlp._forward_router_experts(x, defer_finalize=True)`` returns (the deferred
     output), or None when the slot is off or neither path takes the rows (the caller then
     runs it). ``executor.moe_routing``: the ``Options`` its build succeeded with."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.model_executor.runner import get_is_capture_mode
 
     options = executor.moe_routing
     if options is None:
         return None
-    experts = mlp.experts
+    experts = member(mlp, "moe.experts")
     fused = _takes_fused(options, mlp, x)
     prequant = (
         not fused
         and options.prequant_overlap
-        and mlp.alt_stream is not None
+        and member(mlp, "moe.alt_stream") is not None
         and get_is_capture_mode()
     )
     if not (fused or prequant):
@@ -324,13 +291,13 @@ def routed(executor, mlp, x, st):
         )
 
         current = torch.cuda.current_stream()
-        mlp.alt_stream.wait_stream(current)
-        with torch.cuda.stream(mlp.alt_stream):
+        member(mlp, "moe.alt_stream").wait_stream(current)
+        with torch.cuda.stream(member(mlp, "moe.alt_stream")):
             x_fp4, x_sf = quantize_hidden_states_fp4(x, experts.w13_input_scale_quant)
-    logits = bf16_gemm_pins.linear(mlp.gate, x)
-    topk_output = mlp.topk(x, logits)
+    logits = bf16_gemm_pins.linear(member(mlp, "moe.gate"), x)
+    topk_output = member(mlp, "moe.topk")(x, logits)
     if prequant:
-        current.wait_stream(mlp.alt_stream)
+        current.wait_stream(member(mlp, "moe.alt_stream"))
         x_fp4.record_stream(current)
         x_sf.record_stream(current)
         st.ran(OP, "prequant")
@@ -370,12 +337,14 @@ def deferred(mlp, x, logits, quant):
     """``mlp.experts.forward_deferred_finalize(x, mlp.topk(x, logits))``; with ``quant``
     (``quantize``'s output) the experts take it as already quantized once its event has
     passed, as the source's runner does with a prequantized input."""
-    topk_output = mlp.topk(x, logits)
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
+    topk_output = member(mlp, "moe.topk")(x, logits)
     if quant is None:
-        return mlp.experts.forward_deferred_finalize(x, topk_output)
+        return member(mlp, "moe.experts").forward_deferred_finalize(x, topk_output)
     x_fp4, x_sf, ready = quant
     torch.cuda.current_stream().wait_event(ready)
-    return _prequantized(mlp.experts, x_fp4, x_sf, topk_output)
+    return _prequantized(member(mlp, "moe.experts"), x_fp4, x_sf, topk_output)
 
 
 def _prequantized(experts, x_fp4, x_sf, topk_output):

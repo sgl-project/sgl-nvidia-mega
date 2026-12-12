@@ -41,10 +41,8 @@ logger = logging.getLogger(__name__)
 SGLANG_READS = {
     "srt/models/qwen3_5.py": (
         "linear_attn",
-        "_forward_input_proj",
         "num_k_heads",
         "num_v_heads",
-        "attn_tp_size",
         "head_k_dim",
         "head_v_dim",
         "attn",
@@ -103,7 +101,7 @@ SGLANG_READS = {
     "srt/layers/dp_attention.py": ("is_allocation_symmetric",),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/model_executor/forward_batch_info.py": ("req_pool_indices",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "mamba",
         "tokens_per_request",
         "gdn",
@@ -125,51 +123,9 @@ SGLANG_READS = {
         "ring_cache_base",
         "ring_is_flush",
     ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-# SGLang aa3e34aa moves GDN pool access behind state_pool/state_layer_cache;
-# this slot receives those same pools through EagleBinding. The replicated
-# RowParallelLinear allocation guard is mirrored in _out_proj below.
-SGLANG_MIRRORS = {
-    # Without and with the early return of the GDN extend in breakable prefill graphs,
-    # which target verify never takes; the first goes once all supported SGLangs have it
-    # Upstream #48004 changes strided prefill staging, which target verify never takes.
-    # sgl-project/sglang#39595 passes the FlyDSL prefill metadata in the prefill arm only.
-    # sgl-project/sglang#44195 changes the prefill arm's track snapshot only.
-    # sgl-project/sglang#42388 adds lossless tuple verify only when ReplaySSM is off (this spec requires ReplaySSM).
-    # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
-        "3ea1a8e0a1b5c8c2",
-        "3934190b77b77393",
-        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
-        "a82384cecc5a41da",
-        # sgl-project/sglang#56861: verify_scratch_rows picks the verify writer rows;
-        # it is None unless a pool keeps verify scratch per request unit, and none does
-        "73547e07b363c8f9",
-    ),
-    # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
-    # linear/; the first goes once all supported SGLangs have the move
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": (
-        "2aec3b7168214c1d",
-        # sgl-project/sglang#55046: an SM100/SM103 CUDA kernel behind
-        # SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA (off by default); the Triton
-        # kernel this slot mirrors is unchanged
-        "e195d2f3671bc407",
-    ),
-    "srt/layers/linear.py:RowParallelLinear.forward": (
-        "b291a3c452e428a5",
-        "1d5fb1eabbb87ec4",
-        # sgl-project/sglang#54074 adds the bias after the symmetric-memory GEMM;
-        # the slot refuses an out_proj with a bias
-        "a132204b66a57682",
-    ),
-    # The follow-up also accepts an already-quantized FP8 input, which is the path
-    # _out_proj mirrors; the BF16 path remains the stock alternative.
-    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "e93235aca0ccff7a",
-    "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "b047118af7d78abb",
-}
 
 RING_LENGTHS, MAX_DRAFT = (16, 32), 8  # aggregate and DEP8 ReplaySSM pools
 
@@ -301,6 +257,7 @@ def step(gdn, x: torch.Tensor, st, opts: Options = SLOT) -> torch.Tensor:
         fused_qkvzba_split_reshape_cat_contiguous,
         qwen3_5_gdn_prefill_projection_views,
     )
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
     from sgl_nvidia_mega.qwen3_5.gdn.norm_fp8 import rms_norm_gated_fp8
 
@@ -317,7 +274,7 @@ def step(gdn, x: torch.Tensor, st, opts: Options = SLOT) -> torch.Tensor:
     elif x8 is not None:
         qkvz, ba = lowm.in_proj_fp8(gdn, x, x8)
     else:
-        qkvz, ba = gdn._forward_input_proj(x)
+        qkvz, ba = member(gdn, "gdn.forward_input_proj")(x)
     split = (
         qwen3_5_gdn_prefill_projection_views
         if opts.views
@@ -326,41 +283,45 @@ def step(gdn, x: torch.Tensor, st, opts: Options = SLOT) -> torch.Tensor:
     mixed_qkv, z, b, a = split(
         qkvz,
         ba,
-        triton.cdiv(gdn.num_k_heads, gdn.attn_tp_size),
-        triton.cdiv(gdn.num_v_heads, gdn.attn_tp_size),
-        gdn.head_k_dim,
-        gdn.head_v_dim,
+        triton.cdiv(member(gdn, "gdn.num_k_heads"), member(gdn, "gdn.attn_tp_size")),
+        triton.cdiv(member(gdn, "gdn.num_v_heads"), member(gdn, "gdn.attn_tp_size")),
+        member(gdn, "gdn.head_k_dim"),
+        member(gdn, "gdn.head_v_dim"),
     )
     if opts.core:
-        return _fused(gdn, _conv(gdn.attn, mixed_qkv, st, opts), z, a, b, st, opts)
-    core = _core(gdn.attn, mixed_qkv, a, b, st, opts)
+        return _fused(
+            gdn, _conv(member(gdn, "gdn.attn"), mixed_qkv, st, opts), z, a, b, st, opts
+        )
+    core = _core(member(gdn, "gdn.attn"), mixed_qkv, a, b, st, opts)
     core = core.reshape(-1, core.shape[-1])
-    nv = gdn.num_v_heads // gdn.attn_tp_size
+    nv = member(gdn, "gdn.num_v_heads") // member(gdn, "gdn.attn_tp_size")
     if opts.norm_fp8:
-        norm = gdn.norm
+        norm = member(gdn, "gdn.norm")
         fp8 = rms_norm_gated_fp8(
             core,
             norm.weight,
             norm.eps,
             z if opts.views else z.reshape(-1, z.shape[-1]),
-            gdn.out_proj.input_scale,
+            member(gdn, "gdn.out_proj").input_scale,
             activation=norm.activation,
             early_dependents=opts.push,
         )
-        x = fp8.reshape(-1, nv * gdn.head_v_dim)
+        x = fp8.reshape(-1, nv * member(gdn, "gdn.head_v_dim"))
         if opts.push:
             return st.bound["boundary"].hop.out_proj_push(
                 x_fp8=x,
-                packed_w=st.bound["gdn"].packed[gdn.attn.layer_id],
-                input_scale=gdn.out_proj.input_scale,
-                weight_scale=gdn.out_proj.weight_scale,
+                packed_w=st.bound["gdn"].packed[member(gdn, "gdn.attn").layer_id],
+                input_scale=member(gdn, "gdn.out_proj").input_scale,
+                weight_scale=member(gdn, "gdn.out_proj").weight_scale,
             )
-        return _out_proj(gdn.out_proj, x, core.dtype, st, opts.lowm_push)
+        return _out_proj(member(gdn, "gdn.out_proj"), x, core.dtype, st, opts.lowm_push)
     z_shape = z.shape
-    core = gdn.norm(core, z if opts.views else z.reshape(-1, z.shape[-1]))
+    core = member(gdn, "gdn.norm")(
+        core, z if opts.views else z.reshape(-1, z.shape[-1])
+    )
     core = core.reshape(z_shape)
     core = core.reshape(*core.shape[:-2], core.shape[-2] * core.shape[-1])
-    return gdn.out_proj(core)[0]
+    return member(gdn, "gdn.out_proj")(core)[0]
 
 
 def _out_proj(
@@ -434,18 +395,22 @@ def _fused(gdn, qkv, z, a, b, st, opts) -> torch.Tensor:
     """Slot gdn_core: the ReplaySSM verify of the convolved rows ``qkv``, the gated norm
     and its static FP8 output in one launch (``sm103/gdn/core.py``), then ``out_proj``
     (FlashInfer's BMM, or the hop's push GEMM with ``opts.push``)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     from sgl_nvidia_mega.qwen3_5.sm103.gdn.core import (
         RELEASE_MAX_ROWS,
         RELEASE_MIN_ROWS,
         core,
     )
 
-    attn, pools = gdn.attn, st.view.mamba
+    attn, pools = member(gdn, "gdn.attn"), st.view.mamba
     li = pools.layer_ids.index(attn.layer_id)
     rows = qkv.shape[0]
-    nv = gdn.num_v_heads // gdn.attn_tp_size
+    nv = member(gdn, "gdn.num_v_heads") // member(gdn, "gdn.attn_tp_size")
     x = torch.empty(
-        (rows, nv * gdn.head_v_dim), dtype=torch.float8_e4m3fn, device=qkv.device
+        (rows, nv * member(gdn, "gdn.head_v_dim")),
+        dtype=torch.float8_e4m3fn,
+        device=qkv.device,
     )
 
     def ring(t):
@@ -482,9 +447,9 @@ def _fused(gdn, qkv, z, a, b, st, opts) -> torch.Tensor:
         pools.ring_write_pos,
         pools.ring_cache_base,
         pools.ring_is_flush,
-        gdn.norm.weight,
-        gdn.out_proj.input_scale,
-        gdn.norm.eps,
+        member(gdn, "gdn.norm").weight,
+        member(gdn, "gdn.out_proj").input_scale,
+        member(gdn, "gdn.norm").eps,
         x,
         rows_per_request=st.binding.tokens_per_request,
         num_k_heads=attn.num_k_heads,
@@ -498,18 +463,18 @@ def _fused(gdn, qkv, z, a, b, st, opts) -> torch.Tensor:
             return hop.out_proj_push_rl(
                 x_fp8=x,
                 packed_w=st.bound["gdn"].packed[attn.layer_id],
-                input_scale=gdn.out_proj.input_scale,
-                weight_scale=gdn.out_proj.weight_scale,
+                input_scale=member(gdn, "gdn.out_proj").input_scale,
+                weight_scale=member(gdn, "gdn.out_proj").weight_scale,
                 rl_w=st.bound["gdn"].rlin[attn.layer_id],
                 h0=h0,
             )
         return hop.out_proj_push(
             x_fp8=x,
             packed_w=st.bound["gdn"].packed[attn.layer_id],
-            input_scale=gdn.out_proj.input_scale,
-            weight_scale=gdn.out_proj.weight_scale,
+            input_scale=member(gdn, "gdn.out_proj").input_scale,
+            weight_scale=member(gdn, "gdn.out_proj").weight_scale,
         )
-    return _out_proj(gdn.out_proj, x, qkv.dtype, st, opts.lowm_push)
+    return _out_proj(member(gdn, "gdn.out_proj"), x, qkv.dtype, st, opts.lowm_push)
 
 
 def _route_lin_h0(hop, layer_id: int, rows: int, st):

@@ -95,25 +95,9 @@ SGLANG_READS = {
         "is_qsa",
         "indexer",
         "self_attention",
-        "_compute_qsa_topk_indices",
         "_compute_qsa_topk_indices_eager",
     ),
-    "srt/models/qwen3_5.py": (
-        "_prepare_qkv_gate",
-        "forward_prepare_cuda_fused",
-        "attn_output_gate",
-        "qkv_proj",
-        "q_size",
-        "kv_size",
-        "q_norm",
-        "k_norm",
-        "rotary_emb",
-        "num_heads",
-        "num_kv_heads",
-        "head_dim",
-        "attn",
-        "o_proj",
-    ),
+    "srt/models/qwen3_5.py": ("forward_prepare_cuda_fused", "head_dim", "attn"),
     "srt/layers/radix_attention.py": (
         "layer_id",
         "tp_q_head_num",
@@ -132,13 +116,8 @@ SGLANG_READS = {
     "srt/layers/attention/hybrid_linear_attn_backend.py": ("resolve",),
     "srt/layers/attention/qsa/qsa_indexer.py": (
         "_qsa_prefill_row_chunk_size",
-        "select_prefill_tokens",
-        "project_qk",
         "query_slice",
-        "_exchange_prefill_blocks",
         "select_prefill_tokens(defer_expansion)",
-        "update_key_state_and_compress",
-        "_pending_ring_slots",
         "layer_id",
         "index_n_heads",
         "index_kv_heads",
@@ -156,9 +135,7 @@ SGLANG_READS = {
         "prefill_tp_layout",
         "query_sequence_ids",
         "prefill_max_row_keys",
-        "is_cuda_graph",
         "req_pool_indices",
-        "get_seqlens_expanded",
     ),
     "srt/layers/attention/qsa/kernel.py": ("expand_qsa_block_indices", "qsa_fast_topk"),
     "srt/layers/attention/qsa/mqa.py": ("HAS_TILELANG",),
@@ -171,17 +148,8 @@ SGLANG_READS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py": (
         "QwenSparseAttnBackend",
         "token_to_kv_pool",
-        "req_to_token_pool",
         "req_to_token",
         "compress_ratio",
-        "forward_metadata",
-        "qsa_profile",
-        "forward_extend",
-        "_pad_extend_output",
-        "should_capture_mtp_sparse_indices",
-        "capture_mtp_sparse_indices",
-        "_mtp_shared_sparse_indices",
-        "capture",
     ),
     "srt/layers/attention/base_attn_backend.py": ("kv_layers",),
     "srt/mem_cache/qsa_kv_pool.py": ("qsa_compressed_page_size",),
@@ -207,50 +175,8 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/__init__.py": (
         "is_in_breakable_cuda_graph",
     ),
-    "srt/utils/device.py|srt/utils/common.py": ("async_h2d", "is_sm100_supported"),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "23e32ac97559d59a",
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
-    "kernels/ops/attention/fused_qk_rmsnorm_rope_gate.py:fused_qk_gemma_rmsnorm_rope_gate": (
-        "191b6d63a9473398",
-        "7d985b797c7ae63c",
-    ),
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "7e0f72c269f0b3bc",
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": "feab8e32a1d869b2",
-    # sglang#55863 applies RoPE / fuses the KV store only with positions. Qwen3.8
-    # prepares rotated Q/K first and calls attention without positions, as before.
-    "srt/layers/radix_attention.py:RadixAttention.forward": (
-        "5973e131d911edc8",
-        "b277c982a10a5b4a",
-    ),
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": (
-        "7573fd747d4d3016",
-        # sgl-project/sglang#56491: an in-place paged prefill for a saved KV (same output);
-        # this prefill keeps its own packed path
-        "2f340b1c851b0e0e",
-    ),
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
-        "bc39db1cc9b58976",
-        "1fce533c92103213",
-    ),
-}
-
-# Reads and mirrors that need an SGLang change newer than the unit job's pin: the
-# contract test skips each, naming the change, only where the installed SGLang lacks it.
-SGLANG_REQUIRES = {
-    "kernels/ops/attention/fused_qk_rmsnorm_rope_gate.py:fused_qk_gemma_rmsnorm_rope_gate": (
-        "sglang#48366",
-        ("618c8b9510090454",),
-    ),
-    "srt/layers/radix_attention.py:RadixAttention.forward": (
-        "sglang#48980",
-        ("79fcc925a1bdb5ee",),
-    ),
+    "srt/utils/device.py": ("async_h2d", "is_sm100_supported"),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -465,8 +391,12 @@ def extend(executor, layer, x, st):
 def attend(options, layer, x, q, k, v, backend, st):
     """``self_attention``'s indexer, then the K/V store and the attention:
     [rows, heads * 256]."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     indices = indexer(options, layer, x, st.positions, backend, st)
-    return attention(options, layer.attn, backend, q, k, v, indices, st)
+    return attention(
+        options, member(layer, "attention.attn"), backend, q, k, v, indices, st
+    )
 
 
 # -- QKV + gate ---------------------------------------------------------------------
@@ -477,9 +407,11 @@ def qkv_gate(options, layer, x, positions, st):
     ``forward_prepare_cuda_fused``, whose fused norm + RoPE + gate call takes the
     row-tiled kernel here where it applies (as the source's hook in
     ``fused_qk_gemma_rmsnorm_rope_gate`` does)."""
-    if not (options.qk_rows and layer.attn_output_gate):
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
+    if not (options.qk_rows and member(layer, "attention.attn_output_gate")):
         st.ran("qsa.qkv", STOCK)
-        return layer._prepare_qkv_gate(
+        return member(layer, "attention.prepare_qkv_gate")(
             positions=positions, hidden_states=x, forward_batch=st.fb
         )
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
@@ -490,26 +422,43 @@ def qkv_gate(options, layer, x, positions, st):
         fused_qk_rmsnorm_rope_gate_rows as rows,
     )
 
-    qkv = bf16_gemm_pins.linear(layer.qkv_proj, x)
-    q_gate, k, v = qkv.split([layer.q_size * 2, layer.kv_size, layer.kv_size], dim=-1)
-    rope = layer.rotary_emb
+    qkv = bf16_gemm_pins.linear(member(layer, "attention.qkv_proj"), x)
+    q_gate, k, v = qkv.split(
+        [
+            member(layer, "attention.q_size") * 2,
+            member(layer, "attention.kv_size"),
+            member(layer, "attention.kv_size"),
+        ],
+        dim=-1,
+    )
+    rope = member(layer, "attention.rotary_emb")
     mrope = positions.dim() == 2
     axis_map = rope.axis_map if mrope else None
     tokens = q_gate.shape[0]
-    head_dim = layer.head_dim
+    head_dim = member(layer, "attention.head_dim")
     # The stock function's [3, T] contract (it asserts it) before the rows hook
     stock_layout = not mrope or (positions.shape[0] == 3 and positions.stride(1) == 1)
     if stock_layout and rows.applies(
         q_gate, k, positions, tokens, head_dim, rope.rotary_dim, True
     ):
         q_out = torch.empty(
-            tokens, layer.num_heads * head_dim, dtype=q_gate.dtype, device=q_gate.device
+            tokens,
+            member(layer, "attention.num_heads") * head_dim,
+            dtype=q_gate.dtype,
+            device=q_gate.device,
         )
         k_out = torch.empty(
-            tokens, layer.num_kv_heads * head_dim, dtype=k.dtype, device=k.device
+            tokens,
+            member(layer, "attention.num_kv_heads") * head_dim,
+            dtype=k.dtype,
+            device=k.device,
         )
         gate_out = torch.empty(
-            tokens, layer.num_heads, head_dim, dtype=q_gate.dtype, device=q_gate.device
+            tokens,
+            member(layer, "attention.num_heads"),
+            head_dim,
+            dtype=q_gate.dtype,
+            device=q_gate.device,
         )
         rows.launch(
             q_gate=q_gate,
@@ -517,27 +466,27 @@ def qkv_gate(options, layer, x, positions, st):
             q_out=q_out,
             k_out=k_out,
             gate_out=gate_out,
-            q_weight=layer.q_norm.weight.data,
-            k_weight=layer.k_norm.weight.data,
+            q_weight=member(layer, "attention.q_norm").weight.data,
+            k_weight=member(layer, "attention.k_norm").weight.data,
             cos_sin_cache=rope.cos_sin_cache,
             positions=positions,
             mrope_axis_map=axis_map,
-            eps=layer.q_norm.variance_epsilon,
-            num_q_heads=layer.num_heads,
-            num_kv_heads=layer.num_kv_heads,
+            eps=member(layer, "attention.q_norm").variance_epsilon,
+            num_q_heads=member(layer, "attention.num_heads"),
+            num_kv_heads=member(layer, "attention.num_kv_heads"),
         )
         st.ran("qsa.qkv", "qk_rows")
     else:
         q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
             q_gate,
             k,
-            layer.q_norm.weight.data,
-            layer.k_norm.weight.data,
+            member(layer, "attention.q_norm").weight.data,
+            member(layer, "attention.k_norm").weight.data,
             rope.cos_sin_cache,
             positions,
-            layer.q_norm.variance_epsilon,
-            layer.num_heads,
-            layer.num_kv_heads,
+            member(layer, "attention.q_norm").variance_epsilon,
+            member(layer, "attention.num_heads"),
+            member(layer, "attention.num_kv_heads"),
             head_dim,
             rope.rotary_dim,
             has_gate=True,
@@ -558,22 +507,28 @@ def qkv_gate(options, layer, x, positions, st):
 def indexer(options, layer, x, positions, backend, st):
     """``layer._compute_qsa_topk_indices`` at prefill (no CP, no breakable graph):
     SGLang's indexer prologue, then the selection this module routes."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     fb = st.fb
     if not (options.fast_select or options.scale_fold):
         st.ran("qsa.indexer", STOCK)
-        return layer._compute_qsa_topk_indices(x, positions, fb)
+        return member(layer, "qsa_attention.compute_qsa_topk_indices")(x, positions, fb)
     from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
 
-    md = get_qsa_indexer_metadata(backend, layer.layer_id, fb)
-    topk, impl = _indexer_prefill(options, layer.indexer, x, positions, fb, md, backend)
-    if backend.should_capture_mtp_sparse_indices(fb):
-        capture_seeds(options, backend, topk, fb, layer.layer_id, md)
+    md = get_qsa_indexer_metadata(backend, member(layer, "layer.layer_id"), fb)
+    topk, impl = _indexer_prefill(
+        options, member(layer, "qsa_attention.indexer"), x, positions, fb, md, backend
+    )
+    if member(backend, "qsa.should_capture_mtp_sparse_indices")(fb):
+        capture_seeds(options, backend, topk, fb, member(layer, "layer.layer_id"), md)
     st.ran("qsa.indexer", impl)
     return topk
 
 
 def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
     """``QSAIndexer._forward_impl``'s prefill branch; returns (top-k, impl)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     logical_positions = fb.positions
     if logical_positions is None:
         logical_positions = positions[0] if positions.ndim == 2 else positions
@@ -604,11 +559,11 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
     )
     state_slots = md.pending_ring_slots
     if state_slots is None:
-        state_slots = ix._pending_ring_slots(
+        state_slots = member(ix, "indexer.pending_ring_slots")(
             md, logical_positions, md.compress_member_rows is not None
         )
     layout = md.prefill_tp_layout
-    q, token_k, state_stored = ix.project_qk(
+    q, token_k, state_stored = member(ix, "indexer.project_qk")(
         hidden_states,
         positions,
         pool=md.token_to_kv_pool,
@@ -616,7 +571,7 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
         q_heads_padded=None,
         query_slice=layout.indexer_slice if layout is not None else None,
     )
-    ix.update_key_state_and_compress(
+    member(ix, "indexer.update_key_state_and_compress")(
         token_k,
         logical_positions,
         positions,
@@ -631,13 +586,15 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
         query_positions = logical_positions[layout.indexer_slice]
         query_sequence_ids = request_ids[layout.indexer_slice]
     compressed_keys, row_starts, row_ends, sequence_lengths = md.get_prefill_mqa_inputs(
-        ix.layer_id, query_positions, query_sequence_ids=query_sequence_ids
+        member(ix, "indexer.layer_id"),
+        query_positions,
+        query_sequence_ids=query_sequence_ids,
     )
     row_sequence_lengths = sequence_lengths.index_select(0, query_sequence_ids.long())
     if layout is not None:
         # TP exchanges compressed blocks before expansion; the local selector below
         # produces expanded token indices, so use SGLang's block selection here.
-        selected = ix.select_prefill_tokens(
+        selected = member(ix, "indexer.select_prefill_tokens")(
             q,
             compressed_keys,
             row_starts,
@@ -647,11 +604,11 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
             max_row_keys=None,
             defer_expansion=True,
         )
-        return ix._exchange_prefill_blocks(
+        return member(ix, "indexer.exchange_prefill_blocks")(
             selected, logical_positions, request_ids, sequence_lengths, layout
         ), STOCK
     capacity = compressed_capacity(
-        backend.req_to_token_pool.row_width,
+        member(backend, "qsa.req_to_token_pool").row_width,
         md.token_to_kv_pool.qsa_compressed_page_size,
     )
     return select_prefill(
@@ -684,6 +641,7 @@ def select_prefill(
     call runs the fast select where it serves, else the chunked selection on the
     scale-folded scorer; any other call is SGLang's. ``capacity``: the compressed keys
     the fast select is declared for (``compressed_capacity``)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG
 
     rows = q.shape[0]
@@ -692,7 +650,7 @@ def select_prefill(
     )
     if rows == 0 or not (relative and options.scale_fold):
         return (
-            ix.select_prefill_tokens(
+            member(ix, "indexer.select_prefill_tokens")(
                 q,
                 compressed_keys,
                 row_starts,
@@ -704,7 +662,10 @@ def select_prefill(
             STOCK,
         )
     output = torch.empty(
-        (rows, ix.token_topk + ix.compress_ratio - 1),
+        (
+            rows,
+            member(ix, "indexer.token_topk") + member(ix, "indexer.compress_ratio") - 1,
+        ),
         dtype=torch.int32,
         device=q.device,
     )
@@ -744,6 +705,7 @@ def _select_scale_fold(
 ):
     """``select_prefill_tokens``' relative loop with the scale-folded scorer (the
     source's ``tilelang_qsa_mqa_prefill_relative`` under its scale fold)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.attention.qsa.kernel import (
         expand_qsa_block_indices,
         qsa_fast_topk,
@@ -761,7 +723,7 @@ def _select_scale_fold(
         chunk_slice = slice(row_start, row_end)
         if keys.shape[0] == 0:
             block_indices = torch.full(
-                (row_end - row_start, ix.block_topk),
+                (row_end - row_start, member(ix, "indexer.block_topk")),
                 -1,
                 dtype=torch.int32,
                 device=q.device,
@@ -782,14 +744,14 @@ def _select_scale_fold(
                 logits,
                 torch.zeros_like(chunk_starts),
                 chunk_lengths,
-                topk=ix.block_topk,
+                topk=member(ix, "indexer.block_topk"),
             )
         selected = expand_qsa_block_indices(
             block_indices,
             positions[chunk_slice],
             row_lengths[chunk_slice],
-            compress_ratio=ix.compress_ratio,
-            token_topk=ix.token_topk,
+            compress_ratio=member(ix, "indexer.compress_ratio"),
+            token_topk=member(ix, "indexer.token_topk"),
         )
         output[chunk_slice].copy_(selected)
         del logits, block_indices, selected
@@ -978,30 +940,39 @@ def capture_seeds(options, backend, topk_indices, fb, layer_id, md) -> None:
     """``QwenSparseAttnBackend.capture_mtp_sparse_indices`` for a prefill step; under
     ``host_path`` the eager path's seed rows come from host lengths, not a device
     ``nonzero``."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
+    req_pool_indices = member(md, "indexer_metadata.req_pool_indices")
     if (
         not options.host_path
-        or md.prefill_tp_layout is not None
+        or member(md, "indexer_metadata.prefill_tp_layout") is not None
         or topk_indices.shape[0] == 0
-        or md.is_cuda_graph
+        or member(md, "indexer_metadata.is_cuda_graph")
         or fb.forward_mode.is_draft_extend_v2()
-        or md.req_pool_indices is None
-        or md.req_pool_indices.numel() == 0
+        or req_pool_indices is None
+        or req_pool_indices.numel() == 0
     ):
-        backend.capture_mtp_sparse_indices(topk_indices, fb, layer_id, metadata=md)
+        member(backend, "qsa.capture_mtp_sparse_indices")(
+            topk_indices, fb, layer_id, metadata=md
+        )
         return
     rows = host_anchor_rows(fb, md, topk_indices.shape[0])
     if rows is None:
-        backend.capture_mtp_sparse_indices(topk_indices, fb, layer_id, metadata=md)
+        member(backend, "qsa.capture_mtp_sparse_indices")(
+            topk_indices, fb, layer_id, metadata=md
+        )
         return
     from sglang.srt.utils import async_h2d
 
-    state = backend._mtp_shared_sparse_indices
-    row_to_req = md.get_token_to_batch_idx().long()
-    row_req_pool_indices = md.req_pool_indices[row_to_req[: topk_indices.shape[0]]]
+    state = member(backend, "qsa.mtp_shared_sparse_indices")
+    row_to_req = member(md, "indexer_metadata.get_token_to_batch_idx")().long()
+    row_req_pool_indices = req_pool_indices[row_to_req[: topk_indices.shape[0]]]
     anchor_rows = async_h2d(rows, dtype=torch.long, device=row_req_pool_indices.device)
     req_rows = row_req_pool_indices[anchor_rows]
-    captured_lens = md.get_seqlens_expanded()[anchor_rows]
-    state.capture(topk_indices[anchor_rows], req_rows, captured_lens, layer_id)
+    captured_lens = member(md, "indexer_metadata.get_seqlens_expanded")()[anchor_rows]
+    member(state, "qsa_shared.capture")(
+        topk_indices[anchor_rows], req_rows, captured_lens, layer_id
+    )
 
 
 # -- K/V store and attention --------------------------------------------------------
@@ -1011,6 +982,7 @@ def attention(options, attn, backend, q, k, v, topk_indices, st):
     """``RadixAttention.forward`` + ``QwenSparseAttnBackend.forward_extend`` for an
     eager, non-CP extend: the K/V store, then the attention this module routes; returns
     [rows, heads * 256], zero-padded past the indexer's rows as SGLang pads."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.attention.qsa.sparse_attn import (
         sparse_gqa_fwd_interface_triton,
         sparse_gqa_fwd_interface_triton_ck,
@@ -1021,17 +993,22 @@ def attention(options, attn, backend, q, k, v, topk_indices, st):
     k = k.view(-1, attn.tp_k_head_num, attn.qk_head_dim)
     v = v.view(-1, attn.tp_v_head_num, attn.v_head_dim)
     q = q.reshape(-1, attn.tp_q_head_num, attn.head_dim)
-    metadata = backend.forward_metadata
+    metadata = member(backend, "qsa.forward_metadata")
     layout = (
-        metadata.indexer_metadata.prefill_tp_layout
-        if backend.qsa_profile is not None and metadata is not None
+        member(
+            member(metadata, "qsa_metadata.indexer_metadata"),
+            "indexer_metadata.prefill_tp_layout",
+        )
+        if member(backend, "qsa.qsa_profile") is not None and metadata is not None
         else None
     )
     if layout is not None and layout.num_kv_groups < len(layout.attention_splits):
         # This host path exchanges query rows across TP before sparse attention.
         # SGLang owns that collective; the local kernels below consume full rows.
         st.ran("qsa", STOCK)
-        return backend.forward_extend(q, k, v, attn, fb, topk_indices=topk_indices)
+        return member(backend, "qsa.forward_extend")(
+            q, k, v, attn, fb, topk_indices=topk_indices
+        )
     # forward_extend: the fused K/V attention serves decode and verify only
     backend.kv_layers.layer(attn.layer_id).store(attn, fb.out_cache_loc, k, v)
     num_output_rows = q.shape[0]
@@ -1054,7 +1031,7 @@ def attention(options, attn, backend, q, k, v, topk_indices, st):
         if options.union and options.union_out_alias
         else None
     )
-    pad = backend._pad_extend_output
+    pad = member(backend, "qsa.pad_extend_output")
     if not any(prefix_lens):
         if options.union:
             output = _union_cold(
@@ -1101,11 +1078,11 @@ def attention(options, attn, backend, q, k, v, topk_indices, st):
             sequence_lens, dtype=torch.int32, device=q.device
         )
     cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-    layer_kv = backend.token_to_kv_pool.layer_router.read(attn.layer_id)
+    layer_kv = member(backend, "qsa.token_to_kv_pool").layer_router.read(attn.layer_id)
     pack_args = dict(
         k=layer_kv.key(),
         v=layer_kv.value(),
-        req_to_token=backend.req_to_token_pool.req_to_token,
+        req_to_token=member(backend, "qsa.req_to_token_pool").req_to_token,
         req_indices=fb.req_pool_indices,
         cu_k=cu_seqlens_k,
         total_k=sum(sequence_lens),
@@ -1145,7 +1122,7 @@ def attention(options, attn, backend, q, k, v, topk_indices, st):
             cu_seqlens_k,
             sequence_lens_tensor,
             extend_lens,
-            backend.compress_ratio,
+            member(backend, "qsa.compress_ratio"),
         )
     if output is None:
         output = sparse_gqa_fwd_interface_triton_ck(
@@ -1435,7 +1412,8 @@ def tma_prefill(
 def finish(layer, attn_output, gate):
     """``self_attention``'s tail on CUDA: the sigmoid output gate, then o_proj."""
     from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
     if gate is not None:
         attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
-    return bf16_gemm_pins.linear(layer.o_proj, attn_output)
+    return bf16_gemm_pins.linear(member(layer, "attention.o_proj"), attn_output)

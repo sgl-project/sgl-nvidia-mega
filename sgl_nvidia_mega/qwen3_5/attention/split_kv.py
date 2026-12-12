@@ -53,7 +53,7 @@ SGLANG_READS = {
         "fused_fp8_qkv_kv_cache(v_scale)",
     ),
     "kernels/ops/attention/utils.py": ("canonicalize_stride",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "attn",
         "kv",
         "page_table",
@@ -73,28 +73,6 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_buffer",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-# SGLang aa3e34aa routes KV access through kv_layers. This slot already reads
-# the same caches through EagleBinding; its FP8 target-verify math is unchanged.
-SGLANG_MIRRORS = {
-    # Stock, SGLang aa3e34aa, and the SGLang follow-up's CP-lite dispatch; the metadata
-    # this module mirrors is unchanged by the dispatch around the fixed-q-length call.
-    # sgl-project/sglang#53185/#53249/#53314 size its trtllm-gen max_seq_len from the
-    # req_to_token row width (max_kv_len); this module passes no max_seq_len of its own.
-    # sgl-project/sglang#53489 folds ENCODER_ONLY verify; this copy reads only base decode metadata.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": (
-        "4e969397e09f4fed",
-        "aa94a9eec637b17c",
-    ),
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "e0b14791d523a019",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fused_fp8_qkv_kv_cache": (
-        "363661c3585e6a0f",
-        "208190898701e7b0",
-    ),
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "90a1387e8f561611",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._reshape_paged_kv_cache": "53ae20937769b99a",
-}
 
 PAGE_SIZE, HEAD_DIM, ROWS = 64, 256, 7
 # the producer's compiled plans and storage, per input layout (as the branch keeps them)

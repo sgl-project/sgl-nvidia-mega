@@ -42,8 +42,6 @@ SGLANG_READS = {
         "end_layer",
         "norm",
         "layer_id",
-        "attn_boundary",
-        "ffn_boundary",
     ),
     "srt/layers/layer_boundary/stage.py": ("plan", "declaration", "kind"),
     "srt/layers/layer_boundary/factories.py": ("row_transport",),
@@ -111,32 +109,12 @@ SGLANG_READS = {
     ),
     "srt/layers/layer_boundary/residual/add_norm.py": ("is_plain_add",),
     "srt/layers/layernorm.py": ('"gemma_weight"',),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
-        "megakernel_agree",
-    ),
+    "srt/kernel_plugins/nvidia/binding.py": ("megakernel_agree",),
     "srt/runtime_context.py": ("get_parallel", '"tp_group"', "get_exec"),
     "srt/distributed/parallel_state.py": ("device_group", "world_size"),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/layers/layer_boundary/stage.py:StageBoundary._prepare": (
-        "3ade6a2952490616",
-        # sgl-project/sglang#46813 selects the row transport per batch variant;
-        # path_refusals refuses any row transport
-        "9ec5ec66f552fd66",
-    ),
-    "srt/layers/layer_boundary/stage.py:StageBoundary._prepare_attention": "ab2768d2e68434a5",
-    "srt/layers/layer_boundary/stage.py:StageBoundary._prepare_input": "53b7f2a5bd394d76",
-    # sglang#50691 publishes an Ascend-only MoE input flag (read by ascend_ops)
-    "srt/layers/layer_boundary/stage.py:StageBoundary._select": "ba73d2b3981b6208",
-    "srt/layers/layer_boundary/prepare.py:_run_entry": "639740496fc09d2d",
-    "srt/layers/layer_boundary/prepare.py:_reduce_update_read": "67badae13f96d80f",
-    "srt/layers/layer_boundary/fusions/cutedsl.py:CuteDSLFusion._finalize_add_norm": "51d463a1cecbbb64",
-    "srt/layers/layer_boundary/fusions/cutedsl.py:CuteDSLFusion._ffn_input_all_reduce_add_norm": "010e06f02e64affa",
-    "srt/layers/layer_boundary/residual/batch.py:final_norm": "13008609a1a7fd8a",
-}
 
 # the (point, rows) the slot has run at (each logged once, as engagement evidence)
 _ENGAGED: set = set()
@@ -233,6 +211,7 @@ def refusals(m, world: int) -> list[str]:
 
 def path_refusals(layer) -> list[str]:
     """Why the ordinary paths of ``layer``'s two stages are not the ones mirrored."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.layer_boundary.construction import BatchVariant
     from sglang.srt.layers.layer_boundary.fusions.cutedsl import CuteDSLFusion
     from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
@@ -243,7 +222,10 @@ def path_refusals(layer) -> list[str]:
     )
 
     out = []
-    for stage in (layer.attn_boundary, layer.ffn_boundary):
+    for stage in (
+        member(layer, "layer.attn_boundary"),
+        member(layer, "layer.ffn_boundary"),
+    ):
         plan, name = stage.plan, stage.kind.name.lower()
         if (
             not isinstance(plan.fusions, CuteDSLFusion)
@@ -266,7 +248,7 @@ def path_refusals(layer) -> list[str]:
         ):
             out.append(f"its {name} input moves or reads more than the mirrored path")
             continue
-        if stage is layer.attn_boundary:
+        if stage is member(layer, "layer.attn_boundary"):
             # the finalize handoff; then the mixer's sum, which the MoE input completes
             takes = (
                 _first_is(
@@ -313,6 +295,7 @@ def layer_input(hop, layer, hidden, st):
     """``attn_boundary.prepare`` of a layer whose input completes the previous MoE's
     finalize handoff (``hidden``), with the hop as its kernel; None where that
     prepare would not run the CuTe DSL kernel."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
         MoeDeferredFinalize,
     )
@@ -320,7 +303,7 @@ def layer_input(hop, layer, hidden, st):
     from sglang.srt.layers.layer_boundary.residual.batch import stream_of
 
     stream = stream_of(st.fb)
-    pending, plan = stream.pending, layer.attn_boundary.plan
+    pending, plan = stream.pending, member(layer, "layer.attn_boundary").plan
     if not (
         pending is not None
         and isinstance(pending.owed, MoeDeferredFinalize)
@@ -338,7 +321,7 @@ def layer_input(hop, layer, hidden, st):
     )
     if st.slots.route_lin:
         # Slot route_lin: the layer input read by this rank's router partial.
-        st.scratch["rlin.h0"] = (layer.layer_id, residual)
+        st.scratch["rlin.h0"] = (member(layer, "layer.layer_id"), residual)
     stream.write(residual)
     if fp8:
         lowm.stash_fp8(st, norm, fp8[0])
@@ -349,10 +332,11 @@ def takes_moe_input(hop, layer, st, rows: int) -> bool:
     """Whether ``moe_input`` runs the hop for a mixer output of ``rows`` rows, as far as
     the batch decides it (the stream's sum and update are checked there): a mixer may
     push its partial into the hop only then."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.layer_boundary.construction import BatchVariant
     from sglang.srt.runtime_context import get_exec
 
-    plan = layer.ffn_boundary.plan
+    plan = member(layer, "layer.ffn_boundary").plan
     return (
         hop.supports(rows)
         and plan.variant_for(st.fb) is BatchVariant.ORDINARY
@@ -366,12 +350,13 @@ def moe_input(hop, layer, hidden, st):
     ``attn_boundary.finish`` recorded it), with the hop as its kernel; None where that
     prepare would not run the CuTe DSL kernel. A partial the mixer already pushed is
     only consumed."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
     from sglang.srt.layers.layer_boundary.residual.batch import stream_of
     from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 
     stream = stream_of(st.fb)
-    pending, plan = stream.pending, layer.ffn_boundary.plan
+    pending, plan = stream.pending, member(layer, "layer.ffn_boundary").plan
     if not (
         pending is not None
         and isinstance(pending.owed, DeclaredSum)
@@ -394,11 +379,15 @@ def moe_input(hop, layer, hidden, st):
         # Slot route_lin: the mixer pushed its router partial too; this hop also gives
         # the MoE its logits and NVFP4 input (moe/route.py routed_lin).
         lid, h0 = st.scratch.get("rlin.h0", (None, None))
-        if lid != layer.layer_id or h0 is None or h0.data_ptr() != residual.data_ptr():
+        if (
+            lid != member(layer, "layer.layer_id")
+            or h0 is None
+            or h0.data_ptr() != residual.data_ptr()
+        ):
             raise RuntimeError(
                 slot_failure(
                     "route_lin",
-                    f"layer {layer.layer_id}'s residual is not the one its router partials read",
+                    f"layer {member(layer, 'layer.layer_id')}'s residual is not the one its router partials read",
                 )
             )
         _engage("MoE input + router (route-lin)", rows)
@@ -406,10 +395,12 @@ def moe_input(hop, layer, hidden, st):
             local_contribution=part,
             residual=residual,
             gamma=fused_norm_gamma(plan.norm),
-            global_scale=layer.mlp.experts.w13_input_scale_quant.reshape(1),
+            global_scale=member(
+                member(layer, "layer.mlp"), "moe.experts"
+            ).w13_input_scale_quant.reshape(1),
             **({} if scale is None else {"fp8_scale": scale}),
         )
-        st.scratch["rlin.moe"] = (layer.layer_id, *rl)
+        st.scratch["rlin.moe"] = (member(layer, "layer.layer_id"), *rl)
     else:
         norm, residual, *fp8 = hop.all_reduce_residual_rms_norm(
             local_contribution=part,
@@ -426,6 +417,7 @@ def moe_input(hop, layer, hidden, st):
 def final_norm(hop, hidden, st):
     """``residual_batch.final_norm`` of the last MoE's finalize handoff (``hidden``)
     with the hop as its kernel; None when the stream holds no handoff the hop takes."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
         MoeDeferredFinalize,
     )
@@ -442,7 +434,9 @@ def final_norm(hop, hidden, st):
         return None
     owed, residual = stream.export(hidden, takes_handoff=True)
     clear(st.fb)
-    norm, _ = _finalize(hop, "final norm", owed, residual, st.model.norm.gemma_weight)
+    norm, _ = _finalize(
+        hop, "final norm", owed, residual, member(st.model, "model.norm").gemma_weight
+    )
     return norm
 
 

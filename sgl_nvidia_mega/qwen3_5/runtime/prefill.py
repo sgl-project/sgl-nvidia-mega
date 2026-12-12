@@ -24,23 +24,11 @@ SGLANG_READS = {
         "layers",
         "start_layer",
         "end_layer",
-        "pp_group",
-        "embed_tokens",
         "attn_boundary",
-        "ffn_boundary",
         "linear_attn",
-        "mlp",
-        "norm",
-        "flashinfer_mnnvl_cutedsl_fusion",
         '"_is_layer_to_capture"',
     ),
-    "srt/models/qwen3_vl.py": (
-        "language_model_only",
-        "is_mrope_enabled",
-        "capture_aux_hidden_states",
-        "logits_processor",
-        "lm_head",
-    ),
+    "srt/models/qwen3_vl.py": ("language_model_only",),
     "srt/layers/layer_boundary/residual/batch.py": ("start", "to_pp", "final_norm"),
     "srt/layers/layer_boundary/stage.py": ("from_pp", "prepare", "finish", "exit"),
     "srt/layers/layer_boundary/exit.py": ("defer_moe_finalize", "finish"),
@@ -54,23 +42,13 @@ SGLANG_READS = {
         "mm_inputs",
         "tensors",
     ),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "is_extend_without_speculative",
-    ),
+    "srt/model_executor/forward_mode.py": ("is_extend_without_speculative",),
     "srt/layers/logits_processor.py": (
         "next_token_logits",
         "hidden_states",
         "last_hidden_states",
     ),
-}
-
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_vl.py:Qwen3VLForConditionalGeneration.forward": (
-        "d394d79ba7fa7b31",
-        "dbdcf4b88a2c0d40",
-    ),
-    "srt/models/qwen3_5.py:Qwen3_5ForCausalLM.forward": "9e530b264ce30ad6",
-    "srt/models/qwen3_5.py:Qwen3_5LinearDecoderLayer.forward": "2298a57111f9430e",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -179,22 +157,25 @@ class Qwen35Prefill:
         from sglang.srt.eplb.expert_distribution import (
             get_global_expert_distribution_recorder,
         )
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 
-        lm, model = self.lm, self.lm.model
-        if lm.is_mrope_enabled:
+        lm, model = self.lm, member(self.lm, "lm.model")
+        if member(lm, "lm.is_mrope_enabled"):
             positions = fb.mrope_positions
-        if model.pp_group.is_first_rank:
-            hidden = model.embed_tokens(input_ids)
+        if member(model, "model.pp_group").is_first_rank:
+            hidden = member(model, "model.embed_tokens")(input_ids)
             residual_batch.start(fb)
         else:
-            hidden = model.layers[model.start_layer].attn_boundary.from_pp(
-                pp_proxy_tensors, fb
-            )
+            hidden = member(model, "model.layers")[
+                member(model, "model.start_layer")
+            ].attn_boundary.from_pp(pp_proxy_tensors, fb)
         aux = AuxHiddenStateList()
-        for i in range(model.start_layer, model.end_layer):
-            layer = model.layers[i]
+        for i in range(
+            member(model, "model.start_layer"), member(model, "model.end_layer")
+        ):
+            layer = member(model, "model.layers")[i]
             capture = aux if getattr(layer, "_is_layer_to_capture", False) else None
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 if i not in self._linear:
@@ -205,28 +186,34 @@ class Qwen35Prefill:
                         captured_last_layer_outputs=capture,
                     )
                     continue
-                x = layer.attn_boundary.prepare(hidden, fb, capture_gathered=capture)
-                part = gdn_prefill.step(layer.linear_attn, x, view, fb)
-                x = layer.attn_boundary.finish(part, fb)
-                x = layer.ffn_boundary.prepare(x, fb)
-                with layer.ffn_boundary.exit(fb) as ffn_exit:
-                    out = layer.mlp(x, fb, defer_finalize=ffn_exit.defer_moe_finalize)
+                x = member(layer, "layer.attn_boundary").prepare(
+                    hidden, fb, capture_gathered=capture
+                )
+                part = gdn_prefill.step(
+                    member(layer, "linear.linear_attn"), x, view, fb
+                )
+                x = member(layer, "layer.attn_boundary").finish(part, fb)
+                x = member(layer, "layer.ffn_boundary").prepare(x, fb)
+                with member(layer, "layer.ffn_boundary").exit(fb) as ffn_exit:
+                    out = member(layer, "layer.mlp")(
+                        x, fb, defer_finalize=ffn_exit.defer_moe_finalize
+                    )
                 hidden = ffn_exit.finish(out)
-        if not model.pp_group.is_last_rank:
+        if not member(model, "model.pp_group").is_last_rank:
             return residual_batch.to_pp(hidden, fb)
         hidden = residual_batch.final_norm(
             hidden,
             fb,
-            model.norm,
-            finalize_norm=model.flashinfer_mnnvl_cutedsl_fusion,
+            member(model, "model.norm"),
+            finalize_norm=member(model, "model.flashinfer_mnnvl_cutedsl_fusion"),
             skip_empty=True,
         )
-        return lm.logits_processor(
+        return member(lm, "lm.logits_processor")(
             input_ids,
             hidden,
-            lm.lm_head,
+            member(lm, "lm.lm_head"),
             fb,
-            aux if lm.capture_aux_hidden_states and len(aux) else None,
+            aux if member(lm, "lm.capture_aux_hidden_states") and len(aux) else None,
         )
 
 

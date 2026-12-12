@@ -99,12 +99,9 @@ SGLANG_READS = {
         "_to_cute_swap",
         "_mbarrier_wait_acquire_cluster",
     ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
-# shared_expert runs this body (its NVFP4 branch is refused at build)
-SGLANG_MIRRORS = {
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
-}
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
 # contract test skips each, naming the change, only where the installed SGLang lacks it.
@@ -565,6 +562,8 @@ def _fused_act(options, mlp, x: torch.Tensor) -> Optional[torch.Tensor]:
 def shared_expert(executor, mlp, x: torch.Tensor, st) -> Optional[torch.Tensor]:
     """``mlp(x)`` (``Qwen2MoeMLP.forward``) for a shared expert with the fused act
     and / or the TGV down_proj, or None when neither serves the call."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     options = executor.smallm_gemm
     if options is None or x.dim() != 2 or x.dtype != torch.bfloat16:
         return None
@@ -572,20 +571,20 @@ def shared_expert(executor, mlp, x: torch.Tensor, st) -> Optional[torch.Tensor]:
     tgv = (
         not executor.draft
         and x.shape[0] in options.shared_down_tgv_rows
-        and mlp.down_proj in _tgv_downs
+        and member(mlp, "mlp.down_proj") in _tgv_downs
     )
     if act is None and not tgv:
         return None
     impl = []
     if act is None:
-        gate_up = bf16_gemm_pins.linear(mlp.gate_up_proj, x)
-        act = mlp.act_fn(gate_up)
+        gate_up = bf16_gemm_pins.linear(member(mlp, "mlp.gate_up_proj"), x)
+        act = member(mlp, "mlp.act_fn")(gate_up)
     else:
         impl.append("act_splitk")
     if tgv:
-        out = _k.tgv(act, mlp.down_proj.weight)
+        out = _k.tgv(act, member(mlp, "mlp.down_proj").weight)
         impl.append("down_tgv")
     else:
-        out = bf16_gemm_pins.linear(mlp.down_proj, act)
+        out = bf16_gemm_pins.linear(member(mlp, "mlp.down_proj"), act)
     st.ran("moe.shared_expert", "+".join(impl))
     return out

@@ -10,6 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+
+# The Qwen steps read SGLang's model members through its Qwen binding: import it before
+# any fake below replaces one of SGLang's Qwen modules.
+import sglang.srt.kernel_plugins.nvidia.qwen_binding  # noqa: F401
 import torch
 from sglang.srt.models import qwen2_moe, qwen3_5
 
@@ -1207,12 +1211,10 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
                 out = type(e).__name__
         runs.append((log, out, norm_inputs))
     (want_log, want, want_norm), (got_log, got, got_norm) = runs
-    if packed_verify:
-        # SGLang folds the split and conv into such a backend; the step refuses it
-        assert got == "NotImplementedError" and want != got
-        return
-    assert got_log == want_log and want == got == "out"
-    assert torch.equal(got_norm[0], want_norm[0])
+    # the stock step is SGLang's own forward, on a packed-verify backend too
+    assert got_log == want_log and got == want
+    assert [n.tolist() for n in got_norm] == [n.tolist() for n in want_norm]
+    assert packed_verify or want == "out"
 
 
 def _gdn_verify_setup(log, *, ring_len=16, temporal_dtype=torch.bfloat16, draft=7):

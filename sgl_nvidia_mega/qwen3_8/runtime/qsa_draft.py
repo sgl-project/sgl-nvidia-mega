@@ -44,46 +44,11 @@ SGLANG_READS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py": (
         "_TRTLLM_SPARSE_PAGE_SIZE",
         "_resolve_trtllm_sparse_decode",
-        "_mtp_shared_sparse_indices",
-        "layer_slots",
-        "tail_width",
-        "trash_row",
-        "indices",
-        "captured_len",
-        "should_reuse_mtp_sparse_indices",
         "should_capture_mtp_sparse_indices",
-        "capture_mtp_sparse_indices",
-        "_capture_extend_seq_lens",
-        "_resolve_metadata",
-        "_fused_kv_pool_eligible",
-        "_uses_block_indices",
-        "_get_trtllm_sparse_tables",
-        "_get_fa2_scratch",
-        "_cuda_graph_max_tokens",
-        "_trtllm_workspace",
-        "topk_valid_counts",
-        "row_req_pool_indices",
-        "sequence_lengths",
-        "is_cuda_graph",
-        "indexer_metadata",
-        "req_to_token_pool",
-        "token_to_kv_pool",
-    ),
-    "srt/layers/attention/qsa/metadata.py": (
-        "decode_logical_positions",
-        "sequence_lengths",
-        "is_cuda_graph",
-        "get_token_to_batch_idx",
     ),
     "srt/layers/attention/qsa/glue.py": ("get_qsa_indexer_metadata",),
     "srt/layers/attention/hybrid_linear_attn_backend.py": ("resolve",),
-    "srt/models/qwen4_exp.py": (
-        "Qwen4ExpAttentionDecoderLayer",
-        "_compute_qsa_topk_indices",
-        "is_qsa",
-        "indexer",
-        "layer_id",
-    ),
+    "srt/models/qwen4_exp.py": ("Qwen4ExpAttentionDecoderLayer", "is_qsa", "layer_id"),
     "srt/layers/radix_attention.py": (
         "layer_id",
         "scaling",
@@ -103,27 +68,14 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/__init__.py": (
         "is_in_breakable_cuda_graph",
     ),
-    "srt/utils/device.py|srt/utils/common.py": ("is_sm100_supported",),
+    "srt/utils/device.py": ("is_sm100_supported",),
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
     "srt/arg_groups/fields/spec.py": (
         "speculative_num_steps",
         "speculative_eagle_topk",
     ),
     "srt/models/qwen4_exp_mtp.py": ("hidden_size", "hc_count"),
-}
-
-# The SGLang steps the header names, which the glue's draft decode and capture follow
-SGLANG_MIRRORS = {
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._try_fused_kv_attention": "9e95a5891eb572d9",
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_trtllm_sparse": (
-        "962c63969e64b551",
-        # sgl-project/sglang#55443: fa2_valid_counts renamed topk_valid_counts (same tensor)
-        "7e334e2dfe9c3ac5",
-    ),
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.lookup_mtp_sparse_indices": "e84b903477a95ad8",
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": "1fce533c92103213",
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._capture_mtp_sparse_indices_from_extend_lens": "e55d974b4a86fbff",
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -185,29 +137,31 @@ class DraftGlue:
         """``layer.attn(q, k, v, fb, topk_indices=<the looked-up selection>)`` of a
         draft decode step, [rows, heads * 256]; None (nothing launched) where SGLang's
         backend would not run its fused K/V path."""
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
             _resolve_trtllm_sparse_decode,
         )
 
-        state = backend._mtp_shared_sparse_indices
+        state = member(backend, "qsa.mtp_shared_sparse_indices")
         if (
             not self.lookup_ready
             or state is None
-            or not backend.should_reuse_mtp_sparse_indices(fb)
+            or not member(backend, "qsa.should_reuse_mtp_sparse_indices")(fb)
         ):
             return None
-        attn = layer.attn
+        attn = member(layer, "attention.attn")
         trtllm_decode = _resolve_trtllm_sparse_decode()
-        md = backend._resolve_metadata(fb)
+        md = member(backend, "qsa.resolve_metadata")(fb)
+        indexer_md = member(md, "qsa_metadata.indexer_metadata")
         positions = (
             None
-            if md.indexer_metadata is None
-            else md.indexer_metadata.decode_logical_positions
+            if indexer_md is None
+            else member(indexer_md, "indexer_metadata.decode_logical_positions")
         )
         loc = fb.out_cache_loc
         rows = q.shape[0]
         if (
-            not backend._fused_kv_pool_eligible
+            not member(backend, "qsa.fused_kv_pool_eligible")
             or trtllm_decode is None
             or k is None
             or v is None
@@ -222,22 +176,27 @@ class DraftGlue:
             or not loc.is_contiguous()
             or k.shape[0] != rows
             or v.shape[0] != rows
-            or md.sequence_lengths.numel() != rows
-            or (md.is_cuda_graph and md.topk_valid_counts is None)
+            or member(md, "qsa_metadata.sequence_lengths").numel() != rows
+            or (
+                member(md, "qsa_metadata.is_cuda_graph")
+                and member(md, "qsa_metadata.fa2_valid_counts") is None
+            )
         ):
             return None
         # keyed by the decoder layer's id, as SGLang's lookup is
-        slot = state.layer_slots[int(layer.layer_id)]
+        slot = member(state, "qsa_shared.layer_slots")[
+            int(member(layer, "layer.layer_id"))
+        ]
         lookup = self.pack.MtpLookup(
-            indices=state.indices[slot],
-            captured_len=state.captured_len[slot],
+            indices=member(state, "qsa_shared.indices")[slot],
+            captured_len=member(state, "qsa_shared.captured_len")[slot],
             requests=fb.req_pool_indices,
             positions=positions,
-            tail_width=int(state.tail_width),
+            tail_width=int(member(state, "qsa_shared.tail_width")),
         )
-        if backend._uses_block_indices(lookup):
+        if member(backend, "qsa.uses_block_indices")(lookup):
             return None  # the backend would expand block indices: not a lookup row
-        kv = backend.token_to_kv_pool.layer_router.read(attn.layer_id)
+        kv = member(backend, "qsa.token_to_kv_pool").layer_router.read(attn.layer_id)
         kc, vc = kv.key(), kv.value()
         if (
             kc.ndim != 3
@@ -263,6 +222,7 @@ class DraftGlue:
         """``_forward_trtllm_sparse`` with ``new_kv`` at width 1 on token indices: the
         lookup pack into page-aligned rows, then TRT-LLM's paged decode over them."""
         from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
             _TRTLLM_SPARSE_PAGE_SIZE,
         )
@@ -273,30 +233,34 @@ class DraftGlue:
         pages_per_row = -(-topk // page)
         stride = pages_per_row * page
         device = q.device
-        if md.is_cuda_graph:
-            counts = md.topk_valid_counts
+        if member(md, "qsa_metadata.is_cuda_graph"):
+            counts = member(md, "qsa_metadata.fa2_valid_counts")
         else:
             counts = torch.empty(rows, dtype=torch.int32, device=device)
-        _, block_tables = backend._get_trtllm_sparse_tables(
+        _, block_tables = member(backend, "qsa.get_trtllm_sparse_tables")(
             rows, pages_per_row, page, device
         )
-        capacity = backend._cuda_graph_max_tokens if md.is_cuda_graph else rows
+        capacity = (
+            member(backend, "qsa.cuda_graph_max_tokens")
+            if member(md, "qsa_metadata.is_cuda_graph")
+            else rows
+        )
         packed_dtype = (
             kc.dtype
             if kc.dtype == torch.float8_e4m3fn and is_sm100_supported()
             else q.dtype
         )
         heads, dim = kc.shape[1], kc.shape[2]
-        packed_k, packed_v = backend._get_fa2_scratch(
+        packed_k, packed_v = member(backend, "qsa.get_fa2_scratch")(
             max(capacity, rows) * stride,
             heads,
             dim,
             packed_dtype,
             kc.device,
-            in_graph=md.is_cuda_graph,
+            in_graph=member(md, "qsa_metadata.is_cuda_graph"),
         )
         packed_k, packed_v = packed_k[: rows * stride], packed_v[: rows * stride]
-        row_requests = md.row_req_pool_indices
+        row_requests = member(md, "qsa_metadata.row_req_pool_indices")
         if row_requests is None:
             row_requests = fb.req_pool_indices
         self.pack.fused_kv_lookup(
@@ -305,16 +269,16 @@ class DraftGlue:
             k,
             v,
             loc,
-            backend.req_to_token_pool.req_to_token,
+            member(backend, "qsa.req_to_token_pool").req_to_token,
             row_requests,
             lookup,
-            md.sequence_lengths,
+            member(md, "qsa_metadata.sequence_lengths"),
             counts,
             packed_k,
             packed_v,
         )
         paged = lambda t: t.view(-1, page, heads, dim).permute(0, 2, 1, 3)
-        workspace = backend._trtllm_workspace
+        workspace = member(backend, "qsa.trtllm_workspace")
         if workspace is None:
             if self._workspace is None:
                 self._workspace = torch.zeros(
@@ -343,9 +307,14 @@ class DraftGlue:
         """``backend.capture_mtp_sparse_indices(topk, fb, layer_id, metadata=md)`` of a
         draft extend as one launch; False (nothing launched) where the kernel does not
         take it, and SGLang's capture runs."""
-        if not (md.is_cuda_graph or fb.forward_mode.is_draft_extend_v2()):
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
+        if not (
+            member(md, "indexer_metadata.is_cuda_graph")
+            or fb.forward_mode.is_draft_extend_v2()
+        ):
             return False
-        state = backend._mtp_shared_sparse_indices
+        state = member(backend, "qsa.mtp_shared_sparse_indices")
         bs = int(fb.batch_size)
         if bs == 0 or fb.req_pool_indices.numel() < bs:
             return False
@@ -356,12 +325,16 @@ class DraftGlue:
             accept, front = None, 0
         else:
             accept, front = accept[:bs], int(spec.num_front_tokens)
-        extend = backend._capture_extend_seq_lens(fb)[:bs]
+        extend = member(backend, "qsa.capture_extend_seq_lens")(fb)[:bs]
         req = fb.req_pool_indices[:bs]
-        slot = state.layer_slots[int(layer_id)]
-        seed, captured = state.indices[slot], state.captured_len[slot]
-        lengths, rows = md.sequence_lengths, md.get_token_to_batch_idx()
-        trash = state.trash_row
+        slot = member(state, "qsa_shared.layer_slots")[int(layer_id)]
+        seed, captured = (
+            member(state, "qsa_shared.indices")[slot],
+            member(state, "qsa_shared.captured_len")[slot],
+        )
+        lengths = member(md, "indexer_metadata.sequence_lengths")
+        rows = member(md, "indexer_metadata.get_token_to_batch_idx")()
+        trash = member(state, "qsa_shared.trash_row")
         if self.seed.reason(
             topk, extend, accept, req, lengths, rows, seed, captured, trash
         ):
@@ -374,17 +347,20 @@ class DraftGlue:
 
 def capture(executor, backend, topk, fb, md, layer_id, st) -> None:
     """The draft extend's seed capture: slot qsa_draft's launch, else SGLang's."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     glue = executor.qsa_draft
     if glue is not None and glue.capture(backend, topk, fb, md, layer_id):
         st.ran("qsa.mtp_capture", "batched")
         return
-    backend.capture_mtp_sparse_indices(topk, fb, layer_id, metadata=md)
+    member(backend, "qsa.capture_mtp_sparse_indices")(topk, fb, layer_id, metadata=md)
     st.ran("qsa.mtp_capture", STOCK)
 
 
 def indices(executor, layer, hidden_states, positions, st) -> torch.Tensor:
     """``layer._compute_qsa_topk_indices`` of a draft extend: SGLang's indexer, then the
     seed capture (``capture``)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -393,11 +369,15 @@ def indices(executor, layer, hidden_states, positions, st) -> torch.Tensor:
 
     fb = st.fb
     if not fb.forward_mode.is_draft_extend_v2() or is_in_breakable_cuda_graph():
-        return layer._compute_qsa_topk_indices(hidden_states, positions, fb)
+        return member(layer, "qsa_attention.compute_qsa_topk_indices")(
+            hidden_states, positions, fb
+        )
     sparse_backend = get_attn_backend().resolve(fb.forward_mode)
-    md = get_qsa_indexer_metadata(sparse_backend, layer.layer_id, fb)
-    topk = layer.indexer(hidden_states, positions, fb, md)
+    md = get_qsa_indexer_metadata(sparse_backend, member(layer, "layer.layer_id"), fb)
+    topk = member(layer, "qsa_attention.indexer")(hidden_states, positions, fb, md)
     should_capture = getattr(sparse_backend, "should_capture_mtp_sparse_indices", None)
     if should_capture is not None and should_capture(fb):
-        capture(executor, sparse_backend, topk, fb, md, layer.layer_id, st)
+        capture(
+            executor, sparse_backend, topk, fb, md, member(layer, "layer.layer_id"), st
+        )
     return topk

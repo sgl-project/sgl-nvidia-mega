@@ -24,15 +24,8 @@ import torch
 import triton
 import triton.language as tl
 
-SGLANG_READS = {"kernels/ops/attention/fla/utils.py": ("is_tf32_supported",)}
-
-
-# Pinned after sgl-project/sglang#49719 (the cursor strides, ported). #46185's arithmetic is
-# deliberately not taken (see the module docstring); a further upstream change still fails here.
-SGLANG_MIRRORS = {
-    "kernels/ops/attention/*/gdn_replayssm_spec_decode.py:gdn_replayssm_spec_circular_kernel": "2957b47bcee2fd5b",
-    "kernels/ops/attention/*/gdn_replayssm_spec_decode.py:_launch_gdn_spec": "8acb385876f4caf8",
-    "kernels/ops/attention/*/gdn_replayssm_spec_decode.py:gdn_replayssm_spec_decode": "c3fcd760148facd7",
+SGLANG_READS = {
+    "kernels/ops/attention/fla/utils.py": ("is_tf32_supported",),
 }
 
 
@@ -617,16 +610,3 @@ def gdn_replayssm_spec_decode(**kwargs):
 
 
 SGLANG_READS = {"kernels/ops/attention/fla/utils.py": ("is_tf32_supported",)}
-
-# Reads and mirrors that need an SGLang change newer than the unit job's pin: the
-# contract test skips each, naming the change, only where the installed SGLang lacks it.
-SGLANG_REQUIRES = {
-    "kernels/ops/attention/*/gdn_replayssm_spec_decode.py:gdn_replayssm_spec_circular_kernel": (
-        "sglang#49719",
-        ("9ad1193ce666552d", "24661e2e09baefb2"),
-    ),
-    "kernels/ops/attention/*/gdn_replayssm_spec_decode.py:_launch_gdn_spec": (
-        "sglang#49719",
-        ("8bf89daf973334cc",),
-    ),
-}

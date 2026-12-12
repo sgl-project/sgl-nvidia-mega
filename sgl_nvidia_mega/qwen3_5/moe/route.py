@@ -117,19 +117,7 @@ SGLANG_READS = {
         '"weight_scale"',
     ),
     "srt/layers/activation.py": ("SiluAndMul",),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_deferred_finalize": "af4b474cbaf33493",
-    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
-        "dcdefc28cf643081",
-        # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1
-        # on ROCm passes)
-        "066065864dbe2a0b",
-    ),
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -424,6 +412,8 @@ def shared_unsupported(mlp) -> str:
 
 def shared_expert_tail(expert, gate_up: torch.Tensor) -> torch.Tensor:
     """``Qwen2MoeMLP.forward`` after its gate_up projection."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     try:
         from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
             can_run_silu_fp4_quant_fusion,
@@ -438,7 +428,7 @@ def shared_expert_tail(expert, gate_up: torch.Tensor) -> torch.Tensor:
         )
 
     if can_run_silu_fp4_quant_fusion(expert, gate_up):
-        x, _ = expert.down_proj(silu_and_mul_fp4_quant(expert, gate_up))
+        x, _ = member(expert, "mlp.down_proj")(silu_and_mul_fp4_quant(expert, gate_up))
         return x
     if _down_takes_static_fp8(expert) and gate_up.dtype == torch.bfloat16:
         from sgl_nvidia_mega.qwen3_5.sm103.moe.shared_act_quant import (
@@ -446,7 +436,7 @@ def shared_expert_tail(expert, gate_up: torch.Tensor) -> torch.Tensor:
         )
 
         quantized = silu_and_mul_static_quant_fp8(
-            gate_up, expert.down_proj.input_scale.reshape(1)
+            gate_up, member(expert, "mlp.down_proj").input_scale.reshape(1)
         )
         key = ("shared_act_quant", gate_up.shape[0])
         if key not in _ENGAGED:
@@ -455,10 +445,10 @@ def shared_expert_tail(expert, gate_up: torch.Tensor) -> torch.Tensor:
                 "NVIDIA megakernel: Qwen3.5 shared_act_quant runs at %d rows",
                 gate_up.shape[0],
             )
-        x, _ = expert.down_proj(quantized)
+        x, _ = member(expert, "mlp.down_proj")(quantized)
         return x
-    x = expert.act_fn(gate_up)
-    x, _ = expert.down_proj(x)
+    x = member(expert, "mlp.act_fn")(gate_up)
+    x, _ = member(expert, "mlp.down_proj")(x)
     return x
 
 
@@ -505,9 +495,11 @@ def routed(
     tables. With ``shared`` (at most 8 rows) the
     router launch also computes the shared expert's gate/up: returns (routed, gate_up, the
     event recorded on the current stream right after that launch)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     from sgl_nvidia_mega.qwen3_5.sm103.moe import router
 
-    experts = mlp.experts
+    experts = member(mlp, "moe.experts")
     width = tables = None
     if pre_topk:
         from sgl_nvidia_mega.qwen3_5.moe import body
@@ -529,10 +521,10 @@ def routed(
             x.shape[0],
         )
     if shared:
-        gu = mlp.shared_expert.gate_up_proj
+        gu = member(member(mlp, "moe.shared_expert"), "mlp.gate_up_proj")
         logits, x_fp4, x_sf, gate_up = router.router_gemm_quant_shared(
             x,
-            mlp.gate.weight,
+            member(mlp, "moe.gate").weight,
             experts.w13_input_scale_quant.reshape(1),
             gu.weight.t(),
             gu.input_scale.reshape(1),
@@ -554,10 +546,14 @@ def routed(
                 plan.moe_front_tier(rows),
                 rows,
             )
-        logits, x_fp4, x_sf = router.router_gemm_quant(x, mlp.gate.weight, scale)
+        logits, x_fp4, x_sf = router.router_gemm_quant(
+            x, member(mlp, "moe.gate").weight, scale
+        )
         router.route_topk_quant(logits, x, scale, quantize=False, tables=tables)
         return _pre_body(mlp, width, x_fp4, x_sf)
-    logits, x_fp4, x_sf = router.router_gemm_quant(x, mlp.gate.weight, scale)
+    logits, x_fp4, x_sf = router.router_gemm_quant(
+        x, member(mlp, "moe.gate").weight, scale
+    )
     return _routed_experts(mlp, x, fused, logits, x_fp4, x_sf)
 
 
@@ -597,6 +593,7 @@ def _pre_body(mlp, width, x_fp4, x_sf):
 def _routed_experts(mlp, x, fused, logits, x_fp4, x_sf):
     """The routed experts on the router front's outputs (``fused``: slot mkm's kernel),
     deferred."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         flashinfer_trtllm_deferred_finalize_context,
     )
@@ -604,9 +601,9 @@ def _routed_experts(mlp, x, fused, logits, x_fp4, x_sf):
 
     from sgl_nvidia_mega.qwen3_5.moe import mkm
 
-    experts = mlp.experts
+    experts = member(mlp, "moe.experts")
     if fused is not None:
-        maps = fused.mkm[mlp.layer_id]
+        maps = fused.mkm[member(mlp, "moe.layer_id")]
         return mkm.routed(
             mlp,
             maps,
@@ -616,7 +613,7 @@ def _routed_experts(mlp, x, fused, logits, x_fp4, x_sf):
             x_sf,
             m16_max_rows=fused.m16_max_rows,
         )
-    topk_output = mlp.topk(x, logits)
+    topk_output = member(mlp, "moe.topk")(x, logits)
     if not TopKOutputChecker.format_is_bypassed(topk_output):
         raise RuntimeError("the router front requires logits-based bypassed TopK")
     dispatch_output = experts.dispatcher.dispatch(
@@ -635,6 +632,7 @@ def routed_topk(mlp, x: torch.Tensor, gemm: bool = False, pre: bool = False):
     stand in for SGLang's router GEMM, and route_topk's launch only routes. With ``pre``,
     TEP8's internal front also writes the MoE body's routing tables and the body runs on
     them (``body.py``) in place of the runner's routed op."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         flashinfer_trtllm_deferred_finalize_context,
     )
@@ -655,7 +653,7 @@ def routed_topk(mlp, x: torch.Tensor, gemm: bool = False, pre: bool = False):
             "NVIDIA megakernel: Qwen3.5 TEP8 routed body runs at %d rows",
             x.shape[0],
         )
-    experts = mlp.experts
+    experts = member(mlp, "moe.experts")
     scale = experts.w13_input_scale_quant.reshape(1)
     width = tables = None
     if pre:
@@ -664,7 +662,9 @@ def routed_topk(mlp, x: torch.Tensor, gemm: bool = False, pre: bool = False):
         width = body.width(experts, x)
         tables = width.tables
     if gemm:
-        logits, x_fp4, x_sf = router.router_gemm_quant_tiled(x, mlp.gate.weight, scale)
+        logits, x_fp4, x_sf = router.router_gemm_quant_tiled(
+            x, member(mlp, "moe.gate").weight, scale
+        )
         ids, weights, _, _ = router.route_topk_quant(
             logits, x, scale, quantize=False, tables=tables
         )
@@ -681,7 +681,7 @@ def routed_topk(mlp, x: torch.Tensor, gemm: bool = False, pre: bool = False):
                 cl,
                 "W" if words > 1 else "",
             )
-        logits, _ = mlp.gate(x)
+        logits, _ = member(mlp, "moe.gate")(x)
         ids, weights, x_fp4, x_sf = router.route_big_quant(
             logits,
             x,
@@ -694,7 +694,7 @@ def routed_topk(mlp, x: torch.Tensor, gemm: bool = False, pre: bool = False):
             ),
         )
     else:
-        logits, _ = mlp.gate(x)
+        logits, _ = member(mlp, "moe.gate")(x)
         ids, weights, x_fp4, x_sf = router.route_topk_quant(
             logits, x, scale, tables=tables
         )

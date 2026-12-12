@@ -19,15 +19,11 @@ SGLANG_READS = {
     "kernels/ops/attention/linear/fused_gdn_gating.py": ("fused_gdn_gating",),
     "kernels/ops/attention/fla/chunk.py": ("chunk_gated_delta_rule",),
     "srt/models/qwen3_5.py": (
-        "_forward_input_proj",
         "num_k_heads",
         "num_v_heads",
-        "attn_tp_size",
         "head_k_dim",
         "head_v_dim",
         "attn",
-        "norm",
-        "out_proj",
     ),
     "srt/layers/radix_linear_attention.py": (
         "layer_id",
@@ -72,28 +68,9 @@ SGLANG_READS = {
         "track_ssm_final_dst",
         "track_ssm_recompute_dst",
     ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
-SGLANG_MIRRORS = {
-    # Upstream #48004 reserves staging row 0 for padding; this slot rejects strided
-    # pools before writes and passes the native pool indices unchanged.
-    # sgl-project/sglang#39595 passes the FlyDSL kernel's prefill_metadata to the
-    # extend kernel (None for others); the slot serves only the Triton kernel.
-    # sgl-project/sglang#44195 takes the FP32 track snapshot only in batch-invariant
-    # mode, which refuses the trtllm_mha attention this spec requires.
-    # sgl-project/sglang#42388 adds lossless tuple verify in the target-verify arm only.
-    # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
-        "3ea1a8e0a1b5c8c2",
-        "3934190b77b77393",
-        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
-        "a82384cecc5a41da",
-        # sgl-project/sglang#56861: verify_scratch_rows picks the verify writer rows;
-        # it is None unless a pool keeps verify scratch per request unit, and none does
-        "73547e07b363c8f9",
-    ),
-    "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
-}
 
 FUSED_SPLIT_LIMIT = 8192
 
@@ -158,16 +135,17 @@ def step(gdn, hidden, view, forward_batch):
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
         qwen3_5_gdn_prefill_projection_views,
     )
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
-    attn = gdn.attn
-    qkvz, ba = gdn._forward_input_proj(hidden)
+    attn = member(gdn, "gdn.attn")
+    qkvz, ba = member(gdn, "gdn.forward_input_proj")(hidden)
     mixed, z, b, a = qwen3_5_gdn_prefill_projection_views(
         qkvz,
         ba,
-        gdn.num_k_heads // gdn.attn_tp_size,
-        gdn.num_v_heads // gdn.attn_tp_size,
-        gdn.head_k_dim,
-        gdn.head_v_dim,
+        member(gdn, "gdn.num_k_heads") // member(gdn, "gdn.attn_tp_size"),
+        member(gdn, "gdn.num_v_heads") // member(gdn, "gdn.attn_tp_size"),
+        member(gdn, "gdn.head_k_dim"),
+        member(gdn, "gdn.head_v_dim"),
     )
     li = view.state.layer_ids.index(attn.layer_id)
     conv_states = view.state.conv[0][li]
@@ -198,5 +176,5 @@ def step(gdn, hidden, view, forward_batch):
             )
         if view.track_ssm_final_src.numel():
             ssm[view.track_ssm_final_dst] = ssm[view.track_ssm_final_src]
-    core = gdn.norm(core.reshape(-1, core.shape[-1]), z)
-    return gdn.out_proj(core.reshape(qkvz.shape[0], -1))[0]
+    core = member(gdn, "gdn.norm")(core.reshape(-1, core.shape[-1]), z)
+    return member(gdn, "gdn.out_proj")(core.reshape(qkvz.shape[0], -1))[0]

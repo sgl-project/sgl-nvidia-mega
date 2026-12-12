@@ -14,7 +14,8 @@ defines it, both copies must be the same code; once SGLang drops it, the pin ret
 A DFlash runtime declares the worker names it binds (``DFLASH_BINDINGS``) and the
 guard values it serves (``DFLASH_GUARDS``); SGLang's DFlash binding must bind and
 guard each by name, and bind all or none of the names of SGLang's own phases
-(``DFLASH_STOCK_BINDINGS``). A file that moved between SGLang versions is named newest first,
+(``DFLASH_STOCK_BINDINGS``). The Qwen3.5 and Qwen3.8 steps read SGLang's Qwen model
+members by key (``member(obj, "key")``); SGLang's Qwen binding must name each key. A file that moved between SGLang versions is named newest first,
 ``"new.py|old.py"``; the first one present is checked. A read name such as
 "replication|layout" accepts either field.
 An explicitly guarded opt-in extension uses ``SGLANG_OPTIONAL_READS``: its
@@ -627,6 +628,44 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
     assert bound in (frozenset(), stock), (
         f"{_id(path)}: SGLang binds only {sorted(bound)} of {sorted(stock)}"
     )
+
+
+# SGLang's Qwen binding (sglang.srt.kernel_plugins.nvidia.qwen_binding): the Qwen3.5
+# and Qwen3.8 steps read each member of SGLang's Qwen classes by key, through its
+# member and set_member.
+QWEN_BINDING = "srt/kernel_plugins/nvidia/qwen_binding.py"
+
+
+def _binding_keys(path: Path) -> dict:
+    """The keys a module passes to the Qwen binding's member / set_member, each with
+    its line; a key that is not a string literal maps from its line as None."""
+    keys = {}
+    for node in ast.walk(_tree(path)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("member", "set_member")
+        ):
+            key = node.args[1] if len(node.args) > 1 else None
+            literal = isinstance(key, ast.Constant) and isinstance(key.value, str)
+            keys[key.value if literal else node.lineno] = node.lineno
+    return keys
+
+
+QWEN_READERS = [p for p in sorted(PACKAGE.rglob("*.py")) if _binding_keys(p)]
+
+
+@pytest.mark.parametrize("path", QWEN_READERS, ids=_id)
+def test_the_qwen_binding_names_every_key_the_steps_read(path):
+    keys = _binding_keys(path)
+    dynamic = sorted(k for k in keys if not isinstance(k, str))
+    assert not dynamic, (
+        f"{_id(path)}: name each binding key literally (lines {dynamic})"
+    )
+    files = _files(QWEN_BINDING)
+    assert files, f"{_id(path)}: SGLang has no Qwen binding ({QWEN_BINDING})"
+    unbound = set(keys) - _strings(_assigned(_tree(files[0]), "BINDINGS"))
+    assert not unbound, f"{_id(path)}: SGLang's Qwen binding has no {sorted(unbound)}"
 
 
 def _built_classes() -> dict:

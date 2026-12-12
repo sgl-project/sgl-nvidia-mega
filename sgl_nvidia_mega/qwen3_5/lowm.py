@@ -45,14 +45,6 @@ SGLANG_READS = {
         "qkv_proj",
         "o_proj",
         "attn_output_gate",
-        "q_size",
-        "kv_size",
-        "q_norm",
-        "k_norm",
-        "rotary_emb",
-        "num_heads",
-        "num_kv_heads",
-        "head_dim",
         "alt_stream",
     ),
     "srt/models/qwen2_moe.py": (
@@ -82,12 +74,7 @@ SGLANG_READS = {
     "srt/layers/dp_attention.py": ("is_allocation_symmetric",),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/layers/quantization/fp8_utils.py": ("flashinfer_bmm_fp8",),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -505,10 +492,11 @@ def prepare_qkv_gate(
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
     )
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.quantization.fp8_utils import flashinfer_bmm_fp8
 
     rows = x.shape[0]
-    lin = layer.qkv_proj
+    lin = member(layer, "attention.qkv_proj")
     if low_m:
         w8 = _w8(lin)
         qkv = torch.empty((rows, w8.shape[0]), dtype=x.dtype, device=x.device)
@@ -527,26 +515,42 @@ def prepare_qkv_gate(
         qkv = flashinfer_bmm_fp8(
             x8, lin.weight, lin.input_scale, lin.weight_scale, x.dtype
         )
-    if layer.attn_output_gate:
+    if member(layer, "attention.attn_output_gate"):
         q_gate, k, v = qkv.split(
-            [layer.q_size * 2, layer.kv_size, layer.kv_size], dim=-1
+            [
+                member(layer, "attention.q_size") * 2,
+                member(layer, "attention.kv_size"),
+                member(layer, "attention.kv_size"),
+            ],
+            dim=-1,
         )
     else:
-        q_gate, k, v = qkv.split([layer.q_size, layer.kv_size, layer.kv_size], dim=-1)
+        q_gate, k, v = qkv.split(
+            [
+                member(layer, "attention.q_size"),
+                member(layer, "attention.kv_size"),
+                member(layer, "attention.kv_size"),
+            ],
+            dim=-1,
+        )
     q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
         q_gate,
         k,
-        layer.q_norm.weight.data,
-        layer.k_norm.weight.data,
-        layer.rotary_emb.cos_sin_cache,
+        member(layer, "attention.q_norm").weight.data,
+        member(layer, "attention.k_norm").weight.data,
+        member(layer, "attention.rotary_emb").cos_sin_cache,
         positions,
-        layer.q_norm.variance_epsilon,
-        layer.num_heads,
-        layer.num_kv_heads,
-        layer.head_dim,
-        layer.rotary_emb.rotary_dim,
-        has_gate=layer.attn_output_gate,
-        mrope_axis_map=(layer.rotary_emb.axis_map if positions.dim() == 2 else None),
+        member(layer, "attention.q_norm").variance_epsilon,
+        member(layer, "attention.num_heads"),
+        member(layer, "attention.num_kv_heads"),
+        member(layer, "attention.head_dim"),
+        member(layer, "attention.rotary_emb").rotary_dim,
+        has_gate=member(layer, "attention.attn_output_gate"),
+        mrope_axis_map=(
+            member(layer, "attention.rotary_emb").axis_map
+            if positions.dim() == 2
+            else None
+        ),
     )
     q = q_out.view(rows, -1)
     k = k_out.view(rows, -1)

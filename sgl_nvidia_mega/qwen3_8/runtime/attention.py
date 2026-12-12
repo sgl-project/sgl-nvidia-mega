@@ -87,17 +87,8 @@ SGLANG_READS = {
         "is_in_breakable_cuda_graph",
     ),
     "srt/models/qwen3_5.py": (
-        "_prepare_qkv_gate",
         "o_proj",
         "attn_output_gate",
-        "qkv_proj",
-        "q_size",
-        "kv_size",
-        "q_norm",
-        "k_norm",
-        "rotary_emb",
-        "num_heads",
-        "num_kv_heads",
         "head_dim",
         "alt_stream",
         "attn",
@@ -137,14 +128,7 @@ SGLANG_READS = {
     "srt/speculative/eagle_info.py": ("topk",),
     "srt/layers/attention/qsa/metadata.py": ("is_cuda_graph",),
     "srt/mem_cache/kv/router.py": ("layer", "read", "key", "value"),
-}
-
-# With BF16 pins on, _self_attention mirrors self_attention and _qkv_gate this branch
-# of _prepare_qkv_gate
-SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "23e32ac97559d59a",
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "1af0524597d94935",
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -281,6 +265,7 @@ def step(executor, layer, x, st):
 def _self_attention(layer, hidden_states, positions, forward_batch):
     """``layer.self_attention`` with ``qkv_proj`` and ``o_proj`` through
     ``bf16_gemm_pins`` (the stock QSA step with BF16 pins on)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.models.qwen4_exp import (
         _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD,
         _shards_rows_over_cp,
@@ -291,8 +276,8 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
     )
 
     overlap_indexer = (
-        layer.is_qsa
-        and layer.alt_stream is not None
+        member(layer, "qsa_attention.is_qsa")
+        and member(layer, "attention.alt_stream") is not None
         and get_is_capture_mode()
         and not is_in_breakable_cuda_graph()
         and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
@@ -300,35 +285,37 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
     attention_kwargs = {}
     if overlap_indexer:
         current_stream = torch.cuda.current_stream()
-        layer.alt_stream.wait_stream(current_stream)
+        member(layer, "attention.alt_stream").wait_stream(current_stream)
 
     q, k, v, gate = _qkv_gate(layer, hidden_states, positions, forward_batch)
 
     if overlap_indexer:
-        with torch.cuda.stream(layer.alt_stream):
-            topk_indices = layer._compute_qsa_topk_indices(
+        with torch.cuda.stream(member(layer, "attention.alt_stream")):
+            topk_indices = member(layer, "qsa_attention.compute_qsa_topk_indices")(
                 hidden_states, positions, forward_batch
             )
-        current_stream.wait_stream(layer.alt_stream)
+        current_stream.wait_stream(member(layer, "attention.alt_stream"))
         topk_indices.record_stream(current_stream)
         attention_kwargs["topk_indices"] = topk_indices
-    elif layer.is_qsa:
+    elif member(layer, "qsa_attention.is_qsa"):
         if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
             get_attn_backend().resolve(forward_batch.forward_mode).prefetch_cp_kv(
-                layer.attn, k, v, forward_batch
+                member(layer, "attention.attn"), k, v, forward_batch
             )
-        attention_kwargs["topk_indices"] = layer._compute_qsa_topk_indices(
-            hidden_states, positions, forward_batch
-        )
+        attention_kwargs["topk_indices"] = member(
+            layer, "qsa_attention.compute_qsa_topk_indices"
+        )(hidden_states, positions, forward_batch)
 
-    attn_output = layer.attn(q, k, v, forward_batch, **attention_kwargs)
+    attn_output = member(layer, "attention.attn")(
+        q, k, v, forward_batch, **attention_kwargs
+    )
     if gate is not None:
         if attn_output.is_cuda:
             attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
         else:
             gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
             attn_output = attn_output * torch.sigmoid(gate)
-    return bf16_gemm_pins.linear(layer.o_proj, attn_output)
+    return bf16_gemm_pins.linear(member(layer, "attention.o_proj"), attn_output)
 
 
 def _qkv_gate(layer, x, positions, fb):
@@ -336,14 +323,21 @@ def _qkv_gate(layer, x, positions, fb):
     the source's PDL-fix QK norm changes the launch, its CUDA
     gated branch (``forward_prepare_cuda_fused``) here, so ``qkv_proj`` can take a pin and
     the QK norm is the source's launch."""
-    pdl_fix = x.shape[0] == 4 and (layer.num_heads, layer.num_kv_heads) == (
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
+    pdl_fix = x.shape[0] == 4 and (
+        member(layer, "attention.num_heads"),
+        member(layer, "attention.num_kv_heads"),
+    ) == (
         QUERY_HEADS,
         KV_HEADS,
     )
     if not (
-        (bf16_gemm_pins.routed() or pdl_fix) and x.is_cuda and layer.attn_output_gate
+        (bf16_gemm_pins.routed() or pdl_fix)
+        and x.is_cuda
+        and member(layer, "attention.attn_output_gate")
     ):
-        return layer._prepare_qkv_gate(
+        return member(layer, "attention.prepare_qkv_gate")(
             positions=positions, hidden_states=x, forward_batch=fb
         )
     kwargs = {}
@@ -358,20 +352,27 @@ def _qkv_gate(layer, x, positions, fb):
             fused_qk_gemma_rmsnorm_rope_gate,
         )
 
-    qkv = bf16_gemm_pins.linear(layer.qkv_proj, x)
-    q_gate, k, v = qkv.split([layer.q_size * 2, layer.kv_size, layer.kv_size], dim=-1)
-    rope = layer.rotary_emb
+    qkv = bf16_gemm_pins.linear(member(layer, "attention.qkv_proj"), x)
+    q_gate, k, v = qkv.split(
+        [
+            member(layer, "attention.q_size") * 2,
+            member(layer, "attention.kv_size"),
+            member(layer, "attention.kv_size"),
+        ],
+        dim=-1,
+    )
+    rope = member(layer, "attention.rotary_emb")
     q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
         q_gate,
         k,
-        layer.q_norm.weight.data,
-        layer.k_norm.weight.data,
+        member(layer, "attention.q_norm").weight.data,
+        member(layer, "attention.k_norm").weight.data,
         rope.cos_sin_cache,
         positions,
-        layer.q_norm.variance_epsilon,
-        layer.num_heads,
-        layer.num_kv_heads,
-        layer.head_dim,
+        member(layer, "attention.q_norm").variance_epsilon,
+        member(layer, "attention.num_heads"),
+        member(layer, "attention.num_kv_heads"),
+        member(layer, "attention.head_dim"),
         rope.rotary_dim,
         has_gate=True,
         mrope_axis_map=(rope.axis_map if positions.dim() == 2 else None),

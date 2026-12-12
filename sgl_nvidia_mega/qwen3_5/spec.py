@@ -23,7 +23,7 @@ from sgl_nvidia_mega.qwen3_5.plan import MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py": (
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -57,7 +57,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": ("derive_attn_tp_size",),
     "srt/configs/qwen3_5.py": ("text_config",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "EagleForwardView",
         "LinearPrefillView",
     ),

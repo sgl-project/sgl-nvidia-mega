@@ -109,7 +109,6 @@ SGLANG_READS = {
     "srt/layers/attention/qsa/qsa_indexer.py": (
         "_use_fused_prep",
         "_rope_axis_map",
-        "apply_rope",
         "index_kv_heads",
         "layer_id",
         "index_n_heads",
@@ -125,7 +124,6 @@ SGLANG_READS = {
         "_rope_axis_map",
         "_use_fused_prep",
         "_use_fused_compress",
-        "project_qk",
         "update_key_state_and_compress",
     ),
     "srt/layers/attention/qsa/mqa.py": (
@@ -167,24 +165,7 @@ SGLANG_READS = {
     "kernels/ops/attention/fast_topk.py": ("fast_topk",),
     "kernels/jit/utils/compile/paths.py": ("KERNEL_PATH",),
     "kernels/ops/attention/qsa_indexer.py": ("qsa_index_q_norm_rope_store",),
-}
-
-# _project_qk mirrors project_qk when BF16 pins are on. It serves decode/verify
-# without the prefill query_slice added for TP-sharded prefill.
-SGLANG_MIRRORS = {
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": (
-        "0df8761ad501b30a",
-        "e880a7499e73f953",
-    ),
-}
-
-# Reads and mirrors that need an SGLang change newer than the unit job's pin: the
-# contract test skips each, naming the change, only where the installed SGLang lacks it.
-SGLANG_REQUIRES = {
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": (
-        "sglang#48271",
-        ("4931b511637d8755",),
-    ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -810,8 +791,10 @@ def _project_qk(
     """``indexer.project_qk(...)``; with BF16 pins on, or on an already launched
     ``projected_qk`` (the source's ``project_qk`` argument), here, with ``index_qk_proj``
     through ``bf16_gemm_pins``."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if projected_qk is None and not bf16_gemm_pins.routed():
-        return indexer.project_qk(
+        return member(indexer, "indexer.project_qk")(
             hidden_states,
             positions,
             pool=pool,
@@ -819,43 +802,61 @@ def _project_qk(
             q_heads_padded=q_heads_padded,
         )
     if projected_qk is None:
-        qk = bf16_gemm_pins.linear(indexer.index_qk_proj, hidden_states)
+        qk = bf16_gemm_pins.linear(
+            member(indexer, "indexer.index_qk_proj"), hidden_states
+        )
     else:
         qk = projected_qk
-    token_k = qk[:, indexer.index_n_heads * indexer.index_head_dim :].reshape(
-        -1, indexer.index_kv_heads, indexer.index_head_dim
+    token_k = qk[
+        :,
+        member(indexer, "indexer.index_n_heads")
+        * member(indexer, "indexer.index_head_dim") :,
+    ].reshape(
+        -1,
+        member(indexer, "indexer.index_kv_heads"),
+        member(indexer, "indexer.index_head_dim"),
     )
     if (
         pool is not None
         and cache_loc is not None
         and qk.shape[0] > 0
-        and indexer._use_fused_prep(qk)
+        and member(indexer, "indexer.use_fused_prep")(qk)
     ):
         from sglang.kernels.ops.attention.qsa_indexer import qsa_index_q_norm_rope_store
 
-        key_state_buffer = pool.get_qsa_key_state_buffer(indexer.layer_id)
+        key_state_buffer = pool.get_qsa_key_state_buffer(
+            member(indexer, "indexer.layer_id")
+        )
         q = qsa_index_q_norm_rope_store(
             qk,
             positions.long(),
-            indexer.rotary_emb.cos_sin_cache,
-            indexer._rope_axis_map(qk.device),
-            indexer.q_layernorm.weight.data,
+            member(indexer, "indexer.rotary_emb").cos_sin_cache,
+            member(indexer, "indexer.rope_axis_map")(qk.device),
+            member(indexer, "indexer.q_layernorm").weight.data,
             cache_loc[: qk.shape[0]].long(),
             key_state_buffer.view(key_state_buffer.shape[0], -1),
             pool.qsa_rope_position_buffer,
-            indexer.index_n_heads,
-            indexer.rotary_emb.rotary_dim,
-            indexer.q_layernorm.variance_epsilon,
-            indexer.rotary_emb.is_neox_style,
+            member(indexer, "indexer.index_n_heads"),
+            member(indexer, "indexer.rotary_emb").rotary_dim,
+            member(indexer, "indexer.q_layernorm").variance_epsilon,
+            member(indexer, "indexer.rotary_emb").is_neox_style,
             q_heads_padded=q_heads_padded,
             out_dtype=pool.qsa_compressed_dtype,
         )
         return q, token_k, True
-    q_raw = qk[:, : indexer.index_n_heads * indexer.index_head_dim]
-    q = indexer.q_layernorm(q_raw.reshape(-1, indexer.index_head_dim)).reshape(
-        -1, indexer.index_n_heads, indexer.index_head_dim
+    q_raw = qk[
+        :,
+        : member(indexer, "indexer.index_n_heads")
+        * member(indexer, "indexer.index_head_dim"),
+    ]
+    q = member(indexer, "indexer.q_layernorm")(
+        q_raw.reshape(-1, member(indexer, "indexer.index_head_dim"))
+    ).reshape(
+        -1,
+        member(indexer, "indexer.index_n_heads"),
+        member(indexer, "indexer.index_head_dim"),
     )
-    q = indexer.apply_rope(positions, q)
+    q = member(indexer, "indexer.apply_rope")(positions, q)
     if pool is not None:
         q = q.to(pool.qsa_compressed_dtype)
     return q, token_k, False

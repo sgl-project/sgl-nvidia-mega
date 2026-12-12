@@ -57,7 +57,6 @@ SGLANG_READS = {
         "_GDN_FUSED_QKVZBA_RATIOS",
         "_fp8_tuple_input",
         "_layer_norm_fwd",
-        "fix_query_key_value_ordering",
         "qwen3_5_gdn_prefill_projection_views",
         "fused_qkvzba_split_reshape_cat_contiguous",
     ),
@@ -129,24 +128,7 @@ SGLANG_READS = {
         "select_verify_intermediate_state_indices",
         "pp_spec_stable_rows_enabled",
     ),
-}
-
-# forward mirrors GatedDeltaNet.forward when BF16 pins are on
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
-        "ff40a6653f83b8b6",
-        "604e1c2afbed13db",
-        "a26759d5c3c50dc3",
-    ),
-}
-
-# Reads and mirrors that need an SGLang change newer than the unit job's pin: the
-# contract test skips each, naming the change, only where the installed SGLang lacks it.
-SGLANG_REQUIRES = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
-        "sglang#44017",
-        ("a5e9e3bd054ff18f",),
-    ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -232,6 +214,7 @@ def forward(gdn, hidden_states, forward_batch):
     """``Qwen3_5GatedDeltaNet.forward`` with its input and output projections through
     ``bf16_gemm_pins`` (the stock GDN step with BF16 pins on)."""
     import triton
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.models.qwen3_5 import (
         _GDN_FUSED_QKVZBA_RATIOS,
         _fp8_tuple_input,
@@ -262,7 +245,8 @@ def forward(gdn, hidden_states, forward_batch):
         and isinstance(projected_states_ba, torch.Tensor)
     )
     use_fused_contiguous_unpack = (
-        gdn.num_v_heads // gdn.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+        member(gdn, "gdn.num_v_heads") // member(gdn, "gdn.num_k_heads")
+        in _GDN_FUSED_QKVZBA_RATIOS
     )
     if use_fused_proj_conv:
         mixed_qkv = (projected_states_qkvz, projected_states_ba)
@@ -271,11 +255,19 @@ def forward(gdn, hidden_states, forward_batch):
         a = projected_states_ba
     elif use_fused_contiguous_unpack:
         if _is_cpu:
-            num_k_heads_tp = gdn.num_k_heads // gdn.attn_tp_size
-            num_v_heads_tp = gdn.num_v_heads // gdn.attn_tp_size
+            num_k_heads_tp = member(gdn, "gdn.num_k_heads") // member(
+                gdn, "gdn.attn_tp_size"
+            )
+            num_v_heads_tp = member(gdn, "gdn.num_v_heads") // member(
+                gdn, "gdn.attn_tp_size"
+            )
         else:
-            num_k_heads_tp = triton.cdiv(gdn.num_k_heads, gdn.attn_tp_size)
-            num_v_heads_tp = triton.cdiv(gdn.num_v_heads, gdn.attn_tp_size)
+            num_k_heads_tp = triton.cdiv(
+                member(gdn, "gdn.num_k_heads"), member(gdn, "gdn.attn_tp_size")
+            )
+            num_v_heads_tp = triton.cdiv(
+                member(gdn, "gdn.num_v_heads"), member(gdn, "gdn.attn_tp_size")
+            )
         use_strided_prefill_z = (
             _is_cuda
             and forward_batch.logical_forward_mode.is_extend_without_speculative()
@@ -290,11 +282,11 @@ def forward(gdn, hidden_states, forward_batch):
             projected_states_ba,
             num_k_heads_tp,
             num_v_heads_tp,
-            gdn.head_k_dim,
-            gdn.head_v_dim,
+            member(gdn, "gdn.head_k_dim"),
+            member(gdn, "gdn.head_v_dim"),
         )
     else:
-        query, key, value, z, b, a = gdn.fix_query_key_value_ordering(
+        query, key, value, z, b, a = member(gdn, "gdn.fix_query_key_value_ordering")(
             projected_states_qkvz, projected_states_ba
         )
         b = b.contiguous()
@@ -304,7 +296,7 @@ def forward(gdn, hidden_states, forward_batch):
         )
         mixed_qkv = torch.cat((query, key, value), dim=-1)
 
-    attn_result = gdn.attn(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
+    attn_result = member(gdn, "gdn.attn")(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
     if use_fused_proj_conv:
         if not isinstance(attn_result, tuple) or len(attn_result) != 2:
             raise RuntimeError(
@@ -328,27 +320,29 @@ def forward(gdn, hidden_states, forward_batch):
         core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
         core_attn_out = core_attn_out_pad
 
-    nv = gdn.num_v_heads // gdn.attn_tp_size
-    if not use_strided_prefill_z and _fp8_tuple_input(gdn.out_proj, len(z) // nv):
+    nv = member(gdn, "gdn.num_v_heads") // member(gdn, "gdn.attn_tp_size")
+    if not use_strided_prefill_z and _fp8_tuple_input(
+        member(gdn, "gdn.out_proj"), len(z) // nv
+    ):
         fp8, _, _ = _layer_norm_fwd(
             core_attn_out,
-            gdn.norm.weight,
+            member(gdn, "gdn.norm").weight,
             None,
-            gdn.norm.eps,
+            member(gdn, "gdn.norm").eps,
             z=z,
             is_rms_norm=True,
-            activation=gdn.norm.activation,
+            activation=member(gdn, "gdn.norm").activation,
             quant_heads=nv,
         )
-        return gdn.out_proj(fp8)[0]
+        return member(gdn, "gdn.out_proj")(fp8)[0]
 
-    core_attn_out = gdn.norm(core_attn_out, z)
+    core_attn_out = member(gdn, "gdn.norm")(core_attn_out, z)
     core_attn_out = core_attn_out.reshape(z_shape_og)
     core_attn_out = core_attn_out.reshape(
         *core_attn_out.shape[:-2],
         core_attn_out.shape[-2] * core_attn_out.shape[-1],
     )
-    return bf16_gemm_pins.linear(gdn.out_proj, core_attn_out)
+    return bf16_gemm_pins.linear(member(gdn, "gdn.out_proj"), core_attn_out)
 
 
 def glue_reasons(model) -> str:
@@ -454,6 +448,8 @@ def _verify_front(executor, gdn, x, st):
     projection with the causal conv update, the ReplaySSM core with the gated RMSNorm
     (``GDNAttnBackend.forward_inproj_conv``) and the output projection; None outside
     one request of 4 rows or for a tree verify."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     fb = st.fb
     rows = x.shape[0]
     if rows != FRONT_ROWS or fb.spec_info.draft_token_num != FRONT_ROWS:
@@ -477,7 +473,7 @@ def _verify_front(executor, gdn, x, st):
         or md.retrieve_parent_token is not None
     ):
         return None  # tree verify: the conv walks parent links
-    layer = gdn.attn
+    layer = member(gdn, "gdn.attn")
     cache = backend.state_layer_cache(layer.layer_id)
     pool = backend.state_pool
     cache_indices = md.mamba_cache_indices
@@ -494,7 +490,7 @@ def _verify_front(executor, gdn, x, st):
         )
     packed, qkv = mk_front.run(
         x,
-        gdn._fused_in_proj_weight,
+        member(gdn, "gdn.fused_in_proj_weight"),
         layer.conv_weights,
         None,
         cache.conv[0],
@@ -527,15 +523,17 @@ def _verify_front(executor, gdn, x, st):
         pool.replayssm_is_flush,
         raw,
         z=packed[:, z_start:b_start],
-        norm_weight=gdn.norm.weight,
+        norm_weight=member(gdn, "gdn.norm").weight,
         normalized=normalized,
-        eps=gdn.norm.eps,
+        eps=member(gdn, "gdn.norm").eps,
     )
     st.ran("gdn", "front")
     core = normalized.view(rows, -1)
-    out = smallm_gemm.out_proj(executor, gdn.out_proj, core, st, "gdn.out_proj")
+    out = smallm_gemm.out_proj(
+        executor, member(gdn, "gdn.out_proj"), core, st, "gdn.out_proj"
+    )
     if out is None:
-        out = bf16_gemm_pins.linear(gdn.out_proj, core)
+        out = bf16_gemm_pins.linear(member(gdn, "gdn.out_proj"), core)
     return out
 
 
@@ -543,6 +541,7 @@ def _verify_glue(executor, gdn, x, st):
     """``Qwen3_5GatedDeltaNet._forward_fused_verify_glue``: the input projection, one
     glue launch (split, causal conv update, ReplaySSM verify, gated RMSNorm) and the
     output projection; None outside 2-8 requests or for a tree verify."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.layers.attention.linear.utils import (
         pp_spec_stable_rows_enabled,
         select_verify_intermediate_state_indices,
@@ -566,7 +565,7 @@ def _verify_glue(executor, gdn, x, st):
         or md.retrieve_parent_token is not None
     ):
         return None  # tree verify: the conv walks parent links
-    layer = gdn.attn
+    layer = member(gdn, "gdn.attn")
     qkvz, ba = bf16_gemm_pins.in_proj(gdn, x)
     cache = backend.state_layer_cache(layer.layer_id)
     pool = backend.state_pool
@@ -593,9 +592,9 @@ def _verify_glue(executor, gdn, x, st):
         intermediate_state_indices=rows_state,
         A_log=layer.A_log,
         dt_bias=layer.dt_bias,
-        norm_weight=gdn.norm.weight,
-        norm_eps=gdn.norm.eps,
-        norm_activation=gdn.norm.activation,
+        norm_weight=member(gdn, "gdn.norm").weight,
+        norm_eps=member(gdn, "gdn.norm").eps,
+        norm_activation=member(gdn, "gdn.norm").activation,
         checkpoint_state=cache.temporal,
         d_cache=cache.replayssm_d,
         k_cache=cache.replayssm_k,
@@ -613,9 +612,11 @@ def _verify_glue(executor, gdn, x, st):
         draft_token_num=tokens,
     )
     st.ran("gdn", "verify_glue")
-    out = smallm_gemm.out_proj(executor, gdn.out_proj, core, st, "gdn.out_proj")
+    out = smallm_gemm.out_proj(
+        executor, member(gdn, "gdn.out_proj"), core, st, "gdn.out_proj"
+    )
     if out is None:
-        out = bf16_gemm_pins.linear(gdn.out_proj, core)
+        out = bf16_gemm_pins.linear(member(gdn, "gdn.out_proj"), core)
     return out
 
 
@@ -625,17 +626,18 @@ def _verify(executor, gdn, x, st):
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
         fused_qkvzba_split_reshape_cat_contiguous,
     )
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
     from sgl_nvidia_mega.qwen3_8.runtime import smallm_gemm
 
     fb = st.fb
     qkvz, ba = bf16_gemm_pins.in_proj(gdn, x)
-    nk = triton.cdiv(gdn.num_k_heads, gdn.attn_tp_size)
-    nv = triton.cdiv(gdn.num_v_heads, gdn.attn_tp_size)
+    nk = triton.cdiv(member(gdn, "gdn.num_k_heads"), member(gdn, "gdn.attn_tp_size"))
+    nv = triton.cdiv(member(gdn, "gdn.num_v_heads"), member(gdn, "gdn.attn_tp_size"))
     mixed_qkv, z, b, a = fused_qkvzba_split_reshape_cat_contiguous(
-        qkvz, ba, nk, nv, gdn.head_k_dim, gdn.head_v_dim
+        qkvz, ba, nk, nv, member(gdn, "gdn.head_k_dim"), member(gdn, "gdn.head_v_dim")
     )
-    core = _verify_core(executor, gdn.attn, fb, mixed_qkv, a, b)
+    core = _verify_core(executor, member(gdn, "gdn.attn"), fb, mixed_qkv, a, b)
     st.ran("gdn", "native_pdl")
     z_shape = z.shape
     core = core.reshape(-1, core.shape[-1])
@@ -644,12 +646,14 @@ def _verify(executor, gdn, x, st):
         padded = z.new_zeros(z.shape)
         padded[: core.shape[0], :] = core
         core = padded
-    core = gdn.norm(core, z)
+    core = member(gdn, "gdn.norm")(core, z)
     core = core.reshape(z_shape)
     core = core.reshape(*core.shape[:-2], core.shape[-2] * core.shape[-1])
-    out = smallm_gemm.out_proj(executor, gdn.out_proj, core, st, "gdn.out_proj")
+    out = smallm_gemm.out_proj(
+        executor, member(gdn, "gdn.out_proj"), core, st, "gdn.out_proj"
+    )
     if out is None:
-        out = bf16_gemm_pins.linear(gdn.out_proj, core)
+        out = bf16_gemm_pins.linear(member(gdn, "gdn.out_proj"), core)
     return out
 
 

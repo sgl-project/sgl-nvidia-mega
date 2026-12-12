@@ -15,24 +15,18 @@ SGLANG_READS = {
         "prepare_mm_inputs(multimodal_model)",
         "prepare_mm_inputs(use_deepstack)",
     ),
-    "srt/models/qwen3_vl.py": ("language_model_only", "use_deepstack"),
-    "srt/models/qwen3_5.py": ("embed_tokens",),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/managers/mm_utils.py:general_mm_embed_routine": "4230344c2697664e",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
 def embed(st):
     """[rows, hidden] for ``st.input_ids``."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.managers.mm_utils import prepare_mm_inputs
 
     lm = st.lm
-    if lm.language_model_only:
-        return st.model.embed_tokens(st.input_ids)
+    if member(lm, "lm.language_model_only"):
+        return member(st.model, "model.embed_tokens")(st.input_ids)
     # a verify step carries no multimodal input, so kwargs gains no deepstack rows
     return prepare_mm_inputs(
         st.input_ids,
@@ -40,5 +34,5 @@ def embed(st):
         st.model,
         {"positions": st.positions, "pp_proxy_tensors": None},
         multimodal_model=lm,
-        use_deepstack=lm.use_deepstack,
+        use_deepstack=member(lm, "lm.use_deepstack"),
     )
