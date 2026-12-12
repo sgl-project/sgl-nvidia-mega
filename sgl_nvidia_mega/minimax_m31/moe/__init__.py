@@ -7,6 +7,12 @@ swapped with slot moe_swap; their finalize deferred into the next boundary).
 
 Stock: SGLang's ``MiniMaxM3MLP`` / ``MiniMaxM3MoE`` modules.
 
+Slot ``moe_lowbatch`` (``moe_lowbatch.py``, not bitwise;
+``spec.LOWBATCH_TOLERANCES``): an MoE layer of a step of at most 32 rows keeps SGLang's
+router GEMM and shared expert and runs the routed experts as three CuTe DSL launches
+(``sm103/low_batch_ffn``), returning SGLang's deferred-finalize handoff. A step that
+misses one of the slot's preconditions runs SGLang's module for that layer.
+
 Slot ``moe_nofill`` (``moe_nofill.py``, bitwise): an MoE layer runs SGLang's own calls
 in SGLang's order, but quantizes the routed experts' NVFP4 input into buffers built
 once, without the chain's fill launch and its allocations. A step that misses one of
@@ -40,6 +46,20 @@ def step(layer, x, st) -> Any:
     """``layer``'s FFN output from its normed input ``x``: an unreduced partial, or the
     MoE's deferred-finalize handoff (``MiniMaxM3DecoderLayer.forward``'s
     ``self.mlp(hidden_states, forward_batch=forward_batch)``)."""
+    if st.slots.moe_lowbatch and layer.is_layer_sparse:
+        from sgl_nvidia_mega.minimax_m31.moe import moe_lowbatch
+
+        bound = st.bound.get("moe_lowbatch")
+        why = moe_lowbatch.fallback_reason(bound, layer, x)
+        if not why:
+            return moe_lowbatch.forward(
+                layer.mlp,
+                x,
+                bound.routed[layer.layer_id],
+                compare=getattr(st, "compare", False),
+            )
+        moe_lowbatch.log_fallback(layer.layer_id, why)
+        return layer.mlp(x, forward_batch=st.fb)
     if st.slots.moe_nofill and layer.is_layer_sparse:
         from sgl_nvidia_mega.minimax_m31.moe import moe_nofill, moe_swap
 
@@ -61,6 +81,16 @@ def build(model, widths: tuple[int, ...], slots: frozenset):
     from sgl_nvidia_mega.minimax_m31.moe import moe_nofill
 
     return moe_nofill.build(model, widths)
+
+
+def build_lowbatch(model, widths: tuple[int, ...], slots: frozenset):
+    """Slot moe_lowbatch's build (every MoE layer checked, the kernels compiled, each
+    layer's buffers allocated), or None when it is not requested; a collective."""
+    if "moe_lowbatch" not in slots:
+        return None
+    from sgl_nvidia_mega.minimax_m31.moe import moe_lowbatch
+
+    return moe_lowbatch.build(model, widths)
 
 
 def build_swap(model, widths: tuple[int, ...], slots: frozenset, moe_bound):

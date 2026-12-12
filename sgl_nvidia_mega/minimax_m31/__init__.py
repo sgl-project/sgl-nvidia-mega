@@ -10,12 +10,23 @@ directory picked by ``kernels`` from the GPU.
 At one request (8 rows) slot ``mega`` runs every MoE layer on MegaAttention and the
 token-parallel MoE (operands from ``weights``). At 2-16 requests (16-128 rows) the
 step runs SGLang's own modules in SGLang's order (``attention``, ``boundary``,
-``logits``) with the bitwise MoE slots ``moe_nofill`` and ``moe_swap`` (``moe``). The
+``logits``) with the MoE slots (``moe``): ``moe_lowbatch``, the routed experts on
+three low-batch CuTe DSL launches, at 2-4 requests, and the bitwise ``moe_nofill`` and
+``moe_swap`` at 5-16. The
 draft's slot ``markov`` offers SGLang's folded proposal the draft sampler at 1-16
-requests."""
+requests.
+
+That is TP4 on one node. At TP8 (one node or two) the spec serves the same verify
+steps on the stock executor with the MoE slots alone, ``moe_lowbatch`` at one
+request's 8 rows too: slot ``mega``,
+the draft backbone and slot ``markov`` are built for four ranks (``TP``), so they are
+off there and SGLang's draft forward and proposal run (``runtime.SLOT_TP_SIZES``)."""
 
 # Fixed by the kernels; per TP4 rank unless noted
-TP = 4
+TP = 4  # the ranks slot mega, the draft backbone and slot markov are built for
+# The TP sizes the spec admits: TP's, and TP8, where the stock executor runs SGLang's
+# modules and the rank-local MoE slots (no kernel of theirs reads another rank)
+TP_SIZES = (TP, 8)
 ROWS = 8  # one request's eight verify rows
 MAX_REQUESTS = 16  # the covered verify steps: 1-16 requests
 MAX_ROWS = MAX_REQUESTS * ROWS  # 128 rows

@@ -6,10 +6,13 @@ apart they are; ``control`` runs SGLang's forward twice (the run-to-run floor).
 
 Two log lines, both starting ``NVIDIA megakernel parity``:
 
-- a step slot mega serves (``log_parity``, also the draft step's): the logits' (or the
-  draft's rows') largest difference, its ratio to the largest value, the smallest row
+- a step slot mega or moe_lowbatch serves (``log_parity``, ``target logits`` or
+  ``lowbatch logits``; also the draft step's): the logits' (or the draft's rows')
+  largest difference, its ratio to the largest value, the smallest row
   cosine, the fraction of rows whose argmax agrees and the largest row KL, against the
-  tolerances ``spec.NUMERICS`` (``draft.NUMERICS``) states;
+  tolerances ``spec.NUMERICS`` (``draft.NUMERICS``) states. A moe_lowbatch step also
+  logs one ``lowbatch moe`` line a MoE layer, its routed output against SGLang's
+  routed chain on the same input (``moe_lowbatch.log_compare``);
 - any other covered step (``log_bitwise``), whose slots are bitwise: the largest
   difference of the logits and of the DSpark hidden states, that over the largest
   value, and the fraction of elements that differ (``0 (rel 0.00e+00, 0.00% differ)``

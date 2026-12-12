@@ -3,9 +3,10 @@
 """CPU checks of the MiniMax M3.1 megakernel's runtime: the covered-step plan, the
 stock executor's step against SGLang's own forward (MiniMaxM3SparseForConditionalGeneration,
 MiniMaxM3Model and MiniMaxM3DecoderLayer forwards over recording fakes), the parity
-switch, the per-width slot plan, the slot list, and the build: slot mega at one
-request, moe_nofill and moe_swap at 2-16, the ranks' agreement on the plan and the
-refusal of a requested slot that serves no width."""
+switch, the per-width slot plan, the slot list and the slots of a TP size and a kernel
+directory, and the build: slot mega at one request, moe_lowbatch at 2-4, moe_nofill and
+moe_swap at 5-16 (at TP8 the MoE slots alone, at every width), the ranks' agreement on
+the plan and the refusal of a requested slot that serves no width."""
 
 import contextlib
 import unittest
@@ -24,6 +25,7 @@ from sgl_nvidia_mega.minimax_m31 import moe as m31_moe  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import plan as m31_plan  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import runtime as m31_runtime  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import spec as m31_spec  # noqa: E402
+from sgl_nvidia_mega.minimax_m31.moe import moe_lowbatch as ml  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.moe import moe_nofill as mn  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.moe import moe_swap  # noqa: E402
 from sgl_nvidia_mega.minimax_m31.runtime import agree as m31_agree  # noqa: E402
@@ -34,6 +36,8 @@ VERIFY_WIDTHS = tuple(range(8, 129, 8))
 STOCK = m31_plan.Slots()
 MEGA = m31_plan.Slots(mega=True)
 NOFILL_SWAP = m31_plan.Slots(moe_nofill=True, moe_swap=True)
+LOWBATCH = m31_plan.Slots(moe_lowbatch=True)
+LOWBATCH_WIDTHS = (8, 16, 24, 32)
 
 
 class _Mode:
@@ -114,6 +118,32 @@ class TestSlotPlan(CustomTestCase):
         stock = m31_plan.plan(VERIFY_WIDTHS, m31_plan.Facts())
         self.assertEqual(m31_plan.describe(stock), "8-128: stock")
 
+    def test_moe_lowbatch_takes_the_routed_chain_at_its_widths(self):
+        every = frozenset(VERIFY_WIDTHS)
+        low = frozenset(LOWBATCH_WIDTHS)
+        # TP4: mega at one request, the low-batch kernels at 2-4, the bitwise slots
+        # above; the bitwise slots have no routed chain left where it serves
+        facts = m31_plan.Facts(
+            mega=frozenset({8}), moe_lowbatch=low, moe_nofill=every, moe_swap=every
+        )
+        plan = m31_plan.plan(VERIFY_WIDTHS, facts)
+        self.assertEqual(plan[8], MEGA)
+        self.assertTrue(all(plan[w] == LOWBATCH for w in (16, 24, 32)))
+        self.assertTrue(all(plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[4:]))
+        self.assertEqual(
+            m31_plan.describe(plan),
+            "8: mega; 16-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+        )
+        # TP8, where mega is off: one request's step too
+        facts = m31_plan.Facts(moe_lowbatch=low, moe_nofill=every, moe_swap=every)
+        self.assertEqual(
+            m31_plan.describe(m31_plan.plan(VERIFY_WIDTHS, facts)),
+            "8-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+        )
+        # a build that serves no width leaves the bitwise slots their widths
+        facts = m31_plan.Facts(moe_nofill=every, moe_swap=every)
+        self.assertEqual(m31_plan.slots(16, facts), NOFILL_SWAP)
+
     def test_bounds(self):
         # mega serves only 8 rows, whatever its build says
         facts = m31_plan.Facts(mega=frozenset(VERIFY_WIDTHS))
@@ -144,7 +174,9 @@ class TestSlotList(CustomTestCase):
 
     def test_the_list_and_its_two_specs(self):
         env = m31_runtime.SLOTS_ENV
-        shipped = frozenset({"mega", "moe_nofill", "moe_swap", "markov"})
+        shipped = frozenset(
+            {"mega", "moe_lowbatch", "moe_nofill", "moe_swap", "markov"}
+        )
         self.assertEqual(m31_runtime.requested_slots({}), shipped)
         self.assertEqual(m31_runtime.requested_slots({env: ""}), frozenset())
         self.assertEqual(m31_runtime.requested_slots({env: " , "}), frozenset())
@@ -159,12 +191,100 @@ class TestSlotList(CustomTestCase):
         self.assertEqual(m31_runtime.slot_reasons(shipped), [])
         self.assertEqual(m31_runtime.slot_reasons(frozenset()), [])
 
+    def test_the_slots_of_a_tp_size(self):
+        """Slot mega and the draft's markov are built for four ranks; the MoE slots
+        run at every TP size the spec admits, moe_lowbatch where its kernels exist."""
+        shipped = frozenset(m31_runtime.SHIPPED_SLOTS)
+        moe = frozenset({"moe_lowbatch", "moe_nofill", "moe_swap"})
+        bitwise = frozenset({"moe_nofill", "moe_swap"})
+        self.assertEqual(m31_spec.SPEC.requires.tp_sizes, {4, 8})
+        self.assertEqual(m31_runtime.slots_at(4, shipped), shipped)
+        self.assertEqual(m31_runtime.slots_at(8, shipped), moe)
+        self.assertEqual(m31_runtime.slots_at(8, frozenset()), frozenset())
+        # the low-batch kernels are sm103/'s: Rubin keeps the bitwise slots
+        self.assertEqual(m31_runtime.slots_at(8, shipped, "sm107"), bitwise)
+        self.assertEqual(
+            m31_runtime.slots_at(4, shipped, "sm107"), shipped - {"moe_lowbatch"}
+        )
+        from sgl_nvidia_mega.minimax_m31 import kernels
+
+        for slot, directories in m31_runtime.SLOT_DIRECTORIES.items():
+            self.assertIn(slot, m31_runtime.SHIPPED_SLOTS)
+            self.assertLessEqual(directories, set(kernels.DIRECTORIES.values()))
+        self.assertEqual(
+            m31_runtime.off_at(4, shipped, "sm107"),
+            "slots ['moe_lowbatch'] off on sm107/ (no kernels there)",
+        )
+        self.assertEqual(
+            m31_runtime.off_at(8, shipped, "sm107"),
+            "slots ['markov', 'mega'] off at TP8 (built for TP4); slots "
+            "['moe_lowbatch'] off on sm107/ (no kernels there)",
+        )
+        # every slot bound to a TP size is a shipped one, at a size the spec admits
+        for slot, sizes in m31_runtime.SLOT_TP_SIZES.items():
+            self.assertIn(slot, m31_runtime.SHIPPED_SLOTS)
+            self.assertLessEqual(sizes, m31_spec.SPEC.requires.tp_sizes)
+        # the slots that still run are self-contained: none needs a slot left off
+        self.assertEqual(m31_runtime.slot_reasons(m31_runtime.slots_at(8, shipped)), [])
+        self.assertEqual(m31_runtime.off_at(4, shipped), "")
+        self.assertEqual(
+            m31_runtime.off_at(8, shipped),
+            "slots ['markov', 'mega'] off at TP8 (built for TP4)",
+        )
+        self.assertEqual(m31_runtime.off_at(8, moe), "")
+
+    def test_a_listed_slot_is_refused_where_it_does_not_run(self):
+        """The shipped list ships each slot where it runs; a slot the environment
+        variable lists for another TP size is a refusal that names the slot, its TP
+        size and the slots that do run."""
+        shipped = frozenset(m31_runtime.SHIPPED_SLOTS)
+        self.assertEqual(m31_runtime.tp_reasons(8, shipped, listed=False), [])
+        self.assertEqual(m31_runtime.tp_reasons(4, shipped, listed=True), [])
+        self.assertEqual(
+            m31_runtime.tp_reasons(8, frozenset({"mega", "moe_nofill"}), listed=True),
+            [
+                f"{m31_runtime.SLOTS_ENV}: slot 'mega' runs at TP4 only, and tp_size "
+                "is 8 (the slots that run there: moe_lowbatch, moe_nofill, moe_swap)"
+            ],
+        )
+        self.assertEqual(
+            m31_runtime.tp_reasons(
+                4, frozenset({"moe_lowbatch"}), listed=True, directory="sm107"
+            ),
+            [
+                f"{m31_runtime.SLOTS_ENV}: slot 'moe_lowbatch' has kernels in sm103/ "
+                "only, and this GPU runs sm107/ (the slots that run there: mega, "
+                "moe_nofill, moe_swap, markov)"
+            ],
+        )
+        self.assertEqual(
+            m31_runtime.tp_reasons(4, shipped, listed=False, directory="sm107"), []
+        )
+        (why,) = m31_runtime.tp_reasons(8, frozenset({"markov"}), listed=True)
+        self.assertIn("slot 'markov' runs at TP4 only", why)
+        moe = frozenset({"moe_nofill", "moe_swap"})
+        self.assertEqual(m31_runtime.tp_reasons(8, moe, listed=True), [])
+
     def test_the_targets_numerics(self):
         from sgl_nvidia_mega._sglang_spec import NumericsKind
 
         shipped = m31_spec._numerics(frozenset(m31_runtime.SHIPPED_SLOTS))
         self.assertEqual(shipped.kind, NumericsKind.TOLERANCE)
-        self.assertEqual(dict(shipped.tolerances), m31_spec.MEGA_TOLERANCES)
+        self.assertEqual(
+            dict(shipped.tolerances),
+            {**m31_spec.MEGA_TOLERANCES, **m31_spec.LOWBATCH_TOLERANCES},
+        )
+        # each tolerance slot states its own
+        for slots, want in (
+            ({"mega", "moe_nofill"}, m31_spec.MEGA_TOLERANCES),
+            ({"moe_lowbatch", "moe_swap"}, m31_spec.LOWBATCH_TOLERANCES),
+        ):
+            numerics = m31_spec._numerics(frozenset(slots))
+            self.assertEqual(numerics.kind, NumericsKind.TOLERANCE)
+            self.assertEqual(dict(numerics.tolerances), want)
+        self.assertFalse(
+            set(m31_spec.MEGA_TOLERANCES) & set(m31_spec.LOWBATCH_TOLERANCES)
+        )
         # the MoE slots are bitwise; a draft slot does not change the target's steps
         for slots in ({"moe_nofill", "moe_swap", "markov"}, {"moe_nofill"}, set()):
             self.assertEqual(
@@ -483,19 +603,85 @@ class TestParity(CustomTestCase):
         self.assertIn("min_cosine=", line)
         self.assertIn("top1=", line)
 
+    def test_slot_moe_lowbatch_logs_the_tolerance_line_and_compares_its_layers(self):
+        """A width the low-batch kernels serve is not bitwise: the step logs the
+        tolerance line under its own name, and its MoE step is told to compare each
+        layer with SGLang's routed chain. Outside the switch it is not."""
+        seen = []
+
+        def step(layer, x, st):
+            seen.append(st.compare)
+            return layer.mlp(x, forward_batch=st.fb)
+
+        with patch.object(m31_moe, "step", step):
+            _, _, lines = self._run("1", rows=16, plan={16: LOWBATCH})
+            self.assertTrue(seen and all(seen))
+            (line,) = lines
+            self.assertIn("NVIDIA megakernel parity lowbatch logits rows=16", line)
+            self.assertIn("max_kl=", line)
+            del seen[:]
+            self._run("0", rows=16, plan={16: LOWBATCH})
+            self.assertTrue(seen and not any(seen))
+
+    def test_a_step_without_logits_on_a_tolerance_width_is_not_compared(self):
+        """A warm-up step's output holds no logits. On a width a tolerance slot
+        serves (mega's 8 rows, moe_lowbatch's up to 32) the step still runs both
+        forwards and returns the executor's output; it logs no tolerance line, as
+        there is nothing to compare. A step with logits on both sides logs one."""
+
+        def output(logits):
+            return SimpleNamespace(next_token_logits=logits, hidden_states=None)
+
+        for rows, slots in ((8, MEGA), (16, LOWBATCH), (32, LOWBATCH)):
+            logits = torch.ones(rows, 8)
+            for want, got, compared in (
+                (None, None, False),
+                (None, logits, False),
+                (logits, None, False),
+                (logits, logits, True),
+            ):
+                with self.subTest(rows=rows, want=want is None, got=got is None):
+                    built = m31_executor.MegakernelDecode(
+                        None, widths=(rows,), plan={rows: slots}, bound={}
+                    )
+                    original = Mock(return_value=output(want))
+                    mine = output(got)
+                    with (
+                        patch.object(built, "_forward", return_value=mine) as forward,
+                        patch.object(m31_parity, "log_parity") as log,
+                    ):
+                        out = built._with_parity(
+                            "1",
+                            Step(mode="target_verify", rows=rows),
+                            original,
+                            "ids",
+                            "positions",
+                            "fb",
+                        )
+                    self.assertIs(out, mine)
+                    original.assert_called_once_with("ids", "positions", "fb")
+                    forward.assert_called_once()
+                    self.assertEqual(log.call_count, int(compared))
+                    if compared:
+                        what = "target logits" if slots.mega else "lowbatch logits"
+                        self.assertEqual(log.call_args.args[0], what)
+
 
 # ------------------------------------------------------------------- the build
 
 
 @contextlib.contextmanager
-def _builds(slots, *, moe=None, swap=None, agree=None, mega=None):
-    """``runtime.build`` with ``slots`` requested, moe_nofill's build returning ``moe``
-    and moe_swap's ``swap``, slot mega's step ``mega`` and the ranks' agreement
-    ``agree`` (one rank: nothing to disagree with)."""
+def _builds(slots, *, moe=None, swap=None, agree=None, mega=None, lowbatch=None, tp=4):
+    """``runtime.build`` with ``slots`` requested on a TP``tp`` server, moe_lowbatch's
+    build returning ``lowbatch`` (None: not requested), moe_nofill's ``moe`` and
+    moe_swap's ``swap``, slot mega's step ``mega`` and the ranks' agreement ``agree``
+    (one rank: nothing to disagree with)."""
     from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
 
     with (
         patch.object(m31_runtime, "SLOTS", frozenset(slots)),
+        patch.object(m31_runtime, "_tp_size", return_value=tp),
+        patch.object(m31_moe, "build_lowbatch", return_value=lowbatch),
         patch.object(m31_moe, "build", return_value=moe),
         patch.object(moe_swap, "build", return_value=swap),
         patch.object(m31_agree, "agree_tp", agree or (lambda value, what: None)),
@@ -515,17 +701,23 @@ class TestBuild(CustomTestCase):
         swap = moe_swap.Bound(widths=VERIFY_WIDTHS)
         # SGLang may ask for wider steps than the megakernel covers
         ctx = SimpleNamespace(widths=tuple(range(8, 257, 8)))
-        with _builds(m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega):
+        low = ml.Bound(widths=LOWBATCH_WIDTHS)
+        with _builds(
+            m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega, lowbatch=low
+        ):
             built = m31_runtime.build("model", "hf", ctx)
         mega.assert_called_once_with("model", "hf", ctx)
         self.assertIs(built.mega, mega.return_value)
         self.assertEqual(built.widths, VERIFY_WIDTHS)
         self.assertEqual(built.slot_plan[8], MEGA)
+        self.assertTrue(all(built.slot_plan[w] == LOWBATCH for w in (16, 24, 32)))
         self.assertTrue(
-            all(built.slot_plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[1:])
+            all(built.slot_plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[4:])
         )
+        self.assertIs(built.bound["moe_lowbatch"], low)
         self.assertIn(
-            "slots by width 8: mega; 16-128: moe_nofill, moe_swap", built.summary()
+            "slots by width 8: mega; 16-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+            built.summary(),
         )
         self.assertIn("mega: MegaAttention", built.summary())
         # the built object SGLang reads (BuiltMegakernel)
@@ -548,6 +740,80 @@ class TestBuild(CustomTestCase):
         mega.assert_not_called()
         self.assertIsNone(built.mega)
         self.assertEqual(built.slot_plan[8], NOFILL_SWAP)
+
+    def test_tp8_builds_the_moe_slots_alone(self):
+        """At TP8 the shipped list builds the slots that run there: no MegaStep (its
+        arenas are four ranks'), the MoE slots at every width (the low-batch kernels
+        one request's 8 rows too), and no engagement check for a draft slot the TP4
+        draft spec will not build. The summary names the slots left off."""
+        mega = Mock()
+        nofill = mn.Bound(widths=VERIFY_WIDTHS)
+        swap = moe_swap.Bound(widths=VERIFY_WIDTHS)
+        low = ml.Bound(widths=LOWBATCH_WIDTHS, columns=384)
+        moe_slots = frozenset({"moe_lowbatch", "moe_nofill", "moe_swap"})
+        with (
+            _builds(m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega, tp=8),
+            patch.object(m31_moe, "build", return_value=nofill) as moe_build,
+            patch.object(m31_moe, "build_lowbatch", return_value=low) as low_build,
+        ):
+            built = m31_runtime.build("model", "hf", VERIFY)
+        mega.assert_not_called()
+        self.assertIsNone(built.mega)
+        moe_build.assert_called_once_with("model", VERIFY_WIDTHS, moe_slots)
+        low_build.assert_called_once_with("model", VERIFY_WIDTHS, moe_slots)
+        self.assertTrue(all(built.slot_plan[w] == LOWBATCH for w in LOWBATCH_WIDTHS))
+        self.assertTrue(
+            all(built.slot_plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[4:])
+        )
+        self.assertIn(
+            "slots by width 8-32: moe_lowbatch; 40-128: moe_nofill, moe_swap",
+            built.summary(),
+        )
+        # a server of at most four requests runs the low-batch kernels at every width;
+        # the bitwise slots, built and left no width, are not a failed build
+        with _builds(
+            m31_runtime.SHIPPED_SLOTS,
+            moe=mn.Bound(widths=LOWBATCH_WIDTHS),
+            swap=moe_swap.Bound(widths=LOWBATCH_WIDTHS),
+            lowbatch=low,
+            tp=8,
+        ):
+            four = m31_runtime.build(
+                "model", "hf", SimpleNamespace(widths=LOWBATCH_WIDTHS)
+            )
+        self.assertIn("slots by width 8-32: moe_lowbatch;", four.summary())
+        self.assertTrue(
+            built.summary().endswith(
+                "slots ['markov', 'mega'] off at TP8 (built for TP4)"
+            )
+        )
+        self.assertNotIn("draft slots", built.summary())
+        self.assertIsNone(built._draft_check)
+        # the same list at TP4 leaves nothing off
+        with _builds(
+            m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap, mega=mega, lowbatch=low
+        ):
+            self.assertNotIn(
+                " off at TP", m31_runtime.build("m", "hf", VERIFY).summary()
+            )
+
+    def test_on_rubin_the_low_batch_slot_is_left_off(self):
+        """The low-batch kernels exist in sm103/ alone: on sm107/ the shipped list
+        builds the other slots and the summary says so."""
+        nofill = mn.Bound(widths=VERIFY_WIDTHS)
+        swap = moe_swap.Bound(widths=VERIFY_WIDTHS)
+        with (
+            _builds(m31_runtime.SHIPPED_SLOTS, moe=nofill, swap=swap),
+            patch.object(m31_runtime, "_directory", return_value="sm107"),
+            patch.object(m31_moe, "build_lowbatch", return_value=None) as low_build,
+        ):
+            built = m31_runtime.build("model", "hf", VERIFY)
+        self.assertNotIn("moe_lowbatch", low_build.call_args.args[2])
+        self.assertIn("8: mega; 16-128: moe_nofill, moe_swap", built.summary())
+        self.assertIn(
+            "; slots ['moe_lowbatch'] off on sm107/ (no kernels there)",
+            built.summary(),
+        )
 
     def test_mega_needs_one_requests_width(self):
         ctx = SimpleNamespace(widths=(16, 24))
@@ -575,6 +841,7 @@ class TestBuild(CustomTestCase):
             m31_runtime.SHIPPED_SLOTS,
             moe=mn.Bound(widths=(8,)),
             swap=moe_swap.Bound(widths=(8,)),
+            lowbatch=ml.Bound(widths=(8,)),
         ):
             built = m31_runtime.build("model", "hf", ctx)
         self.assertEqual(built.slot_plan, {8: MEGA})
@@ -585,6 +852,7 @@ class TestBuild(CustomTestCase):
             m31_runtime.SHIPPED_SLOTS,
             moe=mn.Bound(widths=VERIFY_WIDTHS),
             swap=moe_swap.Bound(widths=VERIFY_WIDTHS),
+            lowbatch=ml.Bound(widths=LOWBATCH_WIDTHS),
             agree=lambda value, what: agreed.append((value, what)),
         ):
             m31_runtime.build("model", "hf", VERIFY)
@@ -594,6 +862,7 @@ class TestBuild(CustomTestCase):
             facts,
             m31_plan.Facts(
                 mega=frozenset({8}),
+                moe_lowbatch=frozenset(LOWBATCH_WIDTHS),
                 moe_nofill=frozenset(VERIFY_WIDTHS),
                 moe_swap=frozenset(VERIFY_WIDTHS),
             ),
@@ -622,7 +891,8 @@ class TestBuild(CustomTestCase):
         self.assertEqual(
             str(caught.exception),
             "NVIDIA megakernel: requested slots ['moe_nofill', 'moe_swap'] serve no "
-            f"width of {list(VERIFY_WIDTHS)} (mega: not requested; moe_nofill: "
+            f"width of {list(VERIFY_WIDTHS)} (mega: not requested; moe_lowbatch: not "
+            "requested; moe_nofill: "
             f"{nofill.reason}; moe_swap: slot moe_nofill serves no width)",
         )
 
@@ -664,6 +934,16 @@ class TestModelChecks(CustomTestCase):
                 m31_runtime.model_disable_reasons(model(), None, frozenset({"mega"})),
                 ["mega why"],
             )
+            # with the shipped list, only at the TP size the slot runs at
+            shipped = frozenset(m31_runtime.SHIPPED_SLOTS)
+            for tp, want in ((4, ["mega why"]), (8, [])):
+                with (
+                    patch.object(m31_runtime, "SLOTS", shipped),
+                    patch.object(m31_runtime, "_tp_size", return_value=tp),
+                ):
+                    self.assertEqual(
+                        m31_runtime.model_disable_reasons(model(), None), want
+                    )
 
 
 if __name__ == "__main__":

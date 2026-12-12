@@ -29,6 +29,9 @@ MODULES = {
     "token_parallel": "moe.token_parallel",
     "backbone": "draft.backbone",
     "markov": "draft.markov",
+    # slot moe_lowbatch's launcher and its shapes (sm103/ only: runtime.SLOT_DIRECTORIES)
+    "low_batch_ffn": "low_batch_ffn.ffn",
+    "low_batch_shapes": "low_batch_ffn.shapes",
 }
 
 _chosen: Optional[str] = None

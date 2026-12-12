@@ -6,7 +6,11 @@ GB300, TP4, DSpark: each covered step against SGLang's forward on the same step.
 With SGLANG_NVIDIA_MEGAKERNEL_PARITY=1 (test only) and eager decode steps, the server
 runs SGLang's forward and then the megakernel's on every covered step and logs their
 difference: the 8-row steps (slot mega) and the draft blocks within the tolerances the
-specs declare, the 16-128-row steps (slots moe_nofill and moe_swap) bitwise.
+specs declare, the 40-128-row steps (slots moe_nofill and moe_swap) bitwise. At the
+16-32-row steps (slot moe_lowbatch) every MoE layer also runs SGLang's routed chain on
+its input and logs the cosine of the two finalized outputs, which stays above the
+declared bound; those steps' logits statistics are reported, with no bound declared
+for them yet.
 
 It supplements the task accuracy test, test_minimax_m31_acc.py, and does not replace
 it: this file compares single steps on one launch, with the parity switch and without
@@ -29,7 +33,16 @@ PARITY_LINE = re.compile(
     r"NVIDIA megakernel parity (target logits|draft hidden) rows=\d+ max_abs=\S+ "
     r"rel=(\S+) min_cosine=(\S+) top1=(\S+) max_kl=(\S+)"
 )
-# the bitwise widths (16-128 rows): logits and hidden states against SGLang's forward
+# slot moe_lowbatch: one line a MoE layer of a 16-32-row step, and one a step
+LOWBATCH_MOE_LINE = re.compile(
+    r"NVIDIA megakernel parity lowbatch moe layer=(\d+) rows=(\d+) max_abs=\S+ "
+    r"ref_max=\S+ cosine=(\S+)"
+)
+LOWBATCH_LINE = re.compile(
+    r"NVIDIA megakernel parity lowbatch logits rows=(\d+) max_abs=\S+ "
+    r"rel=(\S+) min_cosine=(\S+) top1=(\S+) max_kl=(\S+)"
+)
+# the bitwise widths (40-128 rows): logits and hidden states against SGLang's forward
 BITWISE_LINE = re.compile(
     r"NVIDIA megakernel parity target_verify rows=(\d+) logits_max_abs=(\S+)"
     r".*? hidden_max_abs=(\S+)"
@@ -107,6 +120,30 @@ class TestParity(CustomTestCase):
         self.assertGreater(len({rows for rows, _, _ in wide}), 1)
         self.assertEqual(
             [line for line in wide if line[1:] != ("0", "0")], [], "not bitwise"
+        )
+        if "moe_lowbatch" not in spec.SLOTS:
+            return
+        # slot moe_lowbatch's widths are not among the bitwise lines
+        self.assertFalse({rows for rows, _, _ in wide} & {16, 24, 32})
+        layers = [
+            (int(layer), int(rows), float(cosine))
+            for layer, rows, cosine in LOWBATCH_MOE_LINE.findall(self.server.log())
+        ]
+        self.assertGreater(len(layers), 100)
+        self.assertLessEqual({rows for _, rows, _ in layers}, {16, 24, 32})
+        floor = spec.NUMERICS.tolerances["lowbatch.moe.cosine.min"]
+        self.assertEqual([line for line in layers if line[2] < floor], [])
+        steps = [
+            [float(v) for v in values]
+            for _, *values in LOWBATCH_LINE.findall(self.server.log())
+        ]
+        self.assertGreater(len(steps), 0)
+        rel, _, top1, kl = zip(*steps)
+        print(
+            f"slot moe_lowbatch, {len(steps)} steps (no bound declared): logits rel "
+            f"p50 {_quantile(rel, 0.5):.3g} p99 {_quantile(rel, 0.99):.3g}, top1 "
+            f"{statistics.mean(top1):.3f}, KL p50 {_quantile(kl, 0.5):.3g} p99 "
+            f"{_quantile(kl, 0.99):.3g}"
         )
 
 
