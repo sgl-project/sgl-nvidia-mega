@@ -108,12 +108,21 @@ using i64 = long long;
 #ifndef MARKOV_MULTIMEM
 #define MARKOV_MULTIMEM 1
 #endif
+// 1: every warp owns at most one 16-row head tile (ctas * kWarps >= tiles),
+// removing the multi-tile L2 fallback from the narrow kernel's hot loop.
+#ifndef MARKOV_SINGLE_TILE
+#define MARKOV_SINGLE_TILE 0
+#endif
+// Warps per CTA for the narrow kernel (the wide kernel requires 16).
+#ifndef MARKOV_WARPS
+#define MARKOV_WARPS 16
+#endif
 
 namespace {
 
 constexpr int kRankDim = 256;
 constexpr int kChunks = kRankDim / 32;  // 8
-constexpr int kWarps = 16;
+constexpr int kWarps = MARKOV_WARPS;
 constexpr int kThreads = kWarps * 32;
 constexpr int kMaxSteps = 8;
 constexpr int kMaxRanks = 8;
@@ -147,7 +156,10 @@ constexpr u32 kIndexMask = (1u << kIndexBits) - 1;
 
 static_assert(STEPS >= 1 && STEPS <= kMaxSteps, "unsupported STEPS");
 static_assert(kRecordWords * 8 <= kStagingOffset, "mailbox overlaps staging");
+static_assert(kWarps >= kMaxRows, "prologue loads one anchor embedding per warp");
+#if !MARKOV_DIRECT
 static_assert(kThreads == kMaxSteps * kWideRows, "the wide kernel clears row_best with one store per thread");
+#endif
 
 // A 16-row tile of logits is this many 16-byte vectors of this many elements.
 constexpr int kVectorElements = 16 / static_cast<int>(sizeof(CACHE_T));
@@ -216,12 +228,22 @@ __device__ __forceinline__ void FenceProxyAlias() {
   asm volatile("fence.proxy.alias;" ::: "memory");
 }
 
+__device__ __forceinline__ void StoreRecordMultimem(u64* const address, u64 const value) {
+  asm volatile("multimem.st.relaxed.sys.global.u64 [%0], %1;" ::"l"(address), "l"(value) : "memory");
+}
+
 __device__ __forceinline__ void StoreVec16Multimem(void* address, uint4 v) {
   asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};" ::"l"(address),
                "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                : "memory");
 }
 #endif
+
+__device__ __forceinline__ void MarkovPdlWait() {
+#if MARKOV_LOWLAT
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
 
 __device__ __forceinline__ u64 LoadRecord(const u64* address) {
   u64 value;
@@ -346,9 +368,22 @@ __device__ __forceinline__ void LoadTile(uint4 (&lo)[kChunks], uint4 (&hi)[kChun
   const __nv_bfloat16* row_hi = row_lo + 8 * kRankDim;
 #pragma unroll
   for (int chunk = 0; chunk < kChunks; ++chunk) {
+#if MARKOV_LOWLAT
+    lo[chunk] = __ldcs(reinterpret_cast<uint4 const*>(row_lo + chunk * 32));
+    hi[chunk] = __ldcs(reinterpret_cast<uint4 const*>(row_hi + chunk * 32));
+#else
     lo[chunk] = *reinterpret_cast<const uint4*>(row_lo + chunk * 32);
     hi[chunk] = *reinterpret_cast<const uint4*>(row_hi + chunk * 32);
+#endif
   }
+}
+
+// Read row `index`'s anchor token id; negative `stride` marks int64 ids.
+__device__ __forceinline__ i64 ReadAnchor(void const* input_ids, i32 stride, i32 index) {
+  if (stride < 0) {
+    return reinterpret_cast<i64 const*>(input_ids)[static_cast<i64>(index) * (-stride)];
+  }
+  return static_cast<i64>(reinterpret_cast<i32 const*>(input_ids)[static_cast<i64>(index) * stride]);
 }
 
 }  // namespace
@@ -361,7 +396,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
     i64 base_column,                                // column of this rank's shard
     const __nv_bfloat16* __restrict__ embed_table,  // [vocab, 256]
     const __nv_bfloat16* __restrict__ head,         // this rank's [vocab_local, 256]
-    const i32* input_ids,                           // row r's anchor at [r * query_per_row]
+    void const* input_ids,                          // row r's anchor at [r * |query_per_row|] (i64 if < 0)
     int query_per_row,
     const i32* idx_mapping,                         // [rows * STEPS] request-state rows
     const float* temperature,                       // [max_num_reqs]
@@ -381,7 +416,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
     , u64* stamps
 #endif
     ) {
-  __shared__ __align__(16) __nv_bfloat16 embedding[kMaxRows][kRankDim];
+  __shared__ __align__(16) __nv_bfloat16 embedding[kMaxRows][kRankDim + 8];
   __shared__ unsigned long long warp_best[kWarps][kMaxRows];
 #if MARKOV_DIRECT
   __shared__ unsigned long long row_best[kMaxSteps][kMaxRows];
@@ -470,11 +505,18 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
     for (int col = 0; col < 2; ++col) {
       if (!active[col]) continue;
       const int r = 2 * t + col;
+#if MARKOV_LOWLAT
+      bool const need_noise = s_temp[step][r] != 0.0F;
+#endif
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const int row = first_tile * 16 + g + 8 * half;
         base[col][half] = RawBits(base_logits + r * base_row_stride + step * base_step_stride + base_column + row);
+#if MARKOV_LOWLAT
+        if (need_noise) gumbel[col][half] = noise[static_cast<i64>(r * STEPS + step) * vocab_local + row];
+#else
         gumbel[col][half] = noise[static_cast<i64>(r * STEPS + step) * vocab_local + row];
+#endif
       }
     }
   };
@@ -490,7 +532,9 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
 #endif
   }
   STAMP_TIMED(0);
+#if !MARKOV_LOWLAT
   load_inputs(0);
+#endif
 #if MARKOV_DIRECT
   if (threadIdx.x < kMaxSteps * kMaxRows) (&row_best[0][0])[threadIdx.x] = 0ull;
 #endif
@@ -505,13 +549,17 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
   if (warp < kMaxRows) {
     uint4 value = make_uint4(0u, 0u, 0u, 0u);
     if (warp < rows) {
-      const int anchor = input_ids[warp * query_per_row];
-      value = reinterpret_cast<const uint4*>(embed_table + static_cast<i64>(anchor) * kRankDim)[lane];
+      i64 const anchor = ReadAnchor(input_ids, query_per_row, warp);
+      value = reinterpret_cast<const uint4*>(embed_table + anchor * kRankDim)[lane];
     }
     reinterpret_cast<uint4*>(embedding[warp])[lane] = value;
   }
   __syncthreads();
   STAMP(1);
+#if MARKOV_LOWLAT
+  MarkovPdlWait();
+  load_inputs(0);
+#endif
   // Uniform over the grid and the ranks (the inputs are replicated).
   bool keeps = false;
   for (int i = lane; i < rows * STEPS; i += 32) {
@@ -543,6 +591,16 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
     // Bit r: request row r keeps this step's logits.
     const u32 keep_rows = __ballot_sync(0xffffffffu, lane < rows && KeepsHoisted(s_req[step][lane], s_temp[step][lane]));
     u64 best[2] = {0ull, 0ull};
+#if MARKOV_SINGLE_TILE
+    if (resident) {
+      i32 const tile = first_tile;
+      float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+      for (int chunk = 0; chunk < kChunks; ++chunk) {
+        const uint4 e = reinterpret_cast<const uint4*>(embedding[g])[chunk * 4 + t];
+        MmaChunk(c, lo[chunk], hi[chunk], e);
+      }
+#else
     for (int tile = first_tile; tile < tiles; tile += stride) {
       float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
       if (tile == first_tile) {
@@ -561,6 +619,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
           MmaChunk(c, a, b, e);
         }
       }
+#endif
 #pragma unroll
       for (int col = 0; col < 2; ++col) {
         if (!active[col]) continue;
@@ -569,18 +628,23 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
         for (int half = 0; half < 2; ++half) {
           const int row = tile * 16 + g + 8 * half;
           const int index = vocab_offset + row;
+#if MARKOV_SINGLE_TILE
+          const float base_value = BitsToFloat(base[col][half], base_logits);
+          const float noise_value = gumbel[col][half];
+#else
           const float base_value =
               tile == first_tile
                   ? BitsToFloat(base[col][half], base_logits)
                   : ToFloat(base_logits[r * base_row_stride + step * base_step_stride + base_column + row]);
           const float noise_value =
               tile == first_tile ? gumbel[col][half] : noise[static_cast<i64>(r * STEPS + step) * vocab_local + row];
+#endif
           // The bias GEMM's BF16 output, then the eager add's fp32 sum rounded
           // once to the cache dtype.
           const float bias = __bfloat162float(__float2bfloat16_rn(c[2 * half + col]));
           CACHE_T logit;
           FromFloat(AddRn(base_value, bias), logit);
-          tile_logits[warp][r][g + 8 * half] = logit;
+          if (keep_rows != 0u) tile_logits[warp][r][g + 8 * half] = logit;
           const float value = ToFloat(logit);
           const float score = temp[col] != 0.0F ? AddRn(DivFull(value, temp[col]), noise_value) : value;
           const u64 key = CandidateKey(score, index);
@@ -617,7 +681,9 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
     if (keep_rows != 0u && peers[world] != 0) FenceProxyAlias();
 #endif
     STAMP(8 + 8 * step + 1);
+#if !MARKOV_DIRECT
     if (step + 1 < STEPS) load_inputs(step + 1);
+#endif
 
     // Each request row's best key over the warp (lanes sharing t), then the CTA.
 #pragma unroll
@@ -645,29 +711,41 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) key = warp_best[w][lane] > key ? warp_best[w][lane] : key;
       }
-      // Lane L posts row L % max_rows to rank L / max_rows. Rows past `rows` carry the
-      // zero key so that every slot is rewritten on every launch of its parity.
-      // Polled mailbox records stay on the unicast mapping so readers polling via
-      // LoadRecord observe single-copy atomic updates in the same proxy.
+      if (publish) __threadfence_system();
+      // Rewrite all max_rows slots on tags 1-2 (both parities) to clear stale tags
+      // across epoch wrap-around; otherwise post only the active rows.
+      i32 const post_rows = (tag > 2u) ? rows : max_rows;
+#if MARKOV_LOWLAT && MARKOV_MULTIMEM
+      u64 const mc_base = peers[world];
+      if (mc_base != 0ull) {
+        if (lane < post_rows) {
+          i64 const slot_off = (step_blocks + rank * ctas + static_cast<i32>(blockIdx.x)) * max_rows + lane;
+          u64 const rec = (key << kTagBits) | tag;
+          StoreRecordMultimem(
+              reinterpret_cast<u64*>(reinterpret_cast<char*>(mc_base) + mailbox_offset) + slot_off, rec);
+          StoreRecord(reinterpret_cast<u64*>(PeerBase(peers, rank) + mailbox_offset) + slot_off, rec);
+        }
+      } else
+#endif
 #if MARKOV_LOWLAT
-      // (world * max_rows may exceed a warp: 8 ranks x 8 rows)
-      for (int pair = lane; pair < world * max_rows; pair += 32) {
-        const int dest = pair / max_rows;
-        const int r = pair - dest * max_rows;
+      // (world * post_rows may exceed a warp: 8 ranks x 8 rows)
+      for (int pair = lane; pair < world * post_rows; pair += 32) {
+        const int dest = pair / post_rows;
+        const int r = pair - dest * post_rows;
         const u64 mine = __shfl_sync(__activemask(), key, r);
 #else
-      const int dest = lane / max_rows;
-      const int r = lane - dest * max_rows;
+      const int dest = lane / post_rows;
+      const int r = lane - dest * post_rows;
       const u64 mine = __shfl_sync(0xffffffffu, key, r);
-      if (lane < world * max_rows) {
+      if (lane < world * post_rows) {
 #endif
-        if (publish) __threadfence_system();
         u64* const box = reinterpret_cast<u64*>(PeerBase(peers, dest) + mailbox_offset);
         StoreRecord(box + (step_blocks + rank * ctas + static_cast<int>(blockIdx.x)) * max_rows + r,
                     (mine << kTagBits) | tag);
       }
       STAMP_TIMED(8 + 8 * step + 3);
     }
+    if (step + 1 < STEPS) load_inputs(step + 1);
     {
       const u64* const box = reinterpret_cast<const u64*>(PeerBase(peers, rank) + mailbox_offset) + step_blocks * max_rows;
       const int blocks = world * ctas;
@@ -705,8 +783,10 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
           const u64 key = WarpMaxU64(got[r] >> kTagBits);
           if (lane == 0) {
             atomicMax(&row_best[step][r], static_cast<unsigned long long>(key));
+#if !MARKOV_LOWLAT
             // The CTA's candidate may be the winner: start its embedding row's HBM read.
             if (!last_step && key != 0ull) PrefetchRowL2(embed_table + static_cast<i64>(KeyIndex(key)) * kRankDim);
+#endif
           }
         }
       }
@@ -719,7 +799,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
 #if MARKOV_TAIL
       if (verify_ids != nullptr) {
         verify_ids[threadIdx.x * verify_stride + 1 + step] = KeyIndex(row_best[step][threadIdx.x]);
-        if (step == 0) verify_ids[threadIdx.x * verify_stride] = input_ids[threadIdx.x * query_per_row];
+        if (step == 0) verify_ids[threadIdx.x * verify_stride] = ReadAnchor(input_ids, query_per_row, static_cast<i32>(threadIdx.x));
       }
 #endif
     }
@@ -765,15 +845,25 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
         if (lane == 0) atomicExch(arrivals + step, 0u);
         // Only the last step's record must publish (system scope) the pushed logits.
         if (publish) __threadfence_system();
-        // Polled mailbox records stay on the unicast mapping so AwaitRecord observes
-        // single-copy atomic updates in the same proxy.
-        for (int pass = 0; pass * 32 < max_rows * world; ++pass) {
+        i32 const post_rows = (tag > 2u) ? rows : max_rows;
+#if MARKOV_MULTIMEM
+        u64 const mc_base = peers[world];
+        if (mc_base != 0ull) {
+          if (lane < post_rows) {
+            i64 const record = ((static_cast<i64>(parity) * kMaxSteps + step) * kMaxRows + lane) * kMaxRanks + rank;
+            u64 const rec = (rank_key << kTagBits) | tag;
+            StoreRecordMultimem(reinterpret_cast<u64*>(mc_base) + record, rec);
+            StoreRecord(reinterpret_cast<u64*>(PeerBase(peers, rank)) + record, rec);
+          }
+        } else
+#endif
+        for (int pass = 0; pass * 32 < post_rows * world; ++pass) {
           const int pair = pass * 32 + lane;
           const int r = pair / world;
           const int other_rank = pair - r * world;
           const u64 mine = __shfl_sync(0xffffffffu, rank_key, r & 31);
           const i64 record = ((static_cast<i64>(parity) * kMaxSteps + step) * kMaxRows + r) * kMaxRanks;
-          if (pair < max_rows * world) {
+          if (pair < post_rows * world) {
             StoreRecord(reinterpret_cast<u64*>(PeerBase(peers, other_rank)) + record + rank, (mine << kTagBits) | tag);
           }
         }
@@ -859,7 +949,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
 #if MARKOV_TAIL
       if (verify_ids != nullptr) {
         verify_ids[threadIdx.x * verify_stride + 1 + step] = KeyIndex(winner[threadIdx.x]);
-        if (step == 0) verify_ids[threadIdx.x * verify_stride] = input_ids[threadIdx.x * query_per_row];
+        if (step == 0) verify_ids[threadIdx.x * verify_stride] = ReadAnchor(input_ids, query_per_row, static_cast<i32>(threadIdx.x));
       }
 #endif
     }
@@ -917,7 +1007,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
 // it only when every warp owns at most one tile.
 extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_wide(
     const BASE_T* base_logits, i64 base_row_stride, i64 base_step_stride, i64 base_column,
-    const __nv_bfloat16* __restrict__ embed_table, const __nv_bfloat16* __restrict__ head, const i32* input_ids,
+    const __nv_bfloat16* __restrict__ embed_table, const __nv_bfloat16* __restrict__ head, void const* input_ids,
     int query_per_row, const i32* idx_mapping, const float* temperature, const float* noise, CACHE_T* logits_cache,
     i64 cache_stride0, i64 cache_stride1, i64* draft_tokens, i64 draft_stride, const u64* __restrict__ peers,
     u32* control, int rank, int world, int vocab_local, int rows, int max_rows, i64 timeout_ns,
@@ -973,8 +1063,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_wide(
   for (int r = warp; r < kWideRows; r += kWarps) {
     uint4 value = make_uint4(0u, 0u, 0u, 0u);
     if (r < rows) {
-      const int anchor = input_ids[r * query_per_row];
-      value = reinterpret_cast<const uint4*>(embed_table + static_cast<i64>(anchor) * kRankDim)[lane];
+      i64 const anchor = ReadAnchor(input_ids, query_per_row, r);
+      value = reinterpret_cast<const uint4*>(embed_table + anchor * kRankDim)[lane];
     }
     reinterpret_cast<uint4*>(embedding[r])[lane] = value;
   }
@@ -1145,7 +1235,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_wide(
 #if MARKOV_TAIL
       if (verify_ids != nullptr) {
         verify_ids[threadIdx.x * verify_stride + 1 + step] = KeyIndex(winner[threadIdx.x]);
-        if (step == 0) verify_ids[threadIdx.x * verify_stride] = input_ids[threadIdx.x * query_per_row];
+        if (step == 0) verify_ids[threadIdx.x * verify_stride] = ReadAnchor(input_ids, query_per_row, static_cast<i32>(threadIdx.x));
       }
 #endif
     }

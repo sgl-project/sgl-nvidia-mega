@@ -288,6 +288,12 @@ def precompile(stages, kernels: dict[int, Kernels], widths) -> None:
             wo_a_kernel.precompile(
                 min(max(rows), chain.WO_A_MAX_ROWS), groups=attn.n_local_groups
             )
+            if k.core_lean:
+                lean_rows = [w for w in rows if w <= core_lean.MAX_ROWS]
+                if lean_rows:
+                    wo_a_kernel.precompile(
+                        max(lean_rows), groups=attn.n_local_groups, skip_rope=True
+                    )
         if k.core_lean:
             core_lean.precompile()
 
@@ -423,7 +429,7 @@ def forward(attn, x, positions, fb, *, kernels: Kernels, view, stage0=None):
                 positions,
                 fb,
                 True,
-                rope=core_lean.identity_rope(rows, o.device),
+                skip_rope=True,
             ),
             kernels.wo_b_ll,
             kernels.wo_b_split,
@@ -506,10 +512,10 @@ def _compute_q(attn, x, positions, q_out, qkv_a, kernels: Kernels, swapab):
     return q_out
 
 
-def _wo_a(attn, o, positions, fb, fused: bool, rope=None):
+def _wo_a(attn, o, positions, fb, fused: bool, rope=None, *, skip_rope: bool = False):
     """The inverse RoPE + wo_a: fused into wo_b's MXFP8 rows, or SGLang's draft arm.
-    ``rope`` (slot attn_core_lean): the (freqs, positions) the fused kernel rotates by
-    instead of the layer's; no SGLang fallback then."""
+    ``rope`` or ``skip_rope`` (slot attn_core_lean): custom (freqs, positions) or
+    bypassing the RoPE pass completely; no SGLang fallback then."""
     from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
     from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
     from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
@@ -523,17 +529,22 @@ def _wo_a(attn, o, positions, fb, fused: bool, rope=None):
         and not get_forward().sp_active
         and 0 < o.shape[0] <= chain.WO_A_MAX_ROWS
     ):
-        if rope is None:
-            rope = (torch.view_as_real(attn.freqs_cis).flatten(1), positions)
+        if skip_rope:
+            freqs_arg, pos_arg = None, None
+        else:
+            if rope is None:
+                rope = (torch.view_as_real(attn.freqs_cis).flatten(1), positions)
+            freqs_arg, pos_arg = rope[0], rope[1]
         codes, scales = wo_a_kernel.fused_rope_wo_a(
             o.view(o.shape[0], attn.n_local_groups, -1),
             attn.wo_a.weight.view(attn.n_local_groups, attn.o_lora_rank, -1),
-            rope[0],
-            rope[1],
+            freqs_arg,
+            pos_arg,
             early_trigger=True,
+            skip_rope=skip_rope,
         )
         return Mxfp8SwizzledInput(codes, scales)
-    if rope is not None:
+    if rope is not None or skip_rope:
         raise RuntimeError("slot attn_core_lean needs the fused draft wo_a")
     rd = attn.rope_head_dim
     fused_rope_inplace(

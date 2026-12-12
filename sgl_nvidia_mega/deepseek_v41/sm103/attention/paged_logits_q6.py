@@ -26,11 +26,9 @@ from sgl_nvidia_mega.deepseek_v41.sm103.hc_coeff import _deep_gemm_include, comp
 
 SOURCE = Path(__file__).resolve().parent / "src" / "paged_logits_q6.cu"
 SYMBOL = "dsv41_paged_logits_q6"
-HEADS, HEAD_DIM, SPLIT_KV = 32, 128, 256
-THREADS = 384
-KV_STAGES = 10
-# the math warps release a two-stage variant's TMEM stage before they reduce it
-EARLY_RELEASE = True
+HEADS, HEAD_DIM, SPLIT_KV = 32, 128, 128
+THREADS = 192
+KV_STAGES = 8
 # 1-4 rows fit DeepGEMM's single Q block; 8 rows need 528 TMEM columns
 ROWS = range(5, 8)
 PAGES = (32, 64, 128)
@@ -77,7 +75,6 @@ def _load_kernel(device_index: int, rows: int, page: int) -> Kernel:
             f"-DQ6_ROWS={rows}",
             f"-DQ6_PAGE_KV={page}",
             f"-DQ6_KV_STAGES={KV_STAGES}",
-            f"-DQ6_EARLY_RELEASE={int(EARLY_RELEASE)}",
         )
         cubin = compile_nvcc(SOURCE, f"sm_{major}{minor}a", options)
         (module,) = check(cu.cuModuleLoadData(cubin), "cuModuleLoadData")

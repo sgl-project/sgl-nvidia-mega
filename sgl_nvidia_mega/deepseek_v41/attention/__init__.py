@@ -17,7 +17,12 @@ from typing import Any
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41.attention import chain, indexer, sched_ahead
+from sgl_nvidia_mega.deepseek_v41.attention import (
+    chain,
+    compressor,
+    indexer,
+    sched_ahead,
+)
 from sgl_nvidia_mega.deepseek_v41.attention.step import AttentionStep, disable_reason
 
 logger = logging.getLogger(__name__)
@@ -96,6 +101,12 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
         if chain_on and "attn_compressor_priority" in SLOTS
         else None
     )
+    # slot attn_compressor_fast: low-latency ratio-1/-2 compressor + fused index-K writer
+    step_compressor = (
+        compressor.StepCompressor(torch.cuda.current_device())
+        if chain_on and "attn_compressor_fast" in SLOTS
+        else None
+    )
     # slots attn_indexer_narrow / _fused: also the swap-AB widths' query ops
     narrow_indexer = SLOTS & {"attn_indexer_narrow", "attn_indexer_fused"}
     for i in range(m.start_layer, m.end_layer):
@@ -126,6 +137,9 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
             if compressor_stream is not None and attn.compressor is not None:
                 for ops_ in step_.chain:
                     ops_.compressor_stream = compressor_stream
+            if step_compressor is not None and not compressor.reason(attn):
+                for ops_ in step_.chain:
+                    ops_.compressor = step_compressor
             if (
                 step_indexer is not None
                 and ops0.wq_b_ll
@@ -142,6 +156,7 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
                 q_norm_gemm_on=ops0.q_norm_gemm and attn.indexer is None,
                 q_cluster_on=ops0.q_cluster,
                 wo_a_fp8_on=step_.wo_a_fp8_weight is not None,
+                core_lean_on=step_.core_lean,
             )
             if step_.core_lean:
                 from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean

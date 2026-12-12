@@ -38,11 +38,7 @@ import torch
 from sglang.srt.distributed import tensor_model_parallel_all_gather
 from sglang.srt.distributed.parallel_state import get_tp_group
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import Step
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import Step
-
+from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.glm5_3 import HIDDEN, draft_attention, runtime
 from sgl_nvidia_mega.glm5_3.runtime import parity
 from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached, cu_stream
@@ -183,6 +179,11 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#44349 and #51899: the beam-search trie head and input
         # candidate selectors (neither serves a draft step)
         "f1604e7bcf4cd8fa",
+        # sgl-project/sglang#56465: LM-head scratch reserved for input logprobs only
+        "e1252fa344af3720",
+        # sgl-project/sglang#55025: no DP-attention chunking for a vocab-parallel LM
+        # head (--lm-head-vp-size, DeepSeek-V4 only)
+        "237f911077e67d70",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",
@@ -192,6 +193,11 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#53969 and #53970: a logit scale of 1.0 skips its multiply
         # (bitwise the same) and a megakernel verify lm_head (a target verify only)
         "4eaae8f154f3849c",
+        # sgl-project/sglang#54346: logits kept in the LM head dtype (beam search only)
+        "0c5265fb971185ee",
+        # sgl-project/sglang#55025: the vocab-parallel LM head branch (DeepSeek-V4
+        # only) and the FP32 crop and softcap moved into _finish_logits (same code)
+        "a1080138d7abec26",
     ),
 }
 

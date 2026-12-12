@@ -13,23 +13,14 @@ target spec checks the draft's server arguments at argument resolution.
 
 from __future__ import annotations
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    get_device_targets,
+    launch_options,
+    make_requirements,
+)
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE
 from sgl_nvidia_mega.glm5_3 import spec as target
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
@@ -38,9 +29,6 @@ from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -198,19 +186,22 @@ def _max_rows() -> int:
 SPEC = MegakernelSpec(
     name="GLM-5.3 / GLM-5.2 NextN draft",
     # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
-        tp_sizes=target.SPEC.requires.tp_sizes,
-        dtypes=target.SPEC.requires.dtypes,
-        decode_graph_backends=target.SPEC.requires.decode_graph_backends,
-        hf_config={
-            **{field: HF_CONFIG[field] for field in DRAFT_HF_FIELDS},
-            "model_type": MODEL_TYPE,
-        },
-        env=target.SPEC.requires.env,
+    **launch_options(
+        make_requirements(
+            device_targets=get_device_targets(target.SPEC.requires),
+            tp_sizes=target.SPEC.requires.tp_sizes,
+            dtypes=target.SPEC.requires.dtypes,
+            decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+            hf_config={
+                **{field: HF_CONFIG[field] for field in DRAFT_HF_FIELDS},
+                "model_type": MODEL_TYPE,
+            },
+            env=target.SPEC.requires.env,
+        ),
+        "speculative_algorithm",
+        "nnodes",
     ),
     # the target's TP group, also across two trays
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.MULTI_NODE_TP}),
     numerics=NUMERICS,
     max_rows=_max_rows(),
     build=_build,

@@ -23,8 +23,8 @@ from __future__ import annotations
 import logging
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
+from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.minimax_m31 import (
     DRAFT_HF_CONFIG,
     DRAFT_LAYERS,

@@ -56,9 +56,9 @@ def shared_bytes() -> int:
     cols = TILES * TILE
     size = cols * KEY_BYTES + HEADS * KEY_BYTES  # k, q
     size += cols * 4 + 128 * 4  # sf_k, sf_q
-    size += cols * 2 + cols // BLOCK * 4  # logits, blocks
-    size += (2 + 2 * CLUSTER) * 292 * 4  # hist_local, hist
-    size += 2 * CLUSTER * 4 + 64 + (2 * TILES + 7) * 8 + 32
+    size += cols * 2 + cols // BLOCK * 4 + HEADS * 2  # logits, blocks, w2
+    size += 2 * 256 * 4 + 2 * CLUSTER * 256 * 2  # hist_local, hist (uint16)
+    size += CLUSTER * 16 + 2 * CLUSTER * 4 + 128 + (2 * TILES + 10) * 8 + 64
     return (size + 1023) // 1024 * 1024 + 1024
 
 

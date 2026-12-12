@@ -16,14 +16,14 @@ SPEC_PY = Path(shape_policy.__file__).with_name("spec.py")
 
 
 def _spec_requirements() -> dict[str, ast.expr]:
-    """The keyword arguments of the Requirements(...) call in kimi_k3/spec.py, read without importing SGLang."""
+    """The keyword arguments of the make_requirements(...) call in kimi_k3/spec.py, read without importing SGLang."""
     for node in ast.walk(ast.parse(SPEC_PY.read_text())):
         if (
             isinstance(node, ast.Call)
-            and getattr(node.func, "id", None) == "Requirements"
+            and getattr(node.func, "id", None) == "make_requirements"
         ):
             return {kw.arg: kw.value for kw in node.keywords}
-    raise AssertionError("no Requirements(...) call in kimi_k3/spec.py")
+    raise AssertionError("no make_requirements(...) call in kimi_k3/spec.py")
 
 
 class Sm100Admission(unittest.TestCase):
@@ -43,8 +43,8 @@ class Sm100Admission(unittest.TestCase):
     def test_spec_admits_sm100_and_reads_the_floor(self):
         # Catches: the spec still refusing sm_100, or hard-coding 152 again.
         req = _spec_requirements()
-        isas = {elt.value for elt in req["isas"].args[0].elts}
-        self.assertEqual(isas, {"sm_100", "sm_103"})
+        device_targets = {elt.value for elt in req["device_targets"].args[0].elts}
+        self.assertEqual(device_targets, {"sm_100", "sm_103"})
         self.assertEqual(ast.unparse(req["resident_blocks"]), "resident_blocks()")
 
 

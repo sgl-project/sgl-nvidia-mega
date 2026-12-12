@@ -158,7 +158,7 @@ def requested_slots() -> frozenset:
 def prefill_graph_supported() -> bool:
     """Whether SGLang hands a spec's build the prefill body breakable prefill graphs
     capture (``MegakernelSpec.prefill_graph``)."""
-    from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSpec
+    from sgl_nvidia_mega._sglang_spec import MegakernelSpec
 
     return "prefill_graph" in getattr(MegakernelSpec, "__struct_fields__", ())
 

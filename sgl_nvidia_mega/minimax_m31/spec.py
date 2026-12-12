@@ -9,7 +9,7 @@ one server: slot mega at one request, SGLang's step code with the low-batch rout
 slots serve every width (moe_lowbatch one request's too) and the slots built for four
 ranks are off (``layout_reasons``, ``runtime.SLOT_TP_SIZES``). SGLang checks the
 requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on
 every rank, listing every reason. The checks of slot mega's kernels (their toolchain,
 the config fields they are built for, the context their page tables hold, the
 persistent grid's residency) apply while it is requested; so do those of the DSpark
@@ -24,14 +24,14 @@ import importlib.util
 import os
 from pathlib import Path
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
+from sgl_nvidia_mega._sglang_spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
-    Requirements,
+    launch_options,
+    make_requirements,
+    provider_api_version,
 )
-
 from sgl_nvidia_mega.minimax_m31 import (
     HF_CONFIG,
     MAX_CONTEXT,
@@ -56,9 +56,6 @@ from sgl_nvidia_mega.minimax_m31.runtime import (
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -97,7 +94,7 @@ SGLANG_READS = {
 }
 
 # the SGLang megakernel contract this spec is written against
-API_VERSION = 4
+API_VERSION = provider_api_version()
 # MXFP8 GEMM backends that keep each linear's checkpoint-layout weight (flashinfer_trtllm
 # shuffles it in place)
 MXFP8_GEMM_BACKENDS = frozenset(
@@ -123,9 +120,9 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or parity()
 
 
-REQUIREMENTS = Requirements(
+REQUIREMENTS = make_requirements(
     # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
-    isas=frozenset({"sm_103", "sm_107"}),
+    device_targets=frozenset({"sm_103", "sm_107"}),
     # TP4 with every slot; TP8 with the MoE slots (runtime.SLOT_TP_SIZES)
     tp_sizes=frozenset(TP_SIZES),
     # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes
@@ -366,7 +363,7 @@ def layout_reasons(cfg) -> list[str]:
     """Why the server's parallel layout is not served ([] when it is, and for a TP size
     ``REQUIREMENTS`` refuses by itself): TP4 is one node's, since slot mega's mailbox,
     the draft backbone's arena and slot markov's exchange map every rank's memory; TP8
-    may span nodes (``Feature.MULTI_NODE_TP``), its slots being rank-local. A slot
+    may span nodes (``launch_options(..., "nnodes")``), its slots being rank-local. A slot
     ``SLOTS_ENV`` lists for a TP size it does not run at is named too."""
     reasons = []
     if cfg.tp_size == TP and cfg.nnodes > 1:
@@ -474,9 +471,12 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="MiniMax-M3.1",
-    requires=REQUIREMENTS,
     # TP8 may span two nodes; TP4 is one node's (layout_reasons)
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.MULTI_NODE_TP}),
+    **launch_options(
+        REQUIREMENTS,
+        "speculative_algorithm",
+        "nnodes",
+    ),
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,

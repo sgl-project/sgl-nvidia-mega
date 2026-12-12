@@ -31,11 +31,11 @@ capture's engagement record names each op ``break``; a break records what it ran
 from __future__ import annotations
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
 
+from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.qwen3_8.runtime import gdn_prefill, ple, qsa_prefill
 from sgl_nvidia_mega.qwen3_8.runtime.state import StepState
 

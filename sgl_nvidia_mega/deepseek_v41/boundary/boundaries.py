@@ -88,11 +88,13 @@ SGLANG_READS = {
     "srt/models/deepseek_v2.py": (
         "tp_size",
         "_shared_expert_tp1",
+        "num_fused_shared_experts",
         "MoEOutput",
         "routed",
         "shared",
         "shared_is_replicated",
     ),
+    "srt/layers/layernorm.py": ("weight", "variance_epsilon"),
     "srt/layers/quantization/mxfp8_input.py": ("Mxfp8SwizzledInput",),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
         "gemm2_out",
@@ -128,8 +130,10 @@ class BoundaryState(msgspec.Struct):
     open: Optional[Open] = None
     # slot aux_mean_stats: the capture means issued on a stats stream, joined in final
     aux_done: list = []
-    # slot hop_final_collapse: the head's collapse, written by the last layer's hop B
+    # slot hop_final_collapse: the head's collapse (or folded final RMSNorm), written by
+    # the last layer's hop B
     final_collapse: Optional[torch.Tensor] = None
+    final_normed: bool = False
 
 
 class Boundaries:
@@ -149,6 +153,7 @@ class Boundaries:
         mhc_fusions: Optional[bool] = None,
         prenorm: bool = False,
         final_collapse: bool = False,
+        head_norm=None,
         draft_hop=None,
     ):
         from sglang.srt.models import deepseek_v4_mhc as mhc
@@ -171,7 +176,13 @@ class Boundaries:
         # slot draft_hop: both posts of the draft's stages on the draft's own mailbox
         self.draft_hop = draft_hop  # draft_hop.DraftHop, or None
         # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
+        # (and folds the model's final RMSNorm when head_norm is a BF16 RMSNorm)
         self.final_collapse = final_collapse and self.hop_b
+        self._head_norm = (
+            head_norm
+            if head_norm is not None and head_norm.weight.dtype == torch.bfloat16
+            else None
+        )
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
@@ -399,6 +410,21 @@ class Boundaries:
             or can_fuse_all_reduce(rows, layer.hc_cfg.hidden)
         )
 
+    def uses_private_hop(self, layer, kind: str, rows: int) -> bool:
+        """Whether ``layer``'s ``kind`` post runs on a plugin-private collective
+        buffer (hop A / hop B / two-shot) rather than SGLang's TP all-reduce."""
+        if not _fusable(layer, kind, self._fuses(layer)):
+            return False
+        if _attention(kind):
+            return (
+                self.hop_a is not None and rows in self.hop_a.rows
+            ) or self._two_shot_fits(rows, layer, kind)
+        if layer.mlp._shared_expert_tp1 or layer.mlp.num_fused_shared_experts != 0:
+            return False
+        return (self.hop_b and rows in self.hop_a.hop_b_rows) or self._two_shot_fits(
+            rows, layer, kind
+        )
+
     def _draft_hop_fits(self, rows: int, layer, kind: str) -> bool:
         return (
             self.draft_hop is not None
@@ -581,15 +607,28 @@ class Boundaries:
             )
             and layer.layer_id == self._last_layer
         ):
-            self._log_served(
-                "hop B final collapse"
-                if hop is self.hop_a
-                else "draft hop final collapse",
-                rows,
-            )
-            updated, st.final_collapse = hop.finalize(
-                *args, pre, None, 0.0, rows=rows, collapse=True
-            )
+            head_norm = getattr(self, "_head_norm", None) if hop is self.hop_a else None
+            if head_norm is not None:
+                self._log_served("hop B final norm", rows)
+                updated, st.final_collapse = hop.finalize(
+                    *args,
+                    pre,
+                    head_norm.weight,
+                    head_norm.variance_epsilon,
+                    rows=rows,
+                )
+                st.final_normed = True
+            else:
+                self._log_served(
+                    "hop B final collapse"
+                    if hop is self.hop_a
+                    else "draft hop final collapse",
+                    rows,
+                )
+                updated, st.final_collapse = hop.finalize(
+                    *args, pre, None, 0.0, rows=rows, collapse=True
+                )
+                st.final_normed = False
             return mhc.HcState(updated, pre)
         if not (nxt is not None and _quantizes(nxt, rows)):
             updated, _ = hop.finalize(*args, None, None, 0.0, rows=rows)
@@ -627,6 +666,29 @@ class Boundaries:
     def with_residual(self, st: BoundaryState, streams: torch.Tensor) -> None:
         """Replace the streams (an Engram injection); the pre-mix survives."""
         st.hc = st.hc.with_residual(streams)
+
+    def with_residual_quantized(
+        self,
+        st: BoundaryState,
+        streams: torch.Tensor,
+        normed: torch.Tensor,
+        q: torch.Tensor,
+        sf: torch.Tensor,
+    ) -> None:
+        """Replace the streams and stash the fused attention input (slot engram_gate_fuse)."""
+        st.hc = self._mhc.HcState(streams, st.hc.pre, _quantized(normed, q, sf))
+
+    def engram_input_norm(self, layer):
+        """(weight, eps) of ``layer``'s attention input norm when it takes swizzled
+        MXFP8 rows and fits the fused Engram collect+gate+norm kernel, else None."""
+        if not self._attn_mxfp8.get(layer.layer_id, False):
+            return None
+        norm = layer.input_layernorm
+        w = norm.weight
+        eps = norm.variance_epsilon
+        if w.dtype != torch.bfloat16 or not w.is_contiguous() or w.shape != (5120,):
+            return None
+        return w, float(eps)
 
 
 # SGLang's fused MoE post quantizes the next input up to one 128-row scale tile

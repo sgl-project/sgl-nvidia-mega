@@ -11,30 +11,20 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    get_device_targets,
+    launch_options,
+    make_requirements,
+)
 from sgl_nvidia_mega.deepseek_v41 import spec as target
 
 # The SGLang names this module reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -144,13 +134,15 @@ def _max_rows() -> int:
 SPEC = MegakernelSpec(
     name="deepseek_v41_dspark_draft_nvidia",
     # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
-        tp_sizes=target.SPEC.requires.tp_sizes,
-        dtypes=target.SPEC.requires.dtypes,
-        decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+    **launch_options(
+        make_requirements(
+            device_targets=get_device_targets(target.SPEC.requires),
+            tp_sizes=target.SPEC.requires.tp_sizes,
+            dtypes=target.SPEC.requires.dtypes,
+            decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+        ),
+        "speculative_algorithm",
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     # SGLang's draft forward unless slot "draft" covers it
     max_rows=_max_rows(),
