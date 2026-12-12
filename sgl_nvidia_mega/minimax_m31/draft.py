@@ -11,7 +11,9 @@ proposal runs. The draft's slots are requested in the target's list
 proposal never asked for the sampler.
 
 SGLang checks a draft's spec only at load, on the loaded draft model; this module stays
-light."""
+light. The spec serves TP4, the backbone's ranks: at TP8 the target's spec serves the
+verify steps without the draft's slots (``runtime.SLOT_TP_SIZES``) and SGLang's draft
+runs."""
 
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ from sgl_nvidia_mega._sglang_spec import (
     launch_options,
     make_requirements,
 )
-from sgl_nvidia_mega.minimax_m31 import DRAFT_ROWS
+from sgl_nvidia_mega.minimax_m31 import DRAFT_ROWS, TP
 from sgl_nvidia_mega.minimax_m31 import spec as target
 from sgl_nvidia_mega.minimax_m31.runtime import SLOTS, draft_tolerances
 
@@ -144,11 +146,14 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="MiniMax-M3.1 DSpark draft",
-    # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
+    # the target's device, dtype and decode graphs: the draft shares its GPUs. The
+    # backbone is built for four ranks (its arena, 16 Q heads a rank), so the draft spec
+    # serves TP4 alone: at the target's other TP sizes SGLang logs that this spec does
+    # not serve the setup and the draft keeps its own forward and proposal
     **launch_options(
         make_requirements(
             device_targets=get_device_targets(target.SPEC.requires),
-            tp_sizes=target.SPEC.requires.tp_sizes,
+            tp_sizes=frozenset({TP}),
             dtypes=target.SPEC.requires.dtypes,
             decode_graph_backends=target.SPEC.requires.decode_graph_backends,
         ),

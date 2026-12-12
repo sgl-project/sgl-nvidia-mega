@@ -4,14 +4,15 @@
 | --- | --- | --- |
 | GB300 (SM103) | 4 | DSpark target verify steps of 1 to 16 requests (8 to 128 rows, 8 a request) in one server: one request on the plugin's kernels, 2 to 16 on SGLang's step code with two bitwise MoE slots; one request's 7-row draft block; and the draft proposal's Markov chain at 1 to 16 requests |
 | Rubin (SM107) | 4 | The same steps and slots, on the kernels of `minimax_m31/sm107/` |
+| GB300 (SM103), Rubin (SM107) | 8, on one node or two | The same target verify steps on SGLang's step code with the two bitwise MoE slots at every width, one request's 8 rows included. The plugin's own kernels (slot `mega`, the draft backbone, slot `markov`) are built for four ranks and are off: SGLang's draft forward and proposal run |
 
 Prefill, plain decode and verify steps of more than 16 requests run SGLang's standard path.
 
 ## Requirements
 
-- 4 x GB300 or 4 x Rubin on one host
+- 4 x GB300 or 4 x Rubin on one host (TP4), or 8 on one host or two (TP8)
 - The MSA kernels SGLang's MiniMax-M3.1 support imports (SGLang's cu134 image carries them at SGLang's pinned commit) and Triton (slot `markov`'s noise kernel); on Rubin, SGLang and MSA versions that run MiniMax-M3.1 on SM107
-- A CUDA toolkit (`nvcc`) at `CUDA_HOME`, while slot `mega` or `markov` is requested: >= 13.4 on GB300, >= 13.5 on Rubin (the first that targets sm_107a)
+- A CUDA toolkit (`nvcc`) at `CUDA_HOME`, while slot `mega` or `markov` is requested and runs (TP4): >= 13.4 on GB300, >= 13.5 on Rubin (the first that targets sm_107a)
 
 The package's kernels build with `nvcc` (`minimax_m31/sm103/nvcc.py`), not with NVRTC as the other models' kernels do (`common/jit.py`), for two reasons:
 
@@ -46,6 +47,17 @@ python -m sglang.launch_server \
 One server serves 1 to 16 concurrent requests: the decode CUDA graphs of batch 1 run slot `mega`, those of batches 2 to 16 the stock executor with `moe_nofill` and `moe_swap`; graphs of larger batches, if captured, run SGLang's forward. MegaAttention keeps all 148 of its CTAs resident: `SGLANG_FORCE_COARSE_WAR_BARRIER=1` (or `--disable-overlap-schedule`) keeps the next batch's preparation kernels from running beside it, and the GPUs must not be shared.
 
 Every slot the package ships (`mega`, `moe_nofill`, `moe_swap` and the draft's `markov`) runs with the flag alone. `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` (comma-separated) replaces that list for tests and bisecting: `mega,moe_nofill,moe_swap` keeps SGLang's draft proposal, `moe_nofill,moe_swap` serves every width bitwise without the routed-expert copy, and an empty value runs SGLang's step code at every width; an unknown slot or `moe_swap` without `moe_nofill` stops the server at startup, naming it. Slot `markov` replaces SGLang's folded DSpark proposal: the server stops at startup with `SGLANG_DSPARK_FOLDED_PROPOSAL=0` or `SGLANG_DSPARK_OPT_INT8_MARKOV_WALK=1`, and at its first step after graph capture if the proposal never asked the draft spec for its sampler. The checks of slot `mega`'s kernels (the CUDA toolkit, the config fields and the context length they are built for, `SGLANG_FORCE_COARSE_WAR_BARRIER`) apply only while it is requested.
+
+### TP8
+
+The same launch with `--tp 8`, and SGLang's own multi-node arguments when the eight GPUs are on two hosts, serves TP8. A slot runs only at the TP sizes its kernels are built for (`SLOT_TP_SIZES` in `minimax_m31/runtime/__init__.py`): MegaAttention, the token-parallel MoE, the draft backbone and the Markov chain's build are laid out for four ranks (a four-rank mailbox and arenas, 16 query heads and 768 intermediate columns a rank), so at TP8 the shipped list is `moe_nofill` and `moe_swap`, which launch nothing across ranks. The startup line says so, e.g. `slots by width 8-32: moe_nofill, moe_swap; slots ['markov', 'mega'] off at TP8 (built for TP4)`, and SGLang logs that the draft spec does not serve the setup and the draft keeps its own forward.
+
+- The checks of slot `mega` and slot `markov` (the CUDA toolkit, the config fields, the context length, `SGLANG_FORCE_COARSE_WAR_BARRIER`, the folded proposal) do not apply at TP8.
+- `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` naming `mega` or `markov` at TP8 stops the server at startup, naming the slot and the slots that run there.
+- TP4 across more than one node is refused: its kernels map every rank's memory.
+- The spec's declared numerics stay slot `mega`'s tolerances (SGLang reads one declaration for every TP size); the TP8 steps themselves are bitwise SGLang's.
+
+The TP8 layout has no test in `test/e2e/` yet: the helper there launches one host at TP4, and CI has a four-GPU runner.
 
 ## What a covered step runs
 

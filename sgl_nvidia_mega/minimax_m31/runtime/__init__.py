@@ -10,7 +10,11 @@ composition check's log lines.
 The kernel slots: which of the megakernel's kernels replace SGLang's in a covered step.
 With every slot off the step functions run SGLang's own modules, so the covered step
 is bit for bit SGLang's forward. A slot is requested by name (``SLOTS_ENV``) and built
-per width; the plan (``plan.Slots``) records which slots serve each width. The DSpark
+per width; the plan (``plan.Slots``) records which slots serve each width. A slot
+runs only at the TP sizes its kernels are built for (``SLOT_TP_SIZES``): the build
+takes the requested slots that run at the server's (``slots_at``) and names the others
+in its summary; a slot ``SLOTS_ENV`` lists for a TP size it does not run at refuses the
+server (``tp_reasons``). The DSpark
 draft's slots (``DRAFT_SLOTS``) are requested in the same list and built by the draft
 spec (``draft``, ``draft_step``); the target's build names them in its summary and
 checks, from its executor, that the draft engaged them. This module stays light
@@ -22,6 +26,8 @@ from __future__ import annotations
 
 import os
 from typing import Any
+
+from sgl_nvidia_mega.minimax_m31 import TP
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -37,6 +43,8 @@ SGLANG_READS = {
     ),
     "srt/models/minimax_m3_vl.py": ("model", "is_mrope_enabled", "logits_processor"),
     "srt/distributed/parallel_state.py": ("is_first_rank", "is_last_rank"),
+    # the build's TP size (slots_at)
+    "srt/runtime_context.py": ("get_parallel", "tp_size"),
 }
 
 # The slots this package ships; unset SLOTS_ENV runs all of them:
@@ -98,6 +106,16 @@ DRAFT_TOLERANCES: dict[str, dict[str, float]] = {
     },
 }
 
+# slot -> the TP sizes its kernels are built for; a slot not named here runs at every
+# size the spec admits (__init__.TP_SIZES). Slot mega's MegaAttention and
+# token-parallel MoE (four ranks' mailbox and arenas, 16 Q heads and 768 intermediate
+# columns a rank) and slot markov (built by the draft step beside the four-rank draft
+# backbone) are TP4's
+SLOT_TP_SIZES: dict[str, frozenset[int]] = {
+    "mega": frozenset({TP}),
+    "markov": frozenset({TP}),
+}
+
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 
 
@@ -112,6 +130,58 @@ def requested_slots(environ=None) -> frozenset[str]:
 
 
 SLOTS = requested_slots()
+# Whether SLOTS_ENV listed the slots (a listed slot is refused at a TP size it does
+# not run at; the shipped list ships each slot where it runs)
+LISTED = SLOTS_ENV in os.environ
+
+
+def slots_at(tp_size: int, slots: frozenset[str] | None = None) -> frozenset[str]:
+    """The requested slots whose kernels run at this TP size (``SLOT_TP_SIZES``)."""
+    slots = SLOTS if slots is None else slots
+    return frozenset(
+        name for name in slots if tp_size in SLOT_TP_SIZES.get(name, (tp_size,))
+    )
+
+
+def tp_reasons(
+    tp_size: int, slots: frozenset[str] | None = None, listed: bool | None = None
+) -> list[str]:
+    """Why ``SLOTS_ENV``'s list cannot be served at this TP size ([] when it can, and
+    with the shipped list, of which ``slots_at`` keeps the slots that run here)."""
+    slots = SLOTS if slots is None else slots
+    if not (LISTED if listed is None else listed):
+        return []
+    return [
+        f"{SLOTS_ENV}: slot {name!r} runs at TP"
+        f"{'/'.join(map(str, sorted(SLOT_TP_SIZES[name])))} only, and tp_size is "
+        f"{tp_size} (the slots that run there: "
+        f"{', '.join(_shipped_at(tp_size)) or 'none'})"
+        for name in sorted(slots - slots_at(tp_size, slots))
+        if name in SLOT_TP_SIZES
+    ]
+
+
+def _shipped_at(tp_size: int) -> tuple[str, ...]:
+    """The shipped slots that run at this TP size, in ``SHIPPED_SLOTS``' order."""
+    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS))
+    return tuple(name for name in SHIPPED_SLOTS if name in at)
+
+
+def off_at(tp_size: int, slots: frozenset[str] | None = None) -> str:
+    """For the startup line: the requested slots that do not run at this TP size, or
+    ""."""
+    slots = SLOTS if slots is None else slots
+    off = sorted(slots - slots_at(tp_size, slots))
+    if not off:
+        return ""
+    return f"slots {off} off at TP{tp_size} (built for TP{TP})"
+
+
+def _tp_size() -> int:
+    """This process's TP size, after SGLang set up its parallel state."""
+    from sglang.srt.runtime_context import get_parallel
+
+    return int(get_parallel().tp_size)
 
 
 def target_slots(slots: frozenset[str]) -> frozenset[str]:
@@ -153,7 +223,6 @@ def model_disable_reasons(model: Any, hf_config: Any, slots=None) -> list[str]:
     follows, per rank, and with slot mega its layer loop and operands."""
     from sglang.srt.models.minimax_m3 import MiniMaxM3DecoderLayer, MiniMaxM3Model
 
-    slots = SLOTS if slots is None else slots
     m = getattr(model, "model", None)
     if not isinstance(m, MiniMaxM3Model):
         return [f"the language model is {type(m).__name__}, not MiniMaxM3Model"]
@@ -179,7 +248,10 @@ def model_disable_reasons(model: Any, hf_config: Any, slots=None) -> list[str]:
     ]
     if quantizing:
         reasons.append(f"layers {quantizing} quantize in their input norms")
-    if "mega" in slots and not reasons:
+    if reasons:
+        return reasons
+    # the requested slots that run at this rank's TP size
+    if "mega" in (slots_at(_tp_size()) if slots is None else slots):
         from sgl_nvidia_mega.minimax_m31.runtime import mega
 
         reasons += mega.model_disable_reasons(model, hf_config)
@@ -194,6 +266,10 @@ def build(model: Any, hf_config: Any, ctx: Any):
     from sgl_nvidia_mega.minimax_m31.runtime.agree import agree_tp
     from sgl_nvidia_mega.minimax_m31.runtime.executor import MegakernelDecode
 
+    # the requested slots that run at this TP size: every rank reads the same list and
+    # the same size
+    tp_size = _tp_size()
+    slots = slots_at(tp_size)
     widths = served_widths(tuple(ctx.widths))
     if not widths:
         raise RuntimeError(
@@ -201,7 +277,7 @@ def build(model: Any, hf_config: Any, ctx: Any):
             f"1-{MAX_REQUESTS} requests ({ROWS} rows a request)"
         )
     mega = None
-    if "mega" in SLOTS:
+    if "mega" in slots:
         if ROWS not in widths:
             raise RuntimeError(
                 f"NVIDIA megakernel: slot mega serves one request's {ROWS} verify "
@@ -211,8 +287,8 @@ def build(model: Any, hf_config: Any, ctx: Any):
 
         mega = MegaStep(model, hf_config, ctx)
     # each slot's build result (None with its slot off) and the widths it serves
-    bound: dict[str, Any] = {"moe": moe.build(model, widths, SLOTS)}
-    bound["moe_swap"] = moe.build_swap(model, widths, SLOTS, bound["moe"])
+    bound: dict[str, Any] = {"moe": moe.build(model, widths, slots)}
+    bound["moe_swap"] = moe.build_swap(model, widths, slots, bound["moe"])
     facts = Facts(
         mega=frozenset({ROWS}) if mega is not None else frozenset(),
         moe_nofill=frozenset(w for w in widths if moe.serves(bound["moe"], w)),
@@ -224,8 +300,8 @@ def build(model: Any, hf_config: Any, ctx: Any):
     # a requested slot whose build serves no width refuses the server (one whose
     # widths slot mega takes over is built, not failed); the draft's slots build with
     # the draft spec (draft.SPEC), which refuses on its own
-    draft = sorted(draft_slots(SLOTS))
-    missing = sorted(name for name in target_slots(SLOTS) if not getattr(facts, name))
+    draft = sorted(draft_slots(slots))
+    missing = sorted(name for name in target_slots(slots) if not getattr(facts, name))
     if missing:
         why = {
             "mega": "built" if mega is not None else "not requested",
@@ -244,6 +320,8 @@ def build(model: Any, hf_config: Any, ctx: Any):
     )
     if mega is not None:
         summary += f"; mega: {mega.summary()}"
+    if off := off_at(tp_size):
+        summary += f"; {off}"
     engagement = None
     if draft:
         from sgl_nvidia_mega.minimax_m31.draft import (
