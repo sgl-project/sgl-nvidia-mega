@@ -44,12 +44,6 @@ SGLANG_READS = {
     "srt/layers/aux_hidden_states.py": ("capture",),
 }
 
-# The SGLang function whose body this module mirrors, by the digest of its code
-# (test/unit/test_contract.py recomputes it on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/managers/mm_utils.py:general_mm_embed_routine": "4230344c2697664e",
-}
-
 
 def start(st) -> Any:
     """The step's embeddings [rows, hidden]: ``general_mm_embed_routine``'s

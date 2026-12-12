@@ -358,7 +358,9 @@ def _fb(rows):
 
 
 class TestStockStep(CustomTestCase):
-    """With every slot off the executor makes SGLang's calls in SGLang's order."""
+    """With every slot off the executor makes SGLang's calls in SGLang's order. SGLang's
+    own forwards (the VL wrapper's, the model's, the decoder layer's) run beside it, so
+    a change to them that the executor does not follow fails here."""
 
     def _compare(self, rows, **lm_kwargs):
         ids = torch.arange(rows, dtype=torch.long) + 3

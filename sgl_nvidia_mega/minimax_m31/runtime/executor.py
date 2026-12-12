@@ -28,7 +28,8 @@ switch). ``MegakernelDecode.forward`` takes and returns what
 
   With every slot off this is SGLang's forward call for call, so bit for bit;
   moe_nofill and moe_swap keep it so (their kernels and arguments are SGLang's).
-  ``SGLANG_MIRRORS`` pins the SGLang code the executor follows.
+  The unit tests run SGLang's own forward beside it on the same step (``TestStockStep``)
+  and check both make the same calls with equal results.
 
 ``SGLANG_NVIDIA_MEGAKERNEL_PARITY`` (test only, eager covered steps) runs SGLang's own
 forward on the same step first and logs the difference (``runtime.parity``);
@@ -109,24 +110,6 @@ SGLANG_READS = {
     ),
     "srt/layers/layer_boundary/*.py": ("exit", "finish"),
     "srt/layers/logits_processor.py": ("next_token_logits", "hidden_states"),
-}
-
-# The SGLang functions whose body the stock executor mirrors, by the digest of their
-# code (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/minimax_m3_vl.py:MiniMaxM3SparseForConditionalGeneration.forward": (
-        "5153f223c5b8d000"
-    ),
-    # sgl-project/sglang#55423 (next-norm fusion on MegaMoE only, which the spec excludes)
-    "srt/models/minimax_m3.py:MiniMaxM3Model.forward": (
-        "ff1fd0740ed78a69",
-        "22e91ecb5f542373",
-    ),
-    "srt/models/minimax_m3.py:MiniMaxM3DecoderLayer.forward": (
-        "2207705a8a666de4",
-        "9d7d3df78faa42b4",
-    ),
-    "srt/models/minimax_m3.py:_input_rows": "1f2f8be2c5e9ec1c",
 }
 
 logger = logging.getLogger(__name__)
