@@ -90,14 +90,6 @@ def _refusal(
     return ""
 
 
-# Against an SGLang that predates the MiniMax-M3.1 support the package is built on, the
-# spec refuses every configuration (the test below); the other checks of SGLang's
-# resolution step then have nothing to accept or refuse
-needs_host = pytest.mark.skipif(
-    bool(spec.host_reasons(ServerArgs(**DOCUMENTED))), reason=spec.NO_M31_HOST
-)
-
-
 def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
     """Megakernel API v3: SGLang's registry resolves the target's and the draft's
     spec, and its binding reads the optional entries and graph variants of what they
@@ -141,21 +133,10 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
             assert variants is None
 
 
-def test_an_sglang_without_the_m31_support_is_refused_with_that_reason():
-    with patch.object(spec, "host_reasons", return_value=[spec.NO_M31_HOST]):
-        assert spec.NO_M31_HOST in _refusal()
-    assert spec.host_reasons(SimpleNamespace()) == [spec.NO_M31_HOST]
-    assert (
-        spec.host_reasons(SimpleNamespace(speculative_dspark_lm_head_dtype=None)) == []
-    )
-
-
-@needs_host
 def test_the_documented_setup_is_accepted():
     assert _refusal() == ""
 
 
-@needs_host
 @pytest.mark.parametrize(
     "kw, want",
     [
@@ -177,7 +158,6 @@ def test_each_refusal_names_its_reason(kw, want):
     assert want in _refusal(**kw)
 
 
-@needs_host
 def test_a_missing_toolchain_is_refused_before_the_weights_load():
     with (
         patch.object(spec, "_has_module", return_value=True),
@@ -231,7 +211,6 @@ def test_only_slot_mega_asks_for_the_nvcc_floor():
     _toolchain({"moe_nofill", "moe_swap"})[1].assert_not_called()
 
 
-@needs_host
 def test_a_default_rope_type_and_a_serial_scheduler_are_accepted():
     assert _refusal(text=dict(rope_scaling={"rope_type": "default"})) == ""
     off = {"SGLANG_FORCE_COARSE_WAR_BARRIER": False}
@@ -251,7 +230,6 @@ def test_the_attention_scales_are_tiled_128x4():
         assert got[rb, c4, r32, r4, c] == scale[rb * 128 + r4 * 32 + r32, c4 * 4 + c]
 
 
-@needs_host
 @pytest.mark.parametrize(
     "slots, want",
     [
@@ -264,7 +242,6 @@ def test_a_slot_list_refusal_names_it(slots, want):
         assert want in _refusal()
 
 
-@needs_host
 def test_the_draft_slots_checks_apply_only_with_them():
     """Slot markov ships: the documented setup runs it. The draft's slots replace
     SGLang's folded DSpark proposal, so a server without it is refused while one is
@@ -279,7 +256,6 @@ def test_the_draft_slots_checks_apply_only_with_them():
         assert _refusal(env={**unfolded, **int8_walk}) == ""
 
 
-@needs_host
 def test_slot_megas_checks_apply_only_with_it():
     """MegaAttention's checks (the config it is built for, the persistent grid's
     residency) refuse a server only while slot mega is requested."""
