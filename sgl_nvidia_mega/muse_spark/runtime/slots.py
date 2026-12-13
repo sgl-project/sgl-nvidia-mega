@@ -158,7 +158,7 @@ def _draft_setup(tp_sizes, max_rows=None):
 
 # draft2's boundary serves the 16-rank group (sm103/msfp/draft2: d2bnd's 16 peers)
 WORLD16 = (16,)
-# mintail3 merges each rank's 64 candidates in one 2048-wide pass over a power-of-two group (vtails: _eligible)
+# mintail3 merges each rank's 64 candidates in one 2048-wide pass over a power-of-two group (vtails/tail.py: VerifyTail._unserved)
 MINTAIL3_MAX_TP = 2048 // 64
 
 

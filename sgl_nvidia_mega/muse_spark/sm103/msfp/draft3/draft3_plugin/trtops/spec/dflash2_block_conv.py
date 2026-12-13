@@ -110,7 +110,9 @@ def _dflash2_block_conv_kernel(
     # off (`enable_fp_fusion=False`). For bf16 / fp16 the `_rounded` asm between
     # each product and its add already rules contraction out; for fp32, which
     # has no rounding step of its own, contraction off is what keeps the bits.
-    x = tl.load(x_ptr + row64 * x_row_stride + cols, mask=in_row, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + row64 * x_row_stride + cols, mask=in_row, other=0.0).to(
+        tl.float32
+    )
     delta = tl.load(delta_row, mask=in_row, other=0.0).to(tl.float32)
     base = tl.load(base_ptr + cols, mask=in_row, other=0.0).to(tl.float32)
     coefficient = _rounded(base + delta, ROUNDING)
@@ -123,10 +125,12 @@ def _dflash2_block_conv_kernel(
             mask=in_row & (row >= tap),
             other=0.0,
         ).to(tl.float32)
-        delta = tl.load(delta_row + tap * delta_tap_stride, mask=in_row, other=0.0).to(tl.float32)
-        base = tl.load(base_ptr + tap * base_tap_stride + cols, mask=in_row, other=0.0).to(
+        delta = tl.load(delta_row + tap * delta_tap_stride, mask=in_row, other=0.0).to(
             tl.float32
         )
+        base = tl.load(
+            base_ptr + tap * base_tap_stride + cols, mask=in_row, other=0.0
+        ).to(tl.float32)
         coefficient = _rounded(base + delta, ROUNDING)
         term = _rounded(coefficient * shifted, ROUNDING)
         keep = (position >= tap).to(tl.float32)
@@ -218,7 +222,9 @@ class Dflash2BlockConv(OpWrapper):
     ) -> torch.Tensor:
         num_rows, hidden_size = hidden_states.shape
         out = torch.empty(
-            (num_rows, hidden_size), dtype=hidden_states.dtype, device=hidden_states.device
+            (num_rows, hidden_size),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
         if num_rows == 0:
             return out
@@ -263,9 +269,9 @@ class Dflash2BlockConv(OpWrapper):
         num_rows, hidden_size = hidden_states.shape
         taps = base_kernel.shape[0]
         x = hidden_states.float()
-        coefficients = base_kernel.float().unsqueeze(0) + delta.float().repeat_interleave(
-            group_size, dim=-1
-        )
+        coefficients = base_kernel.float().unsqueeze(
+            0
+        ) + delta.float().repeat_interleave(group_size, dim=-1)
         position = torch.arange(num_rows, device=x.device) % block_size
         out = coefficients[:, 0] * x
         for tap in range(1, taps):

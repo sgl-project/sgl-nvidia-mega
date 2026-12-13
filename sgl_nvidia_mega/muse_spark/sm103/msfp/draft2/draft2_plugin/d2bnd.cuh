@@ -1,17 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+//
 // DRAFT-2 d2bnd: one kernel per DFlash draft layer boundary at TP16 (w16): the all-reduce of the row-parallel bf16
 // partial (attention o_proj / MLP down_proj), the output side of the grouped two-tap block convolution
 // (DFlashGroupedConv.finish), the residual add and the RMSNorm of the next sublayer (JIT fused_add_rmsnorm).
 //
-// Exchange: car16x's ar2x workspace and phase protocol (cluster/comm3/py/car16x_plugin; COMM-3, comm_ll.md s8.5):
-//   ws[r] (symmetric, per rank): phase p in {0,1}: RS region [W][CH] then AG region [W][CH]; -0 bf16 sentinel
+// Exchange: the Lamport two-shot workspace and phase protocol of SGLang's CustomAllReduceV2
+//   (``lamport_two_shot_view()``): ws[r] (symmetric, per rank): phase p in {0,1}: RS region [W][CH] then AG region [W][CH]; -0 bf16 sentinel
 //   (0x8000 halves = empty); phase = bit 32 of the shared 64-bit epoch counter, read after the PDL wait; every
 //   block commits once at the end (block 0 adds 2^32 - (G - 1), the others 1). Every slot this kernel writes is read
-//   and reset to empty in the same epoch, so it composes with car16x's own calls on the same workspace.
+//   and reset to empty in the same epoch, so it composes with the all-reduce's own calls on the same workspace.
 // Layout: M = 8 R rows (R request blocks of 8 tokens), H = 8192. Rank q owns columns [512 q, 512 q + 512) of every
 //   row (64 16-B vectors per row).
 //   A. RS push: my partial's vector (row, chunk q, vv) -> rank q, RS slot [me], index row * 64 + vv.
 //   B. RS reduce (block-transpose wait, warp s polls source s, the w16 one-source-per-warp rule): fp32 sum in rank
-//      order from 0, one bf16 round, -0 -> +0 (bit-identical to car16x's ar2x output), then AG push of the result to
+//      order from 0, one bf16 round, -0 -> +0 (bit-identical to the two-shot all-reduce's output), then AG push of the result to
 //      every rank (itself included): "cur" index row * 64 + vv and, unless row is the last of its block, "prev" index
 //      (M + row + 1) * 64 + vv (the conv's row t - 1 operand for the consumer of row t + 1).
 //   C. one row per CTA, the stock rmsnorm decode tile (512 threads, thread i <-> elements [16 i, 16 i + 16), warp s
@@ -19,7 +22,7 @@
 //      kernel computes it, y = bf16(fma(base1 + d1, x[t-1], (base0 + d0) * x[t])), the packed bf16 residual add
 //      h = bf16(y + res), residual = h, and the norm with the stock kernel's exact reduction (per-thread two fma
 //      chains over its 8 packs, warp butterfly, sequential sum of the 16 warp partials, rsqrt) and output product.
-// Numerics: AR identical to car16x (Q1 vs the served AR); conv / residual / norm reproduce the stock kernels'
+// Numerics: AR identical to the served two-shot all-reduce; conv / residual / norm reproduce the stock kernels'
 // float operations (lab: bitwise vs dflash_grouped_conv + JIT fused_add_rmsnorm).
 #include <sgl_kernel/utils.h>
 
@@ -113,7 +116,7 @@ __device__ __forceinline__ bool has_negzero(uint4 v) {
 __device__ __forceinline__ void red_add_gpu_u64(unsigned long long* a, unsigned long long v) {
   asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" ::"l"(a), "l"(v) : "memory");
 }
-// car16x's commit: the upper word advances by exactly 1 once every block of the launch has committed
+// The two-shot all-reduce's commit: the upper word advances by exactly 1 once every block of the launch has committed
 __device__ __forceinline__ void epoch_commit(unsigned long long* c) {
   if (threadIdx.x == 0) red_add_gpu_u64(c, blockIdx.x == 0 ? (1ull << 32) - (gridDim.x - 1) : 1ull);
 }
@@ -152,7 +155,7 @@ __global__ void __launch_bounds__(kThreads) d2bnd_kernel(const __grid_constant__
     d1_first = p.delta[static_cast<long long>(blockIdx.x) * p.drs + p.dts + tid];
   }
 
-  // A. reduce-scatter push (car16x's round-robin thread order)
+  // A. reduce-scatter push (the two-shot all-reduce's round-robin thread order)
   {
     const long nvec = static_cast<long>(m) * kRowVecs;
     const long nth = static_cast<long>(gridDim.x) * kThreads;
@@ -322,7 +325,7 @@ __global__ void __launch_bounds__(kThreads) d2bnd_kernel(const __grid_constant__
 
 template <bool kUsePDL, bool kEarlyTrigger, int kConvMode>
 struct D2Bnd {
-  // ptrs: CPU int64 [16] workspace base pointers (car16x symm_mem). All other pointers are raw device addresses.
+  // ptrs: CPU int64 [16] workspace base pointers (the view's peer_ptrs). All other pointers are raw device addresses.
   static void
   run(tvm::ffi::TensorView ptrs, int64_t ch, int64_t ctr, int64_t partial, int64_t delta, int64_t drs, int64_t dts,
       int64_t base, int64_t bts, int64_t residual, int64_t weight, int64_t out, double eps, int64_t rank, int64_t m,

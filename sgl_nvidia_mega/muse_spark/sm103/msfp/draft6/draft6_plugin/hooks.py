@@ -7,43 +7,60 @@ Slot ``draft6`` (``msfp.slot_on``): every hook registers on GB300 and passes thr
 
 The release (d6e1, ``VERSION``): the norm entry trigger and the fused conv finish + add + norm below.
 
-Norm entry trigger: the DFlash draft model's in-layer RMSNorms (every DFlashDecoderLayer's input_layernorm and
-  post_attention_layernorm; the final model norm is not touched) run the entry-trigger copy of SGLang's JIT RMSNorm
-  (norm.py, csrc/rmsnorm_et.cuh: griddepcontrol.launch_dependents at kernel entry instead of after the stores; same
-  template, schedule, arithmetic -> bitwise, Q1) when the successor is the draft3 conv_coef kernel (tabled M, M <=
-  ET_MAX). That successor is PDL-launched, loads its weight before griddepcontrol.wait and does no pre-wait store, so
-  it streams its weight while the norm runs. Only the stock CUDA path's shapes take it (2-D contiguous bf16 x /
-  residual, bf16 weight, use_jit_rmsnorm, no post_residual_addition / cast_x_before_out_mul / variance_size_override /
-  batch-invariant mode); anything else runs the module's own forward.
+Norm entry trigger: DFlashDecoderLayer.norm_trigger_at_entry answers True for the layer's input / post-attention
+  RMSNorm when the successor is the draft3 conv_coef kernel (tabled M, M <= ET_MAX), so SGLang's JIT RMSNorm runs its
+  entry-trigger variant (griddepcontrol.launch_dependents at kernel entry as well as after the stores; same template,
+  schedule, arithmetic -> bitwise, Q1). That successor is PDL-launched, loads its weight before griddepcontrol.wait and
+  does no pre-wait store, so it streams its weight while the norm runs. Only a plain JIT RMSNorm on 2-D contiguous bf16
+  rows outside batch-invariant mode is asked; the final model norm is never asked (it is not a layer norm).
 Fused conv finish + add + norm: every DFlashGroupedConv.finish_add_norm on the NVIDIA path (stock: norm(finish(h, coef),
   residual) = the Triton dflash_grouped_conv + the JIT fused add RMSNorm) with M <= ``FAN_MAX`` (64) runs ONE
   kernel (norm.conv_finish_add_rmsnorm, csrc/fan.cuh: conv finish + residual add + RMSNorm, PDL, bitwise stock = Q1).
-  The attention-side finish already goes through finish_add_norm; the MLP-side finish (stock: applied at the end of the
-  layer) is deferred to the consumer's finish_add_norm (next layer's input_layernorm, or the model's final norm) by an
-  AROUND on DFlashDecoderLayer.forward that is a copy of the stock forward with that one change. It is installed only
-  if the served dflash.py's DFlashDecoderLayer.forward source md5 is in FWD_MD5 (else the MLP side stays stock and is
-  logged), and a layer with post_self_attn_layernorm / post_feedforward_layernorm runs the stock forward. In-layer
+  The attention-side finish already goes through finish_add_norm; DFlashDecoderLayer.defers_output answers True so
+  the MLP-side finish (stock: applied at the end of the layer) travels to the consumer's finish_add_norm (next layer's
+  input_layernorm, or the model's final norm); a layer with post_self_attn_layernorm keeps the stock answer. In-layer
   norms trigger dependents at entry when the successor is the draft3 conv_coef kernel (as above); the final model norm
-  (successor = draft head) and everything else trigger at the end (stock placement). The two in-layer norms of each
-  draft layer are overridden per instance through ``msfp.instance_hooks`` (HookRegistry), on ``RMSNorm.forward``.
-Every kernel (both trigger placements of the plain and fused-add norms and of the fan kernel) is JIT-loaded
-at draft load, so no capture compiles.
-Engage proof: one line per (layer kind, M, mode) "d6: ntrig engaged ..." at first call; "d6: ntrig wrapped N norms" at
-load (N = 2 x layers). Draft side only; the target and the verify path are untouched.
+  (successor = draft head) and everything else trigger at the end (stock placement).
+Every kernel (the entry-trigger plain and fused-add norms, both trigger placements of the fan kernel) is JIT-loaded when the
+draft's weights load (DFlashDraftModel.post_load_weights), so no capture compiles.
+Engage proof: one line per (norm kind, M, trigger) "d6: fan engaged ..." and per M "d6: ntrig engaged ..." at first
+call. Draft side only; the target and the verify path are untouched.
 """
 
 from __future__ import annotations
 
 import logging
-import os
+import weakref
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
+    "kernels/ops/layernorm/norm.py": ("RMSNormMode", "precompile_rmsnorm"),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
-    "srt/layers/layernorm.py": ("RMSNorm",),
+    "srt/layers/layernorm.py": (
+        "RMSNorm",
+        "forward_cuda(trigger_at_entry)",
+        "use_jit_rmsnorm",
+        "variance_epsilon",
+    ),
     "srt/models/dflash.py": (
         "DFlashDecoderLayer",
-        "_is_plain_rmsnorm",
+        "DFlashDraftModel",
+        "DFlashGroupedConv",
+        "base_kernel",
+        "block_size",
+        "config",
+        "defers_output",
+        "finish_add_norm",
+        "fused",
+        "group_size",
+        "input_layernorm",
+        "is_plain_rmsnorm",
+        "norm_trigger_at_entry",
+        "num_groups",
+        "post_attention_layernorm",
+        "post_load_weights",
+        "post_self_attn_layernorm",
+        "taps",
     ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
@@ -54,13 +71,6 @@ SGLANG_READS = {
 
 logger = logging.getLogger("draft6_plugin")
 VERSION = "d6e1"
-# DFlashDecoderLayer.forward source md5 (text from "    def forward(" to the next class, rstrip + newline), served trees
-FWD_MD5 = {
-    "e21ae258f56d023780d8dfb355e2256c",  # SGLang 1119
-    # SGLang 1207 (11249fb5): 1119 plus the optional post_self_attn_layernorm / post_feedforward_layernorm
-    # branches; _layer_forward_around runs the stock forward for a layer that has either norm
-    "ddee41ceb3a6cd20e963a3c0f9c989ec",
-}
 ET_MAX = 64  # largest M whose in-layer norms trigger dependents at entry
 # The fused conv finish + add + norm serves up to this many rows (the entry-trigger bound)
 FAN_MAX = 64
@@ -72,33 +82,11 @@ def _on() -> bool:
     return msfp.slot_on("draft6")
 
 
-def _pkg_md5():
-    """md5 (8 hex) over the md5 of every file under draft6_plugin/ (C-sorted), for the load lines."""
-    import hashlib
-
-    d = os.path.dirname(os.path.abspath(__file__))
-    try:
-        rel = sorted(
-            os.path.relpath(os.path.join(r, f), d)
-            for r, dn, fs in os.walk(d)
-            if "__pycache__" not in r
-            for f in fs
-            if not f.endswith((".pyc", ".pyo"))
-        )
-        rows = "".join(
-            "%s  ./draft6_plugin/%s\n"
-            % (hashlib.md5(open(os.path.join(d, f), "rb").read()).hexdigest(), f)
-            for f in rel
-        )
-    except OSError:
-        return "nohash00"
-    return hashlib.md5(rows.encode()).hexdigest()[:8]
-
-
 class _S:
     logged = set()
-    fwd_ok = False
-    fwd_md5 = "?"
+    # The draft layers' in-layer norms -> "input" / "post_attention"; any other norm (the model's final norm) is
+    # "final". Kept here, off SGLang's modules.
+    tags = weakref.WeakKeyDictionary()
 
 
 def _log_once(key, msg, *a):
@@ -112,99 +100,66 @@ def _succ_ok(m: int) -> bool:
     griddepcontrol.wait, no pre-wait store); elsewhere (stock kp GEMM, draft head) keep the stock end trigger."""
     if m > ET_MAX:
         return False
-    try:
-        from sgl_nvidia_mega.muse_spark.sm103.msfp.draft3.draft3_plugin import tables
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.draft3.draft3_plugin import tables
 
-        return tables.cc(m) is not None
-    except Exception:  # noqa: BLE001
-        return False
+    return tables.cc(m) is not None
 
 
-def _wrap_norm(norm, tag):
-    """Per-instance override of ``norm.forward`` (``instance_hooks``, RMSNorm.forward); other norms run the class's."""
+def _plain_jit_norm(norm) -> bool:
+    from sglang.srt.models.dflash import is_plain_rmsnorm
+
+    return is_plain_rmsnorm(norm) and norm.use_jit_rmsnorm
+
+
+# ---------------- rung 2b': the in-layer norms' entry trigger ----------------
+def _trigger_why(norm, x):
     import torch
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-    from sgl_nvidia_mega.muse_spark.sm103.msfp import instance_hooks
+    if is_batch_invariant_mode_enabled():
+        return "batch-invariant mode"
+    if not _plain_jit_norm(norm):
+        return "norm not plain JIT RMSNorm"
+    if (
+        x.dim() != 2
+        or not x.is_contiguous()
+        or x.dtype != torch.bfloat16
+        or x.numel() == 0
+    ):
+        return "shape / dtype"
+    if not _succ_ok(x.size(0)):
+        return "successor not the d3 conv_coef (M %d)" % x.size(0)
+    return None
 
-    from . import norm as N6
 
-    w = norm.weight
-    eps = float(norm.variance_epsilon)
-
-    def forward(orig, x, residual=None, post_residual_addition=None, *a, **kw):
-        why = None
-        try:
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-            bim = is_batch_invariant_mode_enabled()
-        except Exception:  # noqa: BLE001
-            bim = True
-        if a or kw or post_residual_addition is not None:
-            why = "extra args"
-        elif bim:
-            why = "batch-invariant mode"
-        elif getattr(norm, "variance_size_override", None) is not None or getattr(
-            norm, "cast_x_before_out_mul", False
-        ):
-            why = "variance_size_override / cast_x_before_out_mul"
-        elif not getattr(norm, "use_jit_rmsnorm", False):
-            why = "use_jit_rmsnorm off"
-        elif (
-            x.dim() != 2
-            or not x.is_contiguous()
-            or x.dtype != torch.bfloat16
-            or w.dtype != torch.bfloat16
-            or x.numel() == 0
-        ):
-            why = "shape / dtype"
-        elif residual is not None and (
-            residual.shape != x.shape
-            or not residual.is_contiguous()
-            or residual.dtype != x.dtype
-        ):
-            why = "residual shape"
-        if why is None and not _on():
-            why = "slot off"
-        if why is None and not _succ_ok(x.size(0)):
-            why = "successor not the d3 conv_coef (M %d)" % x.size(0)
-        if why is None:
-            cap = torch.cuda.is_current_stream_capturing()
-            _log_once(
-                ("use", tag, x.size(0), residual is not None, cap),
-                "ntrig engaged %s M %d %s (%s)",
-                tag,
-                x.size(0),
-                "fused" if residual is not None else "plain",
-                "capture" if cap else "eager",
-            )
-            if residual is not None:
-                N6.fused_add_rmsnorm(x, residual, w.data, eps)
-                return x, residual
-            out = torch.empty_like(x)
-            N6.rmsnorm(x, w.data, out, eps)
-            return out
-        _log_once(("stock", tag, why), "ntrig stock %s: %s", tag, why)
-        return orig(x, residual, post_residual_addition, *a, **kw)
-
-    instance_hooks.push(instance_hooks.RMSNORM_FORWARD, norm, forward)
+def _trigger_around(original, self_, norm, x):
+    if not _on() or norm not in _S.tags:
+        return original(self_, norm, x)
+    why = _trigger_why(norm, x)
+    if why is not None:
+        _log_once(
+            ("stock", _S.tags[norm], why), "ntrig stock %s: %s", _S.tags[norm], why
+        )
+        return original(self_, norm, x)
+    _log_once(
+        ("use", _S.tags[norm], x.size(0)),
+        "ntrig engaged %s M %d",
+        _S.tags[norm],
+        x.size(0),
+    )
+    return True
 
 
 # ---------------- rung 2e: conv finish + add + norm ----------------
 def _fan_why(conv, h, coef, residual, norm):
     import torch
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-    try:
-        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-        if is_batch_invariant_mode_enabled():
-            return "batch-invariant mode"
-    except Exception:  # noqa: BLE001
-        return "batch-invariant probe failed"
-    import sglang.srt.models.dflash as D
-
-    if getattr(conv, "fused", False):
+    if is_batch_invariant_mode_enabled():
+        return "batch-invariant mode"
+    if conv.fused:
         return "ROCm fused conv"
-    if not D._is_plain_rmsnorm(norm) or not getattr(norm, "use_jit_rmsnorm", False):
+    if not _plain_jit_norm(norm):
         return "norm not plain JIT RMSNorm"
     if (
         h.dim() != 2
@@ -250,7 +205,7 @@ def _fan_around(original, self_, hidden_states, coefficients, residual, norm):
         from . import norm as N6
 
         m = hidden_states.size(0)
-        tag = getattr(norm, "_d6_tag", "final")
+        tag = _S.tags.get(norm, "final")
         early = tag != "final" and _succ_ok(m)
         out = N6.conv_finish_add_rmsnorm(
             hidden_states,
@@ -277,149 +232,54 @@ def _fan_around(original, self_, hidden_states, coefficients, residual, norm):
     return original(self_, hidden_states, coefficients, residual, norm)
 
 
-def _layer_forward_around(
-    original,
-    self_,
-    positions,
-    hidden_states,
-    forward_batch,
-    residual,
-    input_conv=None,
-    **attn_kwargs,
-):
-    """Copy of SGLang DFlashDecoderLayer.forward (source md5 in FWD_MD5) with ONE change: the MLP output convolution is
-    returned as output_conv (the consumer runs it inside finish_add_norm) instead of applied here. Unpinned source:
-    the stock forward."""
-    if not _S.fwd_ok or not _on():
-        return original(
-            self_,
-            positions,
-            hidden_states,
-            forward_batch,
-            residual,
-            input_conv,
-            **attn_kwargs,
-        )
-    if (
-        getattr(self_, "post_self_attn_layernorm", None) is not None
-        or getattr(self_, "post_feedforward_layernorm", None) is not None
-    ):
-        # SGLang 1207's extra norm branches: not part of the copy below -> the stock forward
-        _log_once(
-            ("post_norms",),
-            "fan mlp finish stays stock: layer has post_self_attn / post_feedforward norm",
-        )
-        return original(
-            self_,
-            positions,
-            hidden_states,
-            forward_batch,
-            residual,
-            input_conv,
-            **attn_kwargs,
-        )
-    if hidden_states.numel() == 0:
-        if residual is None:
-            residual = hidden_states
-        return hidden_states, residual, None
-    if residual is None:
-        residual = hidden_states
-        hidden_states = self_.input_layernorm(hidden_states)
-    elif input_conv is not None:
-        conv, coefficients = input_conv
-        hidden_states, residual = conv.finish_add_norm(
-            hidden_states, coefficients, residual, self_.input_layernorm
-        )
-    else:
-        hidden_states, residual = self_.input_layernorm(hidden_states, residual)
-    attention_kernel = None
-    if self_.attention_conv is not None:
-        hidden_states, attention_kernel = self_.attention_conv.prepare(hidden_states)
-    attn_out = self_.self_attn(
-        positions=positions,
-        hidden_states=hidden_states,
-        forward_batch=forward_batch,
-        **attn_kwargs,
-    )
-    if attention_kernel is not None:
-        hidden_states, residual = self_.attention_conv.finish_add_norm(
-            attn_out, attention_kernel, residual, self_.post_attention_layernorm
-        )
-    else:
-        hidden_states, residual = self_.post_attention_layernorm(attn_out, residual)
-    mlp_kernel = None
-    if self_.mlp_conv is not None:
-        hidden_states, mlp_kernel = self_.mlp_conv.prepare(hidden_states)
-    hidden_states = self_.mlp(hidden_states)
-    if mlp_kernel is None:
-        return hidden_states, residual, None
-    # deferred (stock: `if self.mlp_conv.fused: return ...` else finish here); the consumer's finish_add_norm runs
-    # the fused kernel when eligible and the stock norm(finish(...)) otherwise, so the result is the same either way
+def _defers_output_around(original, self_, hidden_states):
+    """The MLP output convolution travels to the consumer's finish_add_norm (the fused kernel when eligible, the stock
+    norm(finish(...)) otherwise, so the result is the same either way)."""
+    if not _on() or self_.post_self_attn_layernorm is not None:
+        return original(self_, hidden_states)
     _log_once(
         ("defer", hidden_states.size(0)),
         "fan mlp finish deferred M %d",
         hidden_states.size(0),
     )
-    return hidden_states, residual, (self_.mlp_conv, mlp_kernel)
+    return True
 
 
-def _fwd_src_md5():
-    import hashlib
-    import importlib.util
-
+# ---------------- load: tag the in-layer norms, load every kernel ----------------
+def _post_load_after(result, model, *args, **kwargs):
+    if not _on():
+        return result
     try:
-        s = open(importlib.util.find_spec("sglang.srt.models.dflash").origin).read()
-        i = s.index("class DFlashDecoderLayer")
-        j = s.index("    def forward(", i)
-        k = s.index("\nclass DFlashDraftModel", j)
-        return hashlib.md5((s[j:k].rstrip("\n") + "\n").encode()).hexdigest()
-    except Exception as e:  # noqa: BLE001
-        return "error %r" % (e,)
-
-
-def _load_after(result, self_, *args, **kwargs):
-    try:
-        model = getattr(self_, "model", None)
-        if (
-            model is None
-            or not getattr(self_, "is_draft_worker", False)
-            or "DFlash" not in type(model).__name__
-            or not _on()
-        ):
-            return result
+        import torch
+        from sglang.kernels.ops.layernorm.norm import RMSNormMode, precompile_rmsnorm
         from sglang.srt.layers.layernorm import RMSNorm
         from sglang.srt.models.dflash import DFlashDecoderLayer
 
+        from . import norm as N6
+
         n = 0
-        for name, mod in model.named_modules():
+        for mod in model.modules():
             if isinstance(mod, DFlashDecoderLayer):
-                for attr in ("input_layernorm", "post_attention_layernorm"):
-                    nm = getattr(mod, attr, None)
-                    if (
-                        type(nm) is RMSNorm
-                    ):  # exact class: GemmaRMSNorm etc. keep their own forward
-                        nm._d6_tag = attr[:-10] if attr.endswith("_layernorm") else attr
-                        _wrap_norm(nm, nm._d6_tag)
+                for tag, nm in (
+                    ("input", mod.input_layernorm),
+                    ("post_attention", mod.post_attention_layernorm),
+                ):
+                    # exact class: GemmaRMSNorm etc. keep their own forward
+                    if type(nm) is RMSNorm:
+                        _S.tags[nm] = tag
                         n += 1
+        hidden = int(model.config.hidden_size)
         if n:
-            import torch
-
-            from . import norm as N6
-
-            N6.preload(
-                int(model.config.hidden_size) if hasattr(model, "config") else 8192,
-                torch.bfloat16,
-            )
-            N6.fan_preload(
-                int(model.config.hidden_size) if hasattr(model, "config") else 8192, 16
-            )
-        logger.warning(
-            "d6 %s: ntrig wrapped %d norms; fan kernels %s; layer forward md5 %s %s",
+            for mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD):
+                precompile_rmsnorm(
+                    hidden, torch.bfloat16, mode, False, trigger_at_entry=True
+                )
+            N6.fan_preload(hidden, 16)
+        _log_once(
+            ("loaded", n),
+            "%s: %d in-layer norms tagged; norm and fan kernels loaded",
             VERSION,
             n,
-            "loaded",
-            _S.fwd_md5,
-            "pinned" if _S.fwd_ok else "NOT pinned: MLP-side finish stays stock",
         )
     except Exception:  # noqa: BLE001
         logger.exception("d6: load hook failed")
@@ -430,28 +290,20 @@ def _load_after(result, self_, *args, **kwargs):
 def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    D = "sglang.srt.models.dflash."
     HookRegistry.register(
-        "sglang.srt.model_executor.model_runner.ModelRunner.load_model",
-        _load_after,
-        HookType.AFTER,
+        D + "DFlashDraftModel.post_load_weights", _post_load_after, HookType.AFTER
     )
     HookRegistry.register(
-        "sglang.srt.models.dflash.DFlashGroupedConv.finish_add_norm",
-        _fan_around,
-        HookType.AROUND,
+        D + "DFlashGroupedConv.finish_add_norm", _fan_around, HookType.AROUND
     )
-    _S.fwd_md5 = _fwd_src_md5()
-    _S.fwd_ok = _S.fwd_md5 in FWD_MD5
-    # unpinned source: the AROUND runs the stock forward (the MLP-side finish stays stock)
     HookRegistry.register(
-        "sglang.srt.models.dflash.DFlashDecoderLayer.forward",
-        _layer_forward_around,
-        HookType.AROUND,
+        D + "DFlashDecoderLayer.norm_trigger_at_entry", _trigger_around, HookType.AROUND
+    )
+    HookRegistry.register(
+        D + "DFlashDecoderLayer.defers_output", _defers_output_around, HookType.AROUND
     )
     logger.warning(
-        "draft6 plugin loaded (md5 %s): drafter norm entry trigger + fused conv finish/add/norm "
-        "(layer forward md5 %s %s)",
-        _pkg_md5(),
-        _S.fwd_md5,
-        "pinned" if _S.fwd_ok else "NOT pinned",
+        "draft6 plugin %s loaded: drafter norm entry trigger + fused conv finish/add/norm",
+        VERSION,
     )

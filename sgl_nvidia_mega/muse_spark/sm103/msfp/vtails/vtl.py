@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""vtail-L (DTAIL-1): the vts vocab-parallel verify tail extended to LARGE M (M >= flashinfer's FilteredTopK row
-threshold, 49 rows at V 202048, i.e. B7+ at block 8), where stock top-k runs FilteredTopK instead of the multi-CTA
-radix path. Same local stage / exchange / sparse sampler as vts.py; only the pad offset and the merge order change.
+"""The large-M merge of the vocab-parallel DFlash verify tail (tail.py): M from flashinfer's FilteredTopK row
+threshold (49 rows at V 202048, B7+ at block 8) up to the large-M row cap, where stock top-k runs FilteredTopK instead
+of the multi-CTA radix path. Same local stage / exchange / sparse sampler as vts.py; only the pad offset and the merge
+order change.
 
-Exactness (Q1), from AGGDEC-4 vtail v0.3 (aggdec4_plugin/vtail.py, agg_tp4_decode.md s6/s12; validated W=4 there):
+Exactness:
   FilteredTopK (fp32, deterministic, sorted) selects the top-k under order A = (ordered key desc, i % 1024 asc,
   i // 1024 asc) and outputs it sorted by (ordered key desc, index asc). Left-padding rank r's shard by
   off_r = (r * S) % 1024 keeps (g % 1024) and shifts (g // 1024), so the local FilteredTopK ranks the shard under the
@@ -34,7 +35,7 @@ def _merge_sort_kernel(
     PAYW: tl.constexpr,
 ):
     """Global top-KSEL under order A from the W x K local candidates, in stock FilteredTopK output order (key desc,
-    index asc); plus the global sampling argmax. Vendored verbatim from aggdec4_plugin/vtail.py (AGGDEC-4)."""
+    index asc); plus the global sampling argmax."""
     row = tl.program_id(0).to(tl.int64)
     n = tl.arange(0, W * K)
     w = (n // K).to(tl.int64)

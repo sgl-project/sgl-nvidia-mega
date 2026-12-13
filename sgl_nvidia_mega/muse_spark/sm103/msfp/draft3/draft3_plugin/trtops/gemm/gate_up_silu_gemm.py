@@ -125,7 +125,9 @@ def interleave(weight: torch.Tensor) -> torch.Tensor:
     """The kernel's weight: ``[gate; up]`` rows ``[2d, K]`` -> ``[d, 2, K]`` (gate ``c``, up ``c``
     adjacent). Returns a new contiguous tensor (the module's weight is not modified)."""
     d = weight.shape[0] // 2
-    return torch.stack((weight[:d], weight[d:]), dim=1).reshape(weight.shape).contiguous()
+    return (
+        torch.stack((weight[:d], weight[d:]), dim=1).reshape(weight.shape).contiguous()
+    )
 
 
 def stage_bytes(tactic: _bsk.BatchSplitKTactic) -> int:
@@ -159,9 +161,7 @@ def tactic_error(tactic: _bsk.BatchSplitKTactic, m: int, n: int, k: int) -> str 
         return f"split_k={tactic.split_k}: an owner group is under one warp"
     rows_owned = tactic.mma_m // tactic.split_k
     if rows_owned % (2 * _VECTOR):
-        return (
-            f"tactic {tactic}: a rank's {rows_owned} kernel-M rows are not whole 8-column vectors"
-        )
+        return f"tactic {tactic}: a rank's {rows_owned} kernel-M rows are not whole 8-column vectors"
     if n % tactic.mma_m:
         return f"mma_m={tactic.mma_m} does not tile the {n} rows"
     if smem_bytes(tactic) > _bsk.SMEM_CAPACITY_BYTES:
@@ -191,7 +191,9 @@ class GateUpSiluGemmKernel(_bsk.BatchSplitKGemmKernel):
         self.per_row, self.total_items, self.items = items(tactic)
 
     @cute.experimental.jit
-    def __call__(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, stream: _cuda.CUstream):
+    def __call__(
+        self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, stream: _cuda.CUstream
+    ):
         # The parent's grid over the GEMM's kernel-M (the interleaved weight's rows: twice the
         # output's), its cluster, shared-memory request and PDL flag.
         self.kernel(a, b, c).launch(
@@ -246,7 +248,9 @@ class GateUpSiluGemmKernel(_bsk.BatchSplitKGemmKernel):
             sm100_utils.make_smem_layout_b(tiled_mma, mnk_tiler, ab_dtype, stages),
             alignment=_bsk._AB_BUFFER_ALIGN_BYTES,
         )
-        acc_layout = cute_ext.make_tmem_layout_acc(tiled_mma, self.mma_tiler_mn, acc_stage=1)
+        acc_layout = cute_ext.make_tmem_layout_acc(
+            tiled_mma, self.mma_tiler_mn, acc_stage=1
+        )
 
         bar_full = cute_ext.allocate(
             cutlass.Int64,
@@ -423,8 +427,12 @@ class GateUpSiluGemmKernel(_bsk.BatchSplitKGemmKernel):
         )
         stage_epi = cute.flat_divide(stage, epi_tile)
         rmem_layout = cute_ext.make_t2r_rmem_layout(tiled_copy_t2r, stage_epi, epi_tid)
-        rAcc = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
-        rD = cute_ext.allocate(cutlass.BFloat16, cute.AddressSpace.rmem, rmem_layout, alignment=32)
+        rAcc = cute_ext.allocate(
+            self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32
+        )
+        rD = cute_ext.allocate(
+            cutlass.BFloat16, cute.AddressSpace.rmem, rmem_layout, alignment=32
+        )
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
 
         dest = Int32(0)
@@ -458,19 +466,28 @@ class GateUpSiluGemmKernel(_bsk.BatchSplitKGemmKernel):
                     )
             else:
                 if lt == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, self.rs_expected_bytes)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        bar_reduce, self.rs_expected_bytes
+                    )
                 _bsk._mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
                 for value_idx in cutlass.range_constexpr(vpt):
-                    slot = (value_idx // 4) * (self.rs_group * 4) + lt * 4 + value_idx % 4
+                    slot = (
+                        (value_idx // 4) * (self.rs_group * 4) + lt * 4 + value_idx % 4
+                    )
                     own = rAcc[value_idx]
                     acc = own
                     for r in cutlass.range_constexpr(self.split_k):
                         jr = cutlass.min(
-                            Int32(r) - cutlass.select_(Int32(r) > split_rank, Int32(1), Int32(0)),
+                            Int32(r)
+                            - cutlass.select_(
+                                Int32(r) > split_rank, Int32(1), Int32(0)
+                            ),
                             Int32(self.split_k - 2),
                         )
                         term = cutlass.select_(
-                            Int32(r) == split_rank, own, mailbox[jr * group_values + slot]
+                            Int32(r) == split_rank,
+                            own,
+                            mailbox[jr * group_values + slot],
                         )
                         if cutlass.const_expr(r == 0):
                             acc = term
@@ -517,13 +534,16 @@ class GateUpSiluGemmKernel(_bsk.BatchSplitKGemmKernel):
                         stage[m0 + 4 * k + 2, n_safe], stage[m0 + 4 * k + 3, n_safe]
                     )
                 else:
-                    lo = _silu_and_mul(stage[m0 + 4 * k, n_safe], stage[m0 + 4 * k + 1, n_safe])
+                    lo = _silu_and_mul(
+                        stage[m0 + 4 * k, n_safe], stage[m0 + 4 * k + 1, n_safe]
+                    )
                     hi = _silu_and_mul(
                         stage[m0 + 4 * k + 2, n_safe], stage[m0 + 4 * k + 3, n_safe]
                     )
                 words.append(_pack_bf16x2(lo, hi))
             address = (
-                mC.iterator + cute.crd2idx((column, cutlass.min(t, rows - 1), l_idx), mC.layout)
+                mC.iterator
+                + cute.crd2idx((column, cutlass.min(t, rows - 1), l_idx), mC.layout)
             ).toint()
             _store_x4_if(address, valid, words[0], words[1], words[2], words[3])
 
@@ -609,7 +629,11 @@ def run(
     with torch.cuda.device(x.device):
         tensors, leading = _bsk._swapped(x, weight[: n // 2], out)
         # ``_swapped`` gives A from the half-height view; the kernel reads the whole weight.
-        tensors = (_bsk._from_dlpack_dynamic(weight.unsqueeze(0), leading[0]),) + tensors[1:]
+        tensors = (
+            _bsk._from_dlpack_dynamic(weight.unsqueeze(0), leading[0]),
+        ) + tensors[1:]
         compiled = _compiled(tactic, bool(pdl), leading, x.get_device(), silu_mode)
-        compiled(*tensors, _cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream))
+        compiled(
+            *tensors, _cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+        )
     return out

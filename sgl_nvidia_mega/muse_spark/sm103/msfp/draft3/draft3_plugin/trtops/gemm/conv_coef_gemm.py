@@ -50,8 +50,8 @@ from cutlass.cute import experimental as cute_ext
 from cutlass.cutlass_dsl import dsl_user_op
 
 from ..allreduce.drafter_hop import (
-    T,
     Float32,
+    T,
     _add_rn,
     _asm,
     _f32,
@@ -119,7 +119,9 @@ def interleave(weight: torch.Tensor) -> torch.Tensor:
     ``weight`` is a ``kernel_projection`` weight ``[2 * taps * groups, hidden]``. Returns a new
     contiguous tensor (the module's weight is not modified).
     """
-    side0 = weight[:SIDE_ROWS].view(TAPS, GROUPS, -1).transpose(0, 1).reshape(SIDE_ROWS, -1)
+    side0 = (
+        weight[:SIDE_ROWS].view(TAPS, GROUPS, -1).transpose(0, 1).reshape(SIDE_ROWS, -1)
+    )
     return torch.cat([side0, weight[SIDE_ROWS:]], dim=0).contiguous()
 
 
@@ -150,12 +152,18 @@ def validate(tactic: _bsk.BatchSplitKTactic, m: int, n: int, k: int) -> None:
     """
     _bsk.validate(tactic, m, n, k)
     if n != 2 * SIDE_ROWS or k != HIDDEN:
-        raise ValueError(f"the convolution epilogue takes a [{2 * SIDE_ROWS}, {HIDDEN}] weight")
+        raise ValueError(
+            f"the convolution epilogue takes a [{2 * SIDE_ROWS}, {HIDDEN}] weight"
+        )
     rows_owned = tactic.mma_m // tactic.split_k
     if rows_owned % 2 or (rows_owned // 2 * 2 * tactic.mma_n) % (128 // tactic.split_k):
-        raise ValueError(f"tactic {tactic}: a rank's tile share is not whole groups per thread")
+        raise ValueError(
+            f"tactic {tactic}: a rank's tile share is not whole groups per thread"
+        )
     if SIDE_ROWS % tactic.mma_m:
-        raise ValueError(f"mma_m={tactic.mma_m} does not tile one side's {SIDE_ROWS} rows")
+        raise ValueError(
+            f"mma_m={tactic.mma_m} does not tile one side's {SIDE_ROWS} rows"
+        )
     if smem_bytes(tactic) > _bsk.SMEM_CAPACITY_BYTES:
         raise ValueError(f"tactic {tactic} with its staging tile exceeds shared memory")
 
@@ -243,7 +251,9 @@ class ConvCoefGemmKernel(_bsk.BatchSplitKGemmKernel):
             sm100_utils.make_smem_layout_b(tiled_mma, mnk_tiler, ab_dtype, stages),
             alignment=_bsk._AB_BUFFER_ALIGN_BYTES,
         )
-        acc_layout = cute_ext.make_tmem_layout_acc(tiled_mma, self.mma_tiler_mn, acc_stage=1)
+        acc_layout = cute_ext.make_tmem_layout_acc(
+            tiled_mma, self.mma_tiler_mn, acc_stage=1
+        )
         c_tiler_mn = (self.cta_m, self.cta_n)
 
         bar_full = cute_ext.allocate(
@@ -431,8 +441,12 @@ class ConvCoefGemmKernel(_bsk.BatchSplitKGemmKernel):
         )
         gD_epi = cute.flat_divide(gD_tile, epi_tile)
         rmem_layout = cute_ext.make_t2r_rmem_layout(tiled_copy_t2r, gD_epi, epi_tid)
-        rAcc = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
-        rD = cute_ext.allocate(c_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
+        rAcc = cute_ext.allocate(
+            self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32
+        )
+        rD = cute_ext.allocate(
+            c_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32
+        )
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
 
         # The convolution's operands, loaded while the mainloop runs: this thread's items of the
@@ -474,19 +488,28 @@ class ConvCoefGemmKernel(_bsk.BatchSplitKGemmKernel):
                     )
             else:
                 if lt == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, self.rs_expected_bytes)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        bar_reduce, self.rs_expected_bytes
+                    )
                 _bsk._mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
                 for value_idx in cutlass.range_constexpr(vpt):
-                    slot = (value_idx // 4) * (self.rs_group * 4) + lt * 4 + value_idx % 4
+                    slot = (
+                        (value_idx // 4) * (self.rs_group * 4) + lt * 4 + value_idx % 4
+                    )
                     own = rAcc[value_idx]
                     acc = own
                     for r in cutlass.range_constexpr(self.split_k):
                         jr = cutlass.min(
-                            Int32(r) - cutlass.select_(Int32(r) > split_rank, Int32(1), Int32(0)),
+                            Int32(r)
+                            - cutlass.select_(
+                                Int32(r) > split_rank, Int32(1), Int32(0)
+                            ),
                             Int32(self.split_k - 2),
                         )
                         term = cutlass.select_(
-                            Int32(r) == split_rank, own, mailbox[jr * group_values + slot]
+                            Int32(r) == split_rank,
+                            own,
+                            mailbox[jr * group_values + slot],
                         )
                         if cutlass.const_expr(r == 0):
                             acc = term
@@ -542,10 +565,14 @@ class ConvCoefGemmKernel(_bsk.BatchSplitKGemmKernel):
             row_bytes = Int64(t) * (HIDDEN * 2)
             on = conv_on & Uint32(t < rows)
             cur = _load_x4_if(x + row_bytes + column_bytes, on)
-            prev = _load_x4_if(x + row_bytes - HIDDEN * 2 + column_bytes, on & Uint32(t >= 1))
+            prev = _load_x4_if(
+                x + row_bytes - HIDDEN * 2 + column_bytes, on & Uint32(t >= 1)
+            )
             b0 = _load_x4_if(base + column_bytes, on)
             b1 = _load_x4_if(base + Int64(HIDDEN * 2) + column_bytes, on)
-            items.append((t, m, n, row_bytes + column_bytes, Uint32(t < rows), cur, prev, b0, b1))
+            items.append(
+                (t, m, n, row_bytes + column_bytes, Uint32(t < rows), cur, prev, b0, b1)
+            )
         return items
 
     def _convolve(self, stage: cute.Tensor, items, out: Int64, block: Int32):
@@ -561,9 +588,13 @@ class ConvCoefGemmKernel(_bsk.BatchSplitKGemmKernel):
                 for e in range(2):
                     if cutlass.const_expr(self.conv_mode == "trt"):
                         coefficient = _round_bf16(_add_rn(_unpack_bf16x2(b0[k])[e], d0))
-                        acc = _round_bf16(_mul_rn(coefficient, _unpack_bf16x2(cur[k])[e]))
+                        acc = _round_bf16(
+                            _mul_rn(coefficient, _unpack_bf16x2(cur[k])[e])
+                        )
                         coefficient = _round_bf16(_add_rn(_unpack_bf16x2(b1[k])[e], d1))
-                        term = _round_bf16(_mul_rn(coefficient, _unpack_bf16x2(prev[k])[e]))
+                        term = _round_bf16(
+                            _mul_rn(coefficient, _unpack_bf16x2(prev[k])[e])
+                        )
                         term = _round_bf16(_mul_rn(term, keep))
                         pair.append(_round_bf16(_add_rn(acc, term)))
                     else:
@@ -571,9 +602,13 @@ class ConvCoefGemmKernel(_bsk.BatchSplitKGemmKernel):
                         c1 = _add_rn(_unpack_bf16x2(b1[k])[e], d1)
                         shifted = _sel_pos(_unpack_bf16x2(prev[k])[e], t % block)
                         if cutlass.const_expr(self.conv_mode == "sgl"):
-                            v = _fma_rn(c0, _unpack_bf16x2(cur[k])[e], _mul_rn(c1, shifted))
+                            v = _fma_rn(
+                                c0, _unpack_bf16x2(cur[k])[e], _mul_rn(c1, shifted)
+                            )
                         else:
-                            v = _fma_rn(c1, shifted, _mul_rn(c0, _unpack_bf16x2(cur[k])[e]))
+                            v = _fma_rn(
+                                c1, shifted, _mul_rn(c0, _unpack_bf16x2(cur[k])[e])
+                            )
                         pair.append(_round_bf16(v))
                 words.append(_pack_bf16x2(pair[0], pair[1]))
             _store_x4_if(out + offset, valid, words[0], words[1], words[2], words[3])
@@ -672,7 +707,9 @@ def run(
     if not (x.is_contiguous() and weight.is_contiguous() and base0.is_contiguous()):
         raise ValueError("the convolution epilogue takes contiguous operands")
     if any(t.data_ptr() % 32 for t in (x, weight)) or base0.data_ptr() % 16:
-        raise ValueError("the convolution epilogue takes 32-byte aligned operands (base 16)")
+        raise ValueError(
+            "the convolution epilogue takes 32-byte aligned operands (base 16)"
+        )
     if not (x.is_cuda and weight.device == x.device == base0.device):
         raise ValueError("the convolution epilogue takes CUDA operands on one device")
     validate(tactic, m, n, k)

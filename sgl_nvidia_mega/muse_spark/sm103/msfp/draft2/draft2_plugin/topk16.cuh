@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+//
 // DRAFT-2 T2: the DFlash draft shard top-16 at TP16 in one launch: [n, V] bf16 (V = vocab / 16 = 12628) -> the 16
 // largest values per row (bf16, original bits) and their int64 column ids, sorted descending. Replaces
 // sglang radix_topk (FlashInfer top_k sorted + deterministic: Fill + RadixTopK + StableSort + copy) on the draft path.

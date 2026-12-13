@@ -378,7 +378,9 @@ def test_instance_overrides_chain_and_pop(monkeypatch):
 def test_a_push_without_the_hooks_raises(monkeypatch):
     monkeypatch.setattr(instance_hooks, "_registered", False)
     with pytest.raises(RuntimeError, match="no hook on"):
-        instance_hooks.push(instance_hooks.RMSNORM_FORWARD, object(), lambda nxt: None)
+        instance_hooks.push(
+            instance_hooks.ROW_LINEAR_FORWARD, object(), lambda nxt: None
+        )
 
 
 def test_the_instance_hooks_register_once_after_the_components(monkeypatch):

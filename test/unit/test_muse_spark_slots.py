@@ -307,24 +307,68 @@ def test_host2_logs_what_runs_not_the_old_switch(monkeypatch, caplog):
     assert lines == ["host2 draft_glue runs=True (via the flag's slot)"]
 
 
-def test_draft2_defers_only_its_layers_projections():
+class _Proj:
+    """A row-parallel projection stand-in (draft2 tracks the ones it deferred by weak reference)."""
+
+
+def _d2_layer():
+    return SimpleNamespace(
+        self_attn=SimpleNamespace(o_proj=_Proj()),
+        mlp=SimpleNamespace(down_proj=_Proj()),
+    )
+
+
+def test_draft2_runs_d2bnd_only_on_the_boundaries_it_deferred(monkeypatch):
+    """d2bnd assumes the 16-rank Lamport exchange its own deferral checked: a boundary whose pending reduce another
+    deferral (or none) left, a layout d2bnd does not take, or a call with the slot off runs SGLang's boundary."""
     d2 = importlib.import_module(f"{msfp.__name__}.draft2.draft2_plugin")
-    mine, other = object(), object()
-    seen = []
+    mine, other = _d2_layer(), _d2_layer()
+    monkeypatch.setattr(d2, "_layer_why", lambda ly, h: "" if ly is mine else "m")
+    monkeypatch.setattr(d2, "_st", {**d2._st, "fb": {}, "logged": set()})
+    monkeypatch.setattr(d2, "_DEFERRED", d2.weakref.WeakSet())
+    layout = {"why": ""}
+    monkeypatch.setattr(
+        d2,
+        "_boundary",
+        lambda *a: (
+            (("fused", None), "") if not layout["why"] else (None, layout["why"])
+        ),
+    )
+    stock_defer = lambda ly, h: False  # noqa: E731
 
-    def original(lin, x, skip_all_reduce=False, *a, **kw):
-        seen.append((lin, skip_all_reduce))
+    def stock(layer, partial, *, boundary, residual, norm):
+        return ("stock", None)
 
-    d2._defer_forward(mine)
-    d2._row_forward_around(original, mine, "x")
-    d2._DEFER[0] = True
-    try:
-        d2._row_forward_around(original, mine, "x")
-        d2._row_forward_around(original, other, "x")
-    finally:
-        d2._DEFER[0] = False
-        d2._st["deferred"].discard(id(mine))
-    assert seen == [(mine, False), (mine, True), (other, False)]
+    def at(lin):
+        b = SimpleNamespace(pending_reduce=lin, coefficients=None, conv=None)
+        return d2._boundary_around(
+            stock, None, "p", boundary=b, residual=None, norm=None
+        )[0]
+
+    gate.activate({"draft2"})
+    assert d2._defer_around(stock_defer, mine, "h") is True
+    assert d2._defer_around(stock_defer, other, "h") is False
+    assert at(mine.self_attn.o_proj) == "fused"
+    assert at(mine.mlp.down_proj) == "fused"
+    assert at(other.mlp.down_proj) == "stock"
+    assert at(None) == "stock"
+    layout["why"] = "coef_layout"
+    assert at(mine.mlp.down_proj) == "stock"
+    assert d2._st["fb"] == {"layer_m": 1, "coef_layout": 1}
+    layout["why"] = ""
+    gate.activate(set())
+    assert at(mine.mlp.down_proj) == "stock"
+    assert d2._defer_around(stock_defer, mine, "h") is False
+
+
+def test_draft2_topk16_decides_a_width_outside_graph_capture_only(monkeypatch):
+    """The topk16 self-check runs eagerly; a capture that meets an undecided width keeps radix_topk and decides
+    nothing, so the next eager call still runs the check."""
+    d2 = importlib.import_module(f"{msfp.__name__}.draft2.draft2_plugin")
+    monkeypatch.setattr(d2, "_st", {**d2._st, "topk_w": {}})
+    monkeypatch.setattr(d2, "_capturing", lambda: True)
+    assert d2._topk_ready(12628, "cuda:0") is False
+    assert d2._st["topk_w"] == {}
 
 
 def test_mintail3_yields_to_dtail1():
@@ -335,22 +379,160 @@ def test_mintail3_yields_to_dtail1():
     assert not m3._on()
 
 
-def test_mintail3_hooks_the_accept_through_the_registry(hooks):
+def test_the_verify_tail_slots_provide_the_tail_only_where_sglang_builds_none(
+    hooks, monkeypatch
+):
+    """mintail3 and dtail1 hand SGLang's worker their verify tail through make_verify_tail: never over SGLang's own
+    tail, and only while the slot runs."""
+    import types
+
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.vtails.tail import VerifyTail
+
+    # the binding module imports SGLang's sampling stack; the tail only needs the binding object
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.speculative.dflash_binding",
+        types.SimpleNamespace(DFlashBinding=lambda worker, names: names),
+    )
     m3 = importlib.import_module(f"{msfp.__name__}.vtails.mintail3_plugin")
+    dt1 = importlib.import_module(f"{msfp.__name__}.dtail1.dtail1_plugin")
     m3.register()
-    target = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2._selector_sampling_accept"
-    assert hooks[target] == [m3._ssa_around]
-    assert "types" not in vars(m3)  # no instance override left
-    called = []
-    m3._ssa_around(lambda w, **kw: called.append(kw), "worker", next_token_logits="t")
-    assert called == [{"next_token_logits": "t"}]
+    dt1.register()
+    target = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2.make_verify_tail"
+    assert hooks[target] == [m3._make_verify_tail_around, dt1._make_verify_tail_around]
+
+    class Worker:
+        _selector_sample = None
+
+    native = object()
+    for plugin in (m3, dt1):
+        assert plugin._make_verify_tail_around(lambda w: None, Worker()) is None
+    gate.activate({"mintail3", "dtail1"})
+    assert (
+        m3._make_verify_tail_around(lambda w: None, Worker()) is None
+    )  # mintail3 yields to dtail1
+    worker = Worker()
+    assert dt1._make_verify_tail_around(lambda w: native, worker) is native
+    tail = dt1._make_verify_tail_around(lambda w: None, worker)
+    assert isinstance(tail, VerifyTail) and tail.verify_ct == 0
+    dt1._st["workers"].pop(id(worker))
+
+
+def test_the_verify_tail_hands_back_what_its_sparse_probs_do_not_cover(monkeypatch):
+    """The sparse target probs skip the dense verify's top-p / min-p renormalisation, so such batches go back to
+    SGLang's gather; rows from FlashInfer's FilteredTopK threshold need the large-M merge (dtail1's)."""
+    import types
+
+    import sglang.srt.runtime_context as rc
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.vtails.tail import VerifyTail
+
+    group = types.SimpleNamespace(world_size=8, rank_in_group=0)
+    monkeypatch.setattr(
+        rc, "get_parallel", lambda: types.SimpleNamespace(tp_group=group)
+    )
+    V, block = (
+        202048,
+        8,
+    )  # Muse Spark's vocab: shards of 25256 inside the 50512-column multi-CTA chunks
+    state = {
+        "block_size": block,
+        "block_verification": False,
+        "selector_sample": (torch.zeros(1, block - 1, 16, dtype=torch.int64), None),
+        "target_logits_processor": types.SimpleNamespace(vocab_size=V),
+    }
+    binding = types.SimpleNamespace(pull=state.__getitem__)
+    tail = VerifyTail(
+        binding,
+        name="t",
+        slot_on=lambda: True,
+        large=False,
+        max_rows_large=lambda: 0,
+        gather_check=False,
+        direct_shard=False,
+    )
+
+    def verify(bs, min_p=False):
+        facts = types.SimpleNamespace(
+            all_greedy=False,
+            edits_logits=False,
+            need_top_k=True,
+            need_top_p=False,
+            need_min_p=min_p,
+        )
+        info = types.SimpleNamespace(
+            facts=facts,
+            sampling_mask_batch_indices=None,
+            sampling_seeds=None,
+        )
+        batch = types.SimpleNamespace(
+            sampling_info=info,
+            has_grammar=False,
+            return_logprob=False,
+            reqs=[None] * bs,
+        )
+        return types.SimpleNamespace(batch=batch)
+
+    def draft(max_top_k=64, utk=None):
+        return types.SimpleNamespace(max_top_k=max_top_k, uniform_top_k_value=utk)
+
+    assert tail._unserved(verify(1), draft(), V // 8) == "no_prewarm"
+    tail._bufs[False] = types.SimpleNamespace(S=V // 8, max_rows=48)
+    assert tail._unserved(verify(1), draft(), V // 8) is None
+    assert tail._unserved(verify(1, min_p=True), draft(), V // 8) == "topk_topp_minp"
+    assert tail._unserved(verify(1), draft(32), V // 8) == "max_top_k"
+    assert tail._unserved(verify(1), draft(utk=64.0), V // 8) == "utk"
+    assert (
+        tail._unserved(verify(7), draft(), V // 8) == "large_rows"
+    )  # 56 rows >= FilteredTopK's 49
+
+
+def test_the_verify_tail_hands_the_simulated_acceptance_its_merged_argmax():
+    """Under SGLANG_SIMULATE_ACC_LEN (real-draft-token) the worker reads target_argmax after the accept: the fused
+    tail's merge output for this round's rows (no second argmax over the shard), None on a late fallback."""
+    import types
+
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.vtails.tail import (
+        KSEL,
+        VerifyTail,
+        _Late,
+        _Round,
+    )
+
+    tail = VerifyTail(
+        types.SimpleNamespace(pull=None),
+        name="t",
+        slot_on=lambda: True,
+        large=True,
+        max_rows_large=lambda: 0,
+        gather_check=False,
+        direct_shard=False,
+    )
+    outs = {}
+
+    def bufs(large):
+        def get(M, ksel):
+            return outs.setdefault((large, M, ksel), (None, None, torch.zeros(M)))
+
+        return types.SimpleNamespace(outs=get)
+
+    tail._bufs = {False: bufs(False), True: bufs(True)}
+    shard = torch.zeros(16, 4)
+    assert tail.target_argmax(shard) is None  # no round
+    for large in (False, True):
+        tail._round = _Round(draft_input=None, large=large, rows=16, utk=None)
+        assert tail.target_argmax(shard) is outs[(large, 16, KSEL)][2]
+        assert tail.target_argmax(_Late(full=shard)) is None
 
 
 def test_selector_proj_overlap_registers_and_follows_the_slot(hooks, monkeypatch):
     from sgl_nvidia_mega.muse_spark.sm103 import selector_proj_overlap as spo
 
-    monkeypatch.setattr(spo, "pins_match", lambda: (True, ""))
     assert spo.register() is False and spo.HOOK_REFUSAL == ""
+    assert set(hooks) >= {spo.T_EARLY, spo.T_LATTICE}
     assert not spo._on()
     gate.activate({"selector_proj_overlap"})
     assert spo._on()

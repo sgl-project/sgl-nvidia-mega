@@ -107,7 +107,11 @@ def parse(kernel: str) -> BatchSplitKTactic:
     """
     family, _, rest = str(kernel).partition(":")
     fields = rest.split(",")
-    if family == FAMILY and len(fields) == 4 and all(f.strip().isdigit() for f in fields):
+    if (
+        family == FAMILY
+        and len(fields) == 4
+        and all(f.strip().isdigit() for f in fields)
+    ):
         return BatchSplitKTactic(*(int(f) for f in fields))
     raise ValueError(
         f"unknown batch split-K kernel {kernel!r}; expected '{FAMILY}:<mma_m>,<mma_n>,<split_k>,<stages>'"
@@ -138,7 +142,9 @@ def mailbox_bytes(tactic: BatchSplitKTactic) -> int:
 def smem_bytes(tactic: BatchSplitKTactic, ab_stages: Optional[int] = None) -> int:
     """Shared memory the kernel's allocator lays out (A ring, B ring, barriers, mailbox)."""
     stages = tactic.ab_stages if ab_stages is None else ab_stages
-    cursor = _align_up(tactic.mma_m * CTA_K * _AB_ELEMENT_BYTES * stages, _AB_BUFFER_ALIGN_BYTES)
+    cursor = _align_up(
+        tactic.mma_m * CTA_K * _AB_ELEMENT_BYTES * stages, _AB_BUFFER_ALIGN_BYTES
+    )
     cursor += tactic.mma_n * CTA_K * _AB_ELEMENT_BYTES * stages
     cursor = _align_up(cursor, _MBARRIER_BYTES) + (2 * stages + 3) * _MBARRIER_BYTES
     cursor = _align_up(cursor, _TMEM_POINTER_BYTES) + _TMEM_POINTER_BYTES
@@ -148,15 +154,26 @@ def smem_bytes(tactic: BatchSplitKTactic, ab_stages: Optional[int] = None) -> in
     return _align_up(cursor, _MBARRIER_BYTES) + _MBARRIER_BYTES
 
 
-def max_stages(tactic: BatchSplitKTactic, smem_capacity: int = SMEM_CAPACITY_BYTES) -> int:
+def max_stages(
+    tactic: BatchSplitKTactic, smem_capacity: int = SMEM_CAPACITY_BYTES
+) -> int:
     """The deepest ring that fits ``smem_capacity`` (0 if none)."""
     return next(
-        (s for s in range(MAX_AB_STAGES, 0, -1) if smem_bytes(tactic, s) <= smem_capacity), 0
+        (
+            s
+            for s in range(MAX_AB_STAGES, 0, -1)
+            if smem_bytes(tactic, s) <= smem_capacity
+        ),
+        0,
     )
 
 
 def validate(
-    tactic: BatchSplitKTactic, m: int, n: int, k: int, smem_capacity: int = SMEM_CAPACITY_BYTES
+    tactic: BatchSplitKTactic,
+    m: int,
+    n: int,
+    k: int,
+    smem_capacity: int = SMEM_CAPACITY_BYTES,
 ) -> None:
     """Reject a tactic that cannot serve public ``x[m, k] @ weight[n, k]^T``.
 
@@ -177,9 +194,13 @@ def validate(
             f"epilogue thread (at most {MAX_VALUES_PER_THREAD})"
         )
     if tactic.split_k not in SUPPORTED_SPLIT_K:
-        raise ValueError(f"unsupported split_k={tactic.split_k} (one of {SUPPORTED_SPLIT_K})")
+        raise ValueError(
+            f"unsupported split_k={tactic.split_k} (one of {SUPPORTED_SPLIT_K})"
+        )
     if not 1 <= tactic.ab_stages <= MAX_AB_STAGES:
-        raise ValueError(f"ab_stages must be in [1, {MAX_AB_STAGES}], got {tactic.ab_stages}")
+        raise ValueError(
+            f"ab_stages must be in [1, {MAX_AB_STAGES}], got {tactic.ab_stages}"
+        )
     if not 1 <= m <= MAX_ROWS:
         raise ValueError(f"this kernel serves 1 <= M <= {MAX_ROWS}, got {m}")
     if n <= 0:
@@ -207,7 +228,10 @@ def _map_shared_rank(smem_ptr, peer_cta_rank_in_cluster, *, loc=None, ip=None):
     return Int32(
         llvm.inline_asm(
             T.i32(),
-            [smem_ptr.toint(loc=loc, ip=ip).ir_value(), peer_cta_rank_in_cluster.ir_value()],
+            [
+                smem_ptr.toint(loc=loc, ip=ip).ir_value(),
+                peer_cta_rank_in_cluster.ir_value(),
+            ],
             "mapa.shared::cluster.u32 $0, $1, $2;",
             "=r,r,r",
             has_side_effects=False,
@@ -234,12 +258,16 @@ def _store_shared_remote_v4(
     llvm.inline_asm(
         None,
         [
-            _map_shared_rank(smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip).ir_value(),
+            _map_shared_rank(
+                smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
+            ).ir_value(),
             value0.bitcast(Int32).ir_value(loc=loc, ip=ip),
             value1.bitcast(Int32).ir_value(loc=loc, ip=ip),
             value2.bitcast(Int32).ir_value(loc=loc, ip=ip),
             value3.bitcast(Int32).ir_value(loc=loc, ip=ip),
-            _map_shared_rank(mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip).ir_value(),
+            _map_shared_rank(
+                mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
+            ).ir_value(),
         ],
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [$0], {$1, $2, $3, $4}, [$5];",
         "r,r,r,r,r,r",
@@ -310,10 +338,14 @@ class BatchSplitKGemmKernel:
         # rank g, which receives that group's values from the other split_k - 1 ranks.
         self.rs_group = self.epilog_threads // tactic.split_k
         self.rs_mailbox_elements = max(1, (tactic.split_k - 1) * self.rs_group * vpt)
-        self.rs_expected_bytes = (tactic.split_k - 1) * self.rs_group * vpt * _FP32_BYTES
+        self.rs_expected_bytes = (
+            (tactic.split_k - 1) * self.rs_group * vpt * _FP32_BYTES
+        )
 
     @cute.experimental.jit
-    def __call__(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, stream: _cuda.CUstream):
+    def __call__(
+        self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, stream: _cuda.CUstream
+    ):
         # Grid-y packs the kernel-N (public row) tile and the cluster rank.
         self.kernel(a, b, c).launch(
             grid=(
@@ -366,7 +398,9 @@ class BatchSplitKGemmKernel:
             sm100_utils.make_smem_layout_b(tiled_mma, mnk_tiler, ab_dtype, stages),
             alignment=_AB_BUFFER_ALIGN_BYTES,
         )
-        acc_layout = cute_ext.make_tmem_layout_acc(tiled_mma, self.mma_tiler_mn, acc_stage=1)
+        acc_layout = cute_ext.make_tmem_layout_acc(
+            tiled_mma, self.mma_tiler_mn, acc_stage=1
+        )
         c_tiler_mn = (self.cta_m, self.cta_n)
 
         bar_full = cute_ext.allocate(
@@ -382,13 +416,22 @@ class BatchSplitKGemmKernel:
             alignment=_MBARRIER_BYTES,
         ).iterator
         bar_mma_epilog = cute_ext.allocate(
-            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(1), alignment=_MBARRIER_BYTES
+            cutlass.Int64,
+            cute.AddressSpace.smem,
+            cute.make_layout(1),
+            alignment=_MBARRIER_BYTES,
         ).iterator
         bar_tmem_alloc = cute_ext.allocate(
-            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(1), alignment=_MBARRIER_BYTES
+            cutlass.Int64,
+            cute.AddressSpace.smem,
+            cute.make_layout(1),
+            alignment=_MBARRIER_BYTES,
         ).iterator
         bar_spare = cute_ext.allocate(
-            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(1), alignment=_MBARRIER_BYTES
+            cutlass.Int64,
+            cute.AddressSpace.smem,
+            cute.make_layout(1),
+            alignment=_MBARRIER_BYTES,
         ).iterator
         tmem_base_ptr = cute_ext.allocate(
             cutlass.Int32,
@@ -515,7 +558,8 @@ class BatchSplitKGemmKernel:
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     bar_full + stage,
                     cute.size_in_bytes(
-                        s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
+                        s_tile.element_type,
+                        cute.slice_(s_tile.layout, (None, None, None, 0)),
                     ),
                 )
             cute_ext.tma_load(
@@ -533,7 +577,9 @@ class BatchSplitKGemmKernel:
         self._drain_producer(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
-    def _drain_producer(self, bar_empty, empty_phase: cutlass.Int32, k_tile_count: cutlass.Int32):
+    def _drain_producer(
+        self, bar_empty, empty_phase: cutlass.Int32, k_tile_count: cutlass.Int32
+    ):
         stages = self.num_ab_stage
         for tail in cutlass.range(stages, unroll=1):
             stage = (tail + k_tile_count) % stages
@@ -632,8 +678,12 @@ class BatchSplitKGemmKernel:
         gD_epi = cute.flat_divide(gD_tile, epi_tile)
         # Match each epilogue thread's TMEM partition in RMEM.
         rmem_layout = cute_ext.make_t2r_rmem_layout(tiled_copy_t2r, gD_epi, epi_tid)
-        rAcc = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
-        rD = cute_ext.allocate(c_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
+        rAcc = cute_ext.allocate(
+            self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32
+        )
+        rD = cute_ext.allocate(
+            c_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32
+        )
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
@@ -669,21 +719,30 @@ class BatchSplitKGemmKernel:
                     )
             else:
                 if lt == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, self.rs_expected_bytes)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        bar_reduce, self.rs_expected_bytes
+                    )
                 _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
                 for value_idx in cutlass.range_constexpr(vpt):
-                    slot = (value_idx // 4) * (self.rs_group * 4) + lt * 4 + value_idx % 4
+                    slot = (
+                        (value_idx // 4) * (self.rs_group * 4) + lt * 4 + value_idx % 4
+                    )
                     own = rAcc[value_idx]
                     acc = own
                     for r in cutlass.range_constexpr(self.split_k):
                         # Rank r's partial: this CTA's own, or its slot in the mailbox (the index
                         # clamped where it is unused).
                         jr = cutlass.min(
-                            Int32(r) - cutlass.select_(Int32(r) > split_rank, Int32(1), Int32(0)),
+                            Int32(r)
+                            - cutlass.select_(
+                                Int32(r) > split_rank, Int32(1), Int32(0)
+                            ),
                             Int32(self.split_k - 2),
                         )
                         term = cutlass.select_(
-                            Int32(r) == split_rank, own, mailbox[jr * group_values + slot]
+                            Int32(r) == split_rank,
+                            own,
+                            mailbox[jr * group_values + slot],
                         )
                         if cutlass.const_expr(r == 0):
                             acc = term
@@ -715,10 +774,12 @@ def _bmm(
     )
 
 
-def _from_dlpack_dynamic(tensor: torch.Tensor, leading_dim: int, assumed_align: int = 32):
-    return from_dlpack(tensor.detach(), assumed_align=assumed_align).mark_layout_dynamic(
-        leading_dim=leading_dim
-    )
+def _from_dlpack_dynamic(
+    tensor: torch.Tensor, leading_dim: int, assumed_align: int = 32
+):
+    return from_dlpack(
+        tensor.detach(), assumed_align=assumed_align
+    ).mark_layout_dynamic(leading_dim=leading_dim)
 
 
 def _detect_leading_dim(tensor: torch.Tensor) -> int:
@@ -729,10 +790,12 @@ def _detect_leading_dim(tensor: torch.Tensor) -> int:
 
 
 def _make_layout_tensor(shape, dtype, leading_dim: int) -> torch.Tensor:
-    permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [leading_dim]
-    return torch.empty(tuple(shape[d] for d in permutation), dtype=dtype, device="cuda").permute(
-        [permutation.index(d) for d in range(len(shape))]
-    )
+    permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [
+        leading_dim
+    ]
+    return torch.empty(
+        tuple(shape[d] for d in permutation), dtype=dtype, device="cuda"
+    ).permute([permutation.index(d) for d in range(len(shape))])
 
 
 def _swapped(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor):
@@ -748,7 +811,11 @@ def _swapped(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor):
 
 @functools.lru_cache(maxsize=None)
 def _compiled(
-    dtype, tactic: BatchSplitKTactic, use_pdl: bool, leading: Tuple[int, int, int], device: int
+    dtype,
+    tactic: BatchSplitKTactic,
+    use_pdl: bool,
+    leading: Tuple[int, int, int],
+    device: int,
 ):
     # Compile-time stand-ins (flashinfer's): every extent and stride but the unit one is dynamic.
     m, n, k = 64, 8, CTA_K
@@ -781,7 +848,11 @@ def run(
     Raises:
         ValueError: for operands or a tactic the kernel does not take.
     """
-    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or out.dtype != torch.bfloat16:
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or out.dtype != torch.bfloat16
+    ):
         raise ValueError("batch split-K takes BF16 operands only")
     if x.dim() != 2 or weight.dim() != 2 or out.dim() != 2:
         raise ValueError("batch split-K takes 2-D x [M, K], weight [N, K], out [M, N]")
@@ -796,10 +867,14 @@ def run(
     if any(t.data_ptr() % 32 for t in (x, weight, out)) or not (
         x.is_cuda and weight.device == x.device == out.device
     ):
-        raise ValueError("batch split-K takes 32-byte aligned CUDA operands on one device")
+        raise ValueError(
+            "batch split-K takes 32-byte aligned CUDA operands on one device"
+        )
     validate(tactic, m, n, k)
     with torch.cuda.device(x.device):
         tensors, leading = _swapped(x, weight, out)
         compiled = _compiled(x.dtype, tactic, bool(pdl), leading, x.get_device())
-        compiled(*tensors, _cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream))
+        compiled(
+            *tensors, _cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+        )
     return out

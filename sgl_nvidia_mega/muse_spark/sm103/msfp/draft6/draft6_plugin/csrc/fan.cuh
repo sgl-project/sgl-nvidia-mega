@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // DRAFT-6 rung 2e: DFlash output convolution ("conv finish") + residual add + RMSNorm in ONE kernel, PDL-chained.
 //
 // Replaces, at every DFlashGroupedConv.finish_add_norm on the NVIDIA path (dflash.py: norm(finish(h, coef), residual)):
@@ -6,7 +8,7 @@
 //      (fp32; this is the contraction the Triton build emits: d6_lab fexact on adversarial data, M 8..520, is bitwise
 //      only for kFma = 2; kFma 0 / 1 differ in 2-17 elements; rounded once at the store)
 //   2. sglang's JIT RMSNorm in FUSED_ADD mode on y: res = T(y + res); out = norm(res) * w
-// The norm half is the stock kernel's code (rmsnorm_et.cuh, generated from SGLang 1119 elementwise/rmsnorm.cuh): same
+// The norm half follows SGLang's JIT RMSNorm (elementwise/rmsnorm.cuh, whose RMSNormTile it uses): same
 // tile, vector width, reduction tree, rsqrt and output expression, so with the conv expression matching the Triton
 // kernel the result is bitwise stock (Q1; checked by d6_lab.py fexact against dflash_grouped_conv + fused_add_rmsnorm).
 // kFma selects the contraction of y = c0 * x0 + c1 * x1 (0: no fma, 1: fma on the tap-1 product, 2: fma on the tap-0
@@ -17,7 +19,7 @@
 // the residual after it. kEarly = griddepcontrol.launch_dependents at kernel entry (dependents load their weights while
 // this runs; their own wait still waits for this grid), else at the end (stock placement). The output is written to a
 // separate buffer: row t + 1's CTA reads x[t], so x cannot be rewritten in place.
-#include "rmsnorm_et.cuh"
+#include "elementwise/rmsnorm.cuh"
 
 namespace sglang {
 
@@ -129,7 +131,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void d6_fan_kernel(const FanPara
     }
   }
 
-  // ---- from here: the stock FUSED_ADD RMSNorm body (rmsnorm_et.cuh / SGLang rmsnorm.cuh), output to `output` ----
+  // ---- from here: the stock FUSED_ADD RMSNorm body (SGLang elementwise/rmsnorm.cuh), output to `output` ----
   {
     const auto residual_ptr = assume_global(pointer::offset<T>(params.residual, row * params.residual_stride));
     vec_t res[kVecsPerThread];

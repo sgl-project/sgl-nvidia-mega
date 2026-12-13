@@ -3,7 +3,7 @@
 """Per-instance overrides of SGLang methods, through one HookRegistry AROUND hook per method.
 
 Some plugins replace a method on chosen instances only: a few layers' experts and routing op (RWP, dmoe8), one o_proj
-for the length of one layer call (hop2aro, mka), the draft layers' RMSNorms (draft6). Assigning the instance attribute
+for the length of one layer call (hop2aro, mka). Assigning the instance attribute
 would patch SGLang outside HookRegistry. Here each such method has one AROUND hook, registered after every plugin's
 own hooks on it (``components.register_hooks``; so an override wraps them, as the instance attribute did), and the
 overrides live in a table keyed by the instance:
@@ -23,23 +23,16 @@ from typing import Callable
 SGLANG_READS = {
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
     "srt/layers/linear.py": ("RowParallelLinear",),
-    "srt/layers/layernorm.py": ("RMSNorm",),
     "srt/models/muse_spark.py": ("MuseSpark1xMoE", "_routing_op", "_forward_experts"),
     "srt/layers/muse_spark/muse_spark_fp4_moe.py": (
         "MuseSpark1xFp4Experts",
         "prepare_input",
     ),
     "srt/layers/muse_spark/muse_spark_bf16_moe.py": ("MuseSpark1xBf16Experts",),
-    "srt/models/dflash.py": ("DFlashDraftModel", "project_target_hidden"),
-    "srt/speculative/dflash_worker_v2.py": (
-        "DFlashWorkerV2",
-        "_selector_sampling_accept",
-    ),
 }
 
 # The methods plugins override per instance
 ROW_LINEAR_FORWARD = "sglang.srt.layers.linear.RowParallelLinear.forward"
-RMSNORM_FORWARD = "sglang.srt.layers.layernorm.RMSNorm.forward"
 MOE_ROUTING_OP = "sglang.srt.models.muse_spark.MuseSpark1xMoE._routing_op"
 MOE_FORWARD_EXPERTS = "sglang.srt.models.muse_spark.MuseSpark1xMoE._forward_experts"
 FP4_EXPERTS = "sglang.srt.layers.muse_spark.muse_spark_fp4_moe.MuseSpark1xFp4Experts"
@@ -48,23 +41,13 @@ FP4_FORWARD = FP4_EXPERTS + ".forward"
 BF16_FORWARD = (
     "sglang.srt.layers.muse_spark.muse_spark_bf16_moe.MuseSpark1xBf16Experts.forward"
 )
-# dtail1: the worker's selector accept (its fused verify tail) and one draft projection call (the side-stream result)
-DFLASH_SELECTOR_ACCEPT = (
-    "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2._selector_sampling_accept"
-)
-DFLASH_PROJECT_TARGET_HIDDEN = (
-    "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
-)
 TARGETS = (
     ROW_LINEAR_FORWARD,
-    RMSNORM_FORWARD,
     MOE_ROUTING_OP,
     MOE_FORWARD_EXPERTS,
     FP4_PREPARE_INPUT,
     FP4_FORWARD,
     BF16_FORWARD,
-    DFLASH_SELECTOR_ACCEPT,
-    DFLASH_PROJECT_TARGET_HIDDEN,
 )
 
 # target -> id(instance) -> the overrides, innermost first

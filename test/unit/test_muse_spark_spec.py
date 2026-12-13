@@ -757,10 +757,11 @@ def test_the_gate():
 def _hook_of(module, monkeypatch):
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    seen = []
-    monkeypatch.setattr(module, "pins_match", lambda: (True, ""))
+    seen = {}
     monkeypatch.setattr(
-        HookRegistry, "register", lambda target, hook, kind: seen.append(hook)
+        HookRegistry,
+        "register",
+        lambda target, hook, kind: seen.setdefault(target, hook),
     )
     return seen
 
@@ -774,9 +775,9 @@ def test_a_draft_hook_registers_without_its_switch_and_passes_through(
     module = importlib.import_module(f"sgl_nvidia_mega.muse_spark.components.{name}")
     seen = _hook_of(module, monkeypatch)
     assert module.register() is False and module.HOOK_REFUSAL == ""
-    (hook,) = seen
+    hook = seen[module.TARGET]
     calls = []
-    fused = "compute_candidates" if name == "draft_candidates" else "draft_forward"
+    fused = "merge_and_transform" if name == "draft_candidates" else "draft_forward"
     monkeypatch.setattr(module, fused, lambda original, *a, **k: calls.append("fused"))
     args = ("model", "hidden")
     hook(lambda *a, **k: calls.append("stock"), *args)  # no flag build
@@ -785,3 +786,56 @@ def test_a_draft_hook_registers_without_its_switch_and_passes_through(
     gate.activate(set())
     hook(lambda *a, **k: calls.append("stock"), *args)  # the flag's build left it off
     assert calls == ["stock", "fused", "stock"]
+
+
+def test_draft_boundary_hooks_sglangs_named_steps_and_passes_them_through_when_off(
+    monkeypatch,
+):
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary as db
+
+    seen = _hook_of(db, monkeypatch)
+    db.register()
+    steps = {
+        "DFlashDecoderLayer.defer_boundary_reduce",
+        "DFlashDecoderLayer.sublayer_boundary",
+        "DFlashGroupedConv.prepare",
+        "DFlashMLP.gate_up_act",
+    }
+    assert set(seen) == {db.TARGET} | {db._DM + s for s in steps}
+    gate.activate(set())
+    for target in seen:
+        if target == db.TARGET:
+            continue
+        got = seen[target](lambda *a, **k: ("stock", a, k), "obj", "x", boundary="b")
+        assert got == ("stock", ("obj", "x"), {"boundary": "b"})
+
+
+def test_draft_boundary_engages_only_the_layers_of_the_forward_it_serves(monkeypatch):
+    """The layer hooks act only inside a served DFlashDraftModel.forward and only for that model's layers: a layer of
+    another draft model, or any call after the forward returns, keeps SGLang's defer_boundary_reduce."""
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary as db
+
+    class _Layer:
+        def __init__(self):
+            self.attention_conv, self.mlp_conv, self.mlp = object(), object(), object()
+
+    mine, foreign = _Layer(), _Layer()
+    model = SimpleNamespace(layers=[mine], embed_tokens=None)
+    comm = SimpleNamespace(world_size=4)
+    monkeypatch.setattr(db, "_model_eligible", lambda m, h: (None, comm))
+    monkeypatch.setattr(db, "_gemv_eligible", lambda m, rows: False)
+    stock = lambda layer, h: False  # noqa: E731
+
+    def forward(m, input_ids, positions, forward_batch, input_embeds=None):
+        return [
+            db.defer_boundary_reduce(stock, ly, input_embeds) for ly in (mine, foreign)
+        ]
+
+    h = torch.zeros(8, 16)
+    assert db.draft_forward(forward, model, None, None, None, input_embeds=h) == [
+        True,
+        False,
+    ]
+    assert db.defer_boundary_reduce(stock, mine, h) is False

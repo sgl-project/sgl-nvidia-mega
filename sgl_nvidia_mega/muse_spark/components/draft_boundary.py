@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Slot ``draft_boundary`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``), with the GEMV part
-below. The hook registers at plugin load and passes through unless ``gate.on`` says the slot runs.
+below. The hooks register with the flag and pass through unless ``gate.on`` says the slot runs.
 
 Each DFlash draft decoder layer ends both of its sublayers the same way: the row-parallel projection (attention
 ``o_proj``, MLP ``down_proj``) is all-reduced (custom all-reduce, one-shot push), the output side of the layer's
@@ -9,11 +9,13 @@ grouped two-tap block convolution is applied (``DFlashGroupedConv.finish``, the 
 residual add + RMSNorm of the next sublayer runs (SGLang's JIT fused add + RMSNorm; after the MLP of the last layer this
 is the model's final norm). That is three kernels per boundary, ten boundaries per draft step.
 
-This component runs the draft model's forward (an AROUND hook on ``DFlashDraftModel.forward``) with the projections'
-all-reduce deferred, and replaces each triple with one kernel (``csrc/draft_ar_norm.cuh``, ``ops/draft_ar_norm``)
-that performs the same one-shot push exchange (same plane, protocol and rank-order fp32 sum), the same convolution
-arithmetic and residual rounding, and the norm. Every other part of the forward (input embedding norm, the input-side
-convolution, attention, MLP projections) is SGLang's own code, called in the same order.
+SGLang's draft layer names these steps: ``DFlashDecoderLayer.defer_boundary_reduce`` decides whether the projections
+skip their all-reduce, and ``DFlashDecoderLayer.sublayer_boundary`` finishes a sublayer (the pending all-reduce, the
+output convolution and the next residual add + RMSNorm). For a draft forward this slot serves (decided once per forward
+in an AROUND hook on ``DFlashDraftModel.forward``, which then runs SGLang's own forward), the layers defer the reduce
+and each boundary runs as one kernel (``csrc/draft_ar_norm.cuh``, ``ops/draft_ar_norm``) that performs the same
+one-shot push exchange (same plane, protocol and rank-order fp32 sum), the same convolution arithmetic and residual
+rounding, and the norm.
 
 Numerics: the all-reduced values, the convolution output and the updated residual are bit-identical to the stock
 sequence. The norm reproduces SGLang's JIT fused add + RMSNorm decode schedule (H = 8192, 32-byte vectors, 512 threads
@@ -22,29 +24,29 @@ so the normalized output is bit-identical as well. Engaged only where the stock 
 (``_jit_norm_schedule_ok``). The draft's dtype and work are unchanged.
 
 The slot also replaces, for row blocks of at most ``GEMV_MAX_M`` rows (16; tests/test_draft_gemv.py --bench), each
-block convolution's
-coefficient projection and input-side convolution (nn.Linear + compiled convolution) by one GEMV with the convolution
-fused (``ops/draft_gemv.conv_in``), and the MLP's merged gate/up projection + SiLU-and-multiply by one GEMV with the
-activation fused (``ops/draft_gemv.swiglu``). Rounding points are the stock ones (bf16 operands, fp32 accumulation,
-bf16 coefficients / projections before the convolution / activation); the projections' fp32 summation order differs
-(tests/test_draft_gemv.py: error against fp64 equal to stock's). The attention's qkv and output projections keep
-SGLang's dispatch (tests/test_draft_gemv.py also times the plain GEMV against the kernels the server selects for them).
+block convolution's coefficient projection and input-side convolution (``DFlashGroupedConv.prepare``: nn.Linear +
+compiled convolution) by one GEMV with the convolution fused (``ops/draft_gemv.conv_in``), and the MLP's merged gate/up
+projection + SiLU-and-multiply (``DFlashMLP.gate_up_act``) by one GEMV with the activation fused
+(``ops/draft_gemv.swiglu``). Rounding points are the stock ones (bf16 operands, fp32 accumulation, bf16 coefficients /
+projections before the convolution / activation); the projections' fp32 summation order differs (tests/test_draft_gemv.py:
+error against fp64 equal to stock's). The attention's qkv and output projections keep SGLang's dispatch.
 
-Engaged per forward only for at most ``MAX_ROWS`` rows (64; tests/dist_draft_boundary.py --bench) and only when every layer has both block convolutions and plain (bf16,
-unfused) residual RMSNorms, the row count is a whole number of 8-token request blocks, the projections' stock
-all-reduce would be the custom all-reduce's one-shot push on a 2/4/8-rank group, no sequence-parallel or reduce
-override is active, the push slot holds the rows and one cluster fits the plane's default width (the push plane uses
-SGLang's single-EpochCounter protocol). Layers with the optional post-attention / post-feed-forward norms, MLA draft
-attention, the ROCm fused convolution and attention without KV-cache writes keep the stock forward. The decision depends only on facts every rank shares,
-so all ranks take the same path. Kernels are built and loaded on the first eager call (warm-up before graph capture);
-a capture that finds them unloaded runs the stock forward.
+Engaged per forward only for at most ``MAX_ROWS`` rows (64; tests/dist_draft_boundary.py --bench) and only when every
+layer has both block convolutions and plain (bf16, unfused) residual RMSNorms, the row count is a whole number of
+8-token request blocks, both projections all-reduce over one 2/4/8-rank group (``RowParallelLinear.reduce_group``) whose
+stock all-reduce is the custom all-reduce's one-shot push (``GroupCoordinator.all_reduce_method``), the push slot holds
+the rows and one cluster fits the plane's default width. Layers with the optional post-attention / post-feed-forward
+norms, MLA draft attention and the ROCm fused convolution keep the stock forward. The decision depends only on facts
+every rank shares, so all ranks take the same path. Kernels are built and loaded on the first eager call (warm-up before
+graph capture); a capture that finds them unloaded runs the stock forward.
 """
 
 from __future__ import annotations
 
-import contextlib
+import contextvars
 import functools
 import logging
+from typing import NamedTuple
 
 import torch
 
@@ -52,18 +54,47 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
-    "srt/layers/linear.py": ("ReplicatedLinear",),
+    "kernels/ops/layernorm/norm.py": ("rmsnorm_schedule",),
+    "srt/layers/linear.py": ("ReplicatedLinear", "reduce_group"),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
-    "srt/layers/layernorm.py": ("RMSNorm",),
-    "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
-    "srt/runtime_context.py": ("get_parallel", "get_forward"),
-    "srt/distributed/*.py": ("get_tp_group",),
+    "srt/layers/layernorm.py": ("use_jit_rmsnorm",),
+    "srt/models/dflash.py": (
+        "DFlashDraftModel",
+        "DFlashDecoderLayer",
+        "DFlashGroupedConv",
+        "DFlashMLP",
+        "defer_boundary_reduce",
+        "sublayer_boundary",
+        "sublayer_boundary(partial)",
+        "sublayer_boundary(boundary)",
+        "sublayer_boundary(residual)",
+        "sublayer_boundary(norm)",
+        "PendingBoundary",
+        "pending_reduce",
+        "coefficients",
+        "conv",
+        "prepare",
+        "gate_up_act",
+        "is_plain_rmsnorm",
+        "draft_config",
+        "embed_tokens",
+        "post_self_attn_layernorm",
+        "post_feedforward_layernorm",
+        "attention_conv",
+        "mlp_conv",
+        "fused",
+        "taps",
+        "num_groups",
+        "kernel_projection",
+        "base_kernel",
+    ),
+    "srt/speculative/dflash_utils.py": ("is_mla",),
+    "srt/distributed/parallel_state.py": ("all_reduce_method", "ca_comm"),
     "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
         "CustomAllReduceV2",
+        "uses_one_shot_push",
     ),
     "srt/layers/quantization/unquant.py": ("UnquantizedLinearMethod",),
-    "srt/layers/logits_processor.py": ("LogitsProcessorOutput",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 
@@ -71,79 +102,28 @@ SGLANG_READS = {
 logger = logging.getLogger(__name__)
 
 NAME = "draft_boundary"
-TARGET = "sglang.srt.models.dflash.DFlashDraftModel.forward"
+_DM = "sglang.srt.models.dflash."
+TARGET = _DM + "DFlashDraftModel.forward"
 BLOCK = 8
 
-# sha256 of the SGLang sources (relative to the directory holding the ``sglang`` package) whose behaviour the fused
-# forward reproduces: the draft model (forward, layers, convolution), the row-parallel linear and its all-reduce
-# dispatch, the RMSNorm module, the custom all-reduce (plane, protocol, kernel), the convolution's compiled source and
-# the draft QK-norm + RoPE kernel.
-# SGLang daba845f and 11249fb5 (the files that differ between them change only ROCm gfx1250 / Gemma-4 / Domino /
-# draft-MoE paths this forward does not take): the boundary kernel follows their push-plane protocol (one EpochCounter
-# per plane) and JIT RMSNorm arithmetic, which older revisions do not share.
-PINS = {
-    "sglang/srt/models/dflash.py": (
-        "34caa778612fb687c067a3bcdd0d80c5fbef988a9057ddeb133ddd5b5d35fed6",
-        "e4c457ec5d99e068c7fdf8be828e749ca5de091c0a60cc98ec546ba12393798f",
-        # SGLang 51d9f3de: Q roped into its own buffer (same values handed to the backend); candidate top-k moved out
-        "4bb8aec43b17d702116a82f981c6f90c6ee1101330dfed85d125db6c17766d6f",
-    ),
-    "sglang/srt/layers/linear.py": (
-        "8e8cc216c3153d05ac719f63c31ee9ddb19a82636172e1f650c6183440c5ca9e",
-        # SGLang 51d9f3de: in symmetric memory a bias is added after the GEMM; the boundary runs that same forward
-        "e5d12b1b59266db015f6a8db41a0caa34b3d58365f0a24412c182e424bd16268",
-    ),
-    "sglang/srt/distributed/parallel_state.py": (
-        "621a6deea93926dfec467d35c8cd555438a68dc945ced0457b47190eb733a11e",
-        "86d9a936f9e6b19defbae695a16ce55be54e9f7486d596b133c8bf265d045ff0",
-        # SGLang 51d9f3de: XPU all-reduce record and a push-comm reset at teardown only
-        "e1985d046a0c69bbf24a90745a4f627b350e8f1a64a2c1782d4d734083722933",
-    ),
-    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "2a599c86cec5dd5eb0e4d443ce9192a8db980b131f5014df66590519017f5cf0",
-        "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
-    ),
-    "sglang/srt/distributed/device_communicators/symm_workspace.py": "96aa3a649b0539d87847aabaa541ce804925a25df70cf58c760f3dd56e0f7e58",
-    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": (
-        "fc38106be27066e0c691ce93e3b42435fb9b23f41830dd748104442d79c4915b",
-        "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
-    ),
-    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
-    "sglang/kernels/jit/include/sgl_kernel/vec.cuh": "d8a34fa6bdf7bce6c3d68345aa5cda97fa793187365a57767ce29a5625ecf7f1",
-    "sglang/kernels/jit/include/sgl_kernel/warp.cuh": "264e64c3f386a70de938ed831f05f7a5f3c4b3ed9cfea58e1fbad433a8f860db",
-    "sglang/srt/layers/layernorm.py": (
-        "83a1ffb2cfbbc9bbf12e32f73358114cb031a4678394fc04957a42c5015a8d34",
-        # SGLang 51d9f3de: AITER flags read through use_aiter() (ROCm only)
-        "8a82b8c82696f6aee8d24db5ecc7536b6dc666b92e2d84b57f573efce0416ad9",
-    ),
-    "sglang/kernels/ops/layernorm/norm.py": "69f1aa9fa8cf9cd085f68953ce39949e40dd213963fc25210a1a778b507b50fa",
-    "sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh": "7258cf021d9a9cfb2384bdeba20e01f254fd9d0b111a24c3d5828aaec8d2e9ac",
-    "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
-    "sglang/kernels/ops/attention/table_qk_norm_rope.py": (
-        "73f54e915e4acb814d447a4d4cba3288aa94e8925904e1ad7e4e1aa20a1eddb2",
-        # SGLang 51d9f3de: optional q_out (Q stored to its own rows); same arithmetic
-        "4ddfcb4fedf04af4c15d700b68fcc1b56964df866411e553e288ad8c805551d9",
-    ),
-    "sglang/srt/layers/moe/utils.py": (
-        "6b38a0a23acbba4df2b12a58757209b6c50bebec59b42909c908134a0263cea8",
-        "8f99d433a91690a59aeab976e2727cd1d1b0e7c0a794efdf0d0f4c72aaf31442",
-    ),
-    "sglang/srt/speculative/dflash_utils.py": (
-        "3f8f2b53947447792f44eaa8f93f73ab21638457cc44fd165bc3d10956a1bb24",
-        "a60b899a620cc649fbcae6a7521c28f982e2261b8fca3a4773340fa77cddd355",
-        # SGLang 51d9f3de: the verify mask policy resolves the backend with resolve() (not used here)
-        "f0c8ead6c08ff3b8b9440a123ee1d1de17ae4afa1d11e651cbc19b843d8ad5e3",
-    ),
-    "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
-    "sglang/srt/layers/quantization/unquant.py": (
-        "49a49b25c42438d47d9ec58dd2944b0bade0dc5e45c45912eb48897e846dd84f",
-        "28fb838441bc80bdbaffe33e320ae7a5b53a382b0ff54ef0b6c6652d42a52447",
-        # SGLang 51d9f3de: AITER flag read through use_aiter() (ROCm only)
-        "69ceecffc0584079a8f00edccb0726e71f56c5ede11ab4939c1032e4cb1a0884",
-    ),
-}
-
 _state: dict = {"loaded": set()}
+
+
+class _Engaged(NamedTuple):
+    """One draft forward this slot serves: its layers, convolutions and MLPs (by id), the push plane's
+    communicator, and whether the GEMV projections run."""
+
+    layers: frozenset
+    convs: frozenset
+    mlps: frozenset
+    comm: object
+    use_gemv: bool
+
+
+# Set for the duration of a served DFlashDraftModel.forward; the layer hooks read it.
+_ENGAGED: contextvars.ContextVar = contextvars.ContextVar(
+    "draft_boundary_engaged", default=None
+)
 
 
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
@@ -159,42 +139,15 @@ def _on() -> bool:
     return gate.on(NAME)
 
 
-def pins_match() -> tuple[bool, str]:
-    for rel, want in PINS.items():
-        if not bed.pinned(rel, want):
-            return False, f"{rel} differs from the pinned revision"
-    return True, "ok"
-
-
-@contextlib.contextmanager
-def _deferred_reduce(linear):
-    """Run ``linear`` (a RowParallelLinear) without its all-reduce for the duration of the block."""
-    own = linear.__dict__.get("forward")
-    linear.forward = functools.partial(linear.forward, skip_all_reduce=True)
-    try:
-        yield
-    finally:
-        if own is None:
-            del linear.forward
-        else:
-            linear.forward = own
-
-
 def _plain_residual_norm(norm) -> bool:
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.models.dflash import is_plain_rmsnorm
 
+    # A DFlash draft norm never fuses an input quantization (RMSNorm.fuse_input_quant has no DFlash caller).
     return (
-        type(norm) is RMSNorm
-        and norm.has_weight
-        and not norm.cast_x_before_out_mul
-        and not getattr(norm, "fp32_residual", False)
-        and norm.variance_size_override is None
-        and getattr(norm, "_quant_linear", None) is None
-        and getattr(norm, "override_orig_dtype", None) is None
+        is_plain_rmsnorm(norm)
         # the boundary kernel reproduces the JIT fused add + RMSNorm the stock norm takes when this is set
-        and bool(getattr(norm, "use_jit_rmsnorm", False))
-        and norm.weight.dtype == torch.bfloat16
+        and bool(norm.use_jit_rmsnorm)
         and norm.weight.is_contiguous()
         and not is_batch_invariant_mode_enabled()
     )
@@ -204,9 +157,9 @@ def _plain_residual_norm(norm) -> bool:
 def _jit_norm_schedule_ok(hdim: int, rows: int) -> bool:
     """The stock fused add + RMSNorm takes the JIT decode schedule (32-byte vectors, 512 threads per row, one row per
     CTA) at this row count, with H = 8192: the reduction order the boundary kernel reproduces."""
-    from sglang.kernels.ops.layernorm.norm import _schedule_rmsnorm
+    from sglang.kernels.ops.layernorm.norm import rmsnorm_schedule
 
-    decode, _prefill, threshold = _schedule_rmsnorm(int(hdim), 2, True)
+    decode, _prefill, threshold = rmsnorm_schedule(int(hdim), 2, True)
     return (
         int(hdim) == 8192
         and int(rows) <= int(threshold)
@@ -215,63 +168,18 @@ def _jit_norm_schedule_ok(hdim: int, rows: int) -> bool:
     )
 
 
-def _reduce_group(linear):
-    """The group RowParallelLinear.forward would all-reduce ``linear``'s output over (pinned revision), or None when
-    it would not use a plain group all-reduce."""
-    from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
-    from sglang.srt.runtime_context import get_parallel
-
-    if (
-        linear.use_decode_attn_tp
-        or should_skip_mlp_all_reduce()
-        or not linear.reduce_results
-    ):
-        return None
-    if linear.use_dp_attention_reduce:
-        return get_parallel().attn_tp_group
-    if linear.parallel_group == "tp":
-        return get_parallel().tp_group
-    from sglang.srt.distributed import get_tp_group
-
-    return get_tp_group()
-
-
 def _stock_ar_is_one_shot_push(group, tensor: torch.Tensor) -> bool:
-    """True when ``group.all_reduce(tensor)`` resolves to ``ca_comm.custom_all_reduce`` with ``1shot_push``."""
+    """True when ``group.all_reduce(tensor)`` resolves to the custom all-reduce's one-shot push."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
 
-    if (
-        group is None
-        or group.world_size == 1
-        or tensor.is_cpu
-        or torch.compiler.is_compiling()
-    ):
-        return False
-    for name in ("hpu_communicator", "xpu_communicator", "npu_communicator"):
-        c = getattr(group, name, None)
-        if c is not None and not c.disabled:
-            return False
     ca = group.ca_comm
-    if not isinstance(ca, CustomAllReduceV2) or ca.disabled:
-        return False
-    pym = (
-        group.pymscclpp_comm is not None
-        and group.pymscclpp_comm.should_mscclpp_allreduce(tensor)
+    return (
+        isinstance(ca, CustomAllReduceV2)
+        and group.all_reduce_method(tensor) == "ca"
+        and ca.uses_one_shot_push(tensor.numel() * tensor.element_size())
     )
-    if pym or not ca.should_custom_ar(tensor):
-        return False
-    if group._can_use_flashinfer_allreduce(tensor):
-        return False
-    if (
-        group._resolve_outplace_all_reduce_method(
-            input_=tensor, should_use_pymscclpp_allreduce=False
-        )
-        != "ca"
-    ):
-        return False
-    return ca.uses_one_shot_push(tensor.numel() * tensor.element_size())
 
 
 def _model_eligible(model, hidden: torch.Tensor):
@@ -279,7 +187,6 @@ def _model_eligible(model, hidden: torch.Tensor):
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
-    from sglang.srt.runtime_context import get_forward
 
     from .ops import draft_ar_norm as op
 
@@ -290,17 +197,15 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "rows above MAX_ROWS", None
     if hidden.dtype != torch.bfloat16 or not hidden.is_cuda:
         return "hidden dtype", None
-    if get_forward().sp_active:
-        return "sequence parallel", None
     if not _jit_norm_schedule_ok(hdim, m):
         return "norm schedule", None
-    if getattr(getattr(model, "draft_config", None), "is_mla", False):
+    if model.draft_config.is_mla:
         return "mla draft", None
     layers = list(model.layers)
     for ly in layers:
         if (
-            getattr(ly, "post_self_attn_layernorm", None) is not None
-            or getattr(ly, "post_feedforward_layernorm", None) is not None
+            ly.post_self_attn_layernorm is not None
+            or ly.post_feedforward_layernorm is not None
         ):
             return "post sublayer norm", None
     norms = (
@@ -320,15 +225,16 @@ def _model_eligible(model, hidden: torch.Tensor):
                 or conv.group_size != 16
                 or conv.block_size != BLOCK
                 or conv.base_kernel.dtype != torch.bfloat16
-                or getattr(conv, "fused", False)
+                or conv.fused
             ):
                 return "convolution shape", None
         for lin in (ly.self_attn.o_proj, ly.mlp.down_proj):
-            g = _reduce_group(lin)
+            # None under sequence parallelism or with no plain group all-reduce
+            g = lin.reduce_group()
             if g is None or (group is not None and g is not group):
                 return "reduce configuration", None
             group = g
-    comm = getattr(group, "ca_comm", None)
+    comm = group.ca_comm
     if (
         group.world_size not in (2, 4, 8)
         or not isinstance(comm, CustomAllReduceV2)
@@ -352,58 +258,6 @@ def _model_eligible(model, hidden: torch.Tensor):
         op.module(hdim, group.world_size, op.use_pdl(), cluster)
         _state["loaded"].add(key)
     return None, comm
-
-
-def _coef_view(kern: torch.Tensor):
-    """(base tensor, element offset, row stride) of the output-side coefficient view ``prepare`` returns."""
-    base = kern._base if kern._base is not None else kern
-    if (
-        not base.is_contiguous()
-        or kern.dim() != 3
-        or kern.stride(2) != 1
-        or kern.stride(1) != kern.shape[2]
-    ):
-        return None
-    return base, kern.storage_offset() - base.storage_offset(), kern.stride(0)
-
-
-def _boundary(comm, partial, coef, conv, residual, norm):
-    """``coef``: (base tensor, element offset of the output-side coefficients, row stride)."""
-    from .ops import draft_ar_norm as op
-
-    base, off, stride = coef
-    return op.run(
-        comm,
-        partial,
-        base,
-        off,
-        stride,
-        conv.base_kernel[1],
-        residual,
-        norm.weight,
-        norm.variance_epsilon,
-    )
-
-
-def _prepare(conv, h, use_gemv):
-    """The input-side convolution of ``h`` and the output-side coefficients as (base, offset, row stride)."""
-    if use_gemv:
-        from .ops import draft_gemv
-
-        h_conv, coef = draft_gemv.conv_in(
-            h, conv.kernel_projection.weight, conv.base_kernel[0]
-        )
-        groups = coef.shape[1] // 4
-        return h_conv, (coef, 2 * groups, 4 * groups)
-    h_conv, kern = conv.prepare(h)
-    cv = _coef_view(kern)
-    if cv is None:
-        # Not the in-place layout the boundary kernel reads (e.g. not a view of one contiguous projection output):
-        # read a contiguous copy of the same values instead.
-        bed.count(NAME, "coefficients copied")
-        flat = kern.reshape(-1, kern.shape[-2], kern.shape[-1]).contiguous()
-        cv = (flat, 0, flat.stride(0))
-    return h_conv, cv
 
 
 def _gemv_eligible(model, m: int) -> bool:
@@ -432,11 +286,11 @@ def _gemv_eligible(model, m: int) -> bool:
                 from sglang.srt.layers.linear import ReplicatedLinear
 
                 kp_ok = type(kp) is ReplicatedLinear and isinstance(
-                    getattr(kp, "quant_method", None), UnquantizedLinearMethod
+                    kp.quant_method, UnquantizedLinearMethod
                 )
             if (
                 not kp_ok
-                or getattr(kp, "bias", None) is not None
+                or kp.bias is not None
                 or kp.weight.dtype != torch.bfloat16
                 or not kp.weight.is_contiguous()
             ):
@@ -474,43 +328,6 @@ def _gemv_ready(m: int, device) -> bool:
     return True
 
 
-def _fused_forward(model, positions, hidden, forward_batch, comm, use_gemv):
-    """DFlashDraftModel.forward (pinned revision) with the layer boundaries fused."""
-    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-
-    layers = list(model.layers)
-    residual = hidden
-    h = layers[0].input_layernorm(hidden)
-    for i, layer in enumerate(layers):
-        h_conv, coef = _prepare(layer.attention_conv, h, use_gemv)
-        with _deferred_reduce(layer.self_attn.o_proj):
-            partial = layer.self_attn(
-                positions=positions,
-                hidden_states=h_conv,
-                forward_batch=forward_batch,
-            )
-        h = _boundary(
-            comm,
-            partial,
-            coef,
-            layer.attention_conv,
-            residual,
-            layer.post_attention_layernorm,
-        )
-        h_conv, coef = _prepare(layer.mlp_conv, h, use_gemv)
-        if use_gemv:
-            from .ops import draft_gemv
-
-            act = draft_gemv.swiglu(h_conv, layer.mlp.gate_up_proj.weight)
-            partial, _ = layer.mlp.down_proj(act, skip_all_reduce=True)
-        else:
-            with _deferred_reduce(layer.mlp.down_proj):
-                partial = layer.mlp(h_conv)
-        nxt = layers[i + 1].input_layernorm if i + 1 < len(layers) else model.norm
-        h = _boundary(comm, partial, coef, layer.mlp_conv, residual, nxt)
-    return LogitsProcessorOutput(next_token_logits=None, hidden_states=h)
-
-
 _ARGS = (
     "input_ids",
     "positions",
@@ -522,6 +339,8 @@ _ARGS = (
 
 
 def draft_forward(original, model, *args, **kwargs):
+    """AROUND DFlashDraftModel.forward: decide once for the forward, then run SGLang's forward with the layer hooks
+    engaged (or not)."""
     bound = dict(zip(_ARGS, args))
     bound.update(kwargs)
     hidden = bound.get("input_embeds")
@@ -530,7 +349,7 @@ def draft_forward(original, model, *args, **kwargs):
         or hidden is None
         or bound.get("get_embedding")
         or bound.get("pp_proxy_tensors") is not None
-        or getattr(model, "embed_tokens", None) is not None
+        or model.embed_tokens is not None
         or hidden.dim() != 2
     ):
         bed.count(NAME, "stock:call form")
@@ -542,32 +361,128 @@ def draft_forward(original, model, *args, **kwargs):
     m = hidden.shape[0]
     use_gemv = _gemv_eligible(model, m) and _gemv_ready(m, hidden.device)
     bed.count(NAME, f"fused:rows={m}:tp={comm.world_size}:gemv={int(use_gemv)}")
-    with torch.no_grad():
-        return _fused_forward(
-            model,
-            bound["positions"],
-            hidden,
-            bound["forward_batch"],
-            comm,
-            use_gemv,
+    layers = list(model.layers)
+    token = _ENGAGED.set(
+        _Engaged(
+            layers=frozenset(id(ly) for ly in layers),
+            convs=frozenset(
+                id(c) for ly in layers for c in (ly.attention_conv, ly.mlp_conv)
+            ),
+            mlps=frozenset(id(ly.mlp) for ly in layers),
+            comm=comm,
+            use_gemv=use_gemv,
         )
+    )
+    try:
+        return original(model, *args, **kwargs)
+    finally:
+        _ENGAGED.reset(token)
+
+
+def _engaged_for(layer):
+    e = _ENGAGED.get()
+    return e if e is not None and id(layer) in e.layers else None
+
+
+def defer_boundary_reduce(original, layer, hidden_states):
+    """AROUND DFlashDecoderLayer.defer_boundary_reduce: a served layer leaves both all-reduces to its boundaries."""
+    if _engaged_for(layer) is not None:
+        return True
+    return original(layer, hidden_states)
+
+
+def _coef_view(kern: torch.Tensor):
+    """(base tensor, element offset, row stride) of the output-side coefficient view ``prepare`` returns."""
+    base = kern._base if kern._base is not None else kern
+    if (
+        not base.is_contiguous()
+        or kern.dim() != 3
+        or kern.stride(2) != 1
+        or kern.stride(1) != kern.shape[2]
+    ):
+        return None
+    return base, kern.storage_offset() - base.storage_offset(), kern.stride(0)
+
+
+def sublayer_boundary(original, layer, partial, *, boundary, residual, norm):
+    """AROUND DFlashDecoderLayer.sublayer_boundary: a served layer's deferred boundary in one kernel (the all-reduce,
+    the output convolution, the residual add and the norm); the norm updates ``residual`` in place, as the stock fused
+    add + RMSNorm does."""
+    e = _engaged_for(layer)
+    if e is None or boundary.pending_reduce is None:
+        return original(layer, partial, boundary=boundary, residual=residual, norm=norm)
+    from .ops import draft_ar_norm as op
+
+    coef = _coef_view(boundary.coefficients)
+    if coef is None:
+        # Not the in-place layout the boundary kernel reads (e.g. not a view of one contiguous projection output):
+        # read a contiguous copy of the same values instead.
+        bed.count(NAME, "coefficients copied")
+        kern = boundary.coefficients
+        flat = kern.reshape(-1, kern.shape[-2], kern.shape[-1]).contiguous()
+        coef = (flat, 0, flat.stride(0))
+    base, off, stride = coef
+    out = op.run(
+        e.comm,
+        partial,
+        base,
+        off,
+        stride,
+        boundary.conv.base_kernel[1],
+        residual,
+        norm.weight,
+        norm.variance_epsilon,
+    )
+    return out, residual
+
+
+def conv_prepare(original, conv, hidden_states):
+    """AROUND DFlashGroupedConv.prepare: the coefficient projection and the input-side convolution in one GEMV; the
+    output-side coefficients are returned as the same view of the projection the stock prepare returns."""
+    e = _ENGAGED.get()
+    if e is None or not e.use_gemv or id(conv) not in e.convs:
+        return original(conv, hidden_states)
+    from .ops import draft_gemv
+
+    h_conv, coef = draft_gemv.conv_in(
+        hidden_states, conv.kernel_projection.weight, conv.base_kernel[0]
+    )
+    m = hidden_states.shape[0]
+    return h_conv, coef.view(m, 2, conv.taps, conv.num_groups)[:, 1]
+
+
+def gate_up_act(original, mlp, x):
+    """AROUND DFlashMLP.gate_up_act: the merged gate/up projection and SiLU-and-multiply in one GEMV."""
+    e = _ENGAGED.get()
+    if e is None or not e.use_gemv or id(mlp) not in e.mlps:
+        return original(mlp, x)
+    from .ops import draft_gemv
+
+    return draft_gemv.swiglu(x, mlp.gate_up_proj.weight)
+
+
+_HOOKS = (
+    (TARGET, draft_forward),
+    (_DM + "DFlashDecoderLayer.defer_boundary_reduce", defer_boundary_reduce),
+    (_DM + "DFlashDecoderLayer.sublayer_boundary", sublayer_boundary),
+    (_DM + "DFlashGroupedConv.prepare", conv_prepare),
+    (_DM + "DFlashMLP.gate_up_act", gate_up_act),
+)
 
 
 def register() -> bool:
-    """The hook registers wherever the SGLang sources match the pins; returns False: nothing runs before the flag's
+    """Register the hooks (they pass through while the slot is off); returns False: nothing runs before the flag's
     build decides."""
     global HOOK_REFUSAL
-    ok, why = pins_match()
-    if not ok:
-        HOOK_REFUSAL = why
-        return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    def hook(original, *args, **kwargs):
-        if not args or not _on():
-            return original(*args, **kwargs)
-        return draft_forward(original, *args, **kwargs)
+    for target, fn in _HOOKS:
 
-    HookRegistry.register(TARGET, hook, HookType.AROUND)
+        def hook(original, *args, _name=fn.__name__, **kwargs):
+            if not args or not _on():
+                return original(*args, **kwargs)
+            return globals()[_name](original, *args, **kwargs)
+
+        HookRegistry.register(target, hook, HookType.AROUND)
     HOOK_REFUSAL = ""
     return False

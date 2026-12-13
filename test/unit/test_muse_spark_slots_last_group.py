@@ -288,25 +288,34 @@ def test_draft_kv_append_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import draft_kv_append as dka
 
     seen = _registry(monkeypatch)
-    monkeypatch.setattr(dka, "pins_match", lambda: (True, ""))
     assert dka.register() is False and dka.HOOK_REFUSAL == ""
+    assert set(seen) == {dka.TARGET, dka.TARGET_LOAD}
     (hook,) = seen[dka.TARGET]
     ran = []
-    monkeypatch.setattr(dka, "append_fused", lambda original, w, **k: ran.append(1))
+    monkeypatch.setattr(dka, "store_all", lambda original, w, **k: ran.append(1))
     calls = []
-    hook(lambda *a, **k: calls.append("stock"), "worker")
+    hook(lambda *a, **k: calls.append("stock"), "worker", layer_kv=[])
     gate.activate({"draft_kv_append"})
-    hook(lambda *a, **k: calls.append("stock"), "worker")
+    hook(lambda *a, **k: calls.append("stock"), "worker", layer_kv=[])
     gate.activate(set())
-    hook(lambda *a, **k: calls.append("stock"), "worker")
+    hook(lambda *a, **k: calls.append("stock"), "worker", layer_kv=[])
     assert calls == ["stock", "stock"] and ran == [1]
 
 
-def test_draft_kv_append_says_why_it_did_not_register(monkeypatch):
+def test_draft_kv_append_builds_its_kernel_when_the_draft_loads(monkeypatch):
+    """The kernel is built at load (after the draft model's weights), never at the first append."""
     from sgl_nvidia_mega.muse_spark.components import draft_kv_append as dka
 
-    monkeypatch.setattr(dka, "pins_match", lambda: (False, "pin x moved"))
-    assert dka.register() is False and dka.HOOK_REFUSAL == "pin x moved"
+    seen = _registry(monkeypatch)
+    dka.register()
+    (after,) = seen[dka.TARGET_LOAD]
+    built = []
+    monkeypatch.setattr(dka, "module", lambda pdl: built.append(pdl))
+    monkeypatch.setattr(dka, "_use_pdl", lambda: False)
+    assert after("result", "draft model") == "result" and built == []
+    gate.activate({"draft_kv_append"})
+    assert after("result", "draft model") == "result" and built == [False]
+    gate.activate(set())
 
 
 def _plugin_hooks(monkeypatch, name):
@@ -334,18 +343,22 @@ def test_minlat_hooks_pass_through_until_the_slot_runs(monkeypatch):
 
 
 def test_mintail4_hooks_pass_through_until_the_slot_runs(monkeypatch):
+    import torch
+
     from sgl_nvidia_mega.muse_spark.sm103.msfp.mintail4 import mintail4_plugin as mt4
 
     seen = _plugin_hooks(monkeypatch, "mintail4")
-    assert len(seen) == 3
-    assert (
-        mt4._lmh_around(lambda *a, **k: "stock", "lp", "hidden", "lm_head", None)
-        == "stock"
-    )
-    assert mt4._fbg_around(lambda *a, **k: "graph") == "graph"
+    assert len(seen) == 1
+    h = torch.zeros(1, 8, dtype=torch.bfloat16)
+    w = torch.zeros(16, 8, dtype=torch.bfloat16)
+    for out_dtype in (None, torch.float32):
+        call = dict(hidden_states=h, weight=w, out_dtype=out_dtype, out=None)
+        assert mt4._lmh_around(lambda *a, **k: "stock", "lp", **call) == "stock"
     assert msfp.slot_on("mintail4") is False
     gate.activate({"mintail4"})
     assert msfp.slot_on("mintail4") is True
+    # a host tensor never takes the CUDA kernels
+    assert mt4._lmh_around(lambda *a, **k: "stock", "lp", **call) == "stock"
 
 
 def test_draft5_hooks_pass_through_until_the_slot_runs(monkeypatch):
@@ -353,11 +366,37 @@ def test_draft5_hooks_pass_through_until_the_slot_runs(monkeypatch):
 
     seen = _plugin_hooks(monkeypatch, "draft5")
     assert len(seen) == 2
-    assert d5._fe_around(lambda *a, **k: "stock", object(), "q") == "stock"
-    assert d5._load_after("loaded", object()) == "loaded"
+    # the slot off: SGLang's own answer (None: store and attend as stock) and no kernel load
+    stock = d5._fused_around(
+        lambda *a, **k: None,
+        object(),
+        q="q",
+        k="k",
+        v="v",
+        layer=object(),
+        forward_batch=object(),
+    )
+    assert stock is None
+    assert d5._post_load_after("loaded", object()) == "loaded"
     assert msfp.slot_on("draft5") is False
     gate.activate({"draft5"})
     assert msfp.slot_on("draft5") is True
+
+
+def test_draft3_and_draft6_hooks_pass_through_until_the_slot_runs(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.draft3.draft3_plugin import hooks as d3
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.draft6.draft6_plugin import hooks as d6
+
+    assert len(_plugin_hooks(monkeypatch, "draft3")) == 4
+    assert len(_plugin_hooks(monkeypatch, "draft6")) == 4
+    stock = lambda *a, **k: "stock"  # noqa: E731
+    assert d3._gate_up_act_around(stock, object(), "x") == "stock"
+    assert d3._post_load_after("loaded", object()) == "loaded"
+    assert d6._trigger_around(lambda *a: False, object(), object(), "x") is False
+    assert d6._defers_output_around(lambda *a: False, object(), "h") is False
+    assert d6._fan_around(stock, object(), "h", "c", "r", object()) == "stock"
+    assert d6._post_load_after("loaded", object()) == "loaded"
+    assert not msfp.slot_on("draft3") and not msfp.slot_on("draft6")
 
 
 # ---- the bounds the other groups share with this one ----

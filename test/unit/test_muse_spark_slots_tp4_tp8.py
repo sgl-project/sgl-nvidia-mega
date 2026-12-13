@@ -249,38 +249,39 @@ def test_ctx_proj_prefill_hooks_register_without_the_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as cpp
 
     seen = _registry(monkeypatch)
-    monkeypatch.setattr(cpp, "pins_match", lambda: (True, ""))
     assert cpp.register() is False and cpp.HOOK_REFUSAL == ""
-    assert set(seen) == {
-        cpp.TARGET_INIT,
-        cpp.TARGET_FWD,
-        cpp.TARGET_GATHER,
-        cpp.TARGET_PROJ,
-    }
-    (fwd,) = seen[cpp.TARGET_FWD]
+    assert set(seen) == {cpp.TARGET_GATHER, cpp.TARGET_PROJ}
+    (gather,) = seen[cpp.TARGET_GATHER]
+    monkeypatch.setitem(cpp._state, "worker", None)
     calls = []
-    fwd(lambda *a, **k: calls.append("stock"), "worker", "batch")
-    assert calls == ["stock"]
+    gather(lambda *a, **k: calls.append("stock"), "model", "taps", num_tokens=8)
+    gate.activate({"ctx_proj_prefill_shard"})
+    # no worker has projected yet in this process: the extend exit runs stock
+    gather(lambda *a, **k: calls.append("stock"), "model", "taps", num_tokens=8)
+    gate.activate(set())
+    assert calls == ["stock", "stock"]
 
 
 def test_ctx_proj_overlap_hooks_register_without_the_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import ctx_proj_overlap as cpo
 
     seen = _registry(monkeypatch)
-    monkeypatch.setattr(cpo, "pins_match", lambda: (True, ""))
-    monkeypatch.setattr(cpo.bed, "pinned", lambda rel, sha: True)
-    monkeypatch.setitem(cpo._state_kv, "hooked", False)
-    monkeypatch.setitem(cpo._state_kv, "on", False)
     assert cpo.register() is False and cpo.HOOK_REFUSAL == ""
-    assert cpo.TARGET_KV in seen and cpo._state_kv["hooked"]
-    assert not cpo._side_kv_on()
-    gate.activate({"ctx_proj_overlap"})
-    assert cpo._side_kv_on()
-    gate.activate(set())
-    (fwd,) = seen[cpo.TARGET_FWD]
+    assert set(seen) == {
+        cpo.TARGET_VERIFY,
+        cpo.TARGET_PROJ,
+        cpo.TARGET_KV,
+        cpo.TARGET_LOAD,
+    }
     launched = []
     monkeypatch.setattr(cpo, "launch", lambda *a, **k: launched.append(1))
-    assert fwd(lambda *a, **k: "out", "worker", is_verify=True) == "out"
+    (verify,) = seen[cpo.TARGET_VERIFY]
+    kw = {"hidden_states": "hidden", "can_run_cuda_graph": True}
+    assert verify(lambda *a, **k: "out", "worker", **kw) == "out"
+    (proj,) = seen[cpo.TARGET_PROJ]
+    assert proj(lambda *a, **k: "stock", "worker", "hidden") == "stock"
+    (load,) = seen[cpo.TARGET_LOAD]
+    assert load("result", "draft model") == "result"
     assert launched == []
 
 

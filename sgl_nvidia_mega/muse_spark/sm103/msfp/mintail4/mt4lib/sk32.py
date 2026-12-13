@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """FP32-output variant of flashinfer's sm100 cluster split-K BF16 GEMM (dense_bf16_gemm_sm100_splitk).
 
 The kernel is generic in its output dtype (epilogue c_dtype = mC.element_type; partials and the DSMEM reduction are

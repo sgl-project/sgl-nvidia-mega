@@ -8,12 +8,12 @@ At every row count M the tactic table covers (tables.py), the drafter runs:
   conv      DFlashGroupedConv.prepare: TRT conv_coef_gemm, the kernel_projection GEMM with the input-side convolution in
             its epilogue ("sgl" arithmetic = bitwise SGLang's Triton dflash_grouped_conv of the BF16 coefficients;
             side-1 coefficients stored as the GEMM output).
-  gate_up   DFlashMLP.forward: TRT gate_up_silu_gemm, the gate_up GEMM with SiLU-and-mul in its epilogue ("sgl"
-            arithmetic = bitwise the served JIT SiluAndMul of the BF16 GEMM output), then down_proj.
+  gate_up   DFlashMLP.gate_up_act: TRT gate_up_silu_gemm, the gate_up GEMM with SiLU-and-mul in its epilogue ("sgl"
+            arithmetic = bitwise the served JIT SiluAndMul of the BF16 GEMM output); SGLang's down_proj follows.
 Any other M, input layout or module runs stock. The fused kernels read interleaved copies of the kernel_projection
-side-0 and gate_up weights made at load (the stock weights stay untouched for every other consumer).
-Every tabled kernel is compiled at load (eager, zeros), so no capture meets a cold kernel; a tabled call first seen
-inside a capture with no compiled kernel runs stock.
+side-0 and gate_up weights made when the draft's weights load (DFlashDraftModel.post_load_weights; the stock weights
+stay untouched for every other consumer). Every tabled kernel is compiled there (eager, zeros); a row whose kernel did
+not compile runs stock, so no step compiles.
 Slot ``draft3`` (``msfp.slot_on``): the hooks register on every GB300 and pass through unless the slot runs (its rule:
 ``runtime/slots.py``).
 Numerics: the GEMMs are FP32 accumulation of exact K slices + fixed-order DSMEM reduce + one BF16 rounding (same class
@@ -23,13 +23,29 @@ as the served split-K rows); the conv / SiLU epilogues are bitwise the served ke
 from __future__ import annotations
 
 import logging
+import weakref
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "srt/layers/activation.py": ("SiluAndMul",),
+    "srt/layers/linear.py": ("LinearBase",),
+    "srt/layers/quantization/unquant.py": ("UnquantizedLinearMethod", "apply"),
     "srt/models/dflash.py": (
+        "DFlashDraftModel",
         "DFlashGroupedConv",
         "DFlashMLP",
+        "act_fn",
+        "base_kernel",
+        "block_size",
+        "fused",
+        "gate_up_act",
+        "gate_up_proj",
+        "group_size",
+        "kernel_projection",
+        "num_groups",
+        "post_load_weights",
+        "prepare",
+        "taps",
     ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
@@ -53,6 +69,10 @@ class _S:
     compiled = set()
     bad = set()  # tabled rows whose precompile failed: always stock
     logged = set()
+    # This plugin's per-module state, kept off SGLang's modules: linear -> its op name in OPN; conv / MLP -> the
+    # interleaved weight copies (and the conv's BF16 side-0 base kernel)
+    ops = weakref.WeakKeyDictionary()
+    d3 = weakref.WeakKeyDictionary()
 
 
 def _log_once(key, msg, *a):
@@ -72,24 +92,16 @@ def _ok_x(x):
 
 
 def _ready(key):
-    import torch
-
     if key in _S.compiled:
         return True
-    if key in _S.bad:
-        return False
-    if torch.cuda.is_current_stream_capturing():
-        _log_once(
-            ("nocomp",) + key,
-            "%s M %d tactic %s first seen inside graph capture, no compiled kernel, stock path",
-            key[0],
-            key[1],
-            key[2],
-        )
-        return False
-    _S.compiled.add(key)  # this eager call compiles it
-    _log_once(("comp",) + key, "%s M %d compiled %s", key[0], key[1], key[2])
-    return True
+    _log_once(
+        ("nocomp",) + key,
+        "%s M %d tactic %s not compiled at load, stock path",
+        key[0],
+        key[1],
+        key[2],
+    )
+    return False
 
 
 def _engaged(key):
@@ -107,7 +119,7 @@ def _engaged(key):
 
 # ---------------- linear apply (pins) ----------------
 def _apply_around(original, self_, layer, x, bias=None, *args, **kwargs):
-    op = getattr(layer, "_d3_op", None)
+    op = _S.ops.get(layer)
     if op is None or bias is not None or args or kwargs or not _on():
         return original(self_, layer, x, bias, *args, **kwargs)
     from . import kern, tables
@@ -126,7 +138,7 @@ def _apply_around(original, self_, layer, x, bias=None, *args, **kwargs):
 
 # ---------------- grouped conv prepare (conv_coef) ----------------
 def _prepare_around(original, self_, hidden_states):
-    d3 = getattr(self_, "_d3", None)
+    d3 = _S.d3.get(self_)
     if d3 is None or hidden_states.dim() != 2 or not _on():
         return original(self_, hidden_states)
     from . import kern, tables
@@ -144,10 +156,12 @@ def _prepare_around(original, self_, hidden_states):
     return original(self_, hidden_states)
 
 
-# ---------------- MLP forward (gate_up_silu) ----------------
-def _mlp_around(original, self_, x):
-    d3 = getattr(self_, "_d3", None)
-    if d3 is None or x.dim() != 2 or not _on():
+# ---------------- MLP gate_up + activation (gate_up_silu) ----------------
+def _gate_up_act_around(original, self_, x):
+    if not _on():
+        return original(self_, x)
+    d3 = _S.d3.get(self_)
+    if d3 is None or x.dim() != 2:
         return original(self_, x)
     from . import kern, tables
 
@@ -157,9 +171,7 @@ def _mlp_around(original, self_, x):
         key = ("gus", m, tuple(t))
         if _ready(key):
             _engaged(key)
-            a = kern.gate_up_silu(x, d3["w_i"], t, "sgl")
-            y, _ = self_.down_proj(a)
-            return y
+            return kern.gate_up_silu(x, d3["w_i"], t, "sgl")
     return original(self_, x)
 
 
@@ -168,6 +180,7 @@ def _prep_model(model):
     import sglang.srt.models.dflash as D
     import torch
     from sglang.srt.layers.activation import SiluAndMul
+    from sglang.srt.layers.linear import LinearBase
 
     from . import kern
 
@@ -175,13 +188,14 @@ def _prep_model(model):
     extra = 0
     for name, mod in model.named_modules():
         leaf = name.rsplit(".", 1)[-1]
+        weight = mod.weight if isinstance(mod, LinearBase) else None
         if (
             leaf in OPN
-            and hasattr(mod, "weight")
-            and getattr(mod.weight, "dtype", None) == torch.bfloat16
-            and mod.weight.dim() == 2
+            and weight is not None
+            and weight.dtype == torch.bfloat16
+            and weight.dim() == 2
         ):
-            mod._d3_op = OPN[leaf]
+            _S.ops[mod] = OPN[leaf]
             n["lin"] += 1
         if isinstance(mod, D.DFlashGroupedConv) and not mod.fused:
             w = mod.kernel_projection.weight
@@ -204,18 +218,16 @@ def _prep_model(model):
             with torch.no_grad():
                 w_i = kern.interleave_kp(w.data)
                 extra += w_i.numel() * 2
-            mod._d3 = {"w_i": w_i, "base0": base0}
+            _S.d3[mod] = {"w_i": w_i, "base0": base0}
             n["conv"] += 1
-        if isinstance(mod, D.DFlashMLP) and isinstance(
-            getattr(mod, "act_fn", None), SiluAndMul
-        ):
+        if isinstance(mod, D.DFlashMLP) and isinstance(mod.act_fn, SiluAndMul):
             w = mod.gate_up_proj.weight
             if w.dtype != torch.bfloat16 or w.dim() != 2:
                 continue
             with torch.no_grad():
                 w_i = kern.interleave_gu(w.data)
                 extra += w_i.numel() * 2
-            mod._d3 = {"w_i": w_i}
+            _S.d3[mod] = {"w_i": w_i}
             n["mlp"] += 1
     torch.cuda.synchronize()
     logger.warning(
@@ -237,16 +249,12 @@ def _precompile(model):
     from . import kern, tables
 
     convs = [
-        m
-        for m in model.modules()
-        if isinstance(m, D.DFlashGroupedConv) and hasattr(m, "_d3")
+        m for m in model.modules() if isinstance(m, D.DFlashGroupedConv) and m in _S.d3
     ]
-    mlps = [
-        m for m in model.modules() if isinstance(m, D.DFlashMLP) and hasattr(m, "_d3")
-    ]
+    mlps = [m for m in model.modules() if isinstance(m, D.DFlashMLP) and m in _S.d3]
     lins = {}
     for m in model.modules():
-        op = getattr(m, "_d3_op", None)
+        op = _S.ops.get(m)
         if op is not None and op not in lins:
             lins[op] = m.weight
     dev = torch.cuda.current_device()
@@ -265,10 +273,10 @@ def _precompile(model):
                 c = convs[0]
                 kern.conv_coef(
                     torch.zeros(
-                        mm, c._d3["w_i"].shape[1], dtype=torch.bfloat16, device=dev
+                        mm, _S.d3[c]["w_i"].shape[1], dtype=torch.bfloat16, device=dev
                     ),
-                    c._d3["w_i"],
-                    c._d3["base0"],
+                    _S.d3[c]["w_i"],
+                    _S.d3[c]["base0"],
                     c.block_size,
                     t,
                     "sgl",
@@ -277,9 +285,9 @@ def _precompile(model):
                 g = mlps[0]
                 kern.gate_up_silu(
                     torch.zeros(
-                        mm, g._d3["w_i"].shape[1], dtype=torch.bfloat16, device=dev
+                        mm, _S.d3[g]["w_i"].shape[1], dtype=torch.bfloat16, device=dev
                     ),
-                    g._d3["w_i"],
+                    _S.d3[g]["w_i"],
                     t,
                     "sgl",
                 )
@@ -300,19 +308,15 @@ def _precompile(model):
     logger.warning("d3 %s: precompiled %d tabled kernels", VERSION, done)
 
 
-def _load_after(result, self_, *args, **kwargs):
-    try:
-        model = getattr(self_, "model", None)
-        if (
-            model is not None
-            and getattr(self_, "is_draft_worker", False)
-            and type(model).__name__.find("DFlash") >= 0
-            and _on()
-        ):
+def _post_load_after(result, model, *args, **kwargs):
+    """After every DFlash draft weight load (a loader may load twice: placeholder values, then the checkpoint), so the
+    interleaved copies are rebuilt from the weights just loaded; kernels already compiled are not compiled again."""
+    if _on():
+        try:
             _prep_model(model)
-    except Exception:  # noqa: BLE001
-        logger.exception("d3: drafter prep failed")
-        raise
+        except Exception:  # noqa: BLE001
+            logger.exception("d3: drafter prep failed")
+            raise
     return result
 
 
@@ -332,11 +336,13 @@ def register():
         HookType.AROUND,
     )
     HookRegistry.register(
-        "sglang.srt.models.dflash.DFlashMLP.forward", _mlp_around, HookType.AROUND
+        "sglang.srt.models.dflash.DFlashMLP.gate_up_act",
+        _gate_up_act_around,
+        HookType.AROUND,
     )
     HookRegistry.register(
-        "sglang.srt.model_executor.model_runner.ModelRunner.load_model",
-        _load_after,
+        "sglang.srt.models.dflash.DFlashDraftModel.post_load_weights",
+        _post_load_after,
         HookType.AFTER,
     )
     logger.warning(

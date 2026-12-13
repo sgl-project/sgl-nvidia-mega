@@ -121,7 +121,7 @@ class OnBatchSplitK(tuple):
 
     __slots__ = ()
 
-    def __new__(cls, *fields: int) -> "OnBatchSplitK":
+    def __new__(cls, *fields: int) -> OnBatchSplitK:
         return super().__new__(cls, fields)
 
     def __repr__(self) -> str:
@@ -215,7 +215,9 @@ def device_capability() -> tuple[int, int]:
     global _DEVICE_CAPABILITY
     if _DEVICE_CAPABILITY is None:
         _DEVICE_CAPABILITY = (
-            tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else (10, 3)
+            tuple(torch.cuda.get_device_capability())
+            if torch.cuda.is_available()
+            else (10, 3)
         )
     return _DEVICE_CAPABILITY
 
@@ -249,7 +251,9 @@ def tactic_for(m: int, k: int, n: int, tactics: dict | None = None):
 
 
 @functools.lru_cache(maxsize=None)
-def tactic_error(m: int, k: int, n: int, tactic: tuple[int, int, int, int]) -> str | None:
+def tactic_error(
+    m: int, k: int, n: int, tactic: tuple[int, int, int, int]
+) -> str | None:
     """Why the split-K kernel cannot run ``tactic`` on ``x [m, k] @ weight [n, k].T``, or None.
 
     flashinfer's own validation (``validate_tactic``: shared memory, K divisibility, tile
@@ -290,7 +294,9 @@ def batch_splitk_tactic_error(
     return None
 
 
-def refused_rows(tp_size: int = 8, capability: tuple[int, int] | None = None) -> list[str]:
+def refused_rows(
+    tp_size: int = 8, capability: tuple[int, int] | None = None
+) -> list[str]:
     """The rows of the ``splitk_tactics(tp_size, capability)`` table the kernel refuses
     (``tactic_error``), one ``"(M, K, N) tactic: reason"`` each; empty when every row
     validates, and for a table outside ``INSTALL_CHECKED``, whose rows are not checked.
@@ -382,12 +388,21 @@ class FixedLowMGemm(OpWrapper):
             from . import batch_splitk_gemm as _bsk
 
             return _bsk.run(
-                x.detach(), weight.detach(), out, _bsk.BatchSplitKTactic(*tactic), enable_pdl
+                x.detach(),
+                weight.detach(),
+                out,
+                _bsk.BatchSplitKTactic(*tactic),
+                enable_pdl,
             )
         # DLPack refuses tensors that require grad; a trainable nn.Linear
         # weight still does under inference mode.
         return run_splitk_dense(
-            x.detach(), weight.detach().t(), None, out, enable_pdl, SplitKTactic(*tactic)
+            x.detach(),
+            weight.detach().t(),
+            None,
+            out,
+            enable_pdl,
+            SplitKTactic(*tactic),
         )
 
     def reference(

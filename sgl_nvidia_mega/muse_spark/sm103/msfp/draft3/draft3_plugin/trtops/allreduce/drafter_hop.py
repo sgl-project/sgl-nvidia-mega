@@ -123,8 +123,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 
 from .._op import Arch, OpWrapper
-from .._trtstub import logger
-from .._trtstub import Mapping
+from .._trtstub import Mapping, logger
 
 #: The kernels launch with programmatic dependent launch: ``TRTLLM_ENABLE_PDL`` on is a
 #: precondition of every composition that builds them.
@@ -185,7 +184,9 @@ def wide_served_rows(capability: Optional[Tuple[int, int]] = None) -> int:
     Raises:
         ValueError: on a device ``WIDE_SERVED_ROWS_BY_SM`` does not list.
     """
-    key = tuple(torch.cuda.get_device_capability() if capability is None else capability)
+    key = tuple(
+        torch.cuda.get_device_capability() if capability is None else capability
+    )
     rows = WIDE_SERVED_ROWS_BY_SM.get(key)
     if rows is None:
         raise ValueError(
@@ -268,7 +269,8 @@ if HAS_CUTE_DSL:
 
     def _split_words(result, loc, ip):
         return tuple(
-            Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4)
+            Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+            for i in range(4)
         )
 
     # ---- global memory (every access is a side-effecting asm statement, so none
@@ -435,7 +437,10 @@ if HAS_CUTE_DSL:
     def _round_bf16(a, *, loc=None, ip=None):
         """``a`` rounded to BF16 (nearest even) and widened back, exactly."""
         return _f32_asm(
-            "{\n.reg .b16 r;\ncvt.rn.bf16.f32 r, $1;\ncvt.f32.bf16 $0, r;\n}", (a,), loc, ip
+            "{\n.reg .b16 r;\ncvt.rn.bf16.f32 r, $1;\ncvt.f32.bf16 $0, r;\n}",
+            (a,),
+            loc,
+            ip,
         )
 
     @dsl_user_op
@@ -629,12 +634,18 @@ if HAS_CUTE_DSL:
             h_local = smem.allocate_tensor(
                 Float32, cute.make_layout((OWNERS * OWNER_STRIDE,)), byte_alignment=16
             )
-            chains = smem.allocate_tensor(Float32, cute.make_layout((OWNERS,)), byte_alignment=16)
+            chains = smem.allocate_tensor(
+                Float32, cute.make_layout((OWNERS,)), byte_alignment=16
+            )
             all_chains = smem.allocate_tensor(
                 Float32, cute.make_layout((THREADS,)), byte_alignment=16
             )
-            sums = smem.allocate_tensor(Float32, cute.make_layout((WARPS,)), byte_alignment=16)
-            bars = smem.allocate_tensor(cutlass.Uint64, cute.make_layout((1,)), byte_alignment=8)
+            sums = smem.allocate_tensor(
+                Float32, cute.make_layout((WARPS,)), byte_alignment=16
+            )
+            bars = smem.allocate_tensor(
+                cutlass.Uint64, cute.make_layout((1,)), byte_alignment=8
+            )
             # A dry launch only makes the driver load the module.
             if dry == 0:
                 if tid == 0:
@@ -717,8 +728,12 @@ if HAS_CUTE_DSL:
                 # Poll rows t (slots 0..ranks-1) and t - 1 (slots ranks..2 ranks-1)
                 # of every source slot this rank does not hold itself.
                 receive_row = receive + slot_offset
-                values = cute.make_rmem_tensor(cute.make_layout((2 * self.ranks, 4)), Uint32)
-                enabled = cute.make_rmem_tensor(cute.make_layout((2 * self.ranks,)), Uint32)
+                values = cute.make_rmem_tensor(
+                    cute.make_layout((2 * self.ranks, 4)), Uint32
+                )
+                enabled = cute.make_rmem_tensor(
+                    cute.make_layout((2 * self.ranks,)), Uint32
+                )
                 stale = Uint32(0)
                 for half in cutlass.range_constexpr(2):
                     for p in cutlass.range_constexpr(self.ranks):
@@ -752,7 +767,9 @@ if HAS_CUTE_DSL:
                         for p in cutlass.range_constexpr(self.ranks):
                             slot = half * self.ranks + p
                             v0, v1, v2, v3 = _poll_x4(
-                                receive_row + Int64(p) * self.slab_bytes - half * ROW_BYTES,
+                                receive_row
+                                + Int64(p) * self.slab_bytes
+                                - half * ROW_BYTES,
                                 (polled >> Uint32(slot)) & Uint32(1),
                                 values[slot, 0],
                                 values[slot, 1],
@@ -774,7 +791,12 @@ if HAS_CUTE_DSL:
                         )
                     if cutlass.const_expr(self.timeout_ns > 0):
                         elapsed = _globaltimer() - start
-                        _trap_if(Uint32((stale != Uint32(0)) & (elapsed > Int64(self.timeout_ns))))
+                        _trap_if(
+                            Uint32(
+                                (stale != Uint32(0))
+                                & (elapsed > Int64(self.timeout_ns))
+                            )
+                        )
                 # Early trigger: past the last transport access.
                 if cutlass.const_expr(self.pdl and self.early_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
@@ -844,14 +866,20 @@ if HAS_CUTE_DSL:
                     row_sum = sums[lane]
                 for i in cutlass.range_constexpr(5):
                     row_sum = _add_rn(row_sum, _shfl_bfly(row_sum, Uint32(1 << i)))
-                rms_rcp = _rsqrt_ftz(_fma_rn(row_sum, Float32(1.0 / HIDDEN), Float32(self.eps)))
+                rms_rcp = _rsqrt_ftz(
+                    _fma_rn(row_sum, Float32(1.0 / HIDDEN), Float32(self.eps))
+                )
 
                 updated = []
                 normed = []
                 for k in cutlass.range_constexpr(4):
                     lo_w, hi_w = _unpack_bf16x2(w[k])
-                    lo = _mul_rn(_add_rn(lo_w, Float32(0.0)), _mul_rn(x[2 * k], rms_rcp))
-                    hi = _mul_rn(_add_rn(hi_w, Float32(0.0)), _mul_rn(x[2 * k + 1], rms_rcp))
+                    lo = _mul_rn(
+                        _add_rn(lo_w, Float32(0.0)), _mul_rn(x[2 * k], rms_rcp)
+                    )
+                    hi = _mul_rn(
+                        _add_rn(hi_w, Float32(0.0)), _mul_rn(x[2 * k + 1], rms_rcp)
+                    )
                     normed.append(_pack_bf16x2(lo, hi))
                     updated.append(_pack_bf16x2(x[2 * k], x[2 * k + 1]))
                 _store_x4(residual + row_offset, *updated)
@@ -871,7 +899,9 @@ if HAS_CUTE_DSL:
         max_rows: int = MAX_ROWS,
         timeout_ns: int = 0,
     ):
-        kernel = _DrafterHopKernel(ranks, eps, pdl, early_trigger, direct, max_rows, timeout_ns)
+        kernel = _DrafterHopKernel(
+            ranks, eps, pdl, early_trigger, direct, max_rows, timeout_ns
+        )
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cute.compile(
@@ -950,7 +980,9 @@ class DrafterHopWorkspace:
         self.early_trigger = bool(early_trigger)
         self.direct = bool(direct)
         if self.ranks not in (4, MAX_RANKS):
-            raise ValueError(f"the fused drafter hop serves 4 or 8 ranks, got {self.ranks}")
+            raise ValueError(
+                f"the fused drafter hop serves 4 or 8 ranks, got {self.ranks}"
+            )
         if self.sites < MIN_SITES:
             raise ValueError(f"the fused drafter hop needs at least {MIN_SITES} sites")
         self.max_rows = int(max_rows)
@@ -964,9 +996,13 @@ class DrafterHopWorkspace:
                     "a wide drafter hop workspace publishes through the multicast only"
                 )
             if not MAX_ROWS < self.max_rows <= WIDE_MAX_ROWS:
-                raise ValueError(f"a wide workspace takes {MAX_ROWS + 1}..{WIDE_MAX_ROWS} rows")
+                raise ValueError(
+                    f"a wide workspace takes {MAX_ROWS + 1}..{WIDE_MAX_ROWS} rows"
+                )
             if areas is None:
-                areas = next(a for a in range(MIN_SITES, self.sites + 1) if self.sites % a == 0)
+                areas = next(
+                    a for a in range(MIN_SITES, self.sites + 1) if self.sites % a == 0
+                )
             if areas < MIN_SITES or self.sites % areas:
                 raise ValueError(
                     f"areas must divide the {self.sites} sites and be at least {MIN_SITES}"
@@ -998,7 +1034,9 @@ class DrafterHopWorkspace:
                         f"16-byte aligned tensor on {self.device}"
                     )
             use_fabric = mapping.is_multi_node()
-            self._handle = _make_mnnvl_mcast_buffer(self._comm, size, mapping, use_fabric)
+            self._handle = _make_mnnvl_mcast_buffer(
+                self._comm, size, mapping, use_fabric
+            )
             words = size // 4
             self._uc = self._handle.get_uc_buffer(self.rank, (words,), torch.int32, 0)
             self._mc = self._handle.get_mc_buffer((words,), torch.int32, 0)
@@ -1062,7 +1100,9 @@ class DrafterHopWorkspace:
         if compiled is not None:
             return compiled
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(f"drafter hop variant eps={eps} was not built before graph capture")
+            raise RuntimeError(
+                f"drafter hop variant eps={eps} was not built before graph capture"
+            )
         compiled = _compiled_kernel(
             self.device.index,
             self.ranks,
@@ -1074,7 +1114,9 @@ class DrafterHopWorkspace:
             self.timeout_ns,
         )
         dummy = self._uc_base
-        compiled(*([dummy] * 9), 1, self.rank, 8, 0, 0, 1, self.max_rows, self._stream())
+        compiled(
+            *([dummy] * 9), 1, self.rank, 8, 0, 0, 1, self.max_rows, self._stream()
+        )
         self._kernels[eps] = compiled
         return compiled
 
@@ -1096,7 +1138,9 @@ class DrafterHopWorkspace:
         reads it from every rank's receive area.
         """
         if not self.direct or self.wide:
-            raise RuntimeError("direct_output is only for a direct (poll-only) workspace")
+            raise RuntimeError(
+                "direct_output is only for a direct (poll-only) workspace"
+            )
         start = (site % self.sites) * AREA_BYTES + self.rank * SLAB_BYTES
         flat = self._mc.view(torch.bfloat16)
         return flat[start // 2 : start // 2 + rows * HIDDEN].view(rows, HIDDEN)
@@ -1128,7 +1172,9 @@ class DrafterHopWorkspace:
         # first site of a forward (the last forward that ran may not be the last one issued
         # here: a capture that failed, a graph replayed after eager forwards), else the
         # previous call's (wide areas only).
-        reset_rows = self.max_rows if site % self.sites == 0 else max(rows, self._last_rows)
+        reset_rows = (
+            self.max_rows if site % self.sites == 0 else max(rows, self._last_rows)
+        )
         compiled(
             0 if partial is None else partial.data_ptr(),
             residual.data_ptr(),
@@ -1191,7 +1237,8 @@ def hop_layout_ok(
     """Whether the kernel's 16-byte vector map and scalar coefficient loads read these as they are."""
     vectors = [residual, base, weight] + ([] if partial is None else [partial])
     return (
-        all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in vectors) and delta.stride(-1) == 1
+        all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in vectors)
+        and delta.stride(-1) == 1
     )
 
 
@@ -1252,10 +1299,17 @@ class DrafterHop(OpWrapper):
             )
         if (partial is None) != workspace.direct or (
             partial is not None
-            and (tuple(partial.shape) != tuple(residual.shape) or partial.dtype != torch.bfloat16)
+            and (
+                tuple(partial.shape) != tuple(residual.shape)
+                or partial.dtype != torch.bfloat16
+            )
         ):
-            raise ValueError("drafter_hop: partial must be given unless the workspace is direct")
-        return workspace.launch(site, partial, residual, delta, base, weight, eps, block_size)
+            raise ValueError(
+                "drafter_hop: partial must be given unless the workspace is direct"
+            )
+        return workspace.launch(
+            site, partial, residual, delta, base, weight, eps, block_size
+        )
 
     def reference(
         self,
@@ -1281,9 +1335,9 @@ class DrafterHop(OpWrapper):
             summed = summed + part.float()
         x = summed.to(torch.bfloat16).float()
         rows = x.shape[0]
-        coef = (base.float().unsqueeze(0) + delta.float().repeat_interleave(GROUP_SIZE, -1)).to(
-            torch.bfloat16
-        )
+        coef = (
+            base.float().unsqueeze(0) + delta.float().repeat_interleave(GROUP_SIZE, -1)
+        ).to(torch.bfloat16)
         position = torch.arange(rows, device=x.device) % block_size
         acc = (coef[:, 0].float() * x).to(torch.bfloat16).float()
         shifted = torch.zeros_like(x)
@@ -1292,7 +1346,9 @@ class DrafterHop(OpWrapper):
         term = term * (position >= 1).float().unsqueeze(-1)
         acc = (acc + term).to(torch.bfloat16).double()
         s = acc + residual.double()
-        normed = s * torch.rsqrt(s.square().mean(-1, keepdim=True) + eps) * weight.double()
+        normed = (
+            s * torch.rsqrt(s.square().mean(-1, keepdim=True) + eps) * weight.double()
+        )
         return normed.to(torch.bfloat16), s.to(torch.bfloat16)
 
 
