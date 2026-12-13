@@ -15,11 +15,13 @@ becomes
   - other M in _SET (aro.py): 2-shot push reduce-scatter + owner reduce + all-gather on the SAME CustomAllReduceV2 push
     plane and epoch counter as the stock all-reduce, and the stock norm math in the receive tail.
   - M in _WIDE_SET (arow.py): the wide variant of the same push aro, configured per M by _WIDE_CFG.
-Everything else in the layer (attention, MoE, the other collectives) is the served code: the hook only overrides
-o_proj.forward (skip_all_reduce; a per-instance override through ``msfp.instance_hooks``, pushed and popped around the
-call) and the layer's _fused_attn_boundary (an instance data attribute) for the one call, then runs the original
-forward.
-Every variant is compiled at post_load_weights; a variant first needed inside graph capture falls back to stock.
+Everything else in the layer (attention, MoE, the other collectives) is the served code. Three class-level AROUND
+hooks: ``MuseSpark1xDecoderLayer.forward`` arms the layer for the one call (and checks afterwards that the projection
+and the boundary each ran once), ``MuseSpark1xAttention.output_projection`` of the armed layer runs o_proj with
+skip_all_reduce (and output_tensor=P for the NVLS aro), ``FusedPostNormResidualPreNorm.forward`` on the armed layer's
+attention boundary (``_fused_attn_boundary``; any other boundary runs its own) runs the aro instead of SGLang's
+all-reduce + boundary.
+Every variant is compiled at load (``build``); a variant first needed inside graph capture falls back to stock.
 
 Liveness: the NVLS owner / gather polls give up after _TMO_US (captured launches) or _TMO_EAGER_US (eager launches:
 warmup ranks may be skewed by per-rank JIT); a watchdog thread then logs "NVLS LIVENESS TIMEOUT" and exits the process
@@ -30,8 +32,8 @@ cluster kernel, so it differs from served by the stock row-vs-cluster envelope);
 replaces the push 2-shot's rank-order fp32 sum.
 
 Slot ``hop2aro`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300;
-the setup at post_load_weights runs only when the slot runs, and the
-layer hook passes through until that setup succeeded.
+the setup (``build``, at load) runs only when the slot runs, and the layer hook passes through until that setup
+succeeded.
 """
 
 from __future__ import annotations
@@ -39,13 +41,40 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "kernels/arch/__init__.py": ("current_arch",),
+    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py": (
+        "norm_residual_launch_config",
+    ),
     "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
         "CustomAllReduceV2",
+        "workspace_lease",
+        "disabled",
     ),
+    "srt/layers/linear.py": (
+        "forward(skip_all_reduce)",
+        "forward(output_tensor)",
+    ),
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xModel",
+        "MuseSpark1xDecoderLayer",
+        "MuseSpark1xAttention",
+        "output_projection",
+        "layer_idx",
+        "is_moe_layer",
+        "operator_dtype",
+        "self_attn",
+        "o_proj",
+        "_fused_attn_boundary",
+    ),
+    "kernels/ops/layernorm/muse_spark_norm_residual.py": (
+        "FusedPostNormResidualPreNorm",
+        "jit_kernel_kwargs",
+    ),
+    "kernels/fused_op.py": ("BaseFusedOp", "forward"),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
@@ -53,12 +82,16 @@ SGLANG_READS = {
     "srt/runtime_context.py": (
         "get_forward",
         "get_parallel",
+        '"sp_active"',
     ),
+}
+# CustomAllReduceV2.workspace_lease lands with that SGLang change (S10 P54); until then the contract test reports it
+SGLANG_REQUIRES = {
+    "srt/distributed/device_communicators/custom_all_reduce_v2.py:workspace_lease": "sglang S10 P54",
 }
 
 
 logger = logging.getLogger("hop2aro_plugin")
-_HERE = os.path.dirname(os.path.abspath(__file__))
 RELEASE = "hop2aro_a8nv"
 H = 8192
 
@@ -85,21 +118,6 @@ def _on() -> bool:
     return msfp.slot_on("hop2aro")
 
 
-def _pkg_md5():
-    import hashlib
-
-    try:
-        rows = "".join(
-            "%s  ./hop2aro_plugin/%s\n"
-            % (hashlib.md5(open(os.path.join(_HERE, f), "rb").read()).hexdigest(), f)
-            for f in sorted(os.listdir(_HERE))
-            if f.endswith(".py")
-        )
-    except OSError:
-        return "nohash00"
-    return hashlib.md5(rows.encode()).hexdigest()[:8]
-
-
 def _in(M, rr):
     return any(lo <= M <= hi for lo, hi in rr)
 
@@ -111,7 +129,7 @@ class _State:
         self.ws = None  # AroWorkspace on the attn-TP CA v2 lease
         self.ca = None
         self.nsm = 152
-        self.layers = {}  # id(target decoder layer) -> layer idx
+        self.layers = set()  # layer_idx of the target decoder layers
         self.kern = {}  # policy key -> compiled
         self.logged = set()
         self.n = {}
@@ -132,17 +150,31 @@ _S = _State()
 
 def _amod():
     if _S.A is None:
-        if _HERE not in sys.path:
-            sys.path.insert(0, _HERE)
-        import aro  # noqa: E402
-        import aro8  # noqa: E402  (NVLS aro + liveness guard)
-        import arow  # noqa: E402  (wide aro, same aro module instance)
+        from . import (  # aro8: NVLS aro + liveness guard; arow: wide aro (same aro module)
+            aro,
+            aro8,
+            arow,
+        )
 
         _S.N = aro8
-
         _S.A = aro
         _S.W = arow
     return _S.A
+
+
+def _policy(m, num_sm):
+    """(roles, prefetch, min_blocks) of the aro at ``m`` rows: SGLang's norm_residual launch policy for the hidden size
+    (``norm_residual_launch_config``: 256 threads per role, its prefetch choice), one block per SM up to ``num_sm`` rows
+    and two above (without prefetch)."""
+    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+        norm_residual_launch_config,
+    )
+
+    _, threads, prefetch = norm_residual_launch_config(hidden_size=H, num_tokens=m)
+    roles = threads // 256
+    if m <= num_sm:
+        return roles, prefetch, 1
+    return roles, False, 2
 
 
 def _wide_m(M):
@@ -159,7 +191,7 @@ def _wcfg(M):
 def _key(M):
     if _wide_m(M):
         return _wcfg(M)
-    roles, pf, mb = _S.A.policy(M, _S.nsm)
+    roles, pf, mb = _policy(M, _S.nsm)
     return (roles, pf, mb)
 
 
@@ -177,16 +209,21 @@ def _compile(key):
     return _S.kern[key]
 
 
-def _post_load_after(result, self, *args, **kwargs):
-    """MuseSparkTextForCausalLM.post_load_weights AFTER: target layer ids, workspace, precompile."""
+def build(model) -> None:
+    """The setup, at load (after the weights load, before the KV cache is sized): target layers, workspace, precompile;
+    collective over the attention TP group (every rank builds)."""
     if not _on():
-        return result
+        return
     try:
-        _setup(self)
+        _setup(model)
     except Exception:
         logger.exception("hop2aro: setup failed; disabled")
         _S.ok = False
-    return result
+
+
+def _lease(ca):
+    """The CustomAllReduceV2 push-plane lease (assumes S10 P54: ``CustomAllReduceV2.workspace_lease``)."""
+    return ca.workspace_lease
 
 
 def _setup(model):
@@ -195,18 +232,14 @@ def _setup(model):
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.models.muse_spark import MuseSpark1xDecoderLayer, MuseSpark1xModel
     from sglang.srt.runtime_context import get_parallel
 
     A = _amod()
-    inner = getattr(model, "model", model)
-    inner = getattr(inner, "language_model", inner)
-    layers = getattr(inner, "layers", None)
-    if layers is None:
-        raise RuntimeError(
-            "no .model.language_model.layers on %s" % type(model).__name__
-        )
+    text = next(m for m in model.modules() if isinstance(m, MuseSpark1xModel))
+    layers = text.layers
     g = get_parallel().attn_tp_group
-    ca = getattr(g, "ca_comm", None)
+    ca = g.ca_comm
     if g.world_size != A.WORLD or not isinstance(ca, CustomAllReduceV2) or ca.disabled:
         logger.warning(
             "hop2aro: attn TP %d / ca %s: needs TP8 + CustomAllReduceV2; disabled",
@@ -215,14 +248,14 @@ def _setup(model):
         )
         return
     _S.ca = ca
-    _S.ws = A.AroWorkspace(ca._lease)
+    _S.ws = A.AroWorkspace(_lease(ca))
     _S.nsm = current_arch().num_sms
-    for i, layer in enumerate(layers):
-        if (
-            type(layer).__name__ == "MuseSpark1xDecoderLayer"
-            and getattr(layer, "_fused_attn_boundary", None) is not None
-        ):
-            _S.layers[id(layer)] = i
+    _S.layers = {
+        layer.layer_idx
+        for layer in layers
+        if isinstance(layer, MuseSpark1xDecoderLayer)
+        and layer._fused_attn_boundary is not None
+    }
     pre = _SET
     keys = {
         _key(M)
@@ -259,7 +292,7 @@ def _setup(model):
 
 
 def _nv_key(M):
-    roles, pf, mb = _S.A.policy(M, _S.nsm)
+    roles, pf, mb = _policy(M, _S.nsm)
     return ("nv", roles, pf, mb)
 
 
@@ -278,8 +311,6 @@ def _tmo(cap):
 
 def _nv_setup(g, layers):
     """Collective on the attn TP group (every rank runs post_load_weights)."""
-    import threading
-
     import torch
     import torch.distributed as dist
 
@@ -297,7 +328,7 @@ def _nv_setup(g, layers):
     rows = max(ms)
     dev = torch.device("cuda", torch.cuda.current_device())
     _S.nv = _S.N.NvlsWorkspace(_S.ws, rows, g.cpu_group, dev, tmo_us=_tmo(False))
-    lay = next(l for l in layers if id(l) in _S.layers)
+    lay = next(layer for layer in layers if layer.layer_idx in _S.layers)
     op = lay.self_attn.o_proj
     w = op.weight
     if w.dtype != torch.bfloat16 or w.dim() != 2 or w.shape[0] != H:
@@ -404,7 +435,7 @@ def _eligible_m(M):
 def _active(self, M, fb):
     if not _S.ok:
         return False
-    if id(self) not in _S.layers:
+    if self.layer_idx not in _S.layers:
         return False
     if not _wide_m(M) and (not _eligible_m(M) or not _in(M, _SET)):
         return False
@@ -415,142 +446,133 @@ def _active(self, M, fb):
         return False
     from sglang.srt.runtime_context import get_forward
 
-    if getattr(get_forward(), "sp_active", False):
+    if get_forward().sp_active:
         return False
     return True
 
 
-class _Boundary:
-    """Stand-in for the layer's _fused_attn_boundary for one call: (stream, o partial) -> aro."""
+# The armed DecoderLayer.forward call (None: no call armed); one forward runs at a time per rank
+_ARMED = {"call": None}
 
-    def __init__(self, layer, orig, st=None):
-        self.layer, self.orig, self.calls = layer, orig, 0
-        self.st = st if st is not None else {}
 
-    def __call__(
-        self,
-        stream,
-        branch,
-        branch_dtype=None,
-        router_dtype=None,
-        pre_norm_dtype=None,
-        **kw,
+class _Call:
+    """One armed DecoderLayer.forward call: its rows, NVLS choice and what its projection and boundary did."""
+
+    def __init__(self, layer, M, nv):
+        self.layer, self.layer_idx, self.M, self.nv = layer, layer.layer_idx, M, nv
+        self.o_calls = 0
+        self.b_calls = 0
+        self.p_ep = None  # the o GEMM wrote P(ep)
+        self.ep = None  # ... and returned P(ep) as its output
+
+
+def _armed(layer_idx):
+    call = _ARMED["call"]
+    return call if call is not None and call.layer_idx == layer_idx else None
+
+
+def _output_projection_around(original, attn, attn_output):
+    """o_proj of the armed layer without its all-reduce (into P(ep) for the NVLS aro)."""
+    call = _armed(attn.layer_idx)
+    if call is None:
+        return original(attn, attn_output)
+    call.o_calls += 1
+    x = attn_output
+    if call.nv and x.dim() == 2 and x.shape[0] == call.M:
+        ep = call.layer_idx % 2
+        pv = _S.nv.p_view(ep, call.M)
+        call.p_ep = ep
+        out, _ = attn.o_proj(x, skip_all_reduce=True, output_tensor=pv)
+        if out.data_ptr() == pv.data_ptr():
+            call.ep = ep
+        return out
+    out, _ = attn.o_proj(x, skip_all_reduce=True)
+    return out
+
+
+def _fallback_reason(layer, stream, branch, kwj, key, cap):
+    import torch
+
+    M = branch.shape[0]
+    if not layer.is_moe_layer:
+        # a dense layer's boundary takes no fp32 router copy (off Hopper a MoE layer's takes one at every row count)
+        return "args"
+    if (
+        layer.operator_dtype != torch.bfloat16
+        or branch.dtype != torch.bfloat16
+        or stream.dtype != torch.float32
     ):
-        import torch
+        return "dtype"
+    if (
+        not (branch.is_contiguous() and stream.is_contiguous())
+        or tuple(branch.shape) != (M, H)
+        or tuple(stream.shape) != (M, H)
+    ):
+        return "layout"
+    if (
+        kwj.get("post_weight") is not None
+        or kwj.get("post_norm_is_input_scale")
+        or kwj.get("alpha") is None
+        or kwj["alpha"].numel() != H
+        or kwj["beta"].numel() != H
+        or kwj.get("pre_weight") is None
+    ):
+        return "boundary kind"
+    if key not in _S.kern and cap:
+        return "variant not compiled before capture"
+    return None
 
-        self.calls += 1
-        M = branch.shape[0]
-        kwj = self.orig.jit_kernel_kwargs(torch.bfloat16)
-        cap = torch.cuda.is_current_stream_capturing()
-        key = _key(M)
-        why = None
-        if kw or pre_norm_dtype is not None or router_dtype is not torch.float32:
-            why = "args"
-        elif (
-            branch_dtype not in (None, torch.bfloat16)
-            or branch.dtype != torch.bfloat16
-            or stream.dtype != torch.float32
-        ):
-            why = "dtype"
-        elif (
-            not (branch.is_contiguous() and stream.is_contiguous())
-            or tuple(branch.shape) != (M, H)
-            or tuple(stream.shape) != (M, H)
-        ):
-            why = "layout"
-        elif (
-            kwj.get("post_weight") is not None
-            or kwj.get("post_norm_is_input_scale")
-            or kwj.get("alpha") is None
-            or kwj["alpha"].numel() != H
-            or kwj["beta"].numel() != H
-            or kwj.get("pre_weight") is None
-        ):
-            why = "boundary kind"
-        elif key not in _S.kern and cap:
-            why = "variant not compiled before capture"
-        if why is not None:
-            if (M, why) not in _S.fallback:
-                _S.fallback.add((M, why))
-                logger.warning(
-                    "hop2aro: fallback to stock AR + boundary at M=%d (%s)", M, why
-                )
-            from sglang.srt.runtime_context import get_parallel
 
-            ar = get_parallel().attn_tp_group.all_reduce(
-                branch
-            )  # the stock o_proj path (use_dp_attention_reduce)
-            res = self.orig(
-                stream,
-                ar,
-                branch_dtype=branch_dtype or torch.bfloat16,
-                router_dtype=router_dtype,
-                pre_norm_dtype=pre_norm_dtype,
-                **kw,
+def _attention_boundary_around(original, boundary, stream, attn_output, **kwargs):
+    """AROUND ``FusedPostNormResidualPreNorm.forward``: the armed layer's all-reduce + attention boundary as one aro
+    launch, (ffn input, new stream, router copy); every other boundary call runs SGLang's."""
+    import torch
+
+    call = _ARMED["call"]
+    if call is None or boundary is not call.layer._fused_attn_boundary:
+        return original(boundary, stream, attn_output, **kwargs)
+    layer = call.layer
+    call.b_calls += 1
+    branch = attn_output
+    M = branch.shape[0]
+    kwj = layer._fused_attn_boundary.jit_kernel_kwargs(torch.bfloat16)
+    cap = torch.cuda.is_current_stream_capturing()
+    key = _key(M)
+    why = _fallback_reason(layer, stream, branch, kwj, key, cap)
+    if why is not None:
+        if (M, why) not in _S.fallback:
+            _S.fallback.add((M, why))
+            logger.warning(
+                "hop2aro: fallback to stock AR + boundary at M=%d (%s)", M, why
             )
-            ep = self.st.get("p_ep")
-            if (
-                ep is not None
-            ):  # the o GEMM wrote P(ep): re-arm it (stream order, after the stock AR read it)
-                _S.nv.p_view(ep, M).view(torch.int16).fill_(-1)
-            return res
-        ep = self.st.get("ep")
-        if ep is not None:
-            pv = _S.nv.p_view(ep, M)
-            if branch.data_ptr() != pv.data_ptr():
-                if (M, "copy") not in _S.fallback:
-                    _S.fallback.add((M, "copy"))
-                    logger.warning(
-                        "hop2aro: nvls: boundary branch is not the o_proj output at M=%d; copied into P",
-                        M,
-                    )
-                pv.copy_(branch)
-            kn = _nv_compile(_nv_key(M))
-            out = torch.empty_like(branch)
-            ns = torch.empty_like(stream)
-            rt = torch.empty_like(stream)
-            _S.N.aro_launch(
-                kn,
-                _S.nv,
-                pv,
-                stream,
-                out,
-                ns,
-                rt,
-                kwj["alpha"],
-                kwj["beta"],
-                kwj["pre_weight"],
-                float(kwj["post_eps"]),
-                float(kwj["pre_eps"]),
-                ep=ep,
-                guard=_S.nv.guard(_tmo(cap)),
-            )
-            lk = (M, cap)
-            _S.nvn[lk] = _S.nvn.get(lk, 0) + 1
-            if lk not in _S.nvlogged:
-                _S.nvlogged.add(lk)
-                h = _S.nv.health()
+        from sglang.srt.runtime_context import get_parallel
+
+        # the all-reduce o_proj skipped (its use_dp_attention_reduce path), then SGLang's boundary
+        ar = get_parallel().attn_tp_group.all_reduce(branch)
+        res = original(boundary, stream, ar, **kwargs)
+        if call.p_ep is not None:
+            # the o GEMM wrote P(ep): re-arm it (stream order, after the stock AR read it)
+            _S.nv.p_view(call.p_ep, M).view(torch.int16).fill_(-1)
+        return res
+    out = torch.empty_like(branch)
+    ns = torch.empty_like(stream)
+    rt = torch.empty_like(stream)
+    if call.ep is not None:
+        ep = call.ep
+        pv = _S.nv.p_view(ep, M)
+        if branch.data_ptr() != pv.data_ptr():
+            if (M, "copy") not in _S.fallback:
+                _S.fallback.add((M, "copy"))
                 logger.warning(
-                    "hop2aro: nvls engaged M=%d (capture=%s) layer %d ep %d key %s tmo_us %d timeouts %d/%d %s",
+                    "hop2aro: nvls: boundary branch is not the o_proj output at M=%d; copied into P",
                     M,
-                    cap,
-                    _S.layers.get(id(self.layer), -1),
-                    ep,
-                    _nv_key(M),
-                    _tmo(cap),
-                    h[0],
-                    h[1],
-                    RELEASE,
                 )
-            return out, ns, rt
-        k = _compile(key)
-        out = torch.empty_like(branch)
-        ns = torch.empty_like(stream)
-        rt = torch.empty_like(stream)
-        _S.A.aro_launch(
-            k,
-            _S.ws,
-            branch,
+            pv.copy_(branch)
+        kn = _nv_compile(_nv_key(M))
+        _S.N.aro_launch(
+            kn,
+            _S.nv,
+            pv,
             stream,
             out,
             ns,
@@ -560,83 +582,83 @@ class _Boundary:
             kwj["pre_weight"],
             float(kwj["post_eps"]),
             float(kwj["pre_eps"]),
+            ep=ep,
+            guard=_S.nv.guard(_tmo(cap)),
         )
         lk = (M, cap)
-        _S.n[lk] = _S.n.get(lk, 0) + 1
-        if lk not in _S.logged:
-            _S.logged.add(lk)
+        _S.nvn[lk] = _S.nvn.get(lk, 0) + 1
+        if lk not in _S.nvlogged:
+            _S.nvlogged.add(lk)
+            h = _S.nv.health()
             logger.warning(
-                "hop2aro: engaged M=%d (capture=%s) layer %d policy roles/prefetch/min_blocks %s %s",
+                "hop2aro: nvls engaged M=%d (capture=%s) layer %d ep %d key %s tmo_us %d timeouts %d/%d %s",
                 M,
                 cap,
-                _S.layers.get(id(self.layer), -1),
-                key,
+                layer.layer_idx,
+                ep,
+                _nv_key(M),
+                _tmo(cap),
+                h[0],
+                h[1],
                 RELEASE,
             )
         return out, ns, rt
-
-
-def _p1207_extra(args, kwargs):
-    """1207 MuseSpark1xDecoderLayer.forward has rows=None (last-layer row select, set only on the Hopper
-    _last_layer path). An explicit rows=None is the 1119 call; anything else -> stock."""
-    if not args and not kwargs:
-        return False
-    if len(args) == 1 and not kwargs and args[0] is None:
-        return False
-    if not args and set(kwargs) == {"rows"} and kwargs["rows"] is None:
-        return False
-    return True
+    k = _compile(key)
+    _S.A.aro_launch(
+        k,
+        _S.ws,
+        branch,
+        stream,
+        out,
+        ns,
+        rt,
+        kwj["alpha"],
+        kwj["beta"],
+        kwj["pre_weight"],
+        float(kwj["post_eps"]),
+        float(kwj["pre_eps"]),
+    )
+    lk = (M, cap)
+    _S.n[lk] = _S.n.get(lk, 0) + 1
+    if lk not in _S.logged:
+        _S.logged.add(lk)
+        logger.warning(
+            "hop2aro: engaged M=%d (capture=%s) layer %d policy roles/prefetch/min_blocks %s %s",
+            M,
+            cap,
+            layer.layer_idx,
+            key,
+            RELEASE,
+        )
+    return out, ns, rt
 
 
 def _layer_forward_around(
     original, self, positions, stream, attn_input, forward_batch, *args, **kwargs
 ):
-    if _p1207_extra(args, kwargs) or not _active(
-        self, attn_input.shape[0], forward_batch
+    # rows (the Hopper prefill tail's row subset) and any other argument: the stock forward
+    rows = args[0] if args else kwargs.get("rows")
+    if (
+        rows is not None
+        or len(args) > 1
+        or set(kwargs) - {"rows"}
+        or not _on()
+        or not _active(self, attn_input.shape[0], forward_batch)
     ):
         return original(
             self, positions, stream, attn_input, forward_batch, *args, **kwargs
         )
-    from sgl_nvidia_mega.muse_spark.sm103.msfp import instance_hooks
-
-    op = self.self_attn.o_proj
-    box = []
     M = attn_input.shape[0]
-    nv = _nv_active(M)
-    st = {}
-
-    def o_noar(cls_fwd, x, *a, **k):
-        k["skip_all_reduce"] = True
-        box.append(1)
-        if (
-            nv
-            and not a
-            and k.get("output_tensor") is None
-            and x.dim() == 2
-            and x.shape[0] == M
-        ):
-            ep = _S.layers.get(id(self), 0) % 2
-            pv = _S.nv.p_view(ep, M)
-            k["output_tensor"] = pv
-            st["p_ep"] = ep
-            r = cls_fwd(x, *a, **k)
-            if (r[0] if isinstance(r, tuple) else r).data_ptr() == pv.data_ptr():
-                st["ep"] = ep
-            return r
-        return cls_fwd(x, *a, **k)
-
-    bnd = _Boundary(self, self._fused_attn_boundary, st)
-    instance_hooks.push(instance_hooks.ROW_LINEAR_FORWARD, op, o_noar)
-    self.__dict__["_fused_attn_boundary"] = bnd
+    call = _Call(self, M, _nv_active(M))
+    _ARMED["call"] = call
     try:
         res = original(self, positions, stream, attn_input, forward_batch)
     finally:
-        instance_hooks.pop(instance_hooks.ROW_LINEAR_FORWARD, op, o_noar)
-        del self.__dict__["_fused_attn_boundary"]
-    if len(box) != 1 or bnd.calls != 1:
+        _ARMED["call"] = None
+    if call.o_calls != 1 or call.b_calls != 1:
         raise RuntimeError(
-            f"hop2aro: o_proj calls {len(box)} / boundary calls {bnd.calls} (layer "
-            f"{_S.layers.get(id(self))} M {attn_input.shape[0]})"
+            f"hop2aro: o_proj calls {call.o_calls} / boundary calls {call.b_calls} (layer "
+            f"{self.layer_idx} M {M})"
         )
     return res
 
@@ -647,35 +669,26 @@ def register():
 
     _amod()
     HookRegistry.register(
-        "sglang.srt.models.muse_spark.MuseSparkTextForCausalLM.post_load_weights",
-        _post_load_after,
-        HookType.AFTER,
-    )
-    HookRegistry.register(
         "sglang.srt.models.muse_spark.MuseSpark1xDecoderLayer.forward",
         _layer_forward_around,
         HookType.AROUND,
     )
+    HookRegistry.register(
+        "sglang.srt.models.muse_spark.MuseSpark1xAttention.output_projection",
+        _output_projection_around,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.kernels.ops.layernorm.muse_spark_norm_residual.FusedPostNormResidualPreNorm.forward",
+        _attention_boundary_around,
+        HookType.AROUND,
+    )
     HOOK_REFUSAL = ""
     logger.warning(
-        "hop2aro plugin %s loaded (md5 %s): fused AR-o + norm-residual (set %s, aro md5 %s; wide set %s "
-        "cfg %s, arow md5 %s; NVLS set %s, aro8 md5 %s)",
+        "hop2aro plugin %s loaded: fused AR-o + norm-residual (set %s; wide set %s cfg %s; NVLS set %s)",
         RELEASE,
-        _pkg_md5(),
         _SET,
-        _file_md5("aro.py"),
         _WIDE_SET,
         _WIDE_CFG,
-        _file_md5("arow.py"),
         _NV_SET,
-        _file_md5("aro8.py"),
     )
-
-
-def _file_md5(f):
-    import hashlib
-
-    try:
-        return hashlib.md5(open(os.path.join(_HERE, f), "rb").read()).hexdigest()[:8]
-    except OSError:
-        return "?"

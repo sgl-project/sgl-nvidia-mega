@@ -19,12 +19,16 @@ Deadlock freedom: phase 1 never waits; phase 2 waits only on peers' phase 1; pha
 CTA is resident (G <= resident capacity), so every wait is on work that is issued.
 """
 
-import aro as A
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
-from aro import (
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
+
+from . import aro as A
+from .aro import (
     INV_H,
     NT,
     ROW_WORDS_BF16,
@@ -48,9 +52,6 @@ from aro import (
     rsqrt_approx,
     u2f,
 )
-from cutlass import Float32, Int32, Int64, Uint32, Uint64
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op
 
 
 class AroWideKernel(A.AroKernel):

@@ -9,17 +9,18 @@ trtllm-gen's routingIndices runs on the main stream after the join, so FC1 start
 * RK-TC: router logits for RK_MIN_ROWS..RK_MAX tokens from rk_tc.router_logits: TF32 tcgen05 split-K in one launch
   (the served cuBLAS TF32 class; summation order differs, deterministic). Replaces MuseSpark1xRouter.forward's F.linear.
   Up to 256 tokens (rk_tc.MAX_T) here, beyond it with fxt1's lean32 router.
-* RSIDE: builds the trtllm-gen routing metadata on the side stream right after route_warp (FlashInfer
+* RSIDE: builds the trtllm-gen routing metadata on the side stream right after the routing (``MuseSpark1xMoE.route``; FlashInfer
   populate_trtllm_moe_routing_metadata_, one kernel) and launches the FP4 expert body from it
   (trtllm_fp4_block_scale_routed_moe(routing_metadata=...)), so routingIndices leaves the main stream. The slot's tile
   is the autotuner's tile for that token count (recorded on the first eager call per layer and T, which runs stock);
   later calls (the second warmup and the CUDA-graph capture) use it. The token cap: ``RSIDE_MAX``.
 * RSIDE under RWP: where RWP runs (``rwp.enabled()``: the ``rwp`` slot), RWP's
   _Placed wrapper rewrites the packed ids in place
-  (rwp.place_, side stream) AFTER forward_jit returns, into this rank's window id space (expert call offset 0, 64 local
-  experts). On a forward RWP serves (rwp.STATE.on), RSIDE skips the populate inside forward_jit and populates right
+  (rwp.place_, side stream) AFTER the routing returns, into this rank's window id space (expert call offset 0, 64 local
+  experts). On a forward RWP serves (rwp.STATE.on), RSIDE skips the populate after the routing and populates right
   after place_ (a wrapper on the module global rwp.place_, which _Placed looks up per call), from a slot keyed
-  (layer, T, rwp) and sized by the window call's own kw (offset 0, nloc 64). Forwards RWP does not serve (B1
+  (layer, T, rwp) and sized by the window call's own kw (offset 0, nloc 64). The MoE layer in flight is the one whose
+  ``MuseSpark1xMoE.forward`` is running (``_S.layer``). Forwards RWP does not serve (B1
   megakernel, prefill / extend) keep the stock RSIDE slots.
 * a2-P (where RWP runs without skew2, whose pp2 fold is the outer placement wrapper):
   under RWP, replace rwp.place_ + populate with ONE CuTe DSL launch (pp.place_populate: one CTA, PDL):
@@ -34,8 +35,9 @@ trtllm-gen's routingIndices runs on the main stream after the join, so FC1 start
 Numerics: RSIDE and a2-P are bitwise identical to the stock step (same tile and config, the routing kernels only build
 index maps); RK-PUB changes no value.
 
-Slot ``m9``: every hook passes through unless ``msfp.slot_on("m9")`` (the flag's decision). skew2 imports this module (``_S``, ``_rside_on``, ``_rwp_mod``, ``_alloc_meta``); fxt1 imports ``rk_tc``
-and ``_rk_pub``, dmoe6 ``pub``.
+Slot ``m9``: every hook passes through unless ``msfp.slot_on("m9")`` (the flag's decision). skew2 imports this module
+(``_S``, ``_rside_on``, ``_rwp_mod``, ``meta_allocator`` / ``set_meta_allocator``); fxt1 imports ``rk_tc`` and
+``_rk_pub``, dmoe6 ``pub``.
 """
 
 from __future__ import annotations
@@ -45,6 +47,14 @@ import logging
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": ("_trtllm_moe_default_tile_n",),
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xModel",
+        "MuseSpark1xMoE",
+        "MuseSpark1xRouter",
+        "forward",
+        "layer_idx",
+        "route",
+    ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
@@ -106,6 +116,7 @@ class _State:
         self.rside_hooked = (
             False  # the FlashInfer RSIDE hooks are registered (HookRegistry)
         )
+        self.alloc_meta = None  # set_meta_allocator's allocator, else _alloc_meta
 
 
 _S = _State()
@@ -218,7 +229,7 @@ def _router_forward_around(original, self, hidden_states, *args, **kwargs):
             t,
             rk_tc.tactic_for(t),
         )
-        layer = getattr(self, "_m9_layer", None)
+        layer = self.layer_idx
         rk_pub = _rk_pub()
         if rk_pub and layer is not None:
             from . import pub
@@ -236,7 +247,7 @@ def _router_forward_around(original, self, hidden_states, *args, **kwargs):
         if rk_pub:
             _log_once(
                 ("rkpub-nolayer",),
-                "RK-PUB: router has no _m9_layer tag (MoE init hook missed); plain RK-TC",
+                "RK-PUB: router has no layer_idx; plain RK-TC",
             )
         return rk_tc.router_logits(hidden_states, w)
     _log_once(
@@ -255,7 +266,8 @@ def _is_fp4_layer(layer):
     return ex is not None and type(ex).__name__ == "MuseSpark1xFp4Experts"
 
 
-def _forward_experts_around(original, self, *args, **kwargs):
+def _moe_forward_around(original, self, *args, **kwargs):
+    """AROUND ``MuseSpark1xMoE.forward``: the MoE layer in flight, for the routing and FlashInfer hooks under it."""
     if not _on():
         return original(self, *args, **kwargs)
     prev = _S.layer
@@ -267,26 +279,17 @@ def _forward_experts_around(original, self, *args, **kwargs):
         _S.pending = None
 
 
-def _route_jit_around(original, self, *args, **kwargs):
+def _route_around(original, self, *args, **kwargs):
+    """AROUND ``MuseSpark1xMoE.route`` (the MoE side stream): populate the RSIDE slot from the packed ids."""
     res = original(self, *args, **kwargs)
-    if not _on():
+    if not _on() or not _rside_on() or _S.layer is not self:
         return res
-    want_packed = kwargs.get("want_packed", args[4] if len(args) > 4 else False)
-    layer = _S.layer
-    if (
-        not _rside_on()
-        or not want_packed
-        or layer is None
-        or not isinstance(res, tuple)
-        or len(res) != 3
-    ):
-        return res
-    packed = res[2]
+    packed = res[3]
     if packed is None:
         return res
     if _rwp_live():
-        return res  # RWP places these ids after forward_jit returns; populate runs after rwp.place_ instead
-    md = _S.meta.get((id(layer), packed.shape[0], False))
+        return res  # RWP places these ids after the routing; populate runs after rwp.place_ instead
+    md = _S.meta.get((id(self), packed.shape[0], False))
     if md is not None:
         from flashinfer.fused_moe.core import populate_trtllm_moe_routing_metadata_
 
@@ -307,6 +310,16 @@ def _choose_one_around(orig, self, custom_op, *args, **kwargs):
         except Exception:  # noqa: BLE001
             _S.last_tactic = None
     return r
+
+
+def meta_allocator():
+    """The RSIDE slot allocator ``fn(layer, kw, topk, rw)`` the expert-call hook runs (``_alloc_meta`` by default)."""
+    return _S.alloc_meta or _alloc_meta
+
+
+def set_meta_allocator(fn) -> None:
+    """Replace the RSIDE slot allocator (skew2 pins the RWP slot's tile around ``meta_allocator()``)."""
+    _S.alloc_meta = fn
 
 
 def _alloc_meta(layer, kw, topk, rw):
@@ -414,7 +427,7 @@ def _moe_around(orig, *args, **kw):
         and (id(layer), topk.shape[0], rw) not in _S.meta
     ):
         try:
-            _alloc_meta(layer, kw, topk, rw)
+            meta_allocator()(layer, kw, topk, rw)
         except Exception as ex:  # noqa: BLE001
             _log_once(
                 ("allocfail", topk.shape[0]),
@@ -440,15 +453,12 @@ def _register_rside(HookRegistry, HookType):
 
 
 def _moe_init_after(result, self, *args, **kwargs):
-    """RK-PUB: tag the router with its MoE layer and allocate the control block eagerly, outside any graph capture."""
+    """RK-PUB: allocate the control block eagerly, outside any graph capture (its rows are the routers' layer_idx)."""
     if not (_on() and _rk_pub()):
         return None
-    gate, layer = getattr(self, "gate", None), getattr(self, "layer_idx", None)
-    if gate is not None and layer is not None:
-        from . import pub
+    from . import pub
 
-        gate._m9_layer = int(layer)
-        pub.ctl()
+    pub.ctl()
     return None
 
 
@@ -475,13 +485,13 @@ def register():
     )
     on.append("rk-tc")
     HookRegistry.register(
-        "sglang.srt.models.muse_spark.MuseSpark1xMoE._forward_experts",
-        _forward_experts_around,
+        "sglang.srt.models.muse_spark.MuseSpark1xMoE.forward",
+        _moe_forward_around,
         HookType.AROUND,
     )
     HookRegistry.register(
-        "sglang.kernels.ops.moe.muse_spark_routing.FusedMuseSparkRouting.forward_jit",
-        _route_jit_around,
+        "sglang.srt.models.muse_spark.MuseSpark1xMoE.route",
+        _route_around,
         HookType.AROUND,
     )
     on.append("rside")

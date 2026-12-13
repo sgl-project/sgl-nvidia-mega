@@ -58,6 +58,20 @@ def _norm_module(rope: bool, unfused: bool = False):
     )
 
 
+_built: set = set()  # RoPE flags whose module was built at load
+
+
+def build() -> None:
+    """Build both modules (with and without RoPE) for the running Triton's arithmetic form, at load."""
+    for rope in (False, True):
+        _norm_module(rope, _unfused())
+        _built.add(rope)
+
+
+def is_built(rope: bool) -> bool:
+    return rope in _built
+
+
 def qk_norm(
     qkv: torch.Tensor,
     positions: torch.Tensor,

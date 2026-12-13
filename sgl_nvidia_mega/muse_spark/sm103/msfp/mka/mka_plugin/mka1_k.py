@@ -21,7 +21,7 @@ v1 options, per launch (f1 / f2 / trig 0 = the base launch):
          bitwise (dmoe6 route_pub statement for statement) -> bf16 w [M, 8] and PE-R's tagged ids (packed, epoch =
          PE-R ws.epoch[0] + 1) for logits_call(route=3)
   F2   : AG waiter CTA c = row c (c < M), warp w = rank w's 512 cols: lat row + fused_norm_fp4_quant_static bytes
-         (norm_fp4_quant.cuh static mode, kHidden 4096 / 256 threads, statement for statement): codes u8 [M, 2048],
+         (norm_fp4_quant.cuh static mode through SGLang's device helpers, kHidden 4096 / 256 threads): codes u8 [M, 2048],
          SF e4m3 [M, 256] linear
   F3a  : (flags & 4) no per-tile pre reducer: the 64 pre items count on WS_CNT[14]; pre CTA c < M polls it, reduces row
          c's 512 cols (8 K-slices in the base order: lat bitwise) and Lamport-pushes the 1 KB row to every rank's AG
@@ -36,6 +36,21 @@ import hashlib
 
 import torch
 from torch.utils.cpp_extension import load_inline
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
+SGLANG_READS = {
+    "kernels/jit/utils/compile/paths.py": ("KERNEL_PATH",),
+    # P60: the path, under KERNEL_PATH / "csrc", of the standalone header of the norm_fp4_quant device helpers
+    # (sglang::device::norm_fp4_quant: rcp_approx_ftz, cvt_f32_to_e4m3, cvt_e2m1x8, mul_f32, output_scale_static)
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py": (
+        "NORM_FP4_QUANT_DEVICE_HEADER",
+    ),
+}
+SGLANG_REQUIRES = {
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:NORM_FP4_QUANT_DEVICE_HEADER": (
+        "sglang S19 P60 (norm_fp4_quant device helpers as a standalone header)"
+    ),
+}
 
 HID, KO, NPRE, NEXP, G, NR, MMAX = 8192, 1024, 512, 256, 128, 8, 32
 OS_PAR = NR * MMAX * HID * 2
@@ -266,29 +281,8 @@ __device__ __forceinline__ void route_row(const P& p, int t, int lane, uint32_t 
   }
 }
 
-// ---- F2: norm_fp4_quant.cuh static-mode helpers (verbatim) ----
-__device__ __forceinline__ float nfq_rcp(float a) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); return r; }
-__device__ __forceinline__ uint32_t nfq_e4m3(float a) {
-  uint32_t r;
-  asm("{\n  .reg .b16 pair;\n  cvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n  cvt.u32.u16 %0, pair;\n}" : "=r"(r) : "f"(a));
-  return r;
-}
-__device__ __forceinline__ uint32_t nfq_e2m1x8(const float* v) {
-  uint32_t r;
-  asm("{\n  .reg .b8 b0, b1, b2, b3;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
-      "  mov.b32 %0, {b0, b1, b2, b3};\n}"
-      : "=r"(r) : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-  return r;
-}
-__device__ __forceinline__ float nfq_mul(float a, float b) { float r; asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float nfq_out_scale(uint32_t fp8, float block_max, float global_scale) {
-  if (block_max == 0.0f) return 0.0f;
-  __nv_fp8_e4m3 sf;
-  sf.__x = (__nv_fp8_storage_t)(uint8_t)fp8;
-  return nfq_rcp(nfq_mul(static_cast<float>(sf), nfq_rcp(global_scale)));
-}
+// ---- F2: SGLang's norm_fp4_quant static-mode device helpers (included ahead of this source by ext()) ----
+namespace nfq = sglang::device::norm_fp4_quant;
 
 template <int MT>
 __device__ __forceinline__ void gemm_bf16(uint32_t sx, uint32_t sw, float (&acc)[MT][4][4], int warp, int lane) {
@@ -857,13 +851,13 @@ __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
       f[2 * q] = ra; f[2 * q + 1] = rb;
       block_max = fmaxf(block_max, fmaxf(fabsf(ra), fabsf(rb)));
     }
-    const float fp4_max_rcp = nfq_rcp(6.0f);
-    const float scale_f = nfq_mul(gsc, nfq_mul(block_max, fp4_max_rcp));
-    const uint32_t fp8 = nfq_e4m3(scale_f) & 0xFFu;
-    const float out_scale = nfq_out_scale(fp8, block_max, gsc);
+    const float fp4_max_rcp = nfq::rcp_approx_ftz(6.0f);
+    const float scale_f = nfq::mul_f32(gsc, nfq::mul_f32(block_max, fp4_max_rcp));
+    const uint32_t fp8 = nfq::cvt_f32_to_e4m3(scale_f) & 0xFFu;
+    const float out_scale = nfq::output_scale_static(fp8, block_max, gsc);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) f[i] = nfq_mul(f[i], out_scale);
-    const unsigned long long packed = ((unsigned long long)nfq_e2m1x8(f + 8) << 32) | (unsigned long long)nfq_e2m1x8(f);
+    for (int i = 0; i < 16; ++i) f[i] = nfq::mul_f32(f[i], out_scale);
+    const unsigned long long packed = ((unsigned long long)nfq::cvt_e2m1x8(f + 8) << 32) | (unsigned long long)nfq::cvt_e2m1x8(f);
     ((unsigned long long*)p.xq)[(size_t)m * 256 + tid] = packed;
     p.xsf[(size_t)m * 256 + tid] = (uint8_t)fp8;
     STAMP(13);
@@ -1005,11 +999,18 @@ _EXT = None
 def ext():
     global _EXT
     if _EXT is None:
+        from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
+        from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
+            NORM_FP4_QUANT_DEVICE_HEADER,
+        )
+
+        cuda_src = f"#include <{NORM_FP4_QUANT_DEVICE_HEADER}>\n" + CUDA_SRC
         _EXT = load_inline(
-            name="mka1_" + hashlib.md5((CUDA_SRC + CPP_SRC).encode()).hexdigest()[:10],
+            name="mka1_" + hashlib.md5((cuda_src + CPP_SRC).encode()).hexdigest()[:10],
             cpp_sources=CPP_SRC,
-            cuda_sources=CUDA_SRC,
+            cuda_sources=cuda_src,
             functions=["launch", "l2pf", "stage", "set_eps"],
+            extra_include_paths=[str(KERNEL_PATH / "csrc")],
             extra_cuda_cflags=[
                 "-gencode=arch=compute_103a,code=sm_103a",
                 "-O3",

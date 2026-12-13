@@ -37,7 +37,6 @@ ENTRIES: dict[str, tuple[str, str]] = {
     "hop3s1": ("hop3s1.hop3s1_plugin", "register"),
     "m9": ("m9.m9_plugin", "register"),
     "m11": ("m11.m11_plugin", "register"),
-    "minlat": ("minlat.minlat_plugin", "register"),
     "mka": ("mka.mka_plugin", "register"),
     "mkb": ("mkb.mkb_plugin", "register"),
     "pt19": ("pt19.pt19_plugin", "register"),
@@ -76,7 +75,6 @@ SLOT_PLUGINS = frozenset(
         "pt19",
         "skew2",
         # the last group
-        "minlat",
         "mintail4",
         "draft5",
     }
@@ -98,7 +96,6 @@ ORDER = (
     "dswa",
     "m11",
     "m9",
-    "minlat",
     "mintail4",
     "mintail3",
     "mka",

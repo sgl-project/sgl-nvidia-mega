@@ -1375,11 +1375,3 @@ def aro_launch(
         + (Int32(ep),)
         + (guard or getattr(ws, "guard_args", None) or (ws.args[4], Int32(0))),
     )
-
-
-def policy(m, num_sm=152):
-    """(roles, prefetch, min_blocks) matching the stock single-CTA launch policy (M >= 65)."""
-    roles = 2 if m >= 192 else 1
-    if m <= num_sm:
-        return roles, m < 192, 1
-    return roles, False, 2

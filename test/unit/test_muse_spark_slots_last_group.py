@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The last group of Muse Spark slots (swa_t, draft5, draft_kv_append, minlat, mintail4), on CPU: each
+"""The last group of Muse Spark slots (swa_t, draft5, draft_kv_append, mintail4), on CPU: each
 rule on the served points, draft5's request counts, the slot list's control, the settings each slot runs with
 under the flag (and the old switches without it), and hooks that register without their switches and pass through
 until the slot runs."""
@@ -23,8 +23,8 @@ from sgl_nvidia_mega.muse_spark import gate, plan, runtime
 from sgl_nvidia_mega.muse_spark.runtime import slots as rules
 from sgl_nvidia_mega.muse_spark.sm103 import msfp
 
-GROUP = {"swa_t", "draft5", "draft_kv_append", "minlat", "mintail4"}
-PLUGINS = {"draft5", "minlat", "mintail4"}
+GROUP = {"swa_t", "draft5", "draft_kv_append", "mintail4"}
+PLUGINS = {"draft5", "mintail4"}
 
 
 def _graphs(max_bs, disabled=False):
@@ -133,7 +133,7 @@ def _hooks_registered(monkeypatch):
         # 2 KV heads per rank at one request (SWA-T serves 12-32); the fa4 draft's one-request steps
         ("tp8_c4", {"draft_kv_append"}),
         # 1 KV head per rank; the 16-rank TP / EP and its LM-head shard
-        ("tp16_c4", {"draft_kv_append", "minlat", "mintail4"}),
+        ("tp16_c4", {"draft_kv_append", "mintail4"}),
         # up to 4 requests: draft5's request counts
         ("1p2d_decode", {"draft5", "draft_kv_append"}),
         # pages of 64 and a trtllm_mha draft
@@ -172,7 +172,7 @@ def test_the_decision_on_each_point(monkeypatch):
     want = {
         "tp4_c64": {"swa_t"},
         "tp8_c4": {"draft_kv_append"},
-        "tp16_c4": {"draft_kv_append", "minlat", "mintail4"},
+        "tp16_c4": {"draft_kv_append", "mintail4"},
         "1p2d_decode": {"draft5", "draft_kv_append"},
         "2p3d_decode": set(),
         "3p3d_decode": set(),
@@ -226,8 +226,6 @@ def test_the_rules_say_why():
     ].setup(_facts("tp8_c4"))
     assert rules.DRAFT5_MIN_REQS == 2
     assert "PD prefill" in rules.RULES["draft_kv_append"].setup(_facts("1p2d_prefill"))
-    assert "TP8" in rules.RULES["minlat"].setup(_facts("tp8_c4"))
-    assert "attention DP" in rules.RULES["minlat"].setup(_facts("tp16_c4", ep_size=8))
     assert "LM-head shards of 16384 rows" in rules.RULES["mintail4"].setup(
         _facts("tp8_c4")
     )
@@ -252,7 +250,6 @@ def test_the_rules_read_the_setup_not_a_tested_list():
 def test_swa_t_runs_its_constants_under_the_flag(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import verify_attn as va
 
-    monkeypatch.setitem(va._state, "pins", True)
     monkeypatch.setitem(va._state, "swa_t_qk_arith", True)
     assert not va._swat_on()  # no flag
     gate.activate({"swa_t"})
@@ -263,9 +260,6 @@ def test_swa_t_runs_its_constants_under_the_flag(monkeypatch):
     monkeypatch.setitem(va._state, "swa_t_qk_arith", False)
     assert not va._swat_qk_validated()
     gate.activate(set())
-    assert not va._swat_on()
-    monkeypatch.setitem(va._state, "pins", False)
-    gate.activate({"swa_t"})
     assert not va._swat_on()
 
 
@@ -325,21 +319,6 @@ def _plugin_hooks(monkeypatch, name):
     getattr(mod, entry)()
     assert mod.HOOK_REFUSAL == ""
     return seen
-
-
-def test_minlat_hooks_pass_through_until_the_slot_runs(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.sm103.msfp.minlat import minlat_plugin as ml
-
-    seen = _plugin_hooks(monkeypatch, "minlat")
-    assert len(seen) == 5
-    # the init hooks leave the model alone; the AROUND hooks call SGLang's own code
-    assert ml._model_init_after(None, object()) is None
-    assert ml._moe_init_after(None, object()) is None
-    assert ml._forward_experts_around(lambda *a, **k: "stock", object()) == "stock"
-    assert ml._gemm_ag_supported_around(lambda *a: False, "comm", "x", "w") is False
-    assert msfp.slot_on("minlat") is False
-    gate.activate({"minlat"})
-    assert msfp.slot_on("minlat") is True
 
 
 def test_mintail4_hooks_pass_through_until_the_slot_runs(monkeypatch):

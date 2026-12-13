@@ -21,7 +21,6 @@ from sglang.srt.server_args import ServerArgs
 from sgl_nvidia_mega.muse_spark import gate, plan, runtime
 from sgl_nvidia_mega.muse_spark.runtime import slots as rules
 from sgl_nvidia_mega.muse_spark.sm103 import msfp
-from sgl_nvidia_mega.muse_spark.sm103.msfp import instance_hooks
 
 DECODE_GROUP = {
     "rwp",
@@ -271,10 +270,6 @@ def test_the_pd_rules_say_why():
     assert "from 96" in rules.RULES["hop3s1"].setup(_facts("1p2d_decode"))
     assert "SPARSE_VERIFY" in rules.RULES["dtail1"].setup(_facts("tp8_c4"))
     assert "TP16" in rules.RULES["dtail1"].setup(_facts("tp16_c4"))
-    # TP2: the vocab-parallel tail fits, SGLang's push all-gather it gathers through is not built for 2 ranks
-    assert "push all-gather" in rules.RULES["dtail1"].setup(
-        _facts("1p2d_decode", tp_size=2, ep_size=2, nnodes=1)
-    )
     for point in ("1p2d_prefill", "2p3d_prefill"):
         assert _facts(point).megamoe
 
@@ -341,67 +336,9 @@ def test_the_fawx_merge_follows_dswa(monkeypatch, point, mode):
 # ---- the per-instance overrides ----
 
 
-class _Thing:
-    def forward(self, x):
-        return ("stock", x)
-
-
-def test_instance_overrides_chain_and_pop(monkeypatch):
-    monkeypatch.setattr(instance_hooks, "_registered", True)
-    monkeypatch.setattr(
-        instance_hooks, "_TABLE", {t: {} for t in instance_hooks.TARGETS}
-    )
-    target = instance_hooks.ROW_LINEAR_FORWARD
-    around = instance_hooks._around_for(target)
-    a, b = _Thing(), _Thing()
-
-    def outer(nxt, x):
-        return ("outer", nxt(x + 1))
-
-    def inner(nxt, x):
-        return ("inner", nxt(x * 10))
-
-    instance_hooks.push(target, a, inner)
-    instance_hooks.push(target, a, outer)
-    assert around(_Thing.forward, a, 1) == ("outer", ("inner", ("stock", 20)))
-    assert around(_Thing.forward, b, 1) == (
-        "stock",
-        1,
-    )  # another instance: the class's method
-    instance_hooks.pop(target, a, outer)
-    assert instance_hooks.overrides(target, a) == (inner,)
-    instance_hooks.pop(target, a, inner)
-    assert around(_Thing.forward, a, 1) == ("stock", 1)
-    assert not instance_hooks._TABLE[target]
-
-
-def test_a_push_without_the_hooks_raises(monkeypatch):
-    monkeypatch.setattr(instance_hooks, "_registered", False)
-    with pytest.raises(RuntimeError, match="no hook on"):
-        instance_hooks.push(
-            instance_hooks.ROW_LINEAR_FORWARD, object(), lambda nxt: None
-        )
-
-
-def test_the_instance_hooks_register_once_after_the_components(monkeypatch):
-    from sglang.srt.plugins.hook_registry import HookRegistry
-
-    seen = []
-    monkeypatch.setattr(instance_hooks, "_registered", False)
-    monkeypatch.setattr(
-        HookRegistry,
-        "register",
-        lambda target, hook, kind=None, **kw: seen.append(target),
-    )
-    instance_hooks.register()
-    instance_hooks.register()
-    assert seen == list(instance_hooks.TARGETS)
-
-
 def test_the_flag_registers_the_hooks_in_their_wrapping_order(monkeypatch):
-    # ORDER IS LOAD-BEARING: input_norm's hook on MuseSpark1xModel.forward is the innermost, inside the msfp plugins'
-    # (m9, mkb, skew2); the other components' hooks wrap the msfp plugins' on a shared target, in COMPONENTS order; the
-    # msfp instance overrides wrap every hook on their methods. The spec registers them with the flag.
+    # ORDER IS LOAD-BEARING: input_norm registers first, ahead of the msfp plugins; the other components' hooks wrap
+    # the msfp plugins' on a shared target, in COMPONENTS order. The spec registers them with the flag.
     from sgl_nvidia_mega.muse_spark import components
     from sgl_nvidia_mega.muse_spark.components import bed
     from sgl_nvidia_mega.muse_spark.spec import SPEC
@@ -416,8 +353,7 @@ def test_the_flag_registers_the_hooks_in_their_wrapping_order(monkeypatch):
     )
     monkeypatch.setattr(msfp, "register_all", lambda: calls.append("msfp") or {})
     monkeypatch.setattr(msfp, "_arch_ok", True)
-    monkeypatch.setattr(instance_hooks, "register", lambda: calls.append("instances"))
     monkeypatch.setattr(bed, "report", lambda *a, **k: None)
     SPEC.register_hooks()
     rest = [name for name in components.COMPONENTS if name != "input_norm"]
-    assert calls == ["input_norm", "msfp", *rest, "instances"]
+    assert calls == ["input_norm", "msfp", *rest]

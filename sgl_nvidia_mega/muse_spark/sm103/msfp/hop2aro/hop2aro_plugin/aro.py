@@ -821,11 +821,3 @@ def aro_launch(
         cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         ws.args,
     )
-
-
-def policy(m, num_sm=152):
-    """(roles, prefetch, min_blocks) matching the stock single-CTA launch policy (M >= 65)."""
-    roles = 2 if m >= 192 else 1
-    if m <= num_sm:
-        return roles, m < 192, 1
-    return roles, False, 2

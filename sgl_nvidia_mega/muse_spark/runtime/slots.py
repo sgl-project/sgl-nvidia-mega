@@ -57,8 +57,6 @@ The last group (decided once per setup as well):
   (``sm103/msfp/draft5``).
 * ``draft_kv_append``: the committed tokens' draft K/V rows of every draft layer written in one kernel
   (``components/draft_kv_append``).
-* ``minlat``: SGLang's fused MoE finalize + push all-reduce and the pre-expert GEMM + all-gather, which SGLang gates to
-  TP4 / TP8, at TP16 (``sm103/msfp/minlat``).
 * ``mintail4``: the target LM head of a captured verify step of up to 16 rows on a split-K GEMM (``sm103/msfp/mintail4``).
 
 Where a slot runs is decided from what its kernels serve (the TP group, the cache layout, the row counts of its
@@ -439,18 +437,6 @@ def _fa4_draft(what: str, min_reqs: Optional[int] = None):
     return setup
 
 
-# minlat lifts SGLang's own TP4 / TP8 gate on these paths to the worlds below (sm103/msfp/minlat WORLDS)
-MINLAT_TP = (16,)
-
-
-def _minlat_setup(f: SetupFacts) -> str:
-    if f.tp not in MINLAT_TP:
-        return f"TP{f.tp} (SGLang runs these paths itself at TP4 / TP8; the plugin lifts them at {list(MINLAT_TP)})"
-    if f.ep != f.tp or f.attn_dp != 1:
-        return f"TP{f.tp} EP{f.ep} attention DP{f.attn_dp} (the finalize all-reduce runs TP = EP, no attention DP)"
-    return ""
-
-
 # Muse Spark's vocabulary; mintail4's split-K tactics (sm103/msfp/mintail4 SK32_TACTICS) were tuned on the LM-head shard of
 # these vocab rows per rank (the 16-rank shard); its M bound (sm103/msfp/mintail4 MAX_M)
 VOCAB = 1 << 17
@@ -577,9 +563,23 @@ RULES = {
         setup=_fa4_draft("draft attention", DRAFT5_MIN_REQS), where=IN_ROUND
     ),
     "draft_kv_append": SlotRule(setup=_fa4_draft("draft KV append"), where=IN_ROUND),
-    "minlat": SlotRule(setup=_minlat_setup, where=IN_ROUND),
     "mintail4": SlotRule(setup=_mintail4_setup, where=IN_ROUND),
 }
+
+# The slots whose module builds its kernels and state at load (``build(model)``, every TP rank, after the decision);
+# verify_mk and skew2 are installed by the build itself
+BUILT_AT_LOAD = frozenset(
+    {
+        "input_norm",
+        "prefill_qkn",
+        "swa_t",
+        "full_attn_wide",
+        "dswa",
+        "hop2aro",
+        "mka",
+        "mkb",
+    }
+)
 
 # (slot, the slot it needs): skew2 builds RWP's windows and folds m9's routing metadata; fxt1 is m9's router tactic;
 # pt19 prefetches the own experts skew2's count rule serves first; dmoe6 / dmoe8 run RWP's windows; mka runs
@@ -640,6 +640,5 @@ MODULES = {
     "swa_t": "sgl_nvidia_mega.muse_spark.components.verify_attn",
     "draft5": _MSFP + "draft5.draft5_plugin",
     "draft_kv_append": "sgl_nvidia_mega.muse_spark.components.draft_kv_append",
-    "minlat": _MSFP + "minlat.minlat_plugin",
     "mintail4": _MSFP + "mintail4.mintail4_plugin",
 }

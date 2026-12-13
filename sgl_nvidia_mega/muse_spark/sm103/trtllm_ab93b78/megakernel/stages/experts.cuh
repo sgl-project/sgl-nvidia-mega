@@ -18,8 +18,7 @@
 // ../../LICENSE.tensorrt_llm):
 // tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/stages/experts.cuh
 // at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16;
-// geometry.py), blocks marked verify_mk tp16; the balanced FC1 / FC2 tile queue (experts_defs.cuh MSO_MK_QB bit 1,
-// off unless the build defines it), blocks marked MSO_MK_QB.
+// geometry.py), blocks marked verify_mk tp16.
 
 // MoE experts stage of the megakernel (namespace p4a), device code. Included inside namespace mso_mk and the
 // device-code guard, after the library's PTX helpers, Ctx, the Lamport family and waitBar.
@@ -532,12 +531,6 @@ struct Cut
     int pxEarly; // stock order 1: slots whose FC1 tiles come first, slot major
     int pxCta;
     // ---- end kMoeFlagPxQueue ----
-#if MSO_MK_QB & 1
-    // ---- MSO_MK_QB bit 1 (the balanced queue): the CTA's tiles are qbW1 whole FC1 tiles (queue positions pxCta +
-    // t kCtas for t < qbW, then qbP1), then the piece (qbL units from list unit qbU0; piece qbPi of the qbNp pieces of
-    // its tile, on CTAs qbC0 ..) when qbL > 0, then qbT2 whole FC2 tiles (FC2 tile indices qbQ0 + k kCtas) ----
-    int qbW, qbW1, qbP1, qbL, qbU0, qbPi, qbNp, qbC0, qbQ0, qbT2;
-#endif
 };
 
 __device__ __forceinline__ int listStart(Cut const& c, int fc, int cta)
@@ -584,158 +577,10 @@ __device__ __forceinline__ void pxSchedule(int E, int& G, int& early)
     }
 }
 
-#if MSO_MK_QB & 1
-// ---- MSO_MK_QB bit 1: the balanced queue. FC1 queue positions p < 64 E in order 1 with no early slots (tile p / E of
-// slot p % E). Rounds w = 64 E / kCtas of whole tiles on every CTA (position cta + t kCtas); the R remaining tiles
-// (positions w kCtas + r) are cut into k-block pieces over the kCtas CTAs: q = kCtas / R pieces per tile (capped at 8,
-// i.e. one k-block pair each), the first kCtas - q R tiles one more; a tile of one piece stays whole (an extra whole
-// tile). Piece i of P covers pairs [i b + min(i, m), ...) with b = 8 / P, m = 8 % P. FC2 tiles (32 E, whole) go one
-// per CTA from the first CTA after the pieces' CTAs (all of them when every CTA holds a piece). ----
-__device__ __forceinline__ int qbFc1Unit(int E, int p)
-{
-    int const mt = p / E;
-    return (p - mt * E) * kMoeFc1Units + mt * kMoeKb;
-}
-
-__device__ __forceinline__ Cut makeCutQb(int E, int cta)
-{
-    Cut c;
-    c.E = E;
-    c.tileCut = true;
-    c.U[0] = E * kMoeFc1Units;
-    c.U[1] = E * kMoeFc2Units;
-    c.px = true;
-    c.pxCta = cta;
-    c.pxG = kCtas;
-    c.pxEarly = 0;
-    int const F = E * kMoeFc1Tiles;
-    int const S = E * kMoeFc2Tiles;
-    int const w = F / kCtas;
-    int const R = F - w * kCtas;
-    c.qbW = w;
-    c.qbW1 = w;
-    c.qbP1 = 0;
-    c.qbL = 0;
-    c.qbU0 = 0;
-    c.qbPi = 0;
-    c.qbNp = 1;
-    c.qbC0 = cta;
-    int used = 0;
-    if (R > 0)
-    {
-        int const q = kCtas / R;
-        int r = -1, i = 0, P = 1, c0 = 0;
-        if (q >= kMoeKb / 2)
-        {
-            used = (kMoeKb / 2) * R;
-            if (cta < used)
-            {
-                r = cta / (kMoeKb / 2);
-                i = cta - r * (kMoeKb / 2);
-                P = kMoeKb / 2;
-                c0 = r * (kMoeKb / 2);
-            }
-        }
-        else
-        {
-            used = kCtas;
-            int const ex = kCtas - q * R;
-            int const B = ex * (q + 1);
-            if (cta < B)
-            {
-                r = cta / (q + 1);
-                i = cta - r * (q + 1);
-                P = q + 1;
-                c0 = r * (q + 1);
-            }
-            else
-            {
-                int const d = cta - B;
-                int const rr = d / q;
-                r = ex + rr;
-                i = d - rr * q;
-                P = q;
-                c0 = B + rr * q;
-            }
-        }
-        if (r >= 0)
-        {
-            if (P == 1)
-            {
-                c.qbW1 = w + 1;
-                c.qbP1 = w * kCtas + r;
-            }
-            else
-            {
-                int const b = (kMoeKb / 2) / P;
-                int const m = (kMoeKb / 2) - b * P;
-                c.qbL = 2 * (b + (i < m ? 1 : 0));
-                c.qbU0 = qbFc1Unit(E, w * kCtas + r) + 2 * (i * b + (i < m ? i : m));
-                c.qbPi = i;
-                c.qbNp = P;
-                c.qbC0 = c0;
-            }
-        }
-    }
-#if MSO_MK_PF & 2
-    // MINK-4 MSO_MK_PF bit 2: the CTA's rank in the order publishers (and CTAs without a piece), then finishers
-    int q0;
-    {
-        int nFin = 0, finBefore = 0;
-        bool fin = false;
-        if (R > 0)
-        {
-            int const q = kCtas / R;
-            if (q >= kMoeKb / 2)
-            {
-                int const u8 = (kMoeKb / 2) * R;
-                nFin = R;
-                fin = cta < u8 && cta % (kMoeKb / 2) == kMoeKb / 2 - 1;
-                finBefore = cta < u8 ? cta / (kMoeKb / 2) : R;
-            }
-            else
-            {
-                int const ex = kCtas - q * R;
-                int const B = ex * (q + 1);
-                nFin = q == 1 ? ex : R;
-                if (cta < B)
-                {
-                    fin = cta % (q + 1) == q;
-                    finBefore = cta / (q + 1);
-                }
-                else
-                {
-                    int const dd = cta - B;
-                    fin = q > 1 && dd % q == q - 1;
-                    finBefore = ex + (q > 1 ? dd / q : 0);
-                }
-            }
-        }
-        q0 = fin ? (kCtas - nFin) + finBefore : cta - finBefore;
-    }
-    (void)used;
-#else
-    int const off = used % kCtas;
-    int const q0 = cta >= off ? cta - off : cta - off + kCtas;
-#endif
-    c.qbQ0 = q0;
-    c.qbT2 = q0 < S ? (S - q0 + kCtas - 1) / kCtas : 0;
-    c.a[0] = 0;
-    c.b[0] = kMoeKb * c.qbW1 + c.qbL;
-    c.a[1] = 0;
-    c.b[1] = kMoeKb * c.qbT2;
-    return c;
-}
-
-// ---- end MSO_MK_QB bit 1 queue ----
-#endif
 
 // The CTA's tiles of the stock queue (positions cta, cta + G, ...; FC1 positions below 64 E).
 __device__ __forceinline__ Cut makeCutPxBody(int E, int cta)
 {
-#if MSO_MK_QB & 1
-    return makeCutQb(E, cta); // MSO_MK_QB bit 1: the balanced queue
-#endif
     Cut c;
     c.E = E;
     c.tileCut = true;
@@ -817,27 +662,6 @@ __device__ __forceinline__ int listUnit(Cut const& c, int fc, int j)
 // persistent_experts' _decode with order 1 ----
 __device__ __forceinline__ void pxTile(Cut const& c, int t, int& fc, int& u0)
 {
-#if MSO_MK_QB & 1
-    // MSO_MK_QB bit 1: whole FC1 tiles, the piece (u0 = its first unit, not k-block 0), whole FC2 tiles
-    if (t < c.qbW1)
-    {
-        fc = 0;
-        u0 = qbFc1Unit(c.E, t < c.qbW ? c.pxCta + t * kCtas : c.qbP1);
-        return;
-    }
-    if (c.qbL > 0 && t == c.qbW1)
-    {
-        fc = 0;
-        u0 = c.qbU0;
-        return;
-    }
-    {
-        int const qi = c.qbQ0 + (t - c.qbW1 - (c.qbL > 0 ? 1 : 0)) * kCtas;
-        fc = 1;
-        u0 = (qi / kMoeFc2Tiles) * kMoeFc2Units + (qi % kMoeFc2Tiles) * kMoeKb;
-        return;
-    }
-#endif
     int const p = c.pxCta + t * c.pxG;
     int const fc1Total = c.E * kMoeFc1Tiles;
     if (p < fc1Total)
@@ -871,21 +695,6 @@ __device__ __forceinline__ void unitAt(Cut const& c, int j, int& fc, int& u)
 {
     if constexpr (kPx) // the stock queue: k-block j % 16 of the CTA's tile j / 16
     {
-#if MSO_MK_QB & 1
-        // MSO_MK_QB bit 1: the piece's qbL units sit between the whole FC1 tiles and the FC2 tiles
-        int const nw = kMoeKb * c.qbW1;
-        if (j >= nw && j < nw + c.qbL)
-        {
-            fc = 0;
-            u = c.qbU0 + (j - nw);
-            return;
-        }
-        int const jj = j < nw ? j : j - c.qbL;
-        int v0;
-        pxTile(c, (jj >> 4) + (j >= nw && c.qbL > 0 ? 1 : 0), fc, v0);
-        u = v0 + (jj & (kMoeKb - 1));
-        return;
-#endif
         int u0;
         pxTile(c, j >> 4, fc, u0);
         u = u0 + (j & (kMoeKb - 1));
@@ -1722,15 +1531,6 @@ __device__ __noinline__ void xpCutTable(Sm const s)
 {
     int const E = static_cast<int>(threadIdx.x) - 128;
     Cut const c = makeCutPxBody(E, static_cast<int>(blockIdx.x));
-#if MSO_MK_QB & 1
-    // MSO_MK_QB bit 1: the balanced queue's fields, packed (makeCutPxTab unpacks them)
-    rd<uint4>(s, kMoeRdXpCut)[E] = make_uint4(static_cast<uint32_t>(c.qbW) | (static_cast<uint32_t>(c.qbW1) << 5)
-            | (static_cast<uint32_t>(c.qbL) << 10) | (static_cast<uint32_t>(c.qbPi) << 15)
-            | (static_cast<uint32_t>(c.qbNp) << 18) | (static_cast<uint32_t>(c.qbT2) << 22),
-        static_cast<uint32_t>(c.qbP1) | (static_cast<uint32_t>(c.qbC0) << 13) | (static_cast<uint32_t>(c.qbQ0) << 21),
-        static_cast<uint32_t>(c.qbU0), 0u);
-    return;
-#endif
     int fc0, u0;
     pxTile(c, 0, fc0, u0);
     int const nT1 = c.b[0] / kMoeKb;
@@ -1745,38 +1545,6 @@ static_assert(kCtas <= 0xffff && kMoeMaxSlots * kMoeFc1Units < (1 << 20), "xp: t
 // makeCutPxBody(E, cta) from the table (the same fields, read back).
 __device__ __forceinline__ Cut makeCutPxTab(Sm const& s, int E, int cta)
 {
-#if MSO_MK_QB & 1
-    {
-        // MSO_MK_QB bit 1: the balanced queue's packed fields (xpCutTable)
-        static_assert(kCtas <= 256 && kMoeMaxSlots * kMoeFc1Tiles <= (1 << 13) && kMoeMaxSlots * kMoeFc1Units <= (1 << 16),
-            "qb: the cut table's packed fields");
-        uint4 const t = rd<uint4 const>(s, kMoeRdXpCut)[E];
-        Cut c;
-        c.E = E;
-        c.tileCut = true;
-        c.U[0] = E * kMoeFc1Units;
-        c.U[1] = E * kMoeFc2Units;
-        c.px = true;
-        c.pxCta = cta;
-        c.pxG = kCtas;
-        c.pxEarly = 0;
-        c.qbW = static_cast<int>(t.x & 31u);
-        c.qbW1 = static_cast<int>((t.x >> 5) & 31u);
-        c.qbL = static_cast<int>((t.x >> 10) & 31u);
-        c.qbPi = static_cast<int>((t.x >> 15) & 7u);
-        c.qbNp = static_cast<int>((t.x >> 18) & 15u);
-        c.qbT2 = static_cast<int>((t.x >> 22) & 31u);
-        c.qbP1 = static_cast<int>(t.y & 8191u);
-        c.qbC0 = static_cast<int>((t.y >> 13) & 255u);
-        c.qbQ0 = static_cast<int>((t.y >> 21) & 255u);
-        c.qbU0 = static_cast<int>(t.z);
-        c.a[0] = 0;
-        c.b[0] = kMoeKb * c.qbW1 + c.qbL;
-        c.a[1] = 0;
-        c.b[1] = kMoeKb * c.qbT2;
-        return c;
-    }
-#endif
     uint4 const t = rd<uint4 const>(s, kMoeRdXpCut)[E];
     Cut c;
     c.E = E;
@@ -1795,9 +1563,6 @@ __device__ __forceinline__ Cut makeCutPxTab(Sm const& s, int E, int cta)
     c.b[1] = kMoeKb * (nT - nT1);
     return c;
 }
-#endif
-#if (MSO_MK_XP & 64) && (MSO_MK_QB & 1)
-#error "MSO_MK_QB bit 1 excludes MSO_MK_XP bit 64 (tile 0 from the cut table)"
 #endif
 #if MSO_MK_XP & 64
 // MSO_MK_XP bit 64: issueUnit<kNst, true>(s, c, j, policy) for an early unit j < kMoeKb (k-block j of the CTA's tile
@@ -3955,17 +3720,8 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
     int const lane = threadIdx.x & 31;
     Sm const s{lxBcast(s0.redS), lxBcast(s0.base)};
     uint32_t const tmem = lxBcast(tmem0);
-#if MSO_MK_QB & 1
-    // MSO_MK_QB bit 1: the piece is one tile of k-blocks [qbK0, qbK1)
-    int const nT1 = lxBcast(c.qbW1 + (c.qbL > 0 ? 1 : 0));
-    int const nT = nT1 + lxBcast(c.qbT2);
-    int const qbPt = lxBcast(c.qbL > 0 ? c.qbW1 : -1);
-    int const qbK0 = lxBcast(c.qbU0 & (kMoeKb - 1));
-    int const qbK1 = qbK0 + lxBcast(c.qbL);
-#else
     int const nT = lxBcast(unitsOf(c)) / kMoeKb;
     int const nT1 = lxBcast(c.b[0] - c.a[0]) / kMoeKb;
-#endif
     int64_t const flags = icMoeFlags(lxBcast(dw(s, kMdFlags))); // the build's fixed flag bits stay constants
     bool const noMma = (flags & kMoeFlagDbgNoMma) != 0;
     bool const noSfa = (flags & kMoeFlagDbgNoSfa) != 0;
@@ -4003,13 +3759,8 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
     {
         bool const fc2 = t >= nT1;
         int const acc = t & (kMoeAccs - 1);
-#if MSO_MK_QB & 1
-        int const kbLo = t == qbPt ? qbK0 : 0;   // MSO_MK_QB bit 1: the piece's k-blocks
-        int const kbHi = t == qbPt ? qbK1 : kMoeKb;
-#else
         constexpr int kbLo = 0;
         constexpr int kbHi = kMoeKb;
-#endif
         if constexpr (kUeLastTile) // MSO_MK_UE bit 2: the h loader's start at the CTA's last FC1 tile (two or more)
         {
             if (lane == 0 && nT1 >= 2 && t == nT1 - 1)
@@ -4887,13 +4638,8 @@ __device__ __noinline__ void epilogueLoop(Ctx const& ctx, Sm const s, Cut const 
     // ---- the stock queue: the CTA's whole tiles in queue order (the MMA warp's accumulator order); no partials ----
     if constexpr (kPx)
     {
-#if MSO_MK_QB & 1
-        int const nT1 = c.qbW1 + (c.qbL > 0 ? 1 : 0);
-        int const nT = nT1 + c.qbT2;
-#else
         int const nT = unitsOf(c) / kMoeKb;
         int const nT1 = (c.b[0] - c.a[0]) / kMoeKb;
-#endif
 #pragma unroll 1
         for (int t = 0; t < nT; ++t)
         {
@@ -4920,95 +4666,6 @@ __device__ __noinline__ void epilogueLoop(Ctx const& ctx, Sm const s, Cut const 
             {
                 mbarArrive(bar(s, kMoeBarAccEmpty + acc));
             }
-#if MSO_MK_QB & 1
-            // ---- MSO_MK_QB bit 1: the piece. Pieces 0 .. P - 2 publish their FP32 partial into their CTA's partial
-            // slot (fc 0); piece P - 1 polls them all at once, sums them in piece order with its own last, empties
-            // them (their single reader) and runs the tile's FC1 epilogue ----
-            if (c.qbL > 0 && t == c.qbW1)
-            {
-                bool const qbTr = threadIdx.x == 128 && c.qbT2 == 0; // stamped builds: the h-loader words are free
-                if (qbTr)
-                {
-                    e3Tr(ctx, kE3TrHkb + 0);
-                }
-                if (c.qbPi < c.qbNp - 1)
-                {
-                    float* dst = part + (static_cast<size_t>(blockIdx.x) * 2 * 128 + r) * kTok;
-                    st128(dst,
-                        lamport4(make_uint4(
-                            __float_as_uint(v[0]), __float_as_uint(v[1]), __float_as_uint(v[2]), __float_as_uint(v[3]))));
-                    st128(dst + 4,
-                        lamport4(make_uint4(
-                            __float_as_uint(v[4]), __float_as_uint(v[5]), __float_as_uint(v[6]), __float_as_uint(v[7]))));
-                    if (qbTr)
-                    {
-                        e3Tr(ctx, kE3TrHkb + 1);
-                    }
-                    if (t == nT1 - 1 && threadIdx.x == 128)
-                    {
-                        moeStamp(ctx, kMoeStFc1EpiDone);
-                    }
-                    continue;
-                }
-                constexpr int kQbMax = kMoeKb / 2 - 1; // earlier pieces, at most 7
-                uint4 pv[2 * kQbMax];
-                uint8_t const* pa[2 * kQbMax];
-#pragma unroll
-                for (int i = 0; i < kQbMax; ++i)
-                {
-                    float const* src = part + (static_cast<size_t>(c.qbC0 + i) * 2 * 128 + r) * kTok;
-                    pa[2 * i] = i < c.qbNp - 1 ? reinterpret_cast<uint8_t const*>(src) : nullptr;
-                    pa[2 * i + 1] = i < c.qbNp - 1 ? reinterpret_cast<uint8_t const*>(src + 4) : nullptr;
-                }
-                pollVecs<2 * kQbMax>(ctx, pv, pa, kCodeMoePart);
-                if (qbTr)
-                {
-                    e3Tr(ctx, kE3TrHkb + 1);
-                }
-                float sum[8];
-#pragma unroll
-                for (int k = 0; k < 8; ++k)
-                {
-                    uint4 const a = pv[k >> 2];
-                    uint32_t const w0 = (k & 3) == 0 ? a.x : (k & 3) == 1 ? a.y : (k & 3) == 2 ? a.z : a.w;
-                    sum[k] = __uint_as_float(w0);
-                }
-#pragma unroll
-                for (int i = 1; i < kQbMax; ++i)
-                {
-                    if (i < c.qbNp - 1)
-                    {
-#pragma unroll
-                        for (int k = 0; k < 8; ++k)
-                        {
-                            uint4 const a = pv[2 * i + (k >> 2)];
-                            uint32_t const w0 = (k & 3) == 0 ? a.x : (k & 3) == 1 ? a.y : (k & 3) == 2 ? a.z : a.w;
-                            sum[k] = addRn(sum[k], __uint_as_float(w0));
-                        }
-                    }
-                }
-#pragma unroll
-                for (int k = 0; k < 8; ++k)
-                {
-                    v[k] = addRn(sum[k], v[k]);
-                }
-#pragma unroll
-                for (int i = 0; i < kQbMax; ++i)
-                {
-                    if (i < c.qbNp - 1)
-                    {
-                        float* src = part + (static_cast<size_t>(c.qbC0 + i) * 2 * 128 + r) * kTok;
-                        st128(src, emptyVec());
-                        st128(src + 4, emptyVec());
-                    }
-                }
-                if (qbTr)
-                {
-                    e3Tr(ctx, kE3TrHkb + 2);
-                }
-            }
-            // ---- end MSO_MK_QB bit 1 piece ----
-#endif
             if (fc == 0)
             {
                 fc1Epilogue(s, v, slot, mt, wsCur);

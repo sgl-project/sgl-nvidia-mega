@@ -18,8 +18,8 @@ The prefetch engages for verify rows M in [PF_MIN_ROWS, PF_MAX_ROWS]; each table
 (the prefetch kernel runs ceil(entries / 256) CTAs).
 
 Slot ``mkb`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300; the
-tables are built at load only when the slot runs, and the forward hooks
-pass through while no table is built.
+tables are built by ``build(model)`` at the megakernel build only when the slot runs, and the forward hooks pass through
+while no table is built. The MoE layer in flight is the ``layer_idx`` of the running ``MuseSpark1xMoE.forward``.
 """
 
 from __future__ import annotations
@@ -28,9 +28,19 @@ import logging
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
+    "kernels/ops/communication/muse_spark_moe_finalize_all_reduce.py": (
+        "FusedPostExpertNormWeightedSumTRTLLM",
+        "forward_cute_dsl",
+    ),
     "kernels/ops/speculative/l2_prefetch.py": (
         "build_l2_prefetch_table",
         "l2_prefetch",
+    ),
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xMoE",
+        "MuseSpark1xModel",
+        "layer_idx",
+        "post_expert_proj",
     ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
@@ -52,9 +62,6 @@ PF_CHUNK_BYTES = 4096
 class _State:
     def __init__(self):
         self.tabs = {}  # moe layer_idx -> int64 [n, 2] device table over the next layer's W_qkv
-        # moe layer_idx -> table over the layer's W_post rank slice: built at load and never issued; kept resident
-        # because the served configuration sized its KV cache with these tables allocated
-        self.post_tabs = {}
         self.cur = None  # layer_idx of the MoE forward in flight (host)
         self.side = None  # side stream
         self.forked = False  # a fork happened in this model forward (join owed)
@@ -82,20 +89,9 @@ def _build(model):
     layers = list(model.model.language_model.layers)
     nbytes = 0
     for i, layer in enumerate(layers):
-        mlp = getattr(layer, "mlp", None)
-        if (
-            not getattr(layer, "is_moe_layer", False)
-            or getattr(mlp, "post_expert_proj", None) is None
-        ):
+        if not layer.is_moe_layer or layer.mlp.post_expert_proj is None:
             continue
-        idx = getattr(mlp, "layer_idx", layer.layer_idx)
-        wp = mlp.post_expert_proj.weight
-        n_local = wp.shape[0] // world
-        wps = wp[rank * n_local : (rank + 1) * n_local]
-        if not wps.is_contiguous():
-            logger.warning("mkb: layer %s post slice not contiguous: skipped", idx)
-            continue
-        _S.post_tabs[idx] = build_l2_prefetch_table([wps], chunk_bytes=PF_CHUNK_BYTES)
+        idx = layer.mlp.layer_idx
         if i + 1 < len(layers):
             wq = layers[i + 1].self_attn.qkv_proj.weight
             _S.tabs[idx] = build_l2_prefetch_table([wq], chunk_bytes=PF_CHUNK_BYTES)
@@ -111,22 +107,22 @@ def _build(model):
     )
 
 
-def _post_load_after(result, self, *args, **kwargs):
+def build(model) -> None:
+    """At the megakernel build, where the slot runs: the qkv prefetch tables."""
     if not _on():
-        return result
+        return
     try:
-        _build(self)
+        _build(model)
     except Exception:
         logger.exception("mkb: build failed; prefetch disabled")
         _S.tabs.clear()
-    return result
 
 
 def _moe_forward_around(original, self, hidden_states, *args, **kwargs):
     if not _S.tabs:
         return original(self, hidden_states, *args, **kwargs)
     prev = _S.cur
-    _S.cur = getattr(self, "layer_idx", None)
+    _S.cur = self.layer_idx
     try:
         return original(self, hidden_states, *args, **kwargs)
     finally:
@@ -179,11 +175,6 @@ def register():
     global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(
-        "sglang.srt.models.muse_spark.MuseSparkTextForCausalLM.post_load_weights",
-        _post_load_after,
-        HookType.AFTER,
-    )
     HookRegistry.register(
         "sglang.srt.models.muse_spark.MuseSpark1xMoE.forward",
         _moe_forward_around,

@@ -2,16 +2,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """pt19: prologue-window L2 pre-touch of the first-served experts' FC1 weight + SF (TP8 = EP8 decode).
 
-* AROUND ``MuseSpark1xMoE._forward_experts``: tracks the MoE layer; at MoE end (after the expert call returns, on the
-  stream that called it) joins the PT stream: ``current.wait_stream(pt)``. Never joined before FC1.
-* AROUND ``FusedMuseSparkRouting.forward_jit`` (the router side stream): after the routing returns, forks the PT
-  stream from the current (router side) stream and launches the CuTe DSL kernel (kern.py) on it. The kernel reads
-  ``topk_ids`` (res[1], global int32 ids), NOT the packed ids: skew2 rewrites the packed ids in place on the router
-  side stream right after this call, so reading them from another stream would race. Local own block =
+* AROUND ``MuseSpark1xMoE._forward_experts``: at MoE end (after the expert call returns, on the stream that called it)
+  joins the PT stream a routing of this call forked: ``current.wait_stream(pt)``. Never joined before FC1.
+* AROUND ``MuseSpark1xMoE.route`` (the router side stream): after the routing returns, forks the PT stream from the
+  current (router side) stream and launches the CuTe DSL kernel (kern.py) on it, over that MoE layer's experts. The
+  kernel reads ``topk_ids`` (res[2], global int32 ids), NOT the packed ids: RWP / skew2 rewrite the packed ids in place
+  on the router side stream right after the routing (their hooks wrap this one), so reading them from another stream
+  would race. Local own block =
   ``[rank * 32, rank * 32 + 32)``; skew2 moves the highest-local-index present experts to r + 1, so the lowest present
   own experts stay first-served (window ids 0..31 ascending), as in the stock EP8 call (offset rank * 32, 32 local).
-* Weights: the layer experts' ``w3_w1_weight`` / ``w3_w1_weight_scale`` (skew2: the own-window view of the stack),
-  dim 0 = expert, stride(0) per expert.
+* Weights: the layer experts' ``gate_up_proj`` / ``gate_up_proj_weight_scale`` (skew2: the own-window view of the
+  stack), dim 0 = expert, stride(0) per expert.
 * Launches only inside graph capture, for T in [T_MIN, T_MAX], prefetching the NPICK lowest present own experts. Eager
   calls compile the kernel once and run a one-time check per T: ids == packed >> 16 (before placement) and device
   picks == host picks (logged).
@@ -28,6 +29,18 @@ import logging
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("get_tp_group",),
+    "srt/layers/muse_spark/muse_spark_fp4_moe.py": ("MuseSpark1xFp4Experts",),
+    "srt/layers/muse_spark/muse_spark_nvfp4_moe.py": (
+        '"gate_up_proj"',
+        '"gate_up_proj_weight_scale"',
+    ),
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xMoE",
+        "_forward_experts",
+        "experts",
+        "layer_idx",
+        "route",
+    ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
@@ -39,10 +52,8 @@ logger = logging.getLogger("pt19_plugin")
 
 VERSION = "0.1"
 LOCAL = 32
-ROUTE = "sglang.kernels.ops.moe.muse_spark_routing.FusedMuseSparkRouting.forward_jit"
+ROUTE = "sglang.srt.models.muse_spark.MuseSpark1xMoE.route"
 EXPERTS = "sglang.srt.models.muse_spark.MuseSpark1xMoE._forward_experts"
-W_NAMES = ("w3_w1_weight", "gate_up_proj", "w13_weight")
-S_NAMES = ("w3_w1_weight_scale", "gate_up_proj_weight_scale", "w13_weight_scale")
 NPICK = 3  # experts pre-touched per layer
 T_MIN, T_MAX = 1, 512  # token range that launches
 # Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
@@ -57,7 +68,6 @@ def _on() -> bool:
 
 class _St:
     def __init__(self):
-        self.layer = None
         self.pending = None
         self.stream = None
         self.pt = None
@@ -94,40 +104,20 @@ def _rank() -> int:
 
 
 def _weights(layer):
-    """(w13, sf13) of the layer's FP4 experts, or None."""
-    import torch
+    """(w13, sf13, holder kind) of the MoE layer's FP4 experts, or None."""
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 
-    for holder in (
-        getattr(layer, "sgl_experts", None),
-        getattr(layer, "experts", None),
+    holder = layer.experts
+    if not isinstance(holder, MuseSpark1xFp4Experts):
+        return None
+    w, s = holder.gate_up_proj, holder.gate_up_proj_weight_scale
+    if (
+        w.dim() >= 2
+        and s.dim() >= 1
+        and w.shape[0] >= LOCAL
+        and s.shape[0] == w.shape[0]
     ):
-        if holder is None:
-            continue
-        w = next(
-            (
-                getattr(holder, n)
-                for n in W_NAMES
-                if isinstance(getattr(holder, n, None), torch.Tensor)
-            ),
-            None,
-        )
-        s = next(
-            (
-                getattr(holder, n)
-                for n in S_NAMES
-                if isinstance(getattr(holder, n, None), torch.Tensor)
-            ),
-            None,
-        )
-        if (
-            w is not None
-            and s is not None
-            and w.dim() >= 2
-            and s.dim() >= 1
-            and w.shape[0] >= LOCAL
-            and s.shape[0] == w.shape[0]
-        ):
-            return w, s, type(holder).__name__
+        return w, s, type(holder).__name__
     return None
 
 
@@ -142,7 +132,7 @@ def _layer_args(layer):
             ("noweights", type(layer).__name__),
             "PT19 refused: no FP4 expert weights on %s (layer %s)",
             type(layer).__name__,
-            getattr(layer, "layer_idx", "?"),
+            layer.layer_idx,
         )
         return None
     from .kern import Pt
@@ -208,20 +198,17 @@ def _route_around(original, self, *args, **kwargs):
     if _S.dead is not None or not _on():
         return res
     try:
-        _launch(res)
+        _launch(self, res)
     except Exception as ex:  # noqa: BLE001 (perf hint only: never break the forward)
         _S.dead = repr(ex)
         logger.warning("PT19 error (disabled for this process): %r", ex)
     return res
 
 
-def _launch(res):
+def _launch(layer, res):
     import torch
 
-    layer = _S.layer
-    if layer is None or not isinstance(res, tuple) or len(res) != 3:
-        return
-    ids = res[1]
+    ids, packed = res[2], res[3]
     if (
         not isinstance(ids, torch.Tensor)
         or ids.dtype != torch.int32
@@ -270,7 +257,7 @@ def _launch(res):
             _rank(),
         )
     if not cap:
-        _check(ids, res[2], npick, lo, wa, _S.stream)
+        _check(ids, packed, npick, lo, wa, _S.stream)
         return
     s = _S.stream
     s.wait_stream(cur)
@@ -297,13 +284,13 @@ def _launch(res):
 def _experts_around(original, self, *args, **kwargs):
     if not _on():
         return original(self, *args, **kwargs)
-    prev, prev_p = _S.layer, _S.pending
-    _S.layer, _S.pending = self, None
+    prev_p = _S.pending
+    _S.pending = None
     try:
         return original(self, *args, **kwargs)
     finally:
         s = _S.pending
-        _S.layer, _S.pending = prev, prev_p
+        _S.pending = prev_p
         if s is not None:
             import torch
 

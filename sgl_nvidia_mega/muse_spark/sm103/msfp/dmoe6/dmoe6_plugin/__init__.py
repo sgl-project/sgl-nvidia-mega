@@ -8,14 +8,14 @@ On a TP8 = EP8 decode with RWP serving the step (``rwp.enabled()``) and m9's RK-
 with RK-PUB ready words, for ``ROWS`` rows (16..32, B2-B4) it wraps ``MuseSpark1xMoE._forward_experts`` (AROUND) and
 runs the layer's routed-MoE stage as:
 
-    main: router input (the caller's, else an fp32 copy) | fork | expert input (gemm_ag, as stock)
+    main: router input (``MuseSpark1xMoE.router_input``) | fork | expert input (``MuseSpark1xMoE.expert_input``)
           fp4 quant (``dmoe6_pe.fp4_gate``: stock norm_fp4_quant bytes; PDL trigger moved to right after its wait, plus
           one gate CTA that holds the trigger until the router has completed: RK-PUB ready words == ctl[0])
           -> persistent experts, PDL dependent (``logits_call``: polls route_pub's tagged ids, places on the RWP
              two-window ring in-kernel (mode 1, bitwise rwp.place_), FC1 + SwiGLU/quant + FC2)
     side: RK-TC router logits (m9, publishes ready words) -> route_pub (PDL dependent: route_warp's top-8 bitwise,
           BF16 weights + tagged ids, small CTAs that co-reside with the expert kernel)
-    main: join | SGLang's fused finalize + AR (``_finalize_deferred_output``), unchanged.
+    main: join | SGLang's fused finalize + AR (``finalize_deferred_output``), unchanged.
 
 It replaces route_warp, RWP's place_ (and its census atomics), m9's side populate and the trtllm-gen expert call for
 those layers. Without RK-PUB words at this (layer, T) (``m9_plugin.pub.engaged``) the gate waits on the tagged ids
@@ -37,7 +37,6 @@ from __future__ import annotations
 import logging
 import math
 import struct
-import sys
 import threading
 import time
 
@@ -46,10 +45,25 @@ SGLANG_READS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
         "FlashInferTrtllmDeferredFinalizeOutput",
     ),
+    "srt/layers/muse_spark/muse_spark_fp4_moe.py": (
+        "finalize_deferred_output",
+        "pre_norm_weight",
+    ),
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xMoE",
+        "_forward_experts",
+        "_routing_op",
+        "_side_stream",
+        "expert_input",
+        "layer_idx",
+        "router_input",
+    ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
     ),
+    "srt/runtime_context.py": ("get_forward",),
+    "srt/state_capturer/routed_experts.py": ("get_global_experts_capturer",),
 }
 
 
@@ -156,23 +170,21 @@ def _eligible(self, hidden_states, router_input, kw):
         return _refuse("no installed verify_mk rwp STATE", t)
     if not getattr(st, "on", False):
         return None  # RWP does not serve this forward (e.g. not a target-verify forward of its rows)
-    ms = sys.modules.get("sglang.srt.models.muse_spark")
-    if ms is None or ms._is_cpu or not torch.cuda.is_available():
-        return _refuse("no muse_spark module / cpu", t)
+    from sglang.srt.runtime_context import get_forward
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    if not hidden_states.is_cuda or not torch.cuda.is_available():
+        return _refuse("not a CUDA tensor", t)
     if not getattr(self, "nvfp4_checkpoint", False) or getattr(
         self.experts, "use_marlin", False
     ):
         return _refuse("not an NVFP4 (non-marlin) layer", t)
-    if getattr(ms.get_forward(), "sp_active", False):
+    if getattr(get_forward(), "sp_active", False):
         return None  # SP forward: stock
-    if ms.get_global_experts_capturer() is not None:
+    if get_global_experts_capturer() is not None:
         return _refuse("experts capturer active", t)
-    if (
-        self.router_in_fp32
-        and ms._use_split_bf16_router(t)
-        and self.gate.weight.dtype == torch.float32
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
-    ):
+    # A given router input skips router_input's FP32 fallback cast: only its split2 decision is read here.
+    if self.router_input(hidden_states, hidden_states)[0]:
         return _refuse("split2 bf16 router", t)
     if (
         hidden_states.dtype != torch.bfloat16
@@ -192,8 +204,9 @@ def _eligible(self, hidden_states, router_input, kw):
             "no RWP window on the experts (rwp.window_of); E1-R not engaged",
         )
         return None
-    op = self._routing_op()
-    base = getattr(op, "op", op)  # RWP's _Placed wraps the fused op
+    # RWP hooks the routing class (not a per-instance wrapper), so this is the fused op itself; its
+    # class attribute ``op`` is the op-name string, not a wrapped op
+    base = self._routing_op()
     bias, nv = (
         getattr(base, "expert_bias", None),
         getattr(base, "num_valid_tokens", None),
@@ -276,7 +289,7 @@ def _prepare(self, win, base, st, fetch, device):
         )
         pn = self.pre_expert_norm
         x = torch.zeros(16, H, dtype=torch.bfloat16, device=device)
-        fp4_gate.quant(x, self.experts._pre_norm_weight(pn), pn.eps, win.in_quant)
+        fp4_gate.quant(x, self.experts.pre_norm_weight(pn), pn.eps, win.in_quant)
         lg = torch.zeros(32, EXPERTS, dtype=torch.float32, device=device)
         for rows in (16, 32):
             _S.pe.route_publish(
@@ -303,23 +316,6 @@ def _prepare(self, win, base, st, fetch, device):
     return True
 
 
-def _expert_input(self, ms, hidden_states):
-    """The stock pre_expert_proj branch of ``_forward_experts`` (verbatim conditions)."""
-    import torch
-
-    if self.pre_expert_proj is None:
-        return hidden_states
-    comm = ms.muse_workspace()
-    cap = torch.cuda.get_device_capability(hidden_states.device)
-    if (
-        self.tp_size in (4, 8)
-        and (cap == (10, 3) or (self.tp_size == 8 and cap == (10, 0)))
-        and ms.gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
-    ):
-        return ms.gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
-    return ms.bf16_gemm_dispatch(hidden_states, self.pre_expert_proj.weight, None)
-
-
 def _counters(device):
     from sgl_nvidia_mega.muse_spark.sm103.msfp.dmoe6.dmoe6_pe import (
         persistent_experts as pem,
@@ -341,17 +337,15 @@ def _e1r(self, hidden_states, router_input, ar_workspace, t, win, base, st, fetc
         persistent_experts as pem,
     )
 
-    ms = sys.modules["sglang.srt.models.muse_spark"]
     dev = hidden_states.device
     capturing = torch.cuda.is_current_stream_capturing()
     ex, pn = self.experts, self.pre_expert_norm
     caller_ri = router_input is not None
-    if router_input is None:  # the stock fallback (non-split2)
-        router_input = hidden_states.float() if self.router_in_fp32 else hidden_states
+    _, router_input = self.router_input(hidden_states, router_input)
     main = torch.cuda.current_stream()
     side = self._side_stream()
     side.wait_stream(main)
-    expert_input = _expert_input(self, ms, hidden_states)
+    expert_input = self.expert_input(hidden_states, sp_active=False)
     assert expert_input.shape == (t, H) and expert_input.dtype == torch.bfloat16, tuple(
         expert_input.shape
     )
@@ -366,7 +360,7 @@ def _e1r(self, hidden_states, router_input, ar_workspace, t, win, base, st, fetc
         w = _S.pe.route_publish(
             logits, base.expert_bias, nv, t, pdl=1, **_route_params(base)
         )
-    layer = getattr(self.gate, "_m9_layer", None)
+    layer = self.gate.layer_idx
     pub = _pub()
     gate_mode = 2  # the router has completed (RK-PUB ready words)
     if not (pub is not None and layer is not None and pub.engaged(layer, t)):
@@ -383,7 +377,7 @@ def _e1r(self, hidden_states, router_input, ar_workspace, t, win, base, st, fetc
     if gate_mode == 2:
         xq, xsf = fp4_gate.quant(
             expert_input,
-            ex._pre_norm_weight(pn),
+            ex.pre_norm_weight(pn),
             pn.eps,
             win.in_quant,
             gate=pub.row(layer, dev),
@@ -393,7 +387,7 @@ def _e1r(self, hidden_states, router_input, ar_workspace, t, win, base, st, fetc
         tags, ep = pem.gate_buffers(dev, t)
         xq, xsf = fp4_gate.quant(
             expert_input,
-            ex._pre_norm_weight(pn),
+            ex.pre_norm_weight(pn),
             pn.eps,
             win.in_quant,
             gate=tags,
@@ -419,7 +413,7 @@ def _e1r(self, hidden_states, router_input, ar_workspace, t, win, base, st, fetc
     if not capturing:
         logits.record_stream(main)
         w.record_stream(main)
-    out = ex._finalize_deferred_output(
+    out = ex.finalize_deferred_output(
         FlashInferTrtllmDeferredFinalizeOutput(
             gemm2_out=rows,
             expert_weights=w,

@@ -226,7 +226,7 @@ def test_the_build_must_reach_the_decision_hooks_took(monkeypatch):
 
 # ---- the msfp slot plugins ----
 
-TP16_RECIPE = "draft2,host2,minlat,mintail4,mintail3"
+TP16_RECIPE = "draft2,host2,mintail4,mintail3"
 
 
 def test_the_registration_order_keeps_every_recipes_order():

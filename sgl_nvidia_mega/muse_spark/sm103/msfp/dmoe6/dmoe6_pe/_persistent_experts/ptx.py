@@ -77,7 +77,10 @@ def cvt_e2m1x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         _asm(
             T.i32(),
-            [Float32(hi).ir_value(loc=loc, ip=ip), Float32(lo).ir_value(loc=loc, ip=ip)],
+            [
+                Float32(hi).ir_value(loc=loc, ip=ip),
+                Float32(lo).ir_value(loc=loc, ip=ip),
+            ],
             "{\n.reg .b8 b;\n.reg .b32 t;\n"
             "cvt.rn.satfinite.e2m1x2.f32 b, $1, $2;\n"
             "mov.b32 t, {b, b, b, b};\n"
@@ -227,7 +230,9 @@ def add_rn_x2(a0: Float32, a1: Float32, b0: Float32, b1: Float32, *, loc=None, i
 
 
 @dsl_user_op
-def fma_rn_zero_x2(a0: Float32, a1: Float32, b0: Float32, b1: Float32, *, loc=None, ip=None):
+def fma_rn_zero_x2(
+    a0: Float32, a1: Float32, b0: Float32, b1: Float32, *, loc=None, ip=None
+):
     """``(a0 * b0 + 0, a1 * b1 + 0)`` as one ``fma.rn.f32x2`` with a ``+0`` addend (``FFMA2``)."""
     return _f32x2(
         "{\n.reg .b64 a, b, z, d;\nmov.b64 a, {$2, $3};\nmov.b64 b, {$4, $5};\n"
@@ -267,7 +272,9 @@ def tmem_ld_32x32b_x8(taddr: Int32, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8)]
+    return [
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    ]
 
 
 @dsl_user_op
@@ -284,7 +291,9 @@ def tmem_ld_32x32b_xn(taddr: Int32, n: int, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(n)]
+    return [
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(n)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +325,9 @@ def ld_v4_u32(addr: Int64, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return [Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+    return [
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    ]
 
 
 @dsl_user_op
@@ -405,7 +416,9 @@ def ld_relaxed_gpu_u64_pair(addr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def st_v4_u32(addr: Int64, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None):
+def st_v4_u32(
+    addr: Int64, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None
+):
     _asm(
         None,
         [
@@ -487,7 +500,9 @@ def fence_proxy_async_global(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def bulk_g2s(smem_dst: Int32, gmem_src: Int64, nbytes: Int32, mbar: Int32, *, loc=None, ip=None):
+def bulk_g2s(
+    smem_dst: Int32, gmem_src: Int64, nbytes: Int32, mbar: Int32, *, loc=None, ip=None
+):
     """cp.async.bulk global -> shared, completing on ``mbar`` (tx bytes)."""
     _asm(
         None,
@@ -547,7 +562,10 @@ def mbar_arrive_expect_tx(mbar: Int32, nbytes: Int32, *, loc=None, ip=None):
 def sts_u8(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
     _asm(
         None,
-        [Int32(smem_addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
         "{\n.reg .b16 h;\ncvt.u16.u32 h, $1;\nst.shared.u8 [$0], h;\n}",
         "r,r",
         loc=loc,
@@ -559,7 +577,10 @@ def sts_u8(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
 def sts_u32(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
     _asm(
         None,
-        [Int32(smem_addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
         "st.shared.u32 [$0], $1;",
         "r,r",
         loc=loc,
@@ -568,7 +589,9 @@ def sts_u32(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def sts_v4_u32(smem_addr: Int32, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None):
+def sts_v4_u32(
+    smem_addr: Int32, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None
+):
     _asm(
         None,
         [Int32(smem_addr).ir_value(loc=loc, ip=ip)]
@@ -604,14 +627,19 @@ def lds_v4_u32(smem_addr: Int32, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return [Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+    return [
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    ]
 
 
 @dsl_user_op
 def atom_or_shared_u32(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
     _asm(
         None,
-        [Int32(smem_addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
         "red.shared.or.b32 [$0], $1;",
         "r,r",
         loc=loc,
@@ -623,7 +651,10 @@ def atom_or_shared_u32(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
 def atom_min_shared_s32(smem_addr: Int32, value: Int32, *, loc=None, ip=None):
     _asm(
         None,
-        [Int32(smem_addr).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int32(value).ir_value(loc=loc, ip=ip),
+        ],
         "red.shared.min.s32 [$0], $1;",
         "r,r",
         loc=loc,
@@ -718,7 +749,10 @@ def fence_proxy_async_shared(*, loc=None, ip=None):
 def bar_sync(bar_id: int, num_threads: int, *, loc=None, ip=None):
     _asm(
         None,
-        [Int32(bar_id).ir_value(loc=loc, ip=ip), Int32(num_threads).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(bar_id).ir_value(loc=loc, ip=ip),
+            Int32(num_threads).ir_value(loc=loc, ip=ip),
+        ],
         "bar.sync $0, $1;",
         "r,r",
         loc=loc,
@@ -767,21 +801,37 @@ def muse_score(x: Float32, bias: Float32, *, loc=None, ip=None):
 @dsl_user_op
 def umax_u32(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
-        _asm(T.i32(), [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-             "max.u32 $0, $1, $2;", "=r,r,r", pure=True, loc=loc, ip=ip)
+        _asm(
+            T.i32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+            "max.u32 $0, $1, $2;",
+            "=r,r,r",
+            pure=True,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
 @dsl_user_op
 def umin_u32(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
-        _asm(T.i32(), [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-             "min.u32 $0, $1, $2;", "=r,r,r", pure=True, loc=loc, ip=ip)
+        _asm(
+            T.i32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+            "min.u32 $0, $1, $2;",
+            "=r,r,r",
+            pure=True,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
 @dsl_user_op
-def sel_eq_u32(a: Uint32, b: Uint32, x: Uint32, y: Uint32, *, loc=None, ip=None) -> Uint32:
+def sel_eq_u32(
+    a: Uint32, b: Uint32, x: Uint32, y: Uint32, *, loc=None, ip=None
+) -> Uint32:
     """``a == b ? x : y`` (32-bit)."""
     return Uint32(
         _asm(
@@ -797,7 +847,9 @@ def sel_eq_u32(a: Uint32, b: Uint32, x: Uint32, y: Uint32, *, loc=None, ip=None)
 
 
 @dsl_user_op
-def sel_lt_u32(a: Uint32, b: Uint32, x: Uint32, y: Uint32, *, loc=None, ip=None) -> Uint32:
+def sel_lt_u32(
+    a: Uint32, b: Uint32, x: Uint32, y: Uint32, *, loc=None, ip=None
+) -> Uint32:
     """``a < b ? x : y`` (unsigned 32-bit)."""
     return Uint32(
         _asm(
@@ -815,16 +867,28 @@ def sel_lt_u32(a: Uint32, b: Uint32, x: Uint32, y: Uint32, *, loc=None, ip=None)
 @dsl_user_op
 def redux_max_u32(x: Uint32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
-        _asm(T.i32(), [Uint32(x).ir_value(loc=loc, ip=ip)], "redux.sync.max.u32 $0, $1, 0xffffffff;", "=r,r",
-             loc=loc, ip=ip)
+        _asm(
+            T.i32(),
+            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            "redux.sync.max.u32 $0, $1, 0xffffffff;",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
 @dsl_user_op
 def redux_min_u32(x: Uint32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
-        _asm(T.i32(), [Uint32(x).ir_value(loc=loc, ip=ip)], "redux.sync.min.u32 $0, $1, 0xffffffff;", "=r,r",
-             loc=loc, ip=ip)
+        _asm(
+            T.i32(),
+            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            "redux.sync.min.u32 $0, $1, 0xffffffff;",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -845,14 +909,32 @@ def shfl_idx_u32(x: Uint32, src: Uint32, *, loc=None, ip=None) -> Uint32:
 
 @dsl_user_op
 def f32_bits(x: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(_asm(T.i32(), [Float32(x).ir_value(loc=loc, ip=ip)], "mov.b32 $0, $1;", "=r,f", pure=True,
-                       loc=loc, ip=ip))
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,f",
+            pure=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def bits_f32(x: Uint32, *, loc=None, ip=None) -> Float32:
-    return Float32(_asm(T.f32(), [Uint32(x).ir_value(loc=loc, ip=ip)], "mov.b32 $0, $1;", "=f,r", pure=True,
-                        loc=loc, ip=ip))
+    return Float32(
+        _asm(
+            T.f32(),
+            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            pure=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -861,7 +943,10 @@ def muse_weight(w: Float32, total: Float32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         _asm(
             T.i32(),
-            [Float32(w).ir_value(loc=loc, ip=ip), Float32(total).ir_value(loc=loc, ip=ip)],
+            [
+                Float32(w).ir_value(loc=loc, ip=ip),
+                Float32(total).ir_value(loc=loc, ip=ip),
+            ],
             "{\n.reg .f32 d, q, r;\n.reg .b16 h;\n"
             "add.rn.f32 d, $2, 0f26901D7D;\n"
             "div.full.f32 q, 0f40200000, d;\n"
@@ -883,13 +968,18 @@ def _f32_hex(v: float) -> str:
 
 
 @dsl_user_op
-def muse_weight_scaled(w: Float32, total: Float32, scale: float, *, loc=None, ip=None) -> Uint32:
+def muse_weight_scaled(
+    w: Float32, total: Float32, scale: float, *, loc=None, ip=None
+) -> Uint32:
     """route_warp's MuseSpark weight for a route_scale ``scale`` (a Python float, rounded to FP32 as the launcher's
     ``float`` parameter is): ``w * div.full(scale, total + 1e-15)`` -> BF16 (``__float2bfloat16_rn``) bits."""
     return Uint32(
         _asm(
             T.i32(),
-            [Float32(w).ir_value(loc=loc, ip=ip), Float32(total).ir_value(loc=loc, ip=ip)],
+            [
+                Float32(w).ir_value(loc=loc, ip=ip),
+                Float32(total).ir_value(loc=loc, ip=ip),
+            ],
             "{\n.reg .f32 d, q, r;\n.reg .b16 h;\n"
             "add.rn.f32 d, $2, 0f26901D7D;\n"
             f"div.full.f32 q, {_f32_hex(scale)}, d;\n"
@@ -915,7 +1005,9 @@ def ld_nc_v4_f32(addr: Int64, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+    return [
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    ]
 
 
 @dsl_user_op
@@ -929,19 +1021,38 @@ def ld_relaxed_gpu_v4_f32(addr: Int64, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+    return [
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    ]
 
 
 @dsl_user_op
 def sts_f32(smem_addr: Int32, value: Float32, *, loc=None, ip=None):
-    _asm(None, [Int32(smem_addr).ir_value(loc=loc, ip=ip), Float32(value).ir_value(loc=loc, ip=ip)],
-         "st.shared.f32 [$0], $1;", "r,f", loc=loc, ip=ip)
+    _asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Float32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.f32 [$0], $1;",
+        "r,f",
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def lds_f32(smem_addr: Int32, *, loc=None, ip=None) -> Float32:
-    return Float32(_asm(T.f32(), [Int32(smem_addr).ir_value(loc=loc, ip=ip)], "ld.shared.f32 $0, [$1];", "=f,r",
-                        loc=loc, ip=ip))
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.f32 $0, [$1];",
+            "=f,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -963,7 +1074,9 @@ def shfl_idx_f32(x: Float32, src: int, *, loc=None, ip=None) -> Float32:
 # DMOE-6 E1-R v1: the activation's asynchronous copy (cp.async, generic proxy; zero fill via src-size 0)
 # ---------------------------------------------------------------------------
 @dsl_user_op
-def cp_async_cg_16(smem_addr: Int32, gaddr: Int64, src_bytes: Int32, *, loc=None, ip=None):
+def cp_async_cg_16(
+    smem_addr: Int32, gaddr: Int64, src_bytes: Int32, *, loc=None, ip=None
+):
     """``cp.async.cg.shared.global`` of 16 bytes; ``src_bytes`` 0 zero-fills the destination."""
     _asm(
         None,
@@ -980,7 +1093,9 @@ def cp_async_cg_16(smem_addr: Int32, gaddr: Int64, src_bytes: Int32, *, loc=None
 
 
 @dsl_user_op
-def cp_async_ca_4(smem_addr: Int32, gaddr: Int64, src_bytes: Int32, *, loc=None, ip=None):
+def cp_async_ca_4(
+    smem_addr: Int32, gaddr: Int64, src_bytes: Int32, *, loc=None, ip=None
+):
     """``cp.async.ca.shared.global`` of 4 bytes; ``src_bytes`` 0 zero-fills the destination."""
     _asm(
         None,

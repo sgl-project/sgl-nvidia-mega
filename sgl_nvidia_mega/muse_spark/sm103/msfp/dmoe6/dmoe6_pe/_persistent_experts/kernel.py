@@ -342,7 +342,9 @@ TR_W0 = 7  # (trace >= 2) the first weight stage of the CTA's first tile landed
 TR_TILE0 = 8  # + 4 j: TMA starts tile j, MMA's first stage landed, MMA's last issue, epilogue done
 TR_MAX_TILES = 24
 TR_FETCH0 = TR_TILE0 + 4 * TR_MAX_TILES  # + j2: FC2 tile j2's operand image requested
-TR_EPI0 = TR_FETCH0 + TR_MAX_TILES  # + 3 j: FC1 epilogue: accumulator ready, staged, stored
+TR_EPI0 = (
+    TR_FETCH0 + TR_MAX_TILES
+)  # + 3 j: FC1 epilogue: accumulator ready, staged, stored
 TR_FETCH1 = TR_EPI0 + 3 * TR_MAX_TILES  # + j2: as TR_FETCH0, for the second fetch warp
 
 
@@ -386,17 +388,24 @@ class PersistentExpertsKernel:
         # logit_route 4 (v2, early X): as 3, but the activation loaders wait for fp4_quant and issue the activation
         # copy before reading the tags (v1's order; for a fp4_quant that is already done at entry).
         assert logit_route in (0, 1, 2, 3, 4), logit_route
-        assert logit_route == 0 or (place_rank >= 0 and overlap != 0 and packed_ids == 0), (
+        assert logit_route == 0 or (
+            place_rank >= 0 and overlap != 0 and packed_ids == 0
+        ), (
             "logit_route: a batch build with the in-kernel placement (place_rank) on plain entry"
         )
         self.logit_route = logit_route
         self.ready_deadline_ns = ready_deadline_ns
         if logit_route:
             # _logit_route's scratch: one (keys, values) 2 x 32 x 12-word region per (warp, token) in the weight stages
-            assert NUM_WARPS * (ntok // TOP_K) * 2 * 32 * 12 * 4 <= num_stages * A_STAGE_BYTES, (ntok, num_stages)
+            assert (
+                NUM_WARPS * (ntok // TOP_K) * 2 * 32 * 12 * 4
+                <= num_stages * A_STAGE_BYTES
+            ), (ntok, num_stages)
         # DMOE-5: packed ids (SGLang's (window id << 16) | bf16 weight words, RWP / m9 a2-P): the id is the
         # arithmetic high half (padded rows -65536 -> -1, not local). Plain-id entry only.
-        assert packed_ids in (0, 1) and (packed_ids == 0 or (place_rank < 0 and early_ids == 0)), packed_ids
+        assert packed_ids in (0, 1) and (
+            packed_ids == 0 or (place_rank < 0 and early_ids == 0)
+        ), packed_ids
         self.packed_ids = packed_ids
         assert num_local in (32, 64, 96)
         # fastroute's warp-local bit set is two words wide
@@ -422,7 +431,9 @@ class PersistentExpertsKernel:
             and early_ids == 0
             and early_start == 0
             and fastroute == 0
-        ), "the persistent kernel's in-kernel placement is built for the batch builds' 64-window"
+        ), (
+            "the persistent kernel's in-kernel placement is built for the batch builds' 64-window"
+        )
         self.g = Geometry(ntok, overlap != 0)
         assert place_rank < 0 or (PLACE_MOVED + RING) * 4 <= self.g.hstage_bytes
         self.ntok = ntok
@@ -541,22 +552,34 @@ class PersistentExpertsKernel:
         self._setup()
         w13 = cute.make_tensor(
             w13_ptr,
-            cute.make_ordered_layout((2 * INTER, HIDDEN, self.num_local), order=(1, 0, 2)),
+            cute.make_ordered_layout(
+                (2 * INTER, HIDDEN, self.num_local), order=(1, 0, 2)
+            ),
         )
         w2 = cute.make_tensor(
-            w2_ptr, cute.make_ordered_layout((HIDDEN, INTER, self.num_local), order=(1, 0, 2))
+            w2_ptr,
+            cute.make_ordered_layout((HIDDEN, INTER, self.num_local), order=(1, 0, 2)),
         )
         w13_sf = cute.make_tensor(
-            w13_sf_ptr, blockscaled_utils.tile_atom_to_shape_SF(w13.shape, self.sf_vec_size)
+            w13_sf_ptr,
+            blockscaled_utils.tile_atom_to_shape_SF(w13.shape, self.sf_vec_size),
         )
         w2_sf = cute.make_tensor(
-            w2_sf_ptr, blockscaled_utils.tile_atom_to_shape_SF(w2.shape, self.sf_vec_size)
+            w2_sf_ptr,
+            blockscaled_utils.tile_atom_to_shape_SF(w2.shape, self.sf_vec_size),
         )
         a_op = sm100_utils.cluster_shape_to_tma_atom_A((1, 1), self.tiled_mma.thr_id)
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
-        sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
+        sfa_smem_layout = cute.slice_(
+            self.sfa_smem_layout_staged, (None, None, None, 0)
+        )
         tma_atom_a1, tma_a1 = cute.nvgpu.make_tiled_tma_atom_A(
-            a_op, w13, a_smem_layout, self.mma_tiler, self.tiled_mma, self.cluster_layout_vmnk.shape
+            a_op,
+            w13,
+            a_smem_layout,
+            self.mma_tiler,
+            self.tiled_mma,
+            self.cluster_layout_vmnk.shape,
         )
         tma_atom_sfa1, tma_sfa1 = cute.nvgpu.make_tiled_tma_atom_A(
             a_op,
@@ -568,7 +591,12 @@ class PersistentExpertsKernel:
             internal_type=cutlass.Int16,
         )
         tma_atom_a2, tma_a2 = cute.nvgpu.make_tiled_tma_atom_A(
-            a_op, w2, a_smem_layout, self.mma_tiler, self.tiled_mma, self.cluster_layout_vmnk.shape
+            a_op,
+            w2,
+            a_smem_layout,
+            self.mma_tiler,
+            self.tiled_mma,
+            self.cluster_layout_vmnk.shape,
         )
         tma_atom_sfa2, tma_sfa2 = cute.nvgpu.make_tiled_tma_atom_A(
             a_op,
@@ -751,7 +779,9 @@ class PersistentExpertsKernel:
         s_slot_expert = storage.slot_expert.get_tensor(cute.make_layout(MAX_SLOTS))
         s_slot_mask = storage.slot_mask.get_tensor(cute.make_layout(MAX_SLOTS))
         s_slot_k = storage.slot_k.get_tensor(cute.make_layout(MAX_SLOTS * self.ntok))
-        s_expert_slot = storage.expert_slot.get_tensor(cute.make_layout(self.expert_slots))
+        s_expert_slot = storage.expert_slot.get_tensor(
+            cute.make_layout(self.expert_slots)
+        )
         if tidx < MAX_SLOTS:
             s_slot_mask[tidx] = Uint32(0)
             s_expert_slot[tidx] = Int32(-1)
@@ -759,13 +789,17 @@ class PersistentExpertsKernel:
             if (tidx >= MAX_SLOTS) & (tidx < self.expert_slots):
                 s_expert_slot[tidx] = Int32(-1)
         for i in cutlass.range_constexpr(MAX_SLOTS * self.ntok // NUM_THREADS):
-            s_slot_k[tidx + i * NUM_THREADS] = Int32(TOP_K)  # above every slot index (atomic min)
+            s_slot_k[tidx + i * NUM_THREADS] = Int32(
+                TOP_K
+            )  # above every slot index (atomic min)
         if tidx < self.bitmap_words:
             s_bitmap[tidx] = Uint32(0)
         if cutlass.const_expr(self.place_rank >= 0):
             if tidx < RING:
                 ptx.sts_u32(
-                    Int32(storage.hstage.data_ptr().toint()) + (PLACE_CENSUS + tidx) * 4, Uint32(0)
+                    Int32(storage.hstage.data_ptr().toint())
+                    + (PLACE_CENSUS + tidx) * 4,
+                    Uint32(0),
                 )
         if cutlass.const_expr(self.logit_route != 0):
             if tidx < self.g.route:
@@ -846,10 +880,14 @@ class PersistentExpertsKernel:
                                 Int32(storage.sA.data_ptr().toint()),
                                 trace_addr,
                             )
-                gid = self._tag_census(tidx, tag_addr, epoch, num_tokens, hst, wout_addr, err_addr, cta)
+                gid = self._tag_census(
+                    tidx, tag_addr, epoch, num_tokens, hst, wout_addr, err_addr, cta
+                )
                 if cutlass.const_expr(self.trace == 1):
                     if tidx == 0:
-                        self._stamp(trace_addr, cta, TR_IDS)  # (v1) this thread's tag fresh
+                        self._stamp(
+                            trace_addr, cta, TR_IDS
+                        )  # (v1) this thread's tag fresh
             elif cutlass.const_expr(self.logit_route == 1):
                 # scratch: the activation's B stages (written only after the dependency wait, below)
                 self._logit_route(
@@ -871,7 +909,9 @@ class PersistentExpertsKernel:
                 cute.arch.sync_threads()
                 if cutlass.const_expr(self.trace == 1):
                     if tidx == 0:
-                        self._stamp(trace_addr, cta, TR_W0)  # (logit_route, trace 1) top-k done, before placement
+                        self._stamp(
+                            trace_addr, cta, TR_W0
+                        )  # (logit_route, trace 1) top-k done, before placement
                 if tidx < self.g.route:
                     gid = s_ids[tidx]
             else:
@@ -942,7 +982,8 @@ class PersistentExpertsKernel:
                     tidx % TOP_K,
                 )
                 ptx.atom_or_shared_u32(
-                    Int32(storage.slot_mask.data_ptr().toint()) + sl * 4, Uint32(1) << Uint32(t)
+                    Int32(storage.slot_mask.data_ptr().toint()) + sl * 4,
+                    Uint32(1) << Uint32(t),
                 )
         self._route_barrier(warp_idx)
         # (with fastroute the TMA warp reads unsynchronized values here and
@@ -955,7 +996,9 @@ class PersistentExpertsKernel:
                 mine = Int32(0)
                 if cta < total:
                     mine = (total - cta + grid - 1) // grid
-                ptx.st_u64(trace_addr + (Int64(cta) * TRACE_WORDS + TR_TILES) * 8, Int64(mine))
+                ptx.st_u64(
+                    trace_addr + (Int64(cta) * TRACE_WORDS + TR_TILES) * 8, Int64(mine)
+                )
         if cutlass.const_expr(self.early_ids != 0 or self.logit_route != 0):
             # Early ids: the weight TMA warp streams now and never waits (it reads
             # only weights); every other warp waits for the predecessor here,
@@ -1014,7 +1057,13 @@ class PersistentExpertsKernel:
         if warp_idx >= X_WARP0:
             if cutlass.const_expr(self.logit_route >= 2):
                 if cutlass.const_expr(self.logit_route == 3):
-                    self._issue_x_async(tidx - 32 * X_WARP0 + 32 * EPI_WARPS, x_addr, xsf_addr, num_tokens, storage)
+                    self._issue_x_async(
+                        tidx - 32 * X_WARP0 + 32 * EPI_WARPS,
+                        x_addr,
+                        xsf_addr,
+                        num_tokens,
+                        storage,
+                    )
                 self._finish_x_async(tidx - 32 * X_WARP0 + 32 * EPI_WARPS, b_mbar)
             elif cutlass.const_expr(self.g.overlap):
                 # batch build: the epilogue warps load the activation too (threads 0..127)
@@ -1027,7 +1076,9 @@ class PersistentExpertsKernel:
                     b_mbar,
                 )
             else:
-                self._load_x(tidx - 32 * X_WARP0, x_addr, xsf_addr, num_tokens, storage, b_mbar)
+                self._load_x(
+                    tidx - 32 * X_WARP0, x_addr, xsf_addr, num_tokens, storage, b_mbar
+                )
             if tidx == 32 * X_WARP0:
                 self._stamp(trace_addr, cta, TR_X)
             if warp_idx >= FETCH_WARP0:
@@ -1072,8 +1123,12 @@ class PersistentExpertsKernel:
             # off the critical path and the tail: the epilogue warps are idle
             # until the first accumulator
             if cta == 0:
-                self._write_row_map(tidx, index_addr, num_tokens, s_ids, s_expert_slot, s_slot_k)
-            self._retag_rotation_slot(tidx, flag_addr, img_addr, epoch, cta, grid0, num_slots)
+                self._write_row_map(
+                    tidx, index_addr, num_tokens, s_ids, s_expert_slot, s_slot_k
+                )
+            self._retag_rotation_slot(
+                tidx, flag_addr, img_addr, epoch, cta, grid0, num_slots
+            )
             self._epilogue(
                 tiled_mma,
                 tidx,
@@ -1107,7 +1162,9 @@ class PersistentExpertsKernel:
                 self._stamp(trace_addr, cta, TR_EXIT)
             if warp_idx == 0:
                 tmem_ptr = cute.arch.retrieve_tmem_ptr(
-                    Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
+                    Float32,
+                    alignment=16,
+                    ptr_to_buffer_holding_addr=storage.tmem_holding,
                 )
                 cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
 
@@ -1154,7 +1211,9 @@ class PersistentExpertsKernel:
         return gid
 
     @cute.jit
-    def _write_row_map(self, tidx, index_addr, num_tokens, s_ids, s_expert_slot, s_slot_k):
+    def _write_row_map(
+        self, tidx, index_addr, num_tokens, s_ids, s_expert_slot, s_slot_k
+    ):
         """CTA 0's epilogue warps: ``index[t, k] = t * 8 + k`` for a slot routed here, else -1.
 
         A slot is routed here when its id is local and it is the first slot of
@@ -1181,7 +1240,9 @@ class PersistentExpertsKernel:
                     ptx.st_u32(index_addr + lane * 4, Uint32(out))
 
     @cute.jit
-    def _retag_rotation_slot(self, tidx, flag_addr, img_addr, epoch, cta, grid0, num_slots):
+    def _retag_rotation_slot(
+        self, tidx, flag_addr, img_addr, epoch, cta, grid0, num_slots
+    ):
         """Epilogue warps: stamp this launch's epoch on one inactive slot's hand-off words.
 
         The rotation slot is ``epoch % 64``. When it is not active in this
@@ -1218,7 +1279,8 @@ class PersistentExpertsKernel:
         """Timeline mode: the global timer into this CTA's trace word ``word``."""
         if cutlass.const_expr(self.trace != 0):
             ptx.st_u64(
-                trace_addr + (Int64(cta) * TRACE_WORDS + Int64(word)) * 8, ptx.globaltimer_u64()
+                trace_addr + (Int64(cta) * TRACE_WORDS + Int64(word)) * 8,
+                ptx.globaltimer_u64(),
             )
 
     @cute.jit
@@ -1416,11 +1478,17 @@ class PersistentExpertsKernel:
         #     one, then one acquire fence (relaxed reads + fence.acq_rel = the acquire pattern) before the logits
         rdy = []
         for i in cutlass.range_constexpr(nblk):
-            rdy.append(ptx.ld_relaxed_gpu_u32(ctl_addr + Int64(4 * (4 + 4 * i)) + Int64(q) * 4))
+            rdy.append(
+                ptx.ld_relaxed_gpu_u32(ctl_addr + Int64(4 * (4 + 4 * i)) + Int64(q) * 4)
+            )
         for i in cutlass.range_constexpr(nblk):
             if Int32(i * TOP_K) < num_tokens:
                 if rdy[i] != expected:
-                    self._ready_wait(ctl_addr + Int64(4 * (4 + 4 * i)) + Int64(q) * 4, expected, err_addr)
+                    self._ready_wait(
+                        ctl_addr + Int64(4 * (4 + 4 * i)) + Int64(q) * 4,
+                        expected,
+                        err_addr,
+                    )
             if cutlass.const_expr(i == 0):
                 if (warp_idx == 0) & (lane == 0):
                     self._stamp(trace_addr, cta, TR_IDS)
@@ -1432,7 +1500,9 @@ class PersistentExpertsKernel:
             if row_t >= num_tokens:
                 row_t = num_tokens - 1
             row = logits_addr + Int64(row_t) * 1024 + Int64(lane) * 32
-            xs.append(ptx.ld_relaxed_gpu_v4_f32(row) + ptx.ld_relaxed_gpu_v4_f32(row + 16))
+            xs.append(
+                ptx.ld_relaxed_gpu_v4_f32(row) + ptx.ld_relaxed_gpu_v4_f32(row + 16)
+            )
         # (3) scores, the per-lane key / value copies (scratch: one 2 x 32 x pitch-word region per (warp, token)),
         #     and each lane's keys sorted descending (19-comparator network; equal keys are equal words)
         keys = []
@@ -1446,8 +1516,25 @@ class PersistentExpertsKernel:
                 ptx.sts_f32(sval + (lane * pitch + j) * 4, vj)
                 kk.append(kj)
             for a, b in (
-                (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7), (0, 1), (2, 3),
-                (4, 5), (6, 7), (2, 4), (3, 5), (1, 4), (3, 6), (1, 2), (3, 4), (5, 6),
+                (0, 2),
+                (1, 3),
+                (4, 6),
+                (5, 7),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+                (0, 1),
+                (2, 3),
+                (4, 5),
+                (6, 7),
+                (2, 4),
+                (3, 5),
+                (1, 4),
+                (3, 6),
+                (1, 2),
+                (3, 4),
+                (5, 6),
             ):
                 hi_ = ptx.umax_u32(kk[a], kk[b])
                 lo_ = ptx.umin_u32(kk[a], kk[b])
@@ -1471,7 +1558,10 @@ class PersistentExpertsKernel:
                     kk[j] = ptx.sel_eq_u32(lane_u, winner, kk[j + 1], kk[j])
                 kk[TOP_K - 1] = ptx.sel_eq_u32(lane_u, winner, Uint32(0), kk[TOP_K - 1])
                 run[i] = ptx.sel_eq_u32(
-                    winner, prev_lane[i], ptx.sel_eq_u32(m, prev_key[i], run[i] + Uint32(1), Uint32(0)), Uint32(0)
+                    winner,
+                    prev_lane[i],
+                    ptx.sel_eq_u32(m, prev_key[i], run[i] + Uint32(1), Uint32(0)),
+                    Uint32(0),
                 )
                 prev_key[i] = m
                 prev_lane[i] = winner
@@ -1488,15 +1578,22 @@ class PersistentExpertsKernel:
             src = Int32(my_lane[i]) * pitch
             for j in cutlass.range_constexpr(TOP_K):
                 hits = hits | ptx.sel_eq_u32(
-                    ptx.lds_u32(skey + (src + j) * 4), my_key[i], Uint32(1 << j), Uint32(0)
+                    ptx.lds_u32(skey + (src + j) * 4),
+                    my_key[i],
+                    Uint32(1 << j),
+                    Uint32(0),
                 )
             for r in cutlass.range_constexpr(TOP_K - 1):
-                hits = ptx.sel_lt_u32(Uint32(r), my_run[i], hits & (hits - Uint32(1)), hits)
+                hits = ptx.sel_lt_u32(
+                    Uint32(r), my_run[i], hits & (hits - Uint32(1)), hits
+                )
             low = hits & (Uint32(0) - hits)
             jj = ptx.popc_u32(low - Uint32(1)) & 7
             expert = Int32(my_lane[i]) * TOP_K + jj
             w = ptx.lds_f32(sval + (src + jj) * 4)
-            w = ptx.bits_f32(ptx.sel_lt_u32(lane_u, Uint32(TOP_K), ptx.f32_bits(w), Uint32(0)))
+            w = ptx.bits_f32(
+                ptx.sel_lt_u32(lane_u, Uint32(TOP_K), ptx.f32_bits(w), Uint32(0))
+            )
             total = ptx.shfl_idx_f32(w, 0)
             for k in cutlass.range_constexpr(1, TOP_K):
                 total = ptx.add_rn(total, ptx.shfl_idx_f32(w, k))
@@ -1566,8 +1663,25 @@ class PersistentExpertsKernel:
             ptx.sts_f32(sval + (lane * pitch + j) * 4, vj)
             key.append(kj)
         for a, b2 in (
-            (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7), (0, 1), (2, 3),
-            (4, 5), (6, 7), (2, 4), (3, 5), (1, 4), (3, 6), (1, 2), (3, 4), (5, 6),
+            (0, 2),
+            (1, 3),
+            (4, 6),
+            (5, 7),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+            (0, 1),
+            (2, 3),
+            (4, 5),
+            (6, 7),
+            (2, 4),
+            (3, 5),
+            (1, 4),
+            (3, 6),
+            (1, 2),
+            (3, 4),
+            (5, 6),
         ):
             hi_ = ptx.umax_u32(key[a], key[b2])
             lo_ = ptx.umin_u32(key[a], key[b2])
@@ -1585,7 +1699,12 @@ class PersistentExpertsKernel:
             for j in cutlass.range_constexpr(TOP_K - 1):
                 key[j] = ptx.sel_eq_u32(lane_u, winner, key[j + 1], key[j])
             key[TOP_K - 1] = ptx.sel_eq_u32(lane_u, winner, Uint32(0), key[TOP_K - 1])
-            run = ptx.sel_eq_u32(winner, prev_lane, ptx.sel_eq_u32(m, prev_key, run + Uint32(1), Uint32(0)), Uint32(0))
+            run = ptx.sel_eq_u32(
+                winner,
+                prev_lane,
+                ptx.sel_eq_u32(m, prev_key, run + Uint32(1), Uint32(0)),
+                Uint32(0),
+            )
             prev_key = m
             prev_lane = winner
             my_key = ptx.sel_eq_u32(lane_u, Uint32(k), m, my_key)
@@ -1595,14 +1714,18 @@ class PersistentExpertsKernel:
         hits = Uint32(0)
         src = Int32(my_lane) * pitch
         for j in cutlass.range_constexpr(TOP_K):
-            hits = hits | ptx.sel_eq_u32(ptx.lds_u32(skey + (src + j) * 4), my_key, Uint32(1 << j), Uint32(0))
+            hits = hits | ptx.sel_eq_u32(
+                ptx.lds_u32(skey + (src + j) * 4), my_key, Uint32(1 << j), Uint32(0)
+            )
         for r in cutlass.range_constexpr(TOP_K - 1):
             hits = ptx.sel_lt_u32(Uint32(r), my_run, hits & (hits - Uint32(1)), hits)
         low = hits & (Uint32(0) - hits)
         jj = ptx.popc_u32(low - Uint32(1)) & 7
         expert = Int32(my_lane) * TOP_K + jj
         w = ptx.lds_f32(sval + (src + jj) * 4)
-        w = ptx.bits_f32(ptx.sel_lt_u32(lane_u, Uint32(TOP_K), ptx.f32_bits(w), Uint32(0)))
+        w = ptx.bits_f32(
+            ptx.sel_lt_u32(lane_u, Uint32(TOP_K), ptx.f32_bits(w), Uint32(0))
+        )
         total = ptx.shfl_idx_f32(w, 0)
         for k in cutlass.range_constexpr(1, TOP_K):
             total = ptx.add_rn(total, ptx.shfl_idx_f32(w, k))
@@ -1611,14 +1734,20 @@ class PersistentExpertsKernel:
             packed = (Uint32(expert) << Uint32(16)) | wb
             if t >= nv:
                 packed = Uint32(0xFFFF0000)
-            ptx.st_relaxed_gpu_u64_pair(tag_addr + Int64(t * TOP_K + lane) * 8, packed, epoch)
+            ptx.st_relaxed_gpu_u64_pair(
+                tag_addr + Int64(t * TOP_K + lane) * 8, packed, epoch
+            )
         if cutlass.const_expr(self.trace == 1):
             if (lane == 0) & (warp_idx == MMA_WARP):
-                self._stamp(trace_addr, cta, TR_W0)  # (v1) this CTA's first token published
+                self._stamp(
+                    trace_addr, cta, TR_W0
+                )  # (v1) this CTA's first token published
         cute.arch.sync_warp()
 
     @cute.jit
-    def _tag_census(self, tidx, tag_addr, epoch, num_tokens, hst, wout_addr, err_addr, cta):
+    def _tag_census(
+        self, tidx, tag_addr, epoch, num_tokens, hst, wout_addr, err_addr, cta
+    ):
         """E1-R v1: lane ``tidx``'s global id from its tagged word once the tag is this launch's ``epoch`` (bounded:
         past ``ready_deadline_ns`` it counts a timeout and takes id -1), OR-ed into its block's census word; CTA 0
         stores the lane's BF16 weight (the packed word's low half) for the finalize."""
@@ -1637,7 +1766,9 @@ class PersistentExpertsKernel:
                         ptx.red_add_relaxed_gpu_u32(err_addr + 4, Uint32(1))
                         lo = Uint32(0xFFFF0000)
                 g = Int32(lo) >> 16
-                if cutlass.const_expr(self.logit_route == 2):  # (v2: route_pub stores the weights)
+                if cutlass.const_expr(
+                    self.logit_route == 2
+                ):  # (v2: route_pub stores the weights)
                     if cta == 0:
                         ptx.st_u16(wout_addr + Int64(tidx) * 2, lo & Uint32(0xFFFF))
                 if (g >= 0) & (g < RING * RING_BLOCK):
@@ -1674,7 +1805,10 @@ class PersistentExpertsKernel:
                         nn = last
                         nb = Int32(0)
                     ptx.cp_async_cg_16(
-                        sb + (X_STAGE0 + kb) * self.g.b_stage_bytes + n * 128 + ((c16 ^ self._sw(n)) * 16),
+                        sb
+                        + (X_STAGE0 + kb) * self.g.b_stage_bytes
+                        + n * 128
+                        + ((c16 ^ self._sw(n)) * 16),
                         x_addr + nn * X_ROW_BYTES + (kb * 8 + c16) * 16,
                         nb,
                     )
@@ -1689,7 +1823,10 @@ class PersistentExpertsKernel:
                         nn = last
                         nb = Int32(0)
                     ptx.cp_async_ca_4(
-                        ssfb + X_STAGE0 * self.g.sfb_stage + j * self.g.sfb_chunk + n * 16,
+                        ssfb
+                        + X_STAGE0 * self.g.sfb_stage
+                        + j * self.g.sfb_chunk
+                        + n * 16,
                         xsf_addr + nn * X_SF_ROW_BYTES + j * 4,
                         nb,
                     )
@@ -1814,15 +1951,23 @@ class PersistentExpertsKernel:
             lo, hi = self._ids_bitmap(lane, ids_addr, num_tokens)
             num_slots = ptx.popc_u32(lo) + ptx.popc_u32(hi)
             grid, total, n_early = self._schedule(num_slots, cta, grid0)
-        sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
+        sA = storage.sA.get_tensor(
+            a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner
+        )
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         thr_mma = tiled_mma.get_slice(0)
-        a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
-        gA1 = cute.local_tile(mA1, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
+        a_cta_layout = cute.make_layout(
+            cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape
+        )
+        gA1 = cute.local_tile(
+            mA1, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
+        )
         gSFA1 = cute.local_tile(
             mSFA1, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
         )
-        gA2 = cute.local_tile(mA2, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
+        gA2 = cute.local_tile(
+            mA2, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
+        )
         gSFA2 = cute.local_tile(
             mSFA2, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
         )
@@ -1858,7 +2003,9 @@ class PersistentExpertsKernel:
         )
         tAgSFA2 = cute.filter_zeros(tAgSFA2)
 
-        state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_stages)
+        state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.num_stages
+        )
         p = cta
         j = Int32(0)
         while p < total:
@@ -1921,7 +2068,9 @@ class PersistentExpertsKernel:
         tiled_copy_s2t = tcgen05.make_s2t_copy(copy_atom_s2t, tCtSF_compact)
         thr_copy_s2t = tiled_copy_s2t.get_slice(0)
         tCsSF_compact_s2t_ = thr_copy_s2t.partition_S(tCsSF_compact)
-        tCsSF_compact_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_copy_s2t, tCsSF_compact_s2t_)
+        tCsSF_compact_s2t = tcgen05.get_s2t_smem_desc_tensor(
+            tiled_copy_s2t, tCsSF_compact_s2t_
+        )
         tCtSF_compact_s2t = thr_copy_s2t.partition_D(tCtSF_compact)
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
@@ -1946,8 +2095,12 @@ class PersistentExpertsKernel:
         trace_addr,
     ):
         lane = cute.arch.lane_idx()
-        sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
-        sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
+        sA = storage.sA.get_tensor(
+            a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner
+        )
+        sB = storage.sB.get_tensor(
+            b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner
+        )
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
         tCrA = tiled_mma.make_fragment_A(sA)
@@ -1958,7 +2111,9 @@ class PersistentExpertsKernel:
             Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
         )
         tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
-        sfa_tmem_ptr = cute.recast_ptr(acc_tmem_ptr + TMEM_SFA_COL, dtype=cutlass.Float8E4M3FN)
+        sfa_tmem_ptr = cute.recast_ptr(
+            acc_tmem_ptr + TMEM_SFA_COL, dtype=cutlass.Float8E4M3FN
+        )
         tCtSFA_layout = blockscaled_utils.make_tmem_layout_sfa(
             tiled_mma,
             self.mma_tiler,
@@ -1966,7 +2121,9 @@ class PersistentExpertsKernel:
             cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
         )
         tCtSFA = cute.make_tensor(sfa_tmem_ptr, tCtSFA_layout)
-        sfb_tmem_ptr = cute.recast_ptr(acc_tmem_ptr + TMEM_SFB_COL, dtype=cutlass.Float8E4M3FN)
+        sfb_tmem_ptr = cute.recast_ptr(
+            acc_tmem_ptr + TMEM_SFB_COL, dtype=cutlass.Float8E4M3FN
+        )
         tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
             tiled_mma,
             self.mma_tiler,
@@ -2015,7 +2172,9 @@ class PersistentExpertsKernel:
                     if is_fc2 == 0:
                         if kb % X_GROUP_KB == 0:
                             # this group of activation k-blocks has landed
-                            cute.arch.mbarrier_wait(b_mbar + X_BAR + kb // X_GROUP_KB, 0)
+                            cute.arch.mbarrier_wait(
+                                b_mbar + X_BAR + kb // X_GROUP_KB, 0
+                            )
                 if is_fc2 != 0:
                     # this k-block's intermediate columns have landed
                     cute.arch.mbarrier_wait(
@@ -2030,7 +2189,11 @@ class PersistentExpertsKernel:
                     tCsSFA_s2t[(None, None, None, None, ring_state.index)],
                     tCtSFA_s2t,
                 )
-                cute.copy(copy_s2t_sfb, tCsSFB_s2t[(None, None, None, None, b0 + kb)], tCtSFB_s2t)
+                cute.copy(
+                    copy_s2t_sfb,
+                    tCsSFB_s2t[(None, None, None, None, b0 + kb)],
+                    tCtSFB_s2t,
+                )
                 for kp in cutlass.range_constexpr(num_kphases):
                     tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
                     tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
@@ -2119,7 +2282,10 @@ class PersistentExpertsKernel:
                 d2 = Uint32(0)
                 d3 = Uint32(0)
             ptx.sts_v4_u32(
-                sb + (X_STAGE0 + kb) * self.g.b_stage_bytes + n * 128 + ((c16 ^ self._sw(n)) * 16),
+                sb
+                + (X_STAGE0 + kb) * self.g.b_stage_bytes
+                + n * 128
+                + ((c16 ^ self._sw(n)) * 16),
                 d0,
                 d1,
                 d2,
@@ -2132,7 +2298,9 @@ class PersistentExpertsKernel:
             v = scales[i]
             if n > last:
                 v = Uint32(0)
-            ptx.sts_u32(ssfb + X_STAGE0 * self.g.sfb_stage + j * self.g.sfb_chunk + n * 16, v)
+            ptx.sts_u32(
+                ssfb + X_STAGE0 * self.g.sfb_stage + j * self.g.sfb_chunk + n * 16, v
+            )
         ptx.fence_proxy_async_shared()
         ptx.bar_sync(BAR_X, 64)
         if q == 0:
@@ -2177,7 +2345,9 @@ class PersistentExpertsKernel:
                     nn = last
                 if c >= g_chunks:
                     kk = g * X_GROUP_KB
-                codes.append(ptx.ld_v4_u32(x_addr + nn * X_ROW_BYTES + (kk * 8 + c16) * 16))
+                codes.append(
+                    ptx.ld_v4_u32(x_addr + nn * X_ROW_BYTES + (kk * 8 + c16) * 16)
+                )
             for i in cutlass.range_constexpr(w_iters):
                 w = q + X_LOADERS * i
                 n = w // g_words
@@ -2222,7 +2392,11 @@ class PersistentExpertsKernel:
                     if n > last:
                         v = Uint32(0)
                     ptx.sts_u32(
-                        ssfb + X_STAGE0 * self.g.sfb_stage + j * self.g.sfb_chunk + n * 16, v
+                        ssfb
+                        + X_STAGE0 * self.g.sfb_stage
+                        + j * self.g.sfb_chunk
+                        + n * 16,
+                        v,
                     )
             ptx.fence_proxy_async_shared()
             ptx.bar_sync(BAR_X, X_LOADERS)
@@ -2287,7 +2461,9 @@ class PersistentExpertsKernel:
                 use = j2 // self.g.img_bufs
                 if cutlass.const_expr(not self.g.overlap):
                     if use > 0:
-                        cute.arch.mbarrier_wait(b_mbar + self.g.img_empty_bar + buf, (use - 1) % 2)
+                        cute.arch.mbarrier_wait(
+                            b_mbar + self.g.img_empty_bar + buf, (use - 1) % 2
+                        )
                 if cutlass.const_expr(self.delay & DELAY_CONSUMER):
                     self._delay_spin(DELAY_CONSUMER * 53, cta)
                 fa = flag_addr + (slot * FC1_MT + 4 * kb_base + lane) * 4
@@ -2300,11 +2476,16 @@ class PersistentExpertsKernel:
                     votes = ptx.ballot_u32(seen)
                     # bit 4 j of `quad` is set when flags 4 j .. 4 j + 3 are all seen
                     quad = (
-                        votes & (votes >> Uint32(1)) & (votes >> Uint32(2)) & (votes >> Uint32(3))
+                        votes
+                        & (votes >> Uint32(1))
+                        & (votes >> Uint32(2))
+                        & (votes >> Uint32(3))
                     )
                     done = Uint32(0)
                     for j in cutlass.range_constexpr(FC2_KB // 2):
-                        done = done | (((quad >> Uint32(4 * j)) & Uint32(1)) << Uint32(j))
+                        done = done | (
+                            ((quad >> Uint32(4 * j)) & Uint32(1)) << Uint32(j)
+                        )
                     new = done & (issued ^ Uint32(0xFFFFFFFF))
                     # the lanes' acquires happen-before the issuing lane's copy
                     cute.arch.sync_warp()
@@ -2317,7 +2498,8 @@ class PersistentExpertsKernel:
                                 commits = j2 + had_fc1
                                 if commits > 0:
                                     cute.arch.mbarrier_wait(
-                                        b_mbar + self.g.img_empty_bar + kb, (commits - 1) % 2
+                                        b_mbar + self.g.img_empty_bar + kb,
+                                        (commits - 1) % 2,
                                     )
                             # the image was written by generic stores of other
                             # CTAs; the bulk copy reads it through the async proxy
@@ -2428,7 +2610,9 @@ class PersistentExpertsKernel:
                 use = j2 // self.g.img_bufs
                 if cutlass.const_expr(not self.g.overlap):
                     if use > 0:
-                        cute.arch.mbarrier_wait(b_mbar + self.g.img_empty_bar + buf, (use - 1) % 2)
+                        cute.arch.mbarrier_wait(
+                            b_mbar + self.g.img_empty_bar + buf, (use - 1) % 2
+                        )
                 if cutlass.const_expr(self.delay & DELAY_CONSUMER):
                     self._delay_spin(DELAY_CONSUMER * 53, cta)
                 slot_base = img_addr + Int64(slot) * self.g.tag_slot_bytes
@@ -2450,7 +2634,9 @@ class PersistentExpertsKernel:
                             ok = Int32(1)
                             pl = []
                             for i in cutlass.range_constexpr(self.g.tag_lane_words):
-                                lo, hi = ptx.ld_relaxed_gpu_u64_pair(src + Int64(src_off[i]))
+                                lo, hi = ptx.ld_relaxed_gpu_u64_pair(
+                                    src + Int64(src_off[i])
+                                )
                                 pl.append(lo)
                                 if hi != epoch:
                                     ok = Int32(0)
@@ -2469,22 +2655,31 @@ class PersistentExpertsKernel:
                                                 (commits - 1) % 2,
                                             )
                                     stage = self.g.img_stage0 + buf * FC2_KB + kbs[q]
-                                    for i in cutlass.range_constexpr(self.g.tag_lane_words):
+                                    for i in cutlass.range_constexpr(
+                                        self.g.tag_lane_words
+                                    ):
                                         if is_sf[i] != 0:
                                             ptx.sts_u32(
-                                                ssfb + stage * self.g.sfb_stage + dst_off[i],
+                                                ssfb
+                                                + stage * self.g.sfb_stage
+                                                + dst_off[i],
                                                 payload[q][i],
                                             )
                                         else:
                                             ptx.sts_u32(
-                                                sb + stage * self.g.b_stage_bytes + dst_off[i],
+                                                sb
+                                                + stage * self.g.b_stage_bytes
+                                                + dst_off[i],
                                                 payload[q][i],
                                             )
                                     ptx.fence_proxy_async_shared()
                                     cute.arch.sync_warp()
                                     if lane == 0:
                                         cute.arch.mbarrier_arrive(
-                                            b_mbar + self.g.img_full_bar + buf * FC2_KB + kbs[q]
+                                            b_mbar
+                                            + self.g.img_full_bar
+                                            + buf * FC2_KB
+                                            + kbs[q]
                                         )
                                     delivered = delivered | (1 << q)
                 if cutlass.const_expr(self.trace != 0):
@@ -2559,7 +2754,8 @@ class PersistentExpertsKernel:
                     if jt < TR_MAX_TILES:
                         self._stamp(trace_addr, cta, TR_EPI0 + 3 * jt)
             taddr = (
-                Int32(tCtAcc_base[(None, None, None, acc_state.index)].iterator.toint()) + lane_off
+                Int32(tCtAcc_base[(None, None, None, acc_state.index)].iterator.toint())
+                + lane_off
             )
             if cutlass.const_expr(self.ntok == NTOK):
                 vals = ptx.tmem_ld_32x32b_x8(taddr)
@@ -2585,7 +2781,9 @@ class PersistentExpertsKernel:
             else:
                 s_gate = s_scal[slot]
                 s_c = s_scal[MAX_SLOTS + slot]
-                self._swiglu_quant_to_stage(v, warp_idx, lane, mask, s_gate, s_c, num_tokens, hst)
+                self._swiglu_quant_to_stage(
+                    v, warp_idx, lane, mask, s_gate, s_c, num_tokens, hst
+                )
                 ptx.bar_sync(BAR_EPI, 32 * EPI_WARPS)
                 if cutlass.const_expr(self.trace != 0):
                     if tidx == 0:
@@ -2609,7 +2807,8 @@ class PersistentExpertsKernel:
                             )
                     else:
                         for part in cutlass.range_constexpr(
-                            (self.g.tag_tile_words + 32 * EPI_WARPS - 1) // (32 * EPI_WARPS)
+                            (self.g.tag_tile_words + 32 * EPI_WARPS - 1)
+                            // (32 * EPI_WARPS)
                         ):
                             wi = tidx + part * 32 * EPI_WARPS
                             if wi < self.g.tag_tile_words:
@@ -2638,7 +2837,10 @@ class PersistentExpertsKernel:
                         c16 = 2 * (mt - kb * 4) + half
                         d = ptx.lds_v4_u32(hst + r * 32 + half * 16)
                         ptx.st_v4_u32(
-                            img + kb * self.g.b_stage_bytes + r * 128 + ((c16 ^ self._sw(r)) * 16),
+                            img
+                            + kb * self.g.b_stage_bytes
+                            + r * 128
+                            + ((c16 ^ self._sw(r)) * 16),
                             d[0],
                             d[1],
                             d[2],
@@ -2649,7 +2851,10 @@ class PersistentExpertsKernel:
                         # the tile's four scale bytes of row r: compact SFB chunk mt
                         r = tidx - 2 * self.ntok
                         w1 = ptx.lds_u32(hst + self.g.hstage_sf + r * 4)
-                        ptx.st_u32(img + self.g.img_b_bytes + mt * self.g.sfb_chunk + r * 16, w1)
+                        ptx.st_u32(
+                            img + self.g.img_b_bytes + mt * self.g.sfb_chunk + r * 16,
+                            w1,
+                        )
                         ptx.fence_proxy_async_global()
                     # all image stores (and staging reads) precede the flag; the
                     # staging buffer is free for the next tile after this barrier
@@ -2661,16 +2866,22 @@ class PersistentExpertsKernel:
                                 self._stamp(trace_addr, cta, TR_EPI0 + 3 * jt + 2)
                         if cutlass.const_expr(self.publish == 0):
                             ptx.fence_acq_rel_gpu()
-                            ptx.st_relaxed_gpu_u32(flag_addr + (slot * FC1_MT + mt) * 4, epoch)
+                            ptx.st_relaxed_gpu_u32(
+                                flag_addr + (slot * FC1_MT + mt) * 4, epoch
+                            )
                         else:
-                            ptx.st_release_gpu_u32(flag_addr + (slot * FC1_MT + mt) * 4, epoch)
+                            ptx.st_release_gpu_u32(
+                                flag_addr + (slot * FC1_MT + mt) * 4, epoch
+                            )
             if cutlass.const_expr(self.trace != 0):
                 if tidx == 0:
                     self._tile_stamp(trace_addr, cta, (p - cta) // grid, 3)
             p = p + grid
 
     @cute.jit
-    def _swiglu_quant_to_stage(self, v, warp_idx, lane, mask, s_gate, s_c, num_tokens, hst):
+    def _swiglu_quant_to_stage(
+        self, v, warp_idx, lane, mask, s_gate, s_c, num_tokens, hst
+    ):
         """SwiGLU + NVFP4 quantization of one 128-row FC1 tile into the staging
         buffer: 8 rows x 32 FP4 bytes, then 8 rows x 4 scale bytes.
 
@@ -2751,7 +2962,20 @@ class PersistentExpertsKernel:
 
     @cute.jit
     def _swiglu_pair(
-        self, v, n0, is_up, t_neg, one, rcp6, s_gate, s_c, mask, num_tokens, warp_idx, lane, hst
+        self,
+        v,
+        n0,
+        is_up,
+        t_neg,
+        one,
+        rcp6,
+        s_gate,
+        s_c,
+        mask,
+        num_tokens,
+        warp_idx,
+        lane,
+        hst,
     ):
         """Tokens ``n0`` and ``n0 + 1`` of ``_swiglu_quant_to_stage``, through the packed
         instructions (``*_x2``)."""

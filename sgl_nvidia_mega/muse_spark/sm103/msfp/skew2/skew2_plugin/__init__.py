@@ -3,22 +3,24 @@
 """skew2: MoE rank-skew fix for the TP8 = EP8 decode, RWP two-window ring placement (count rule), for MoE
 layers 1-60 of the target-verify steps, plus the placement + routing metadata fold (pp2) and the expert tile pin.
 
-* AROUND ``install_megakernel`` (model load, after the post-load transforms, before KV sizing; target model only):
-  builds per layer 1-60 the window stacks ``[own | r-1]`` of the trtllm-shuffled FP4 experts (gate_up / down weights and
-  block scales; P2P over the TP device group: send the own block to r+1, receive r-1's), rebinds SGLang's experts to the
-  stack's own window (no copy kept), and the window scalars as verify_mk's ``facades.fill_expert_stacks`` (the input
-  scales' maxima over all 256 experts: fc31_alpha = ws13_gate mg, fc31_scale_c = ws13_up mg / md, fc2_alpha = ws2 md,
-  activations at 1 / mg). +32 experts x 60 layers (~54 GB / GPU). Checks the received bytes against the senders'
-  fingerprints ("skew2: fingerprint ok"). Then ``rwp.install`` (``sm103/verify_mk/rwp.py``, the one RWP module verify_mk
-  also installs), which overrides the routing and expert calls of layers 1-60 (``msfp.instance_hooks``).
+* ``install`` (the flag's build, ``runtime.build``, after the model and its post-load transforms load, before KV
+  sizing; target model only): builds per layer 1-60 the window stacks ``[own | r-1]`` of the trtllm-shuffled FP4
+  experts (gate_up / down weights and block scales): SGLang moves its own experts onto the stack's own window
+  (``rwp.relocate_experts``; no copy kept), then P2P over the TP device group (send the own block to r+1, receive
+  r-1's), and the window scalars as verify_mk's ``facades.fill_expert_stacks`` (the input scales' maxima over all 256
+  experts: fc31_alpha = ws13_gate mg, fc31_scale_c = ws13_up mg / md, fc2_alpha = ws2 md, activations at 1 / mg).
+  +32 experts x 60 layers (~54 GB / GPU). Checks the received bytes against the senders' fingerprints ("skew2:
+  fingerprint ok"). Then ``rwp.install`` (``sm103/verify_mk/rwp.py``, the one RWP module verify_mk also installs),
+  whose hooks serve the routing and expert calls of layers 1-60.
 * AROUND ``MuseSpark1xModel.forward``: ``rwp.arm`` per forward: RWP serves the target-verify forwards of
   ``rwp.ROWS`` rows (16-512).
-* the placement call (outermost wrapper of ``rwp.place_``): when m9's RWP metadata slot is present, pp2.place_populate
-  (the count rule, ``rwp.RULE``; kernel version bits PP2_VER, see pp2.py) replaces place_ + populate (one
-  launch, PDL); else m9's wrapper.
-* tile pin: m9's RWP slot is allocated at SGLang's default tile for 32 local experts
-  (``_trtllm_moe_default_tile_n(T, 8, 32)``, the stock EP8 call's tile with autotune off) instead of 64 local (smaller
-  tiles: 8 at T96/128, 16 at T192/256). With routing metadata the expert body runs the slot's tile at the default config.
+* the placement call (the outermost ``rwp.wrap_place`` wrapper): when m9's RWP metadata slot is present,
+  pp2.place_populate (the count rule, ``rwp.RULE``; kernel version bits PP2_VER, see pp2.py) replaces place_ +
+  populate (one launch, PDL); else m9's wrapper.
+* tile pin (``m9_plugin.set_meta_allocator``): m9's RWP metadata slot is allocated at SGLang's default tile for 32
+  local experts (``_trtllm_moe_default_tile_n(T, 8, 32)``, the stock EP8 call's tile with autotune off) instead of 64
+  local (smaller tiles: 8 at T96/128, 16 at T192/256). With routing metadata the expert body runs the slot's tile at
+  the default config.
 * AROUND ``DecodeCudaGraphRunner.execute``: ``rwp.replay_tick`` before each replay.
 
 Numerics: placement = the same expert math on another rank (bitwise per expert); the window call quantizes the
@@ -28,9 +30,9 @@ placement); the windows are the fixed ring neighbours.
 Slot ``skew2`` (its rule: ``runtime/slots.py``): every hook passes through unless ``msfp.slot_on("skew2")``. Requires
 the m9 slot, RWP (``rwp.enabled()``: the ``rwp`` slot), flashinfer_trtllm FP4 experts,
 TP8=EP8; install refuses (raises) otherwise.
-m9 interface (``sm103/msfp/m9/m9_plugin``): ``_S.layer``, ``_S.meta``, ``_S.pending``, ``_S.n_rwp_pop``, ``_S.last_tactic``,
-``_S.rwp``, ``_S.rwp_looked``, ``_rside_on()``, ``_rwp_mod()``, ``_alloc_meta(layer, kw, topk, rw)`` (rebound here), and
-the ``_m9_wrapped`` flag on ``rwp.place_``.
+m9 interface (``sm103/msfp/m9/m9_plugin``): ``_S.layer``, ``_S.meta``, ``_S.pending``, ``_S.n_rwp_pop``, ``_S.rwp``,
+``_S.rwp_looked``, ``_rside_on()``, ``_rwp_mod()``, ``_S.last_tactic`` and
+``meta_allocator()`` / ``set_meta_allocator(fn)``.
 """
 
 from __future__ import annotations
@@ -42,7 +44,6 @@ from types import SimpleNamespace
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("get_tp_group",),
-    "srt/layers/muse_spark/muse_spark_megamoe.py": ("bind_megamoe_shared_weights",),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
@@ -71,7 +72,6 @@ STACK_PARAMS = (
     ("w2_weight_scale", "down_proj_weight_scale"),
 )
 PP2_VER = 3  # pp2 kernel version bits (pp2.py header)
-TARGET = "sglang.srt.kernel_plugins.nvidia.binding.install_megakernel"
 FORWARD = "sglang.srt.models.muse_spark.MuseSpark1xModel.forward"
 EXECUTE = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.execute"
 
@@ -118,17 +118,6 @@ def _facades(layers):
     return out
 
 
-def _rebind_megamoe(ex) -> None:
-    if not getattr(ex, "_megamoe_weights_built", False):
-        return
-    from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
-        bind_megamoe_shared_weights,
-    )
-
-    ex._megamoe_weights_built = False
-    bind_megamoe_shared_weights(ex, ex._megamoe_mma_type)
-
-
 def _fp(t):
     """Byte fingerprint of a tensor (int64 [2]): the int32 words' sum and an index-weighted sum over a strided sample."""
     import torch
@@ -162,12 +151,11 @@ def fill_window_stacks(layers, group, rank):
         for key, name in STACK_PARAMS:
             p = getattr(ex, name)
             assert p.shape[0] == LOCAL and p.is_contiguous(), (name, tuple(p.shape))
-            st = torch.empty(
+            stacks[key] = torch.empty(
                 (2 * LOCAL,) + tuple(p.shape[1:]), dtype=p.dtype, device=p.device
             )
-            st[:LOCAL].copy_(p.data)
-            p.data = st[:LOCAL]  # SGLang's experts now live in the stack's own window
-            stacks[key] = st
+        # SGLang's experts now live in the stack's own window (its MegaMoE views follow them)
+        _S.rwp.relocate_experts(ex, {name: stacks[key] for key, name in STACK_PARAMS})
         ops = []
         for key, _ in STACK_PARAMS:
             s = stacks[key].view(torch.uint8)
@@ -177,7 +165,6 @@ def fill_window_stacks(layers, group, rank):
             ]
         for req in dist.batch_isend_irecv(ops):
             req.wait()
-        _rebind_megamoe(ex)
         for key, _ in STACK_PARAMS:
             own_fp.append(_fp(stacks[key][:LOCAL]))
             recv_fp.append(_fp(stacks[key][LOCAL:]))
@@ -237,94 +224,85 @@ def _load_m9():
     return m9_plugin
 
 
-def _wrap_place(rwp):
-    """Outermost wrapper of rwp.place_ (after m9's): the pp2 fold."""
-    inner = rwp.place_
-    if getattr(inner, "_skew2_wrapped", False):
-        return
+def _place(inner, packed, rank, mode, census, with_census):
+    """The outermost wrapper of RWP's placement (``rwp.wrap_place``, after m9's): the pp2 fold."""
     from . import pp2
 
-    m9 = _S.m9
-
-    def place_(packed, rank, mode, census, with_census):
-        rule = rwp.RULE
-        layer = m9._S.layer if m9 is not None else None
-        md = None
-        if layer is not None and m9 is not None and m9._rside_on():
-            md = m9._S.meta.get((id(layer), packed.shape[0], True))
-        if (
-            md is not None
-            and packed.is_contiguous()
-            and pp2.supported(md, packed.numel())
-        ):
-            ver = PP2_VER
-            if not _capturing():
-                pp2.precompile(md, packed.numel(), with_census, rule, ver)
-            pp2.place_populate(
-                packed, rank, mode, census, with_census, md, rule=rule, ver=ver
-            )
-            m9._S.pending = (packed, md)
-            m9._S.n_rwp_pop += 1
-            _S.n_pp2 += 1
-            _log_once(
-                ("pp2", packed.shape[0], rule, ver),
-                "engaged: RWP rule %s pp2 fold at T=%d rank %d tile %d mode0 0 pp2v %d (v%s)",
-                "count",
-                packed.shape[0],
-                _S.rank,
-                int(md.slots[0].tile_n),
-                ver,
-                VERSION,
-            )
-            return packed
-        _S.n_fallback += 1
+    rwp, m9 = _S.rwp, _S.m9
+    rule = rwp.RULE
+    layer = m9._S.layer if m9 is not None else None
+    md = None
+    if layer is not None and m9 is not None and m9._rside_on():
+        md = m9._S.meta.get((id(layer), packed.shape[0], True))
+    if md is not None and packed.is_contiguous() and pp2.supported(md, packed.numel()):
+        ver = PP2_VER
+        if not _capturing():
+            pp2.precompile(md, packed.numel(), with_census, rule, ver)
+        pp2.place_populate(
+            packed, rank, mode, census, with_census, md, rule=rule, ver=ver
+        )
+        m9._S.pending = (packed, md)
+        m9._S.n_rwp_pop += 1
+        _S.n_pp2 += 1
         _log_once(
-            ("unfused", packed.shape[0], rule, md is not None),
-            "engaged: RWP rule %s unfused place_ at T=%d rank %d (metadata slot %s) (v%s)",
+            ("pp2", packed.shape[0], rule, ver),
+            "engaged: RWP rule %s pp2 fold at T=%d rank %d tile %d mode0 0 pp2v %d (v%s)",
             "count",
             packed.shape[0],
             _S.rank,
-            md is not None,
+            int(md.slots[0].tile_n),
+            ver,
             VERSION,
         )
-        return inner(packed, rank, mode, census, with_census)
+        return packed
+    _S.n_fallback += 1
+    _log_once(
+        ("unfused", packed.shape[0], rule, md is not None),
+        "engaged: RWP rule %s unfused place_ at T=%d rank %d (metadata slot %s) (v%s)",
+        "count",
+        packed.shape[0],
+        _S.rank,
+        md is not None,
+        VERSION,
+    )
+    return inner(packed, rank, mode, census, with_census)
 
-    place_._skew2_wrapped = True
-    place_._m9_wrapped = True  # m9 must not re-wrap on top
-    rwp.place_ = place_
+
+def _pinned_tile(num_tokens: int, top_k: int) -> int:
+    """m9's RWP metadata slot tile with autotune off: SGLang's default for the stock 32-local call."""
+    tile = _S.rwp.default_tile(num_tokens, top_k, LOCAL)
+    _log_once(
+        ("tile", num_tokens),
+        "tile pin: RWP slot T=%d tile %d (stock 32-local default; 64-local default %d)",
+        num_tokens,
+        tile,
+        _S.rwp.default_tile(num_tokens, top_k, 2 * LOCAL),
+    )
+    return tile
 
 
-def _pin_tile(m9):
+def _pin_tile(m9) -> None:
     """m9's RWP metadata slot at the stock 32-local default tile (autotune off: the tactic is -1)."""
-    orig = m9._alloc_meta
-    if getattr(orig, "_skew2_pin", False):
-        return
+    inner = m9.meta_allocator()
 
-    def _alloc_meta(layer, kw, topk, rw):
+    def alloc(layer, kw, topk, rw):
         tac = m9._S.last_tactic
-        if rw and tac == -1:
-            t = int(topk.shape[0])
-            tile = _S.rwp.default_tile(t, int(kw["top_k"]), LOCAL)
-            m9._S.last_tactic = [tile, -1]
-            try:
-                orig(layer, kw, topk, rw)
-            finally:
-                m9._S.last_tactic = tac
-            _log_once(
-                ("tile", t),
-                "tile pin: RWP slot T=%d tile %d (stock 32-local default; 64-local default %d)",
-                t,
-                tile,
-                _S.rwp.default_tile(t, int(kw["top_k"]), 2 * LOCAL),
-            )
-            return
-        return orig(layer, kw, topk, rw)
+        if not (rw and tac == -1):
+            return inner(layer, kw, topk, rw)
+        m9._S.last_tactic = [_pinned_tile(int(topk.shape[0]), int(kw["top_k"])), -1]
+        try:
+            return inner(layer, kw, topk, rw)
+        finally:
+            m9._S.last_tactic = tac
 
-    _alloc_meta._skew2_pin = True
-    m9._alloc_meta = _alloc_meta
+    m9.set_meta_allocator(alloc)
 
 
 def install(model) -> None:
+    """Build the window stacks of ``model``'s layers 1-60 and install RWP on them (the flag's build, every TP rank,
+    collective); raises on every rank when the setup does not serve."""
+    if _S.installed:
+        return
     from sglang.srt.distributed.parallel_state import get_tp_group
 
     group = get_tp_group()
@@ -357,7 +335,7 @@ def install(model) -> None:
     if m9._rwp_mod() is not rwp:
         raise RuntimeError("skew2: m9 did not pick up the rwp module")
     _pin_tile(m9)
-    _wrap_place(rwp)
+    rwp.wrap_place(_place)
     _S.installed = True
     logger.warning(
         "skew2: installed v%s rank %d: window stacks [own | r-1] layers 1-%d (+%.2f GiB), fingerprint ok, rows %s, "
@@ -371,13 +349,6 @@ def install(model) -> None:
         PP2_VER,
         time.time() - t0,
     )
-
-
-def _around_install(original, *args, **kwargs):
-    out = original(*args, **kwargs)
-    if not kwargs.get("is_draft", True) and not _S.installed and _on():
-        install(kwargs["model"])
-    return out
 
 
 def _forward_around(original, self, *args, **kwargs):
@@ -405,7 +376,6 @@ def register():
     global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(TARGET, _around_install, HookType.AROUND)
     HookRegistry.register(FORWARD, _forward_around, HookType.AROUND)
     HookRegistry.register(EXECUTE, _execute_around, HookType.AROUND)
     HOOK_REFUSAL = ""

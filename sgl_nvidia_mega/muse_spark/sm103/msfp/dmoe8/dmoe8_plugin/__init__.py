@@ -6,20 +6,20 @@ Why. RWP (``verify_mk.rwp``) serves layers 1-60 only (``layers[1:-1]``); layers 
 checkpoint's ``exclude_modules``) and run stock EP8 (``MuseSpark1xBf16Experts._forward_trtllm``: own 32-expert block,
 ``local_expert_offset 32 r``), so their binding rank streams the stock max own-block load (w1). With this plugin those
 two layers run the same two-window ring as RWP: every selected expert runs on its owner or on the owner's ring
-successor (``rwp._rwp_place_kernel``, RWP's rule), so the binding rank streams w2.
+successor (``rwp.place_kernel``, RWP's rule), so the binding rank streams w2.
 
 What it does.
-* At ``rwp.install`` (AROUND, inside verify_mk's collective "rwp" phase, every TP rank): builds per layer 0 / 61 the
-  window stacks ``[own | r-1]`` of the trtllm-shuffled BF16 ``gate_up_proj`` / ``down_proj`` (P2P over the TP device
-  group: send own block to r+1, receive r-1's block; the shuffled layout is per expert, so the bytes equal a local
-  shuffle). SGLang's own experts then live in the stack's first window (no copy kept). +2 x 32 x 100.66 MB =
-  6.44 GB / GPU.
-* ``rwp.arm`` (AROUND): per forward, serves layers 0 / 61 of target-verify forwards of ``ROWS`` rows.
-* Layers 0 / 61 ``_routing_op`` (per-instance override through ``msfp.instance_hooks``, as ``rwp._hook_routing``): after the fused routing op, on the router's
+* At ``rwp.install`` (``rwp.on_install``, inside verify_mk's collective "rwp" phase, every TP rank): builds per layer
+  0 / 61 the window stacks ``[own | r-1]`` of the trtllm-shuffled BF16 ``gate_up_proj`` / ``down_proj`` (SGLang moves
+  its own experts onto the stack's first window, ``rwp.relocate_experts``; then P2P over the TP device group: send own
+  block to r+1, receive r-1's block; the shuffled layout is per expert, so the bytes equal a local shuffle). No copy is
+  kept. +2 x 32 x 100.66 MB = 6.44 GB / GPU.
+* ``rwp.arm`` (``rwp.on_arm``): per forward, serves layers 0 / 61 of target-verify forwards of ``ROWS`` rows.
+* AROUND ``MuseSpark1xMoE.route`` (layers 0 / 61 of the target only): after the fused routing op, on the router's
   side stream, the packed ids are rewritten in place into this rank's window id space by RWP's own Triton kernel
-  (balanced ring placement, mode 1).
-* Layers 0 / 61 experts ``forward`` (per-instance override, ``instance_hooks.BF16_FORWARD``): ``trtllm_bf16_routed_moe`` over the 64-expert window (offset 0),
-  then SGLang's own fused post-norm finalize + AR (``_finalize_op``), unchanged.
+  (``rwp.place_kernel``: balanced ring placement, mode 1).
+* AROUND ``MuseSpark1xBf16Experts.forward`` (layers 0 / 61 of the target only): SGLang's own TRT-LLM BF16 expert call
+  over the 64-expert window (offset 0; its ``window`` argument), then its fused post-norm finalize + AR, unchanged.
 * Autotune: during SGLang's FlashInfer autotune pass (``AutoTuner.is_tuning_mode``), the experts wrap also issues the
   window call (64 local, offset 0; ids mode-0 placed on a clone, scratch census, output discarded) next to the stock
   call, so the window config gets its own tuned tactics at the same token buckets as stock (the autotune cache key
@@ -41,9 +41,7 @@ Log lines: "dmoe8 plugin w2b_v2 loaded (build <hash>)"; "dmoe8: W2-BF16 stacks r
 
 from __future__ import annotations
 
-import hashlib
 import logging
-import os
 import threading
 import time
 
@@ -53,14 +51,26 @@ SGLANG_READS = {
     "srt/layers/muse_spark/muse_spark_bf16_moe.py": (
         "_ROUTING_METHOD_UNUSED",
         "_SWIGLU",
+        "MuseSpark1xBf16Experts",
+        "forward",
+        "forward(window)",
+        "TrtllmExpertWindow",
     ),
-    "srt/layers/muse_spark/muse_spark_fp4_moe.py": ("finalize_with_post_expert_norm",),
-    "srt/layers/muse_spark/muse_spark_megamoe.py": ("bind_megamoe_shared_weights",),
+    "srt/models/muse_spark.py": ("MuseSpark1xMoE", "route"),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
     ),
     "srt/utils/triton_utils.py": ("next_power_of_2",),
+}
+# The expert window of the BF16 call comes with the K-group SGLang change (S16: P42)
+SGLANG_REQUIRES = {
+    "srt/layers/muse_spark/muse_spark_bf16_moe.py:forward(window)": (
+        "sglang S16 (P42 MuseSpark1xBf16Experts.forward window)"
+    ),
+    "srt/layers/muse_spark/muse_spark_bf16_moe.py:TrtllmExpertWindow": (
+        "sglang S16 (P42 TrtllmExpertWindow)"
+    ),
 }
 
 
@@ -70,7 +80,6 @@ VERSION = "w2b_v2"
 TOP_K, BLOCK, RANKS, EXPERTS = 8, 32, 8, 256
 WINDOW = 2 * BLOCK
 BF16_LAYERS = (0, 61)
-_RWP_MOD = "sgl_nvidia_mega.muse_spark.sm103.verify_mk.rwp"
 COPY_EVERY = 100  # decode-graph replays between census copies to pinned host memory
 CENSUS_PERIOD_S = 10.0
 ROWS = (16, 128)  # verify rows served (lo, hi)
@@ -84,17 +93,6 @@ def _on() -> bool:
     return msfp.slot_on("dmoe8")
 
 
-def _build_hash() -> str:
-    try:
-        with open(os.path.abspath(__file__), "rb") as f:
-            return hashlib.md5(f.read()).hexdigest()[:12]
-    except OSError:
-        return "unknown"
-
-
-BUILD = _build_hash()
-
-
 class _State:
     def __init__(self):
         self.installed = False
@@ -102,7 +100,10 @@ class _State:
         self.rank = 0
         self.rwp = None
         self.win = {}  # layer -> (w13 stack [64, ...], w2 stack [64, ...])
+        self.window = {}  # layer -> SGLang's expert window over those stacks (``_expert_window``)
         self.ex = {}  # layer -> MuseSpark1xBf16Experts
+        self.routed = {}  # id(MuseSpark1xMoE of layers 0 / 61) -> layer
+        self.experts_of = {}  # id(MuseSpark1xBf16Experts of layers 0 / 61) -> layer
         self.placed = (
             set()
         )  # layers whose packed ids the routing hook placed; popped by forward
@@ -190,18 +191,19 @@ def _fill(mlps, rank):
     before = torch.cuda.memory_allocated()
     for layer, mlp in mlps.items():
         ex = mlp.experts
-        stacks = []
-        ops = []
-        for name in ("gate_up_proj", "down_proj"):
-            p = getattr(ex, name)
-            stack = torch.empty(
-                (WINDOW,) + tuple(p.shape[1:]), dtype=p.dtype, device=p.device
+        names = ("gate_up_proj", "down_proj")
+        stacks = [
+            torch.empty(
+                (WINDOW,) + tuple(getattr(ex, name).shape[1:]),
+                dtype=getattr(ex, name).dtype,
+                device=getattr(ex, name).device,
             )
-            stack[:BLOCK].copy_(p.data)
-            p.data = stack[
-                :BLOCK
-            ]  # SGLang's own experts now live in the stack's own window
-            stacks.append(stack)
+            for name in names
+        ]
+        # SGLang's own experts now live in the stack's own window (its SP-prefill MegaMoE views follow them)
+        _S.rwp.relocate_experts(ex, dict(zip(names, stacks)))
+        ops = []
+        for stack in stacks:
             s = stack.view(torch.uint8)
             ops += [
                 dist.P2POp(dist.isend, s[:BLOCK], nxt, group),
@@ -209,18 +211,8 @@ def _fill(mlps, rank):
             ]
         for req in dist.batch_isend_irecv(ops):
             req.wait()
-        if getattr(
-            ex, "_megamoe_weights_built", False
-        ):  # SP-prefill MegaMoE holds views of the old storage
-            from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
-                bind_megamoe_shared_weights,
-            )
-
-            ex._megamoe_weights_built = False
-            bind_megamoe_shared_weights(
-                ex, getattr(ex, "_megamoe_mma_type", "bf16xbf16")
-            )
         _S.win[layer] = (stacks[0], stacks[1])
+        _S.window[layer] = _expert_window(stacks[0], stacks[1])
         _S.ex[layer] = ex
     torch.cuda.synchronize()
     grown = (torch.cuda.memory_allocated() - before) / 2**30
@@ -267,107 +259,111 @@ def _fill(mlps, rank):
     )
     logger.warning(
         "dmoe8: W2-BF16 stacks rank %d: layers 0,61 window 64 [own | r-1], +%.2f GiB allocated (window "
-        "half %.2f GiB), fingerprint ok, build %s",
+        "half %.2f GiB), fingerprint ok",
         rank,
         grown,
         want,
-        BUILD,
     )
     return True
 
 
-def _hook_layer(mlp, layer):
-    """Per-instance overrides of layer ``layer``'s routing op and BF16 experts forward."""
-    from sgl_nvidia_mega.muse_spark.sm103.msfp import instance_hooks
+def _expert_window(w13, w2):
+    """SGLang's window of the BF16 expert call: the 64 experts ``[own | r-1]`` of the stacks, from expert 0 of this
+    rank's id space. Assumes the K group's S16 signature: ``muse_spark_bf16_moe.TrtllmExpertWindow(gate_up_proj,
+    down_proj, local_expert_offset, num_local_experts)``, taken by ``MuseSpark1xBf16Experts.forward(..., window=)``."""
+    from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import TrtllmExpertWindow
 
-    ex = mlp.experts
+    return TrtllmExpertWindow(
+        gate_up_proj=w13,
+        down_proj=w2,
+        local_expert_offset=0,
+        num_local_experts=WINDOW,
+    )
 
-    class _Placed:
-        __slots__ = ("op",)
 
-        def __init__(self, op):
-            self.op = op
+def _route_around(original, moe, *args, **kwargs):
+    """AROUND ``MuseSpark1xMoE.route``: on layer 0 / 61 of an armed forward, the packed ids the routing op returned
+    are placed in place into this rank's window id space, on the router's stream."""
+    out = original(moe, *args, **kwargs)
+    layer = _S.routed.get(id(moe))
+    if layer is None or not _S.on or out[3] is None:
+        return out
+    packed = out[3]
+    if (
+        packed.is_contiguous()
+        and packed.dtype.itemsize == 4
+        and packed.shape[-1] == TOP_K
+    ):
+        import torch
 
-        @property
-        def expert_bias(self):
-            return self.op.expert_bias
+        capturing = torch.cuda.is_current_stream_capturing()
+        _place(packed, 1, _S.census[_slot(layer)])
+        _S.placed.add(layer)
+        _log_once(
+            ("eng", int(packed.shape[0]), layer, capturing),
+            "W2-BF16 engaged at T=%d layer %d rank %d (mode 1, window 64%s)",
+            int(packed.shape[0]),
+            layer,
+            _S.rank,
+            ", capture" if capturing else "",
+        )
+    else:
+        _log_once(
+            ("badpk", layer),
+            "W2-BF16 refused at layer %d: packed ids %s %s contiguous %s",
+            layer,
+            tuple(packed.shape),
+            packed.dtype,
+            packed.is_contiguous(),
+        )
+    return out
 
-        def __call__(self, *args, **kwargs):
-            out = self.op(*args, **kwargs)
-            if _S.on and kwargs.get("want_packed") and out[2] is not None:
-                packed = out[2]
-                if (
-                    packed.is_contiguous()
-                    and packed.dtype.itemsize == 4
-                    and packed.shape[-1] == TOP_K
-                ):
-                    import torch
 
-                    capturing = torch.cuda.is_current_stream_capturing()
-                    _place(packed, 1, _S.census[_slot(layer)])
-                    _S.placed.add(layer)
-                    _log_once(
-                        ("eng", int(packed.shape[0]), layer, capturing),
-                        "W2-BF16 engaged at T=%d layer %d rank %d (mode 1, window 64, build %s%s)",
-                        int(packed.shape[0]),
-                        layer,
-                        _S.rank,
-                        BUILD,
-                        ", capture" if capturing else "",
-                    )
-                else:
-                    _log_once(
-                        ("badpk", layer),
-                        "W2-BF16 refused at layer %d: packed ids %s %s contiguous %s",
-                        layer,
-                        tuple(packed.shape),
-                        packed.dtype,
-                        packed.is_contiguous(),
-                    )
-            return out
+def _bf16_forward_around(original, ex, *args, **kwargs):
+    """AROUND ``MuseSpark1xBf16Experts.forward``: layer 0 / 61 run their window when the routing hook placed this
+    call's ids."""
+    layer = _S.experts_of.get(id(ex))
+    if layer is None:
+        return original(ex, *args, **kwargs)
+    return _layer_forward(original, ex, layer, *args, **kwargs)
 
-    def routing_op(original_routing):
-        op = original_routing()
-        return _Placed(op) if _S.on else op
 
-    instance_hooks.push(instance_hooks.MOE_ROUTING_OP, mlp, routing_op)
-
-    def forward(
-        original_forward,
+def _layer_forward(
+    original,
+    ex,
+    layer,
+    hidden_states,
+    topk_scores,
+    topk_ids,
+    post_expert_norm,
+    packed_topk_ids=None,
+    *,
+    ar_workspace=None,
+):
+    placed = layer in _S.placed
+    _S.placed.discard(layer)
+    if not placed or packed_topk_ids is None:
+        if _S.installed and packed_topk_ids is not None and _tuning():
+            _tune_window(ex, layer, hidden_states, topk_ids.shape[1], packed_topk_ids)
+        return original(
+            ex,
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            post_expert_norm,
+            packed_topk_ids=packed_topk_ids,
+            ar_workspace=ar_workspace,
+        )
+    return original(
+        ex,
         hidden_states,
         topk_scores,
         topk_ids,
         post_expert_norm,
-        packed_topk_ids=None,
-        *,
-        ar_workspace=None,
-    ):
-        placed = layer in _S.placed
-        _S.placed.discard(layer)
-        if not placed or packed_topk_ids is None:
-            if _S.installed and packed_topk_ids is not None and _tuning():
-                _tune_window(
-                    ex, layer, hidden_states, topk_ids.shape[1], packed_topk_ids
-                )
-            return original_forward(
-                hidden_states,
-                topk_scores,
-                topk_ids,
-                post_expert_norm,
-                packed_topk_ids=packed_topk_ids,
-                ar_workspace=ar_workspace,
-            )
-        return _window_forward(
-            ex,
-            layer,
-            hidden_states,
-            topk_ids.shape[1],
-            packed_topk_ids,
-            post_expert_norm,
-            ar_workspace,
-        )
-
-    instance_hooks.push(instance_hooks.BF16_FORWARD, ex, forward)
+        packed_topk_ids=packed_topk_ids,
+        ar_workspace=ar_workspace,
+        window=_S.window[layer],
+    )
 
 
 def _tuning():
@@ -413,105 +409,24 @@ def _tune_window(ex, layer, hidden_states, top_k, packed):
     )
     _log_once(
         ("tune", t, layer),
-        "W2-BF16 window call tuned at T=%d (tune_max %d) layer %d rank %d (build %s)",
+        "W2-BF16 window call tuned at T=%d (tune_max %d) layer %d rank %d",
         t,
         next_power_of_2(t),
         layer,
         _S.rank,
-        BUILD,
     )
 
 
 def _place(packed, mode, census):
-    rwp = _S.rwp
-    import triton
-
-    n = packed.numel()
-    slots = max(16, triton.next_power_of_2(n))
-    rwp._rwp_place_kernel[(1,)](
-        packed,
-        _S.mode1 if mode else _S.mode0,
-        census,
-        _S.rank,
-        n,
-        SLOTS=slots,
-        EXPERTS=EXPERTS,
-        RANKS=RANKS,
-        BLOCK=BLOCK,
-        CENSUS=True,
-        num_warps=4 if slots <= 256 else 8,
-    )
-
-
-def _window_forward(
-    ex, layer, hidden_states, top_k, packed, post_expert_norm, ar_workspace
-):
-    """``MuseSpark1xBf16Experts._forward_trtllm`` over the 64-expert window (offset 0) with the placed packed ids."""
-    import torch
-    from flashinfer.fused_moe import trtllm_bf16_routed_moe
-    from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import (
-        _ROUTING_METHOD_UNUSED,
-        _SWIGLU,
-    )
-    from sglang.srt.utils.triton_utils import next_power_of_2
-
-    w13, w2 = _S.win[layer]
-    num_tokens = hidden_states.shape[0]
-    gemm2_out, expert_weights, e2p = trtllm_bf16_routed_moe(
-        topk_ids=packed,
-        hidden_states=hidden_states,
-        gemm1_weights=w13,
-        gemm2_weights=w2,
-        num_experts=EXPERTS,
-        top_k=top_k,
-        n_group=None,
-        topk_group=None,
-        intermediate_size=ex.intermediate_size,
-        local_expert_offset=0,
-        local_num_experts=WINDOW,
-        routed_scaling_factor=1.0,
-        routing_method_type=_ROUTING_METHOD_UNUSED,
-        do_finalize=False,
-        tune_max_num_tokens=next_power_of_2(num_tokens),
-        activation_type=_SWIGLU,
-    )[:3]
-    if ex._finalize_op is None:
-        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
-            finalize_with_post_expert_norm,
-        )
-
-        output = finalize_with_post_expert_norm(
-            gemm2_out=gemm2_out,
-            expert_weights=expert_weights,
-            expanded_idx_to_permuted_idx=e2p,
-            num_tokens=num_tokens,
-            hidden_size=ex.expert_hidden_size,
-            top_k=top_k,
-            post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
-        )
-        if ar_workspace is not None:
-            torch.distributed.all_reduce(output, group=ar_workspace.group)
-        return output
-    output = torch.empty(
-        num_tokens, ex.expert_hidden_size, dtype=torch.bfloat16, device=gemm2_out.device
-    )
-    ex._finalize_op(
-        gemm2_output=gemm2_out,
-        expert_weights=expert_weights,
-        expanded_idx_to_permuted_idx=e2p,
-        rms_norm_weight=ex._post_expert_norm_weight,
-        output=output,
-        ar_workspace=ar_workspace,
-    )
-    return output.to(hidden_states.dtype)
+    """RWP's bare placement launch (mode 1 balanced, 0 every expert on its owner), census on."""
+    _S.rwp.place_kernel(packed, _S.rank, _S.mode1 if mode else _S.mode0, census, True)
 
 
 # ------------------------------------------------------------------------------------------------ hooks
-def _arm_around(original, forward_batch, ran, num_tokens):
-    out = original(forward_batch, ran, num_tokens)
+def _after_arm(forward_batch, ran, num_tokens):
+    """``rwp.on_arm``: after RWP decided this forward."""
     if not _S.installed:
-        return out
+        return
     lo, hi = ROWS
     try:
         _S.on = bool(
@@ -524,32 +439,27 @@ def _arm_around(original, forward_batch, ran, num_tokens):
         _S.on = False
     if not _S.on:
         _S.placed.clear()
-    return out
 
 
-def _install_around(original, layers, rank):
-    out = original(layers, rank)
+def _after_install(layers, rank):
+    """``rwp.on_install``: after RWP installed on layers 1-60 (every TP rank, collective)."""
     if not _on():
-        return out
-    from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
-
-    _S.rwp = rwp
-    mlps = {l: layers[l].sgl_layer.mlp for l in BF16_LAYERS}
+        return
+    mlps = {layer: layers[layer].sgl_layer.mlp for layer in BF16_LAYERS}
     _S.rank = int(rank)
     if _fill(mlps, int(rank)):
-        for l, mlp in mlps.items():
-            _hook_layer(mlp, l)
+        for layer, mlp in mlps.items():
+            _S.routed[id(mlp)] = layer
+            _S.experts_of[id(mlp.experts)] = layer
         # The replay hook (_execute_around) is registered through HookRegistry at register() and is a pass-through
         # until this flag is set.
         _S.installed = True
         threading.Thread(target=_watch, name="dmoe8-w2b", daemon=True).start()
         logger.warning(
-            "dmoe8: W2-BF16 installed on rank %d: layers 0,61, rows %s, build %s",
+            "dmoe8: W2-BF16 installed on rank %d: layers 0,61, rows %s",
             rank,
             ROWS,
-            BUILD,
         )
-    return out
 
 
 _EXECUTE_TARGET = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.execute"
@@ -559,7 +469,7 @@ def _execute_around(original, self, forward_batch, *args, **kwargs):
     """Decode-graph replay entry (main thread, between steps, never inside a capture): every COPY_EVERY replays,
     enqueue the census counters' copy into pinned host memory (non-blocking). The watcher makes no CUDA call.
 
-    AROUND hook on ``DecodeCudaGraphRunner.execute``; a pass-through until ``_install_around`` installed the stacks
+    AROUND hook on ``DecodeCudaGraphRunner.execute``; a pass-through until ``_after_install`` installed the stacks
     on this rank."""
     if _S.installed:
         import torch
@@ -601,17 +511,27 @@ def _watch():
             time.sleep(5)
 
 
+_ROUTE_TARGET = "sglang.srt.models.muse_spark.MuseSpark1xMoE.route"
+_BF16_FORWARD_TARGET = (
+    "sglang.srt.layers.muse_spark.muse_spark_bf16_moe.MuseSpark1xBf16Experts.forward"
+)
+
+
 def register():
     global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(f"{_RWP_MOD}.install", _install_around, HookType.AROUND)
-    HookRegistry.register(f"{_RWP_MOD}.arm", _arm_around, HookType.AROUND)
+    from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
+
+    _S.rwp = rwp
+    rwp.on_install(_after_install)
+    rwp.on_arm(_after_arm)
+    HookRegistry.register(_ROUTE_TARGET, _route_around, HookType.AROUND)
+    HookRegistry.register(_BF16_FORWARD_TARGET, _bf16_forward_around, HookType.AROUND)
     HookRegistry.register(_EXECUTE_TARGET, _execute_around, HookType.AROUND)
     HOOK_REFUSAL = ""
     logger.warning(
-        "dmoe8 plugin %s loaded (build %s): W2-BF16 RWP ring for BF16 layers 0/61 (rows %s)",
+        "dmoe8 plugin %s loaded: W2-BF16 RWP ring for BF16 layers 0/61 (rows %s)",
         VERSION,
-        BUILD,
         ROWS,
     )

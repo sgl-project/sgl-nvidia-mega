@@ -48,7 +48,7 @@ Every kernel is a slot of `--enable-nvidia-megakernel`; no environment variable 
 | --- | --- | --- |
 | Target verify, one request | `verify_mk` | TP8 / TP16 (TEP8, TEP16), pages of 128 |
 | DFlash2 draft | `draft_candidates`, `draft_boundary`, `draft_kv_append`, `draft3`, `draft5`, `draft6` | wherever their row counts and draft backend fit |
-| TP16 | `draft2`, `mintail3`, `mintail4`, `minlat`, `host2`, `selector_proj_overlap` | `draft2`, `minlat`, `mintail4` at TP16 only; the others at TP4 / TP8 / TP16 where their rows fit |
+| TP16 | `draft2`, `mintail3`, `mintail4`, `host2`, `selector_proj_overlap` | `draft2`, `mintail4` at TP16 only; the others at TP4 / TP8 / TP16 where their rows fit |
 | TP4 / TP8 | `input_norm`, `prefill_qkn`, `ctx_proj_prefill_shard`, `ctx_proj_overlap`, `full_attn_wide`, `swa_t` | by role (decode / verify or prefill) and request count |
 | PD decode | `rwp`, `skew2`, `m9`, `fxt1`, `pt19`, `dmoe6`, `mka`, `dmoe8`, `mkb`, `m11`, `hop3s1`, `hop2aro`, `dswa`, `dtail1` | by page size, the widest captured verify step and what each needs |
 

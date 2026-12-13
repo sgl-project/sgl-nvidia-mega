@@ -10,8 +10,9 @@
 * the KV cache: the stages are built on a placeholder pool, then each layer's KV fields are replaced by SGLang's
   buffers, page table and TMA maps (``kv.LayerKv``);
 * the per-forward decision: ``begin_sg`` on SGLang's ``ForwardBatch`` (one target-verify request of 8 rows on the
-  trtllm_mha verify graph's metadata), called from layer 0; ``run_layer`` launches one replaced layer from that layer's
-  own forward and returns ``(stream, next attention input)``, the decoder layer's contract.
+  trtllm_mha verify graph's metadata), made at layer 0's input (the hook on ``MuseSpark1xModel.run_layers``);
+  ``run_layer`` launches one replaced layer in place of SGLang's and returns ``(stream, next attention input)``, the
+  decoder layer's contract.
 
 The layers are given as facades (``facades``) that expose the attributes the vendored host code reads.
 """
@@ -47,6 +48,7 @@ SGLANG_READS = {
         "cache_seqlens_int32",
         "swa_out_cache_loc",
     ),
+    "srt/layers/attention/flashinfer_backend.py": ("token_to_kv_pool",),
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
         "get_req_to_token_pool",

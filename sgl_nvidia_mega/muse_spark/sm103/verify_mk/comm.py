@@ -4,8 +4,8 @@
 
 TRT-LLM allocates the two buffers that cross the GPUs, the MoE hop workspace and the rl workspace, as
 ``McastGPUBuffer`` over an MPI communicator (MNNVL fabric handles). Here they are torch symmetric memory on the TP
-group's CPU (gloo) group with its multicast address: the allocation SGLang's custom all-reduce v2 makes across the two
-trays (``custom_all_reduce_v2._allocate_symmetric_memory``). The kernel publishes with plain stores to the multicast
+group's CPU (gloo) group with its multicast address: the allocation SGLang's symmetric workspaces make across the two
+trays (``symm_workspace._allocate_symmetric_memory``). The kernel publishes with plain stores to the multicast
 address and polls its own unicast view, so a buffer without a multicast address is refused on every rank.
 
 The vendored workspace classes keep their fields (``uc``, ``mc``, ``peers``, ``arena``, ``total``, ``copies``); only the
@@ -63,26 +63,18 @@ class SymmMcastBuffer:
     multicast address."""
 
     def __init__(self, nbytes: int, comm: TpComm, device: torch.device):
-        from torch._C._distributed_c10d import _SymmetricMemory
+        # torch's public symmetric-memory API, as SGLang's symm_workspace._allocate_symmetric_memory
+        import torch.distributed._symmetric_memory as symm_mem
 
-        name = comm.group.group_name
-        if (
-            torch.__version__ < "2.11.0"
-        ):  # as custom_all_reduce_v2._allocate_symmetric_memory
-            import torch.distributed._symmetric_memory as torch_symm_mem
-
-            torch_symm_mem.enable_symm_mem_for_group(name)
         self.nbytes = int(nbytes)
         tensor, error = None, ""
         try:
-            tensor = _SymmetricMemory.empty_strided_p2p(
-                (self.nbytes,), [1], torch.uint8, device, name
-            )
+            tensor = symm_mem.empty((self.nbytes,), dtype=torch.uint8, device=device)
         except Exception as e:  # agree first: a rank that raised alone would leave the others in the rendezvous
             error = f"{type(e).__name__}: {e}"
         _agree(comm, error, f"symmetric allocation of {self.nbytes} B")
         self.tensor = tensor
-        self.handle = _SymmetricMemory.rendezvous(tensor)
+        self.handle = symm_mem.rendezvous(tensor, group=comm.group)
         self.mc_ptr = int(self.handle.multicast_ptr)
         _agree(
             comm,

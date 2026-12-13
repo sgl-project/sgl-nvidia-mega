@@ -83,7 +83,6 @@ SHIPPED_SLOTS: tuple[str, ...] = (
     "swa_t",
     "draft5",
     "draft_kv_append",
-    "minlat",
     "mintail4",
 )
 # The shipped slots that are not bitwise with the stock code they replace: verify_mk
@@ -104,9 +103,8 @@ SHIPPED_SLOTS: tuple[str, ...] = (
 # changes the fp32 sum order; dswa's attention runs its own kernel. Bitwise: pt19 and mkb (L2 prefetch only), hop3s1,
 # draft6, dtail1 (the same tail on other streams and launches).
 # The last group: swa_t splits the key range per cluster and merges in another fp32 order; draft5 reduces
-# the draft softmax and output in another order; minlat's fused finalize + all-reduce and column-sharded projection and
-# mintail4's split-K LM head change the accumulation order. Bitwise: draft_kv_append (the same bf16 rows to the same
-# slots).
+# the draft softmax and output in another order; mintail4's split-K LM head changes the accumulation order.
+# Bitwise: draft_kv_append (the same bf16 rows to the same slots).
 NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
     {
         "verify_mk",
@@ -126,7 +124,6 @@ NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
         "dswa",
         "swa_t",
         "draft5",
-        "minlat",
         "mintail4",
     }
 )
@@ -473,8 +470,16 @@ def build(model: Any, ctx: Any) -> BuiltMuseSpark:
 
     for slot in sorted(slots):
         bed.report(slot, True, via="--enable-nvidia-megakernel slot")
+    import importlib
+
+    for module in sorted({_slots.MODULES[s] for s in slots & _slots.BUILT_AT_LOAD}):
+        importlib.import_module(module).build(model)
     if "verify_mk" in built.step_slots():
         from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
 
         built.verify_mk = verify_mk.install_slot(model)
+    if "skew2" in slots:
+        from sgl_nvidia_mega.muse_spark.sm103.msfp.skew2 import skew2_plugin
+
+        skew2_plugin.install(model)
     return built

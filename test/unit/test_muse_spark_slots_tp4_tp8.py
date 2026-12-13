@@ -196,7 +196,6 @@ def test_full_attn_wide_follows_the_slot(monkeypatch):
     from sgl_nvidia_mega.muse_spark.sm103 import msfp
 
     monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
-    monkeypatch.setitem(va._state, "pins", True)
     assert not va._fullw_on()
     gate.activate({"full_attn_wide"})
     assert va._fullw_on()
@@ -233,16 +232,96 @@ def test_input_norm_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import input_norm
 
     seen = _registry(monkeypatch)
-    monkeypatch.setattr(input_norm, "pins_match", lambda: (True, ""))
     assert input_norm.register() is False and input_norm.HOOK_REFUSAL == ""
+    assert input_norm.TARGET.endswith("MuseSpark1xModel.embed_and_first_norm")
     (hook,) = seen[input_norm.TARGET]
     ran = []
     monkeypatch.setattr(
-        input_norm, "model_forward", lambda original, *a: ran.append(1) or "fused"
+        input_norm,
+        "embed_and_first_norm",
+        lambda original, *a: ran.append(a) or "fused",
     )
-    args = ("model", "ids", "pos", "batch")
-    calls = _passes_through_until_the_slot_runs(hook, "input_norm", args)
-    assert calls == ["stock", "stock"] and ran == [1]
+    calls = []
+    kw = dict(apply_embed_norm=True, sp_active=False)
+    stock = lambda *a, **k: calls.append((a, k)) or "stock"  # noqa: E731
+    assert hook(stock, "model", "hidden", "batch", **kw) == "stock"  # no flag build
+    gate.activate({"input_norm"})
+    assert hook(stock, "model", "hidden", "batch", **kw) == "fused"
+    gate.activate(set())
+    assert hook(stock, "model", "hidden", "batch", **kw) == "stock"
+    assert calls == [(("model", "hidden", "batch"), kw)] * 2
+    assert ran == [("model", "hidden", "batch", True, False)]
+
+
+class _Mode:
+    def __init__(self, decode):
+        self.decode = decode
+
+    def is_decode(self):
+        return self.decode
+
+    def is_target_verify(self):
+        return False
+
+
+class _Batch:
+    def __init__(self, decode=True):
+        self.forward_mode = _Mode(decode)
+
+
+def test_input_norm_steps_aside_with_the_stock_arguments(monkeypatch):
+    """Sequence parallelism, a non-decode batch and a kernel not built at load run the stock step with the arguments
+    the model passed."""
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.components import input_norm
+
+    calls = []
+
+    def stock(model, hidden, batch, *, apply_embed_norm, sp_active):
+        calls.append((apply_embed_norm, sp_active))
+        return "stock"
+
+    assert (
+        input_norm.embed_and_first_norm(stock, None, None, _Batch(), True, True)
+        == "stock"
+    )
+    assert (
+        input_norm.embed_and_first_norm(
+            stock, None, None, _Batch(decode=False), False, False
+        )
+        == "stock"
+    )
+    assert calls == [(True, True), (False, False)]
+    counts = input_norm.bed.counts()[input_norm.NAME]
+    assert counts["stock:sequence parallel"] >= 1
+    assert counts["stock:not decode/verify"] >= 1
+    assert (4096, False) not in input_norm._loaded
+    monkeypatch.setattr(input_norm, "_use_pdl", lambda: False)
+    from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
+
+    norm = MuseSpark1xRMSNorm.__new__(MuseSpark1xRMSNorm)
+    monkeypatch.setattr(
+        MuseSpark1xRMSNorm,
+        "effective_weight",
+        lambda self: torch.zeros(4096, dtype=torch.bfloat16),
+    )
+
+    class _Layer:
+        input_layernorm = norm
+
+    class _Model:
+        hopper_kernels = False
+        embed_norm = None
+        layers = [_Layer()]
+        residual_dtype = torch.float32
+        operator_dtype = torch.bfloat16
+
+    hidden = torch.zeros(2, 4096, dtype=torch.bfloat16)
+    assert (
+        input_norm._eligible(_Model(), hidden, _Batch(), False)
+        == "kernel not built at load"
+    )
 
 
 def test_ctx_proj_prefill_hooks_register_without_the_switch(monkeypatch):
@@ -291,31 +370,55 @@ def test_verify_attn_hook_registers_without_a_switch_and_passes_through(monkeypa
 
     monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
 
-    monkeypatch.setattr(va.bed, "pinned", lambda rel, sha: True)
     seen = _registry(monkeypatch)
-    monkeypatch.setitem(va._state, "pins", va._state["pins"])
     assert va.register() is False and va.HOOK_REFUSAL == ""
-    (hook,) = seen[va.TARGET]
+    assert va.TARGET.endswith("MuseSpark1xAttention.gated_attention")
+    assert va.TARGET_ATTEND.endswith("MuseSpark1xAttention.attend")
+    (swat,) = seen[va.TARGET]
+    (fullw,) = seen[va.TARGET_ATTEND]
     ran = []
     monkeypatch.setattr(
-        va, "_around_gated_attention", lambda original, *a: ran.append(1) or "own"
+        va, "_around_gated_attention", lambda original, *a: ran.append("swa_t") or "own"
     )
+    monkeypatch.setattr(
+        va, "_around_attend", lambda original, *a: ran.append("full") or "own"
+    )
+
+    class _Ra:
+        sliding_window_size = -1
+
+    class _Attn:
+        attn = _Ra()
+
+    attn = _Attn()
     calls = []
-    args = ("attn", "pos", "qkv", "batch")
-    assert hook(lambda *a: calls.append("stock") or "stock", *args) == "stock"
+    stock = lambda *a, **k: calls.append(k) or "stock"  # noqa: E731
+    # no flag build: both pass through
+    assert swat(stock, attn, "pos", "qkv", "batch") == "stock"
+    assert fullw(stock, attn, "q", "k", "v", "batch", kv_stored=True) == "stock"
     gate.activate({"full_attn_wide"})
-    assert hook(lambda *a: calls.append("stock") or "stock", *args) == "own"
-    assert calls == ["stock"] and ran == [1]
+    assert swat(stock, attn, "pos", "qkv", "batch") == "stock"
+    assert fullw(stock, attn, "q", "k", "v", "batch", kv_stored=True) == "own"
+    # a sliding-window layer's attend is not full_attn_wide's
+    attn.attn.sliding_window_size = 2047
+    assert fullw(stock, attn, "q", "k", "v", "batch", kv_stored=True) == "stock"
+    gate.activate({"swa_t"})
+    assert swat(stock, attn, "pos", "qkv", "batch") == "own"
+    # the Hopper prefill tail's row subset stays on SGLang's gated_attention
+    assert swat(stock, attn, "pos", "qkv", "batch", "rows") == "stock"
+    assert swat(stock, attn, "pos", "qkv", "batch", rows="rows") == "stock"
+    assert ran == ["full", "swa_t"]
+    assert calls[1] == {"kv_stored": True} and calls[3] == {"kv_stored": True}
 
 
 def test_prefill_qkn_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import prefill_qkn as pq
     from sgl_nvidia_mega.muse_spark.components.ops import swa_verify_attn
 
-    monkeypatch.setattr(pq.bed, "pinned", lambda rel, sha: True)
     monkeypatch.setattr(swa_verify_attn, "qk_arith", lambda: "validated")
     seen = _registry(monkeypatch)
     assert pq.register() is False and pq.HOOK_REFUSAL == ""
+    assert pq.TARGET.endswith("MuseSpark1xAttention.qk_norm_store")
     (hook,) = seen[pq.TARGET]
     ran = []
     monkeypatch.setattr(pq, "_reason", lambda *a: ran.append(1) or ("off", None))
@@ -328,6 +431,75 @@ def test_prefill_qkn_hook_registers_without_its_switch(monkeypatch):
     assert hook(lambda *a: "stock", *args) == "stock" and ran == [1]
 
 
+def test_prefill_qkn_refuses_without_a_validated_triton(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import prefill_qkn as pq
+    from sgl_nvidia_mega.muse_spark.components.ops import swa_verify_attn
+
+    monkeypatch.setattr(swa_verify_attn, "qk_arith", lambda: None)
+    seen = _registry(monkeypatch)
+    assert pq.register() is False and "not validated" in pq.HOOK_REFUSAL
+    assert not seen
+
+
+def test_prefill_qkn_takes_a_call_only_where_the_qk_norm_runs_triton(monkeypatch):
+    """The prefill path runs only where SGLang's QK-norm module dispatches the call to its Triton kernel (S19 P49)
+    and the kernel was built at load; it returns what qk_norm_store returns, kv_stored False."""
+    import torch
+    from sglang.kernels.spec import KernelBackend
+
+    from sgl_nvidia_mega.muse_spark.components import attn_bindings
+    from sgl_nvidia_mega.muse_spark.components import prefill_qkn as pq
+    from sgl_nvidia_mega.muse_spark.components.ops import prefill_qkn as op
+
+    class _Mode:
+        name = "EXTEND"
+
+    class _Batch:
+        forward_mode = _Mode()
+
+    class _Ra:
+        tp_q_head_num = 8
+        tp_k_head_num = 1
+        head_dim = 64
+
+    class _Attn:
+        attn = _Ra()
+        use_qk_norm = True
+        use_o_gate = True
+        head_dim = 64
+        norm_eps = 1e-6
+        rotary_emb = None
+        q_size = 8 * 64
+        kv_size = 64
+
+        def fused_kv_store(self, forward_batch):
+            return None
+
+    attn = _Attn()
+    m = 1024
+    qkv = torch.zeros(m, 18 * 64, dtype=torch.bfloat16)
+    pos = torch.zeros(m, dtype=torch.int64)
+    backend = {"value": KernelBackend.TRITON}
+    seen = []
+    monkeypatch.setattr(
+        attn_bindings,
+        "qk_norm_backend",
+        lambda *a: seen.append(a[2:]) or backend["value"],
+    )
+    monkeypatch.setattr(op, "_built", set())
+    assert pq._reason(attn, pos, qkv, _Batch()) == ("kernel not built at load", None)
+    assert seen == [(None, None, None)]  # no RoPE: no positions, no table, no store
+    monkeypatch.setattr(op, "_built", {False})
+    assert pq._reason(attn, pos, qkv, _Batch()) == (None, None)
+    backend["value"] = None
+    assert pq._reason(attn, pos, qkv, _Batch()) == ("qk norm backend", None)
+    monkeypatch.setattr(op, "qk_norm", lambda qkv, *a: (qkv[:, :512], qkv[:, 512:576]))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    q, k, v, o_gate, stored = pq._prefill_qk_norm(attn, pos, qkv, None)
+    assert stored is False
+    assert v.shape == (m, 64) and o_gate.shape == (m, 512)
+
+
 def test_input_norm_says_why_a_point_is_off():
     assert "PD prefill" in rules.RULES["input_norm"].setup(_facts("pd_prefill"))
 
@@ -337,7 +509,6 @@ def test_full_attn_wide_runs_as_the_fawx_overlay_at_2_kv_heads(monkeypatch):
     from sgl_nvidia_mega.muse_spark.sm103 import msfp
     from sgl_nvidia_mega.muse_spark.sm103.msfp import overlays
 
-    monkeypatch.setitem(va._state, "pins", True)
     gate.activate({"full_attn_wide"})
     monkeypatch.setattr(msfp, "facts", lambda: _facts("pd_decode"))
     assert not va._fullw_on()  # the overlay serves 2 KV heads per rank

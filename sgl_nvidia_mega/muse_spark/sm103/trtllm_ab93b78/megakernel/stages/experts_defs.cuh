@@ -282,19 +282,9 @@ constexpr int kMoeStagesPx8 = 8;
 #ifndef MSO_MK_UE
 #define MSO_MK_UE 0
 #endif
-// ---- MINK-3 MSO_MK_QB (the stock queue, kMoeFlagPxQueue + PxMma + PxRing8 only): bit 1 = the balanced queue. The
-// FC1 tiles that do not fill a whole round of kCtas CTAs are cut into k-block pieces (pairs, 2..8 per tile) over all
-// kCtas CTAs; the last piece's CTA sums the other pieces' FP32 partials (kMdPart, piece order) before the FC1 epilogue
-// (Q2: one FP32 accumulation split into fixed-order adds). FC2 tiles stay whole. ----
-#ifndef MSO_MK_QB
-#define MSO_MK_QB 0
-#endif
-#if MSO_MK_QB & ~1
-#error "MSO_MK_QB: bit 1"
-#endif
 // ---- MINK-4 MSO_MK_PF (the Lx producer, kMoeFlagLxProducer): bit 1 = L2 prefetch of the units past the ring (the FC2
-// units requested only after h) when the producer reaches unit n1 + MSO_MK_PF_AT (clamped to its first unit); bit 2
-// (with MSO_MK_QB bit 1) = FC2 tiles on the publisher CTAs first. Prefetches and placement only: the same values. ----
+// units requested only after h) when the producer reaches unit n1 + MSO_MK_PF_AT (clamped to its first unit).
+// Prefetches only: the same values. ----
 #ifndef MSO_MK_PF
 #define MSO_MK_PF 0
 #endif
@@ -305,8 +295,8 @@ constexpr int kMoeStagesPx8 = 8;
 #ifndef MSO_MK_PF_C2
 #define MSO_MK_PF_C2 2
 #endif
-#if (MSO_MK_PF & ~7) || ((MSO_MK_PF & 2) && !(MSO_MK_QB & 1)) || MSO_MK_PF_C2 < 1 || MSO_MK_PF_C2 > 7
-#error "MSO_MK_PF: bits 1, 2, 4; bit 2 needs MSO_MK_QB bit 1; 1 <= MSO_MK_PF_C2 <= 7"
+#if (MSO_MK_PF & ~5) || MSO_MK_PF_C2 < 1 || MSO_MK_PF_C2 > 7
+#error "MSO_MK_PF: bits 1, 4; 1 <= MSO_MK_PF_C2 <= 7"
 #endif
 // ---- end MSO_MK_PF ----
 #if (MSO_MK_UE & ~15) || ((MSO_MK_UE & 3) == 3)
