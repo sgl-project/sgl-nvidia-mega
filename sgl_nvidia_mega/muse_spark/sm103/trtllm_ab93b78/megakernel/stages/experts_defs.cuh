@@ -14,10 +14,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
+// Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
 // ../../LICENSE.tensorrt_llm):
 // tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/stages/experts_defs.cuh
-// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 
 // NVFP4 MoE experts stage of the megakernel: shapes, the layer descriptor, the workspace and shared-memory maps.
 // Included inside namespace mso_mk, outside the device-code guard (the C ABI reports these constants).
@@ -26,9 +26,21 @@
 // ---- geometry ----------------------------------------------------------------------------------------------------
 constexpr int kMoeExperts = 256;                    // router experts
 constexpr int kMoeTopK = 8;
-constexpr int kMoeRanks = 8;                        // expert-parallel ranks
-constexpr int kMoeBlock = kMoeExperts / kMoeRanks;  // 32 experts per ring block
-constexpr int kMoeWindow = 3 * kMoeBlock;           // local stack [own | r-1 | r-2] = 96 experts
+// verify_mk tp16: the RANKS-rank group as kMoeRanks (EP) x kMoeEtp (eTP) ranks; only eTP 1 is built (geometry.ETP)
+constexpr int kMoeEtp = 1;
+constexpr int kMoeRanks = kRanks / kMoeEtp;         // expert-parallel ranks (verify_mk tp16: MSO_MK_RANKS)
+static_assert(kMoeEtp == 1, "eTP inside the megakernel: FC geometry at I / eTP, h exchange or per-slot combine (unbuilt)");
+constexpr int kMoeBlock = kMoeExperts / kMoeRanks;  // 32 / 16 experts per ring block
+constexpr int kMoeWindow = 3 * kMoeBlock;           // local stack [own | r-1 | r-2] = 96 / 48 experts
+// ---- verify_mk tp16: a block's presence bits. The presence words keep the expert order (word e / 32, bit e % 32),
+// so a block is a whole word at TEP8 and a 16-bit half of one at TEP16. ----
+static_assert(kMoeRanks == 8 || kMoeRanks == 16, "8 or 16 ranks");
+static_assert(kMoeWindow <= 96, "the local presence's three words");
+__device__ __forceinline__ uint32_t moeBlockBits(uint32_t const* pres, int b)
+{
+    return kMoeRanks == 8 ? pres[b] : (pres[b >> 1] >> (16 * (b & 1))) & 0xffffu;
+}
+// ---- end verify_mk tp16 ----
 constexpr int kMoeMaxSlots = kTok * kMoeTopK;       // distinct local experts of a step, at most 64
 constexpr int kMoeHidden = 4096;                    // pooled width: FC1 K, FC2 rows
 constexpr int kMoeInter = 4096;                     // FC2 K; FC1 has 2 x 4096 gate/up rows
@@ -270,6 +282,33 @@ constexpr int kMoeStagesPx8 = 8;
 #ifndef MSO_MK_UE
 #define MSO_MK_UE 0
 #endif
+// ---- MINK-3 MSO_MK_QB (the stock queue, kMoeFlagPxQueue + PxMma + PxRing8 only): bit 1 = the balanced queue. The
+// FC1 tiles that do not fill a whole round of kCtas CTAs are cut into k-block pieces (pairs, 2..8 per tile) over all
+// kCtas CTAs; the last piece's CTA sums the other pieces' FP32 partials (kMdPart, piece order) before the FC1 epilogue
+// (Q2: one FP32 accumulation split into fixed-order adds). FC2 tiles stay whole. ----
+#ifndef MSO_MK_QB
+#define MSO_MK_QB 0
+#endif
+#if MSO_MK_QB & ~1
+#error "MSO_MK_QB: bit 1"
+#endif
+// ---- MINK-4 MSO_MK_PF (the Lx producer, kMoeFlagLxProducer): bit 1 = L2 prefetch of the units past the ring (the FC2
+// units requested only after h) when the producer reaches unit n1 + MSO_MK_PF_AT (clamped to its first unit); bit 2
+// (with MSO_MK_QB bit 1) = FC2 tiles on the publisher CTAs first. Prefetches and placement only: the same values. ----
+#ifndef MSO_MK_PF
+#define MSO_MK_PF 0
+#endif
+#ifndef MSO_MK_PF_AT
+#define MSO_MK_PF_AT 0
+#endif
+// bit 4: the FC2 head (requested before h) keeps at most MSO_MK_PF_C2 units in flight (FC1 first).
+#ifndef MSO_MK_PF_C2
+#define MSO_MK_PF_C2 2
+#endif
+#if (MSO_MK_PF & ~7) || ((MSO_MK_PF & 2) && !(MSO_MK_QB & 1)) || MSO_MK_PF_C2 < 1 || MSO_MK_PF_C2 > 7
+#error "MSO_MK_PF: bits 1, 2, 4; bit 2 needs MSO_MK_QB bit 1; 1 <= MSO_MK_PF_C2 <= 7"
+#endif
+// ---- end MSO_MK_PF ----
 #if (MSO_MK_UE & ~15) || ((MSO_MK_UE & 3) == 3)
 #error "MSO_MK_UE: bits 1, 2, 4, 8; bits 1 and 2 exclude each other"
 #endif

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``input_norm`` (env ``MUSE_VR_INPUT_NORM=1``, default off).
+"""Slot ``input_norm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hook registers at plugin
+load and passes through unless ``gate.on`` says the slot runs.
 
 Before the first Muse Spark decoder layer, SGLang applies the embedding RMSNorm (no weight), casts the result to the
 fp32 residual stream, and applies the first layer's input RMSNorm to the stream (PyTorch's composite form, because the
@@ -14,7 +15,7 @@ SGLang casts them to the fp32 stream and applies the first layer's input RMSNorm
 runs one kernel for the stream and the squares (``stream_sq``), PyTorch's row mean and the same finishing kernel, and
 hands the model the fp32 stream as ``input_embeds`` (so its cast is a no-op). Bit-identical as well.
 
-Mechanism (as ``final_norm``): an AROUND hook on ``MuseSpark1xModel._forward`` that, for decode and target-verify
+Mechanism (as ``final_norm``): an AROUND hook on ``MuseSpark1xModel.forward`` that, for decode and target-verify
 batches without sequence parallelism, temporarily replaces the model's embedding norm and the first layer's input norm by
 stand-ins: the first returns the fp32 stream (so the model's cast is a no-op) and keeps the squares, the second
 finishes the input norm. Everything else is SGLang's forward.
@@ -47,8 +48,8 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "input_norm"  # env MUSE_VR_INPUT_NORM
-TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
+NAME = "input_norm"
+TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel.forward"
 _CUH = Path(__file__).resolve().parent / "csrc" / "input_norm.cuh"
 
 PINS = {
@@ -58,9 +59,9 @@ PINS = {
         "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
         # SGLang daba845f: the forward differs only in runs_sp's token count
         "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
-        # SGLang 11249fb5: the forwards add the Hopper-only paths (rows / glue.*, all off on other GPUs); sgl_shims splits
-        # this revision with the *_rows functions
-        "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 11249fb5 with MuseSpark1xAttention.gated_attention split out of the attention forward: the forwards add
+        # the Hopper-only paths (rows / glue.*, all off on other GPUs)
+        "ac0dba7800b1ca35081a28e46aa8d9b31ccf02ceb7add0dcc9b6135201b7d05b",
     ),
     "sglang/srt/layers/muse_spark_layers.py": (
         "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",
@@ -86,8 +87,14 @@ VALIDATED_TORCH = (
 _loaded: set = set()
 
 
-def enabled() -> bool:
-    return bed.enabled(NAME)
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME)
 
 
 def pins_match() -> tuple[bool, str]:
@@ -189,7 +196,7 @@ class _Input(torch.nn.Module):
 
 def _eligible(model, input_embeds, forward_batch) -> str | None:
     import sglang.srt.layers.layernorm_sp as layernorm_sp
-    from sglang.srt.layers.muse_spark_layers import MuseSpark1xRMSNorm
+    from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
 
     mode = forward_batch.forward_mode
     if not (mode.is_decode() or mode.is_target_verify()):
@@ -259,17 +266,23 @@ def model_forward(
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hook registers wherever the SGLang sources match the pins; returns False: nothing runs before the flag's
+    build decides."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def hook(original, *args, **kwargs):
         names = ("input_ids", "positions", "forward_batch", "input_embeds")
-        if len(args) < 4 or len(args) > 5 or set(kwargs) - set(names[len(args) - 1 :]):
+        if (
+            len(args) < 4
+            or len(args) > 5
+            or set(kwargs) - set(names[len(args) - 1 :])
+            or not _on()
+        ):
             return original(*args, **kwargs)
         model, rest = args[0], list(args[1:])
         kw = dict(zip(names, rest))
@@ -284,5 +297,5 @@ def register() -> bool:
         )
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
-    bed.report(NAME, True)
-    return True
+    HOOK_REFUSAL = ""
+    return False

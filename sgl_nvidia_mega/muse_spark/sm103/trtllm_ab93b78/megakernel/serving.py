@@ -56,6 +56,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from . import geometry  # verify_mk tp16
+
 #: The library build the launches use (``library.MODES``): the lean build (no watchdog, no stamps) with the served flag
 #: words fixed at compile time (``icfpoxaft``: a launch with other experts or full-attention bits traps) and the
 #: per-boundary levers nb 3, bh 11, pb 15, rp 1, rl 1, ah 903, xp 40, km 8 and lm 2 (the lever comments below). nb, bh
@@ -291,7 +293,7 @@ RL_ORDER = "iac"
 
 ROWS = 8
 HIDDEN = 8192
-TP = 8
+TP = geometry.RANKS  # verify_mk tp16: the build's TEP group (MSO_MK_RANKS, 8 / 16)
 #: Distinct (metadata, positions, capture buffer) bindings with parameter blocks; a further one runs stock.
 MAX_BINDINGS = 4
 #: The attention half's query format on the whole-layer launches (``AttnHalf.make_layer(q_fp8=)``: the FP8 query).

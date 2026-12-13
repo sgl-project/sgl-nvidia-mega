@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``ctx_proj_overlap`` (env ``MUSE_VR_CTX_PROJ_OVERLAP=1``, default off).
+"""Slot ``ctx_proj_overlap`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hooks register at
+plugin load and pass through unless ``gate.on`` says the slot runs.
 
 After each target-verify forward, SGLang's DFLASH worker first verifies and samples (gather of the vocab-parallel
 logits, accept/bonus selection) and only then projects the verify hidden states into the draft's context features
@@ -16,36 +17,38 @@ returned (same storage, shape, strides, dtype); any other call computes as stock
 for the side work so the verify buffers are never rewritten while it still reads them. Nothing runs inside CUDA-graph
 capture.
 
-``MUSE_VR_CTX_PROJ_OVERLAP_SHARD=1`` (default off) splits the work across the tensor-parallel ranks for verify blocks of
-at most ``MUSE_VR_CTX_PROJ_OVERLAP_SHARD_MAX_ROWS`` rows (default 32): the side stream computes only this rank's
-slice of output columns (the same ``F.linear`` call on a row slice of the replicated weight), and the worker's call
-gathers the slices with SGLang's NVLink pull all-gather and applies ``hidden_norm`` to the full row. A column slice of
-this GEMM measured bit-identical to the same columns of the full GEMM up to 32 rows (tests/test_ctx_proj_overlap.py
-checks it on the served shapes); above that the library may choose another split of the reduction, so larger blocks
-stay unsharded unless the cap is raised. Because that equality depends on the GEMM library's choice, the first
-shard-eligible call runs a self-check on the served weight: for every row count 8, 16, ... up to the cap, this rank's
-slice computed on the side stream must equal the same columns of the full GEMM bit for bit; the ranks agree on the
-verdict (minimum over the tensor-parallel group) and shard mode stays off for good if any rank saw a difference. Every
-rank takes the same path for a block, so the gather (a collective) is issued on all of them or none.
+Shard mode splits the work across the tensor-parallel ranks for the verify block of one request
+(``speculative_num_draft_tokens`` rows; the block measured to gain from the sharded projection): the side stream
+computes only this rank's slice of output columns, and the slices are gathered with SGLang's NVLink pull all-gather and
+``hidden_norm`` is applied to the full row. The slice is computed with the full GEMM's split of the reduction (a column
+slice computed for its own shape may split the reduction differently): ``ctx_proj_lt`` takes the cuBLASLt heuristic's
+configuration for the full shape and lists slice configurations that keep its split count and reduction scheme (the
+heuristic's picks for the slice shape with those two values put in, then the full configuration itself); the slice runs
+on the side stream with a workspace of its own. At the first shard-eligible call a self-check compares, for the served
+row count, every listed configuration's slice on the side stream with the same columns of PyTorch's full GEMM on two
+input sets and times the equal ones on the side stream; the ranks agree (bitwise: minimum over the group; time: maximum
+over the group) and keep, all with the same index, the bitwise configuration whose slowest rank is fastest. A row count
+without such a configuration on some rank (or rejected by the library) runs the unsharded projection. Every rank takes
+the same path for a block, so the gather (a collective) is issued on all of them or none. Larger blocks run the
+unsharded projection on the side stream.
 
-``MUSE_VR_CTX_PROJ_OVERLAP_SIDE_GATHER=1`` (default off; shard mode only) also moves the gather and ``hidden_norm`` to the
-side stream, right after the slice GEMM, so the worker's call only waits for finished work. The gather cannot share the
-group's communicator there: its barrier windows live on that communicator's semaphores, which kernels on the worker's
-stream use at the same time (the verify records exchange, the all-reduces), and two streams reserving windows on one
-semaphore can interleave differently on different ranks. So the side gather runs on a communicator of its own (own
-symmetric workspace and semaphores, used by this call site only) with its own pull output: a second custom all-reduce
-instance over the same group where SGLang's gather planes own one, or (SGLang leasing one shared workspace per group) a
-workspace leased on a gloo group of its own over the same ranks, which no other consumer shares. Same kernels on the
-same values: the result is bit-identical (tests/dist_ctx_proj_side_gather.py).
-The dedicated plane is created collectively at the first eligible call (every rank reaches it at the same call) and the
-ranks agree on its availability (minimum over the group); without it the call keeps the worker-stream gather.
+The gather and ``hidden_norm`` run on the side stream too, right after the slice GEMM, so the worker's call only waits
+for finished work. The gather cannot share the group's communicator there: its barrier windows live on that
+communicator's semaphores, which kernels on the worker's stream use at the same time (the verify records exchange, the
+all-reduces), and two streams reserving windows on one semaphore can interleave differently on different ranks. So the
+side gather runs on a communicator of its own (own symmetric workspace and semaphores, used by this call site only) with
+its own pull output: a second custom all-reduce instance over the same group where SGLang's gather planes own one, or
+(SGLang leasing one shared workspace per group) a workspace leased on a gloo group of its own over the same ranks, which
+no other consumer shares. Same kernels on the same values: the result is bit-identical
+(tests/dist_ctx_proj_side_gather.py). The dedicated plane is created collectively at the first eligible call (every rank
+reaches it at the same call) and the ranks agree on its availability (minimum over the group); without it the call
+gathers on the worker's stream.
 
-``MUSE_VR_CTX_PROJ_OVERLAP_SIDE_KV=1`` (default off; with the side gather) also runs the next consumer's batched K/V
-projection of those rows on the side stream: the worker writes the context K/V into the draft cache through
-``FusedKVMaterializeHelper.materialize`` (one GEMM of the normalized rows with every draft layer's stacked K/V weight,
-then one norm + RoPE kernel), and that GEMM depends only on the rows (not on ROCm, where SGLang may take another GEMM).
-Its product is handed to ``materialize`` (hooked: only for the very tensor this component returned), which then runs the
-rest of its work unchanged. Same GEMM call (same
+The side stream also runs the next consumer's batched K/V projection of those rows: the worker writes the context K/V
+into the draft cache through ``FusedKVMaterializeHelper.materialize`` (one GEMM of the normalized rows with every draft
+layer's stacked K/V weight, then one norm + RoPE kernel), and that GEMM depends only on the rows (not on ROCm, where
+SGLang may take another GEMM). Its product is handed to ``materialize`` (hooked where its source matches ``PINS_KV``:
+only for the very tensor this component returned), which then runs the rest of its work unchanged. Same GEMM call (same
 operands, shapes and output layout) and the same remaining kernels: bit-identical cache rows
 (tests/dist_ctx_proj_side_gather.py).
 
@@ -53,20 +56,6 @@ Lifetime invariant: ``hidden`` can be the verify graph's static output buffer, w
 The side stream's read of it is safe because ``take`` joins the side branch before that replay; the paths that skip the
 projection (``_drop``) carry no rows today. Any future path that skips the projection with rows must join (or copy the
 rows) before the next verify replay.
-
-``MUSE_VR_CTX_PROJ_OVERLAP_SHARD_PIN=1`` (default off; with shard mode) computes the slice with the full GEMM's split
-of the reduction instead of ``F.linear`` on the slice (whose configuration the library chooses for the slice shape and
-which can split the reduction differently): ``ctx_proj_lt`` takes the cuBLASLt heuristic's configuration for the full
-shape and lists slice configurations that keep its split count and reduction scheme (the heuristic's picks for the slice
-shape with those two values put in, then the full configuration itself); the slice runs on the side stream with a
-workspace of its own. The self-check then gives a verdict per row count instead of one for all: for every row count 8,
-16, ... up to the cap (default 384 in this mode) that ``MUSE_VR_CTX_PROJ_OVERLAP_SHARD_PIN_ROWS`` admits (``lo-hi``
-ranges separated by ``,``; default all), every listed configuration's slice on the side stream is compared with the same
-columns of PyTorch's full GEMM on two input sets and the equal ones are timed on the side stream; the ranks agree per
-count (bitwise: minimum over the group; time: maximum over the group) and keep, all with the same index, the bitwise
-configuration whose slowest rank is fastest. Only the row counts with such a configuration run sharded. Every other row
-count (no bitwise configuration on some rank, rejected by the library, not admitted, or not a multiple of 8) runs the
-unsharded projection.
 """
 
 from __future__ import annotations
@@ -74,14 +63,13 @@ from __future__ import annotations
 import functools
 import hashlib
 import logging
-import os
 import threading
 import weakref
 from typing import NamedTuple
 
 import torch
 
-from . import bed, pull_bounded
+from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -100,6 +88,7 @@ SGLANG_READS = {
     # _muse_gfx95_like before that
     "srt/models/dflash.py": ("DFlashDraftModel", "muse_gfx95_like|_muse_gfx95_like"),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
+    "kernels/ops/communication/nvlink_comm.py": ("all_gather_pull",),
 }
 # The side gather's own workspace where SGLang leases symmetric workspaces (_side_plane); absent before that revision
 SGLANG_OPTIONAL_READS = {
@@ -112,7 +101,7 @@ SGLANG_OPTIONAL_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "ctx_proj_overlap"  # env MUSE_VR_CTX_PROJ_OVERLAP
+NAME = "ctx_proj_overlap"
 TARGET_INIT = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2.__init__"
 TARGET_FWD = "sglang.srt.managers.tp_worker.TpModelWorker.forward_batch_generation"
 TARGET_PROJ = "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
@@ -156,12 +145,9 @@ PINS = {
     ),
 }
 
-ENV_SHARD_MAX_ROWS = "MUSE_VR_CTX_PROJ_OVERLAP_SHARD_MAX_ROWS"
-DEFAULT_SHARD_MAX_ROWS = 32
-DEFAULT_SHARD_MAX_ROWS_PIN = (
-    384  # with MUSE_VR_CTX_PROJ_OVERLAP_SHARD_PIN=1: every count is checked on its own
-)
-ENV_PIN_ROWS = "MUSE_VR_CTX_PROJ_OVERLAP_SHARD_PIN_ROWS"
+# The largest verify block shard mode takes (its gather planes are sized for it); the pin table covers the one-request
+# block within it
+SHARD_MAX_ROWS = 384
 
 _workers: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
 _pending: dict = {}  # id(draft model) -> (key, result, event); result = projection, ("shard", local slice, group) or
@@ -194,13 +180,31 @@ PINS_KV = {
 }
 _kv_pre: dict = {}  # id(helper) -> (normalized rows handed to the worker, their K/V projection)
 _streams: dict = {}
-_shard_checked: dict = {}  # id(draft model) -> verdict of the shard self-check, agreed by every rank
-_pin_tables: dict = {}  # id(draft model) -> {row count: pinned configuration}, agreed by every rank (pin mode)
+_pin_tables: dict = {}  # id(draft model) -> {row count: pinned configuration}, agreed by every rank
 _tls = threading.local()
 
 
-def enabled() -> bool:
-    return bed.enabled(NAME)
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME)
+
+
+@functools.lru_cache(maxsize=None)
+def _one_request_rows() -> int:
+    """The rows of a one-request verify block (the server's draft token count)."""
+    from sgl_nvidia_mega.muse_spark import runtime
+
+    return runtime.server_facts().draft_tokens
+
+
+def _pin_rows(cap: int) -> list:
+    """The row counts the pin table covers: the one-request block, when it is a multiple of 8 up to ``cap``."""
+    return [m for m in range(8, cap + 1, 8) if m == _one_request_rows()]
 
 
 def pins_match() -> tuple[bool, str]:
@@ -229,42 +233,12 @@ def _drop(dm_id: int) -> None:
         bed.count(NAME, "dropped")
 
 
-def _pin_mode() -> bool:
-    return bed.flag(NAME + "_shard_pin")
-
-
-def _shard_max_rows() -> int:
-    return bed.env_int(
-        ENV_SHARD_MAX_ROWS,
-        DEFAULT_SHARD_MAX_ROWS_PIN if _pin_mode() else DEFAULT_SHARD_MAX_ROWS,
-    )
-
-
-def parse_pin_rows(text: str | None, cap: int) -> list:
-    """Row counts the pin self-check covers: multiples of 8 up to ``cap`` inside the ``lo-hi[,lo-hi...]`` ranges of
-    ``text`` (None or empty: all of them). A malformed entry admits nothing."""
-    rows = list(range(8, cap + 1, 8))
-    if not text or not text.strip():
-        return rows
-    spans = []
-    for item in filter(None, (t.strip() for t in text.split(","))):
-        lo, _, hi = item.partition("-")
-        try:
-            lo_i = int(lo)
-            hi_i = int(hi) if hi else lo_i
-        except ValueError:
-            return []
-        spans.append((lo_i, hi_i))
-    return [m for m in rows if any(lo <= m <= hi for lo, hi in spans)]
-
-
 def _shard_group(draft_model, hidden: torch.Tensor):
-    """(group, pinned configuration) to shard over, or (None, None) for the unsharded path; the configuration is None
-    outside pin mode (the slice is then ``F.linear`` on the slice). Depends only on facts every rank shares
-    (configuration, shapes, verdicts agreed over the group), so all ranks decide alike."""
+    """(group, pinned configuration) to shard over, or (None, None) for the unsharded path. Depends only on facts every
+    rank shares (configuration, shapes, verdicts agreed over the group), so all ranks decide alike."""
     group = _shard_group_any(draft_model, hidden)
-    if group is None or not _pin_mode():
-        return group, None
+    if group is None:
+        return None, None
     weight = draft_model.fc.weight
     if not (
         hidden.dtype == weight.dtype == torch.bfloat16
@@ -290,7 +264,7 @@ def _leased_planes() -> bool:
 
 
 def _shard_group_any(draft_model, hidden: torch.Tensor):
-    if not bed.flag(NAME + "_shard") or hidden.shape[0] > _shard_max_rows():
+    if hidden.shape[0] > SHARD_MAX_ROWS:
         return None
     fc = getattr(draft_model, "fc", None)
     if (
@@ -309,53 +283,7 @@ def _shard_group_any(draft_model, hidden: torch.Tensor):
         or (fc.out_features // w * fc.weight.element_size()) % 16
     ):
         return None
-    if _pin_mode():
-        return group  # the per-count pin table decides (``_shard_group``)
-    if not _shard_self_check(draft_model, group, hidden.device):
-        return None
-    return group
-
-
-def _shard_self_check(draft_model, group, device: torch.device) -> bool:
-    """Whether this rank's column slice of the draft ``fc`` GEMM, computed on the side stream, equals the same columns
-    of the full GEMM bit for bit at every row count shard mode serves (8, 16, ... up to the cap), on every rank. Runs
-    once per draft model, at the first shard-eligible call (eager; every rank reaches it at the same call)."""
-    key = id(draft_model)
-    verdict = _shard_checked.get(key)
-    if verdict is not None:
-        return verdict
-    weight = draft_model.fc.weight
-    w, r = group.world_size, group.rank_in_group
-    n = weight.shape[0] // w
-    gen = torch.Generator(device=device)
-    gen.manual_seed(0x5EED)
-    main = torch.cuda.current_stream(device)
-    side = _side_stream(device)
-    rows = list(range(8, _shard_max_rows() + 1, 8))
-    ok = True
-    with torch.inference_mode():
-        for m in rows:
-            x = torch.randn(m, weight.shape[1], device=device, generator=gen).to(
-                weight.dtype
-            )
-            full = torch.nn.functional.linear(x, weight)[
-                :, r * n : (r + 1) * n
-            ].contiguous()
-            side.wait_stream(main)
-            with torch.cuda.stream(side):
-                part = torch.nn.functional.linear(x, weight[r * n : (r + 1) * n])
-            main.wait_stream(side)
-            ok = ok and bool(
-                torch.equal(part.view(torch.int16), full.view(torch.int16))
-            )
-    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
-    torch.distributed.all_reduce(
-        flag, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
-    )
-    verdict = bool(flag.item())
-    _shard_checked[key] = verdict
-    bed.report(NAME + ":shard_check", verdict, rows=rows, world=w, this_rank_bitwise=ok)
-    return verdict
+    return group  # the per-count pin table decides (``_shard_group``)
 
 
 MAX_PIN_CANDIDATES = 4  # slice configurations tried per row count (ctx_proj_lt.slice_candidates: 3 + the full one)
@@ -379,7 +307,7 @@ def _pin_table(draft_model, group, device: torch.device) -> dict:
     n_full, k = weight.shape
     n = n_full // w
     w_slice = weight[r * n : (r + 1) * n]
-    rows = parse_pin_rows(os.environ.get(ENV_PIN_ROWS), _shard_max_rows())
+    rows = _pin_rows(SHARD_MAX_ROWS)
     gen = torch.Generator(device=device)
     gen.manual_seed(0x5EED)
     main = torch.cuda.current_stream(device)
@@ -539,8 +467,7 @@ def _spans(rows: list) -> str:
 
 def _gather_columns(group, local: torch.Tensor):
     """``[rows, world * n]`` from every rank's ``[rows, n]`` (rank r's columns at r * n), or None. SGLang's NVLink pull
-    all-gather into a symmetric stack (bit copy; bounded barrier waits with ``MUSE_VR_PULL_BOUNDED=1``), then a
-    transposing copy out of it."""
+    all-gather into a symmetric stack (bit copy), then a transposing copy out of it."""
     from sglang.srt.distributed.device_communicators.vocab_gather import (
         NVLinkVocabGather,
         make_vocab_gather,
@@ -550,11 +477,8 @@ def _gather_columns(group, local: torch.Tensor):
     w = group.world_size
     key = (id(group), n, local.dtype)
     if key not in _gathers:
-        pull_bounded.prepare(
-            local.dtype
-        )  # before the plane's collective set-up (MUSE_VR_PULL_BOUNDED)
         vg = make_vocab_gather(
-            group, local_width=n, dtype=local.dtype, symm_rows=_shard_max_rows()
+            group, local_width=n, dtype=local.dtype, symm_rows=SHARD_MAX_ROWS
         )
         _gathers[key] = (
             vg
@@ -565,25 +489,24 @@ def _gather_columns(group, local: torch.Tensor):
     vg = _gathers[key]
     if vg is None or w * rows > vg.pull_out.shape[0]:
         return None
-    return _gather_columns_on(vg, group, local, NAME)
+    return _gather_columns_on(vg, group, local)
 
 
-def _gather_columns_on(vg, group, local: torch.Tensor, site: str) -> torch.Tensor:
+def _gather_columns_on(vg, group, local: torch.Tensor) -> torch.Tensor:
     """``[rows, world * n]`` from every rank's ``[rows, n]`` through gather plane ``vg`` (capacity checked by the caller)."""
     rows, n = local.shape
     w = group.world_size
     assert w * rows <= vg.pull_out.shape[0], "gather rows beyond the symmetric stack"
     stack = vg.pull_out[: w * rows]
-    # SGLang's pull kernel, or its copy with bounded barrier waits (MUSE_VR_PULL_BOUNDED=1): same bytes
-    pull_bounded.all_gather_pull(
-        vg.comm, local, stack, out_mc_ptr=vg.pull_mc_ptr, site=site
-    )
+    import sglang.kernels.ops.communication.nvlink_comm as nvlink_comm
+
+    nvlink_comm.all_gather_pull(vg.comm, local, stack, out_mc_ptr=vg.pull_mc_ptr)
     return stack.view(w, rows, n).permute(1, 0, 2).reshape(rows, w * n)
 
 
 def _side_plane(group, n: int, dtype: torch.dtype, device: torch.device):
-    """The gather plane on a communicator of its own (MUSE_VR_CTX_PROJ_OVERLAP_SIDE_GATHER), or None. Collective at the
-    first call for a (group, width, dtype); the ranks agree on the verdict (minimum over the group)."""
+    """The gather plane on a communicator of its own (the side gather), or None. Collective at the first call for a
+    (group, width, dtype); the ranks agree on the verdict (minimum over the group)."""
     key = (id(group), n, dtype)
     if key in _side_planes:
         p = _side_planes[key]
@@ -596,9 +519,6 @@ def _side_plane(group, n: int, dtype: torch.dtype, device: torch.device):
         NVLinkVocabGather,
     )
 
-    pull_bounded.prepare(
-        dtype
-    )  # before the plane's collective set-up (MUSE_VR_PULL_BOUNDED)
     if _leased_planes():
         return _side_plane_leased(key, group, n, dtype, device)
     ca = CustomAllReduceV2(
@@ -620,7 +540,7 @@ def _side_plane(group, n: int, dtype: torch.dtype, device: torch.device):
             group=group,
             local_width=n,
             dtype=dtype,
-            symm_rows=_shard_max_rows(),
+            symm_rows=SHARD_MAX_ROWS,
             fallback=NcclVocabGather(group),
         )
         usable = usable and vg.pull_out is not None
@@ -679,7 +599,7 @@ def _side_plane_leased(key, group, n: int, dtype: torch.dtype, device: torch.dev
             group=group,
             local_width=n,
             dtype=dtype,
-            symm_rows=_shard_max_rows(),
+            symm_rows=SHARD_MAX_ROWS,
             fallback=NcclVocabGather(group),
         )
         _ = vg.comm  # finalizes the workspace now (collective), not at the first gather on the side stream
@@ -705,7 +625,7 @@ def launch(draft_model, hidden: torch.Tensor, placement, kv_helper=None) -> bool
     side = _side_stream(hidden.device)
     group, algo = _shard_group(draft_model, hidden)
     vg = None
-    if group is not None and bed.flag(NAME + "_side_gather"):
+    if group is not None:
         # collective at the first call (every rank decides alike), so before any side-stream work
         vg = _side_plane(
             group,
@@ -732,17 +652,15 @@ def launch(draft_model, hidden: torch.Tensor, placement, kv_helper=None) -> bool
                 n = draft_model.fc.out_features // group.world_size
                 r = group.rank_in_group
                 w_slice = draft_model.fc.weight[r * n : (r + 1) * n]
-                if algo is None:
-                    local = torch.nn.functional.linear(hidden, w_slice)
-                else:  # pin mode: the full GEMM's own configuration (checked bitwise at this row count, every rank)
-                    from . import ctx_proj_lt
+                # the full GEMM's own configuration (checked bitwise at this row count, every rank)
+                from . import ctx_proj_lt
 
-                    local = ctx_proj_lt.run_slice(algo, hidden, w_slice)
+                local = ctx_proj_lt.run_slice(algo, hidden, w_slice)
                 if vg is None:
                     result = ("shard", local, group)
                 else:
                     # gather + hidden_norm here, on the dedicated plane (the worker's call only waits for them)
-                    full = _gather_columns_on(vg, group, local, NAME + ":side")
+                    full = _gather_columns_on(vg, group, local)
                     normed = draft_model.hidden_norm(full)
                     result = ("side", normed, _side_kv_projection(kv_helper, normed))
     finally:
@@ -796,7 +714,7 @@ def _side_kv_projection(helper, rows: torch.Tensor):
     """(helper, the batched K/V projection of ``rows``) issued on the current (side) stream, or None. The same call as
     ``FusedKVMaterializeHelper.materialize`` makes: ``torch.mm(rows, flat_kv_weight_t, out=...)`` (SGLang daba845f:
     ``flat_kv_weight.t()``) into a contiguous ``[rows, layers * 2 * kv_size]`` buffer."""
-    if helper is None or not _state_kv["on"]:
+    if helper is None or not _side_kv_on():
         return None
     w = getattr(helper, "flat_kv_weight_t", None)
     if w is None and getattr(helper, "flat_kv_weight", None) is not None:
@@ -893,7 +811,14 @@ def _around_materialize(original, helper, *args, **kwargs):
     return _materialize_pre(helper, ctx_hidden, pre[1], positions, write_layer_kv)
 
 
-_state_kv = {"on": False}
+_state_kv = {"hooked": False}
+
+
+def _side_kv_on() -> bool:
+    """The materialize hook registered (its source matches ``PINS_KV``), under the flag's build."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return _state_kv["hooked"] and gate.flag_build()
 
 
 def _around_proj(original, draft_model, target_hidden):
@@ -941,7 +866,7 @@ def _placement(worker):
 
 def _around_fwd(original, target_worker, *args, **kwargs):
     out = original(target_worker, *args, **kwargs)
-    if not kwargs.get("is_verify", False):
+    if not kwargs.get("is_verify", False) or not _on():
         return out
     worker = _workers.get(id(target_worker))
     if worker is None:
@@ -971,11 +896,12 @@ def _around_fwd(original, target_worker, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hooks register wherever the SGLang sources match the pins; returns False: nothing runs before the flag's
+    build decides."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -987,35 +913,21 @@ def register() -> bool:
     HookRegistry.register(TARGET_INIT, _after_init, HookType.AFTER)
     HookRegistry.register(TARGET_FWD, _around_fwd, HookType.AROUND)
     HookRegistry.register(TARGET_PROJ, proj_hook, HookType.AROUND)
-    side_kv = enable_side_kv(HookRegistry, HookType)
-    bed.report(NAME, True, side_gather=bed.flag(NAME + "_side_gather"), side_kv=side_kv)
-    return True
+    enable_side_kv(HookRegistry, HookType)
+    HOOK_REFUSAL = ""
+    return False
 
 
-def enable_side_kv(registry=None, hook_type=None) -> bool:
-    """Hook ``FusedKVMaterializeHelper.materialize`` for MUSE_VR_CTX_PROJ_OVERLAP_SIDE_KV (with the side gather and the
-    pinned source); returns whether the side K/V projection is on."""
-    if not (bed.flag(NAME + "_side_gather") and bed.flag(NAME + "_side_kv")):
-        return False
-    for rel, want in PINS_KV.items():
-        if not bed.pinned(rel, want):
-            bed.report(
-                NAME + ":side_kv",
-                False,
-                reason=f"{rel} differs from the pinned revision",
-            )
+def enable_side_kv(registry, hook_type) -> bool:
+    """Hook ``FusedKVMaterializeHelper.materialize`` where its source matches the pin (the side K/V projection);
+    returns whether it registered."""
+    for rel, sha in PINS_KV.items():
+        if not bed.pinned(rel, sha):
             return False
-    if registry is None:
-        import sglang.srt.plugins.hook_registry as _sgl_srt_plugins_hook_registry
-
-        registry = _sgl_srt_plugins_hook_registry.HookRegistry
-        import sglang.srt.plugins.hook_registry as _sgl_srt_plugins_hook_registry
-
-        hook_type = _sgl_srt_plugins_hook_registry.HookType
     registry.register(
         TARGET_KV,
         lambda original, *a, **k: _around_materialize(original, *a, **k),
         hook_type.AROUND,
     )
-    _state_kv["on"] = True
+    _state_kv["hooked"] = True
     return True

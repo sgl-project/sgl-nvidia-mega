@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``draft_kv_append`` (env ``MUSE_VR_DRAFT_KV_APPEND=1``, default off).
+"""Slot ``draft_kv_append`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hook registers at
+plugin load wherever the pins match and passes through unless ``gate.on`` says the slot runs.
 
 After every verify, SGLang's DFLASH worker writes the committed tokens' context K/V into the draft KV cache
 (``DFlashWorkerV2._append_target_hidden_fused``): one batched projection and one norm + RoPE kernel for all draft
@@ -10,8 +11,7 @@ the same rows (block positions below each request's commit length) to the same s
 bf16 rows (tests/test_draft_kv_append.py).
 
 Engaged only for the prefix-valid path (``ctx_cache_loc_2d`` and ``commit_lens`` given), a plain ``MHATokenToKVPool``
-draft pool (or ``kv_draftwin``'s sliding-window draft pool: its sliding-window sub-pool, written at the slots its
-full->SWA mapping names) whose cache and store dtype equal the rows' dtype (bf16, no quantization), equal K/V row widths, and per-layer
+draft pool whose cache and store dtype equal the rows' dtype (bf16, no quantization), equal K/V row widths, and per-layer
 rows that come from one workspace at a constant layer stride. Everything else runs stock. Eager only (this region is not
 graph-captured).
 """
@@ -40,7 +40,7 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "draft_kv_append"  # env MUSE_VR_DRAFT_KV_APPEND
+NAME = "draft_kv_append"
 TARGET = (
     "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2._append_target_hidden_fused"
 )
@@ -76,10 +76,14 @@ PINS = {
 }
 
 _tables: dict = {}
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 
 
-def enabled() -> bool:
-    return bed.enabled(NAME)
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME)
 
 
 def pins_match() -> tuple[bool, str]:
@@ -165,13 +169,6 @@ def write_all(rows, k_buffers, v_buffers, loc_2d, commit_lens):
     return True
 
 
-def _draftwin_pool_class():
-    """kv_draftwin's pool class when that component built this process's draft pool, else None."""
-    from . import kv_draftwin
-
-    return kv_draftwin.pool_class() if kv_draftwin.plan() is not None else None
-
-
 def append_fused(original, worker, *args, **kw):
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
@@ -187,17 +184,11 @@ def append_fused(original, worker, *args, **kw):
     ):
         bed.count(NAME, "stock:call form")
         return original(worker, *args, **kw)
-    # A draft pool kept in the target's sliding-window slots (kv_draftwin) holds its layers in its sliding-window
-    # sub-pool, indexed through the full->SWA mapping: write that sub-pool at the translated slots.
-    sub, swa = pool, False
-    dw_cls = _draftwin_pool_class()
-    if dw_cls is not None and isinstance(pool, dw_cls):
-        sub, swa = pool.swa_kv_pool, True
     if (
-        type(sub) is not MHATokenToKVPool
-        or sub.dtype != torch.bfloat16
-        or sub.store_dtype != torch.bfloat16
-        or (sub.v_row_dim != sub.row_dim)
+        type(pool) is not MHATokenToKVPool
+        or pool.dtype != torch.bfloat16
+        or pool.store_dtype != torch.bfloat16
+        or (pool.v_row_dim != pool.row_dim)
     ):
         bed.count(NAME, "stock:pool")
         return original(worker, *args, **kw)
@@ -215,19 +206,11 @@ def append_fused(original, worker, *args, **kw):
     layers = worker.draft_model.layers
     if [r[0] for r in rows] != list(range(len(layers))):
         raise RuntimeError("draft_kv_append: unexpected layer order")
-    if swa:
-        ids = [
-            pool.layers_mapping[layers[i].self_attn.attn.layer_id][0]
-            for i, _, _ in rows
-        ]
-        write_loc = pool.kvdw_to_swa(loc_2d)
-    else:
-        ids = [layers[i].self_attn.attn.layer_id - pool.start_layer for i, _, _ in rows]
-        write_loc = loc_2d
-    kb = [sub.k_buffer[j] for j in ids]
-    vb = [sub.v_buffer[j] for j in ids]
-    if write_all([(k, v) for _, k, v in rows], kb, vb, write_loc, commit_lens):
-        bed.count(NAME, f"fused{':swa' if swa else ''}:bs={loc_2d.shape[0]}")
+    ids = [layers[i].self_attn.attn.layer_id - pool.start_layer for i, _, _ in rows]
+    kb = [pool.k_buffer[j] for j in ids]
+    vb = [pool.v_buffer[j] for j in ids]
+    if write_all([(k, v) for _, k, v in rows], kb, vb, loc_2d, commit_lens):
+        bed.count(NAME, f"fused:bs={loc_2d.shape[0]}")
         return None
     # the projection already ran: finish with the stock per-layer writes on the same rows
     bed.count(NAME, "stock:row layout")
@@ -240,19 +223,20 @@ def append_fused(original, worker, *args, **kw):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hook registers wherever the pins match (the slot may run); returns False: nothing runs before the flag's
+    build decides."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def hook(original, *args, **kwargs):
-        if len(args) != 1:
+        if len(args) != 1 or not _on():
             return original(*args, **kwargs)
         return append_fused(original, args[0], **kwargs)
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
-    bed.report(NAME, True)
-    return True
+    HOOK_REFUSAL = ""
+    return False

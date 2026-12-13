@@ -111,8 +111,7 @@ def fit(tables: schedule.Tables, lib) -> schedule.Tables:
     if tables.ctas == lib.ctas:
         return tables
     assert tables.ctas > lib.ctas and tables.unit_bytes is not None, (tables.ctas, lib.ctas)
-    plan = fold_plan(tables.plan, lib.ctas)
-    plan = spread_oproj(plan, tables.unit_bytes, tables.dynamic)
+    plan = spread_oproj(fold_plan(tables.plan, lib.ctas), tables.unit_bytes, tables.dynamic)
     for rl in (True, False):
         check_plan(plan, rl=rl, runs=tables.ctas)
     return schedule.build_tables(plan, tables.unit_bytes, tables.smem_main, tables.dynamic)

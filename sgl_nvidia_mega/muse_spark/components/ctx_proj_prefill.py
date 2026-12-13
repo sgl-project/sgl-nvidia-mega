@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``ctx_proj_prefill_shard`` (env ``MUSE_VR_CTX_PROJ_PREFILL_SHARD=1``, default off).
+"""Slot ``ctx_proj_prefill_shard`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hooks
+register at plugin load and pass through unless ``gate.on`` says the slot runs; the slot then runs from one extend row
+up.
 
 On a sequence-parallel prefill pass (``--enable-layernorm-sp``; ``layernorm_sp.runs_sp``), every tensor-parallel rank
 holds the target's DFLASH taps for its own rows only. SGLang's Muse Spark causal-LM wrapper packs them
@@ -39,30 +41,8 @@ returned on that pass (or a leading-row view of it); any other projected-width t
 (non-SP) passes never reach the exit and run stock. A library error in the first-pass check keeps the check's
 collective sequence (that rank votes 0, the class stays stock).
 
-``MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS`` (default 1): passes with fewer extend tokens stay stock.
-
-Extended form (either knob; both default off, and with both off every path above is unchanged):
-
-``MUSE_VR_CTX_PROJ_PREFILL_SHARD_PICK=1``: the local GEMM of a class uses the fastest of up to four configurations
-(the heuristic's first picks for the local shape and the full configuration itself, each with the full shape's split
-count and reduction scheme put in) instead of the first. The class's first-pass check runs every candidate on the
-rank's rows, compares each with the same rows of the stock ``fc`` bit for bit, and times the bitwise ones on the
-current stream (median of a few runs); one host collective agrees the verdicts (minimum) and the times (maximum over
-the ranks): the choice is the candidate bitwise on every rank whose slowest rank is fastest, and it replaces the first
-candidate only when it is faster by at least ``PICK_MARGIN`` (near-ties keep the first). The class key holds every
-candidate's descriptor, so all ranks choose among the same list.
-
-``MUSE_VR_CTX_PROJ_PREFILL_SHARD_CHUNKS=N`` (2..4): the rank's rows run as up to N row chunks (at least 256 rows each),
-each chunk's GEMM on the current stream and its gather (the group's ``all_gather_into_tensor``, the stock collective)
-on a side stream of this component behind an event recorded after that GEMM, so the gather of chunk j overlaps the GEMM
-of chunk j + 1; the side stream copies each gathered chunk into its place of the rank-major output, and the current
-stream waits for the side stream's last work before the output is handed out. Each chunk row count has its own
-configuration (same rule as above), and the first-pass check runs the whole chunked form end to end against the stock
-``fc``. Between the first chunk's event and the final wait the current stream runs only this component's GEMMs, so the
-group's communicator is never used from two streams at once.
-
-Stream use: the base form uses the current stream only (no new streams, events or cross-stream edges); the gather is
-the stock group's ``all_gather_into_tensor``. The extended form with chunks adds the edges described above.
+Stream use: the current stream only (no new streams, events or cross-stream edges); the gather is the stock group's
+``all_gather_into_tensor``.
 """
 
 from __future__ import annotations
@@ -70,7 +50,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import os
 import threading
 import weakref
 
@@ -91,7 +70,7 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "ctx_proj_prefill_shard"  # env MUSE_VR_CTX_PROJ_PREFILL_SHARD
+NAME = "ctx_proj_prefill_shard"
 TARGET_INIT = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2.__init__"
 TARGET_FWD = "sglang.srt.managers.tp_worker.TpModelWorker.forward_batch_generation"
 TARGET_GATHER = "sglang.srt.layers.layernorm_sp.sp_exit_gather"
@@ -124,9 +103,10 @@ PINS = {
     "sglang/srt/models/muse_spark.py": (
         "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
         "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
-        # SGLang 11249fb5: wrapper unchanged off Hopper (pack, then sp_exit_gather); the taps packer, prefill tail and
-        # rows_out run only with the Hopper kernels
-        "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 11249fb5 with MuseSpark1xAttention.gated_attention split out of the attention forward: wrapper
+        # unchanged off Hopper (pack, then sp_exit_gather); the taps packer, prefill tail and rows_out run only with the
+        # Hopper kernels
+        "ac0dba7800b1ca35081a28e46aa8d9b31ccf02ceb7add0dcc9b6135201b7d05b",
         # SGLang 51d9f3de: wrapper unchanged; post_load_weights keeps layer 0's input-norm weight in FP32 off Hopper
         "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
     ),
@@ -160,15 +140,6 @@ PINS = {
     ),
 }
 
-ENV_MIN_ROWS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS"
-ENV_PICK = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_PICK"  # 1: per class, the fastest of up to 4 bitwise local configurations
-ENV_CHUNKS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_CHUNKS"  # 2..4: local GEMM in row chunks, each chunk's gather on a side stream
-CHUNK_MIN_ROWS = (
-    256  # smallest local row chunk (fewer chunks when the rank's rows are fewer)
-)
-PICK_CANDIDATES = 3  # heuristic picks asked for the local shape (plus the full configuration itself: at most 4)
-PICK_REPS = 7  # timed runs per candidate in the first-pass check (median; round-robin after two warm runs each)
-PICK_MARGIN = 0.03  # another candidate replaces the first only if its agreed time is at least this much lower
 CACHE_MAX = 8192  # row counts whose agreed decision is cached (oldest dropped first)
 
 _tls = (
@@ -180,13 +151,17 @@ _plans: dict = {}  # (device, rows, width) -> plan dict or None (library rejecte
 _decisions: dict = {}  # (device, projected rows, local rows, width) -> agreed engage decision (bool)
 _verdicts: dict = {}  # class key -> agreed verdict of the first-pass check (bool)
 _ws: dict = {}  # device index -> workspace of this component (current stream only)
-_choices: dict = {}  # class key (extended form) -> {local GEMM rows: agreed candidate index}
-_side: dict = {}  # device index -> this component's side stream (extended form with chunks)
 _lock = threading.Lock()
 
 
-def enabled() -> bool:
-    return bed.enabled(NAME)
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME)
 
 
 def pins_match() -> tuple[bool, str]:
@@ -254,33 +229,17 @@ def plan(device: torch.device, rows: int, local_rows: int, n: int, k: int):
     full = lt.full_shape_algo(device, rows, n, k)
     if full is not None:
         fcfg = lt.config(full)
-        if (
-            _force_split_for_test() is not None
-        ):  # negative control only (tests): a different split of the reduction
-            fcfg = list(fcfg)
-            fcfg[2], fcfg[3] = _force_split_for_test()
-            full = lt._build(lt._device_state(device)["handle"], tuple(fcfg))
-            fcfg = tuple(fcfg) if full is not None else None
-        if full is not None:
-            cands = lt.slice_candidates(device, full, local_rows, n, k, count=1)
-            if cands:
-                algo, ws = cands[0]
-                # class key: the full pick's complete descriptor and the local configuration's (all nine config values)
-                out = {
-                    "algo": algo,
-                    "ws": ws,
-                    "key": (tuple(int(v) for v in fcfg), tuple(lt.config(algo))),
-                }
+        cands = lt.slice_candidates(device, full, local_rows, n, k, count=1)
+        if cands:
+            algo, ws = cands[0]
+            # class key: the full pick's complete descriptor and the local configuration's (all nine config values)
+            out = {
+                "algo": algo,
+                "ws": ws,
+                "key": (tuple(int(v) for v in fcfg), tuple(lt.config(algo))),
+            }
     _cache_put(_plans, ck, out)
     return out
-
-
-def _force_split_for_test():
-    v = os.environ.get("MUSE_VR_CTX_PROJ_PREFILL_SHARD_TEST_FORCE_SPLIT")
-    if not v:
-        return None
-    a, b = (int(x) for x in v.split(","))
-    return a, b
 
 
 def _key_hash(key) -> int:
@@ -311,333 +270,6 @@ def _row_form(
     out = local.new_empty((local.shape[0] * group.world_size, local.shape[1]))
     group.all_gather_into_tensor(out, local)
     return out[:rows]
-
-
-def _ext_settings() -> tuple:
-    """(pick, chunks) of the extended form; (False, 1) keeps the base form (``plan`` / ``_row_form`` / ``_check_pass``)."""
-    return bed.env_int(ENV_PICK, 0) == 1, min(4, max(1, bed.env_int(ENV_CHUNKS, 1)))
-
-
-def _segments(local_rows: int, chunks: int) -> list:
-    """Row ranges ``[a, b)`` of the rank's local rows: up to ``chunks`` chunks of a multiple of 8 rows (the last one takes
-    the rest), at least CHUNK_MIN_ROWS rows per chunk (fewer chunks otherwise)."""
-    c = max(1, min(chunks, local_rows // CHUNK_MIN_ROWS))
-    while c > 1:
-        step = ((local_rows + c - 1) // c + 7) // 8 * 8
-        if local_rows - step * (c - 1) >= CHUNK_MIN_ROWS:
-            break
-        c -= 1
-    if c == 1:
-        return [(0, local_rows)]
-    segs, a = [], 0
-    while a < local_rows:
-        b = min(local_rows, a + step)
-        segs.append((a, b))
-        a = b
-    return segs
-
-
-def plan_ext(
-    device: torch.device,
-    rows: int,
-    local_rows: int,
-    n: int,
-    k: int,
-    pick: bool,
-    chunks: int,
-):
-    """The extended form's local GEMMs for a pass of ``rows`` tokens, ``local_rows`` of them on this rank: {segs, shapes,
-    key}. ``segs``: the rank's row chunks (``_segments``); ``shapes``: per distinct chunk row count, the configurations
-    to try, in order (``ctx_proj_lt.slice_candidates``: the full pick's split count and reduction scheme forced; the first
-    one only without ``pick``), each (algo, workspace bytes, nine config values); ``key``: the class key (full
-    descriptor, every candidate's descriptor per chunk row count, chunk count, pick). None: no configuration."""
-    ck = ("ext", device.index, rows, local_rows, bool(pick), int(chunks))
-    if ck in _plans:
-        return _plans[ck]
-    from . import ctx_proj_lt as lt
-
-    out = None
-    full = lt.full_shape_algo(device, rows, n, k)
-    if full is not None:
-        fcfg = lt.config(full)
-        if (
-            _force_split_for_test() is not None
-        ):  # negative control only (tests): a different split of the reduction
-            fcfg = list(fcfg)
-            fcfg[2], fcfg[3] = _force_split_for_test()
-            full = lt._build(lt._device_state(device)["handle"], tuple(fcfg))
-            fcfg = tuple(fcfg) if full is not None else None
-        if full is not None:
-            segs = _segments(local_rows, chunks)
-            shapes = {}
-            for m in sorted({b - a for a, b in segs}):
-                cands = lt.slice_candidates(
-                    device, full, m, n, k, count=PICK_CANDIDATES if pick else 1
-                )
-                cands = cands if pick else cands[:1]
-                if not cands:
-                    shapes = None
-                    break
-                shapes[m] = [
-                    (algo, ws, tuple(int(v) for v in lt.config(algo)))
-                    for algo, ws in cands
-                ]
-                plant = os.environ.get("MUSE_VR_CTX_PROJ_PREFILL_SHARD_TEST_PLANT_CAND")
-                if plant is not None and int(plant) < len(
-                    shapes[m]
-                ):  # tests only: that candidate gets another split
-                    i = int(plant)
-                    cfg = list(shapes[m][i][2])
-                    cfg[2], cfg[3] = 4, 2
-                    bad = lt._build(lt._device_state(device)["handle"], tuple(cfg))
-                    bws = (
-                        None
-                        if bad is None
-                        else lt.slice_workspace(device, bad, m, n, k)
-                    )
-                    if bws is not None:
-                        shapes[m][i] = (bad, bws, tuple(cfg))
-            if shapes:
-                key = (
-                    "ext",
-                    tuple(int(v) for v in fcfg),
-                    tuple((m, tuple(c[2] for c in shapes[m])) for m in sorted(shapes)),
-                    len(segs),
-                    int(bool(pick)),
-                )
-                out = {"segs": segs, "shapes": shapes, "key": key}
-    _cache_put(_plans, ck, out)
-    return out
-
-
-def _side_stream(device: torch.device) -> torch.cuda.Stream:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    s = _side.get(idx)
-    if s is None:
-        s = _side[idx] = torch.cuda.Stream(device=device)
-    return s
-
-
-def _seg_gemm(
-    p: dict,
-    choice: dict,
-    taps: torch.Tensor,
-    weight: torch.Tensor,
-    a: int,
-    b: int,
-    safe: bool,
-):
-    """The rank's rows ``[a, b)`` through the chosen configuration for that row count, on the current stream: (output,
-    library ok). ``safe``: a library error gives zeros and ok False (the caller keeps its collective sequence)."""
-    from . import ctx_proj_lt as lt
-
-    algo, ws, _ = p["shapes"][b - a][choice[b - a]]
-    if not safe:
-        return lt.run_slice(
-            algo, taps[a:b], weight, workspace=_workspace(taps.device, ws)
-        ), True
-    try:
-        if (
-            os.environ.get("MUSE_VR_CTX_PROJ_PREFILL_SHARD_TEST_RAISE") == "1"
-        ):  # tests only: a library error here
-            raise RuntimeError("test-only library error")
-        return lt.run_slice(
-            algo, taps[a:b], weight, workspace=_workspace(taps.device, ws)
-        ), True
-    except Exception as e:  # noqa: BLE001
-        bed.count(NAME, f"plan error: check {type(e).__name__}")
-        return taps.new_zeros((b - a, weight.shape[0])), False
-
-
-def _ext_form(
-    group,
-    p: dict,
-    choice: dict,
-    taps: torch.Tensor,
-    weight: torch.Tensor,
-    rows: int,
-    safe: bool = False,
-):
-    """The extended sharded form: the rank's local rows through the chosen configurations, gathered rank-major into
-    ``[w x local rows, n]`` (the first ``rows`` returned) with the group's gather (the stock collective). One chunk: GEMM
-    and gather on the current stream (the base form). Several chunks: each chunk's GEMM on the current stream; behind it
-    (an event recorded after that GEMM, waited for by this component's side stream) the side stream gathers the chunk
-    and copies the gathered chunk into its rank-major place; the current stream waits for the side stream's last work
-    before this returns. The chunk tensors and the output are marked as used by the side stream (record_stream).
-    Returns (output, library ok)."""
-    w = group.world_size
-    L, n = taps.shape[0], weight.shape[0]
-    segs = p["segs"]
-    out = taps.new_empty((w * L, n))
-    if len(segs) == 1:
-        local, ok = _seg_gemm(p, choice, taps, weight, 0, L, safe)
-        group.all_gather_into_tensor(out, local)
-        return out[:rows], ok
-    main = torch.cuda.current_stream(taps.device)
-    side = _side_stream(taps.device)
-    out3 = out.view(w, L, n)
-    lib_ok = True
-    for a, b in segs:
-        local, ok = _seg_gemm(p, choice, taps, weight, a, b, safe)
-        lib_ok = lib_ok and ok
-        ready = torch.cuda.Event()
-        ready.record(main)
-        side.wait_event(ready)
-        local.record_stream(side)
-        with torch.cuda.stream(side):
-            part = torch.empty((w * (b - a), n), dtype=local.dtype, device=local.device)
-            group.all_gather_into_tensor(part, local)
-            out3[:, a:b].copy_(part.view(w, b - a, n))
-    done = torch.cuda.Event()
-    done.record(side)
-    main.wait_event(done)
-    out.record_stream(side)
-    return out[:rows], lib_ok
-
-
-def _time_candidates(cands: list, x: torch.Tensor, weight: torch.Tensor) -> list:
-    """GPU time (ns, median of PICK_REPS runs, round-robin over the candidates after two warm runs each) of each
-    ``(algo, ws, cfg)`` on ``x``, on the current stream; None entries are skipped (returned as 0)."""
-    from . import ctx_proj_lt as lt
-
-    live = [i for i, c in enumerate(cands) if c is not None]
-    for _ in range(2):
-        for i in live:
-            lt.run_slice(
-                cands[i][0], x, weight, workspace=_workspace(x.device, cands[i][1])
-            )
-    ev = {i: [] for i in live}
-    for _ in range(PICK_REPS):
-        for i in live:
-            e0, e1 = (
-                torch.cuda.Event(enable_timing=True),
-                torch.cuda.Event(enable_timing=True),
-            )
-            e0.record()
-            lt.run_slice(
-                cands[i][0], x, weight, workspace=_workspace(x.device, cands[i][1])
-            )
-            e1.record()
-            ev[i].append((e0, e1))
-    torch.cuda.synchronize(x.device)
-    out = [0] * len(cands)
-    for i in live:
-        ts = sorted(int(e0.elapsed_time(e1) * 1e6) for e0, e1 in ev[i])
-        out[i] = max(1, ts[len(ts) // 2])
-    return out
-
-
-def _check_pass_ext(
-    original, group, dm, p, key, hidden_states, expected, rows, w, *args, **kwargs
-):
-    """First pass of an extended-form class on every rank. Collective sequence, the same on every rank: the stock
-    gather; one host MIN over (every candidate's bitwise verdict on this rank's rows, minus its GPU time) - the agreed
-    choice per chunk row count is the candidate bitwise on every rank whose slowest rank is fastest (ties: the earlier
-    one); then, if every chunk row count has a choice (every rank knows it from the same agreed vector), the form's
-    gathers (``_ext_form`` with the choice, compared end to end with the stock fc on the leading ``expected`` rows);
-    then one host MIN of the verdict. A library error keeps the sequence (zeros, verdict 0). Returns the stock gather."""
-    from . import ctx_proj_lt as lt
-
-    gathered = original(hidden_states, *args, **kwargs)
-    weight = dm.fc.weight
-    ref = torch.nn.functional.linear(gathered[:expected], weight)
-    pick = bool(p["key"][4])
-    L = hidden_states.shape[0]
-    base = group.rank_in_group * L  # this rank's first row in the gathered order
-    shapes = sorted(p["shapes"])
-    oks, times = [], []
-    for m in shapes:
-        segs_m = [(a, b) for a, b in p["segs"] if b - a == m]
-        live = []
-        for algo, ws, _cfg in p["shapes"][m]:
-            good = True
-            try:
-                if (
-                    os.environ.get("MUSE_VR_CTX_PROJ_PREFILL_SHARD_TEST_RAISE") == "1"
-                ):  # tests only
-                    raise RuntimeError("test-only library error")
-                if os.environ.get(
-                    "MUSE_VR_CTX_PROJ_PREFILL_SHARD_TEST_RAISE_CAND"
-                ) == str(len(live)):  # tests only
-                    raise RuntimeError("test-only library error (one candidate)")
-                for a, b in segs_m:
-                    o = lt.run_slice(
-                        algo,
-                        hidden_states[a:b],
-                        weight,
-                        workspace=_workspace(hidden_states.device, ws),
-                    )
-                    v = max(
-                        0, min(b - a, expected - (base + a))
-                    )  # rows of this chunk inside the projected rows
-                    if v and not torch.equal(
-                        o[:v].view(torch.int16),
-                        ref[base + a : base + a + v].view(torch.int16),
-                    ):
-                        good = False
-            except Exception as e:  # noqa: BLE001 - this candidate votes 0 on this rank; the sequence stays the same
-                bed.count(NAME, f"plan error: check {type(e).__name__}")
-                good = False
-            live.append((algo, ws, _cfg) if good else None)
-            oks.append(1 if good else 0)
-        a0, b0 = segs_m[0]
-        ts = (
-            _time_candidates(live, hidden_states[a0:b0], weight)
-            if pick and any(live)
-            else [0] * len(live)
-        )
-        times.extend(ts)
-    agreed = _agree(group, oks + [-t for t in times])
-    a_ok, a_t = agreed[: len(oks)], [-v for v in agreed[len(oks) :]]
-    choice, i = {}, 0
-    for m in shapes:
-        best = None
-        for ci in range(len(p["shapes"][m])):
-            if a_ok[i + ci] == 1 and (best is None or a_t[i + ci] < a_t[i + best]):
-                best = ci
-        if (
-            best is not None
-            and best != 0
-            and a_ok[i] == 1
-            and a_t[i + best] > (1.0 - PICK_MARGIN) * a_t[i]
-        ):
-            best = 0  # near-tie with the first candidate: keep it (timing noise must not pick a slower one)
-        if best is not None:
-            choice[m] = best
-        i += len(p["shapes"][m])
-    ok = False
-    if len(choice) == len(shapes):
-        got, lib_ok = _ext_form(
-            group, p, choice, hidden_states, weight, rows, safe=True
-        )
-        got = got[:expected]
-        ok = bool(
-            lib_ok
-            and ref.shape == got.shape
-            and torch.equal(ref.view(torch.int16), got.view(torch.int16))
-        )
-    (final,) = _agree(group, [1 if ok else 0])
-    _verdicts[key] = bool(final)
-    if final:
-        _choices[key] = dict(choice)
-    bed.count(NAME, "check:" + ("verified" if final else "FAILED"))
-    if pick and final:
-        bed.count(
-            NAME, "pick:" + ",".join(f"{m}:{c}" for m, c in sorted(choice.items()))
-        )
-    if rows != expected:
-        bed.count(NAME, f"check:pad:{rows - expected}")
-    if not final:
-        logger.warning(
-            "muse_vr_plugin: %s class %s FAILED its first-pass check (this rank: candidates bitwise %s, "
-            "end to end %s); that class stays stock",
-            NAME,
-            key,
-            oks,
-            ok,
-        )
-    _report_classes()
-    return gathered
 
 
 def _step_aside(original, why: str, *args, **kwargs):
@@ -681,7 +313,7 @@ def _around_gather(original, hidden_states, *args, **kwargs):
         rows < expected
     ):  # fewer rows than the batch's extend tokens: not a padded pass of this batch
         return _step_aside(original, "padded rows", hidden_states, *args, **kwargs)
-    if expected < bed.env_int(ENV_MIN_ROWS, 1):
+    if expected < 1:
         return _step_aside(original, "below min rows", hidden_states, *args, **kwargs)
     from sglang.srt.runtime_context import get_parallel
 
@@ -698,21 +330,8 @@ def _around_gather(original, hidden_states, *args, **kwargs):
     device = hidden_states.device
     dk = (device.index, expected, local_rows, w)
     engage = _decisions.get(dk)
-    pick, chunks = _ext_settings()
-    ext = pick or chunks > 1
     try:
-        if ext:
-            p = plan_ext(
-                device,
-                expected,
-                local_rows,
-                fc.out_features,
-                fc.in_features,
-                pick,
-                chunks,
-            )
-        else:
-            p = plan(device, expected, local_rows, fc.out_features, fc.in_features)
+        p = plan(device, expected, local_rows, fc.out_features, fc.in_features)
     except Exception as e:  # noqa: BLE001 - no configuration on this rank: the agreement below keeps every rank stock
         bed.count(NAME, f"plan error: {type(e).__name__}")
         p = None
@@ -728,8 +347,7 @@ def _around_gather(original, hidden_states, *args, **kwargs):
         if same and all_verified == 1:
             engage = True
         elif same and none_failed == 1 and key is not None and key not in _verdicts:
-            check = _check_pass_ext if ext else _check_pass
-            return check(
+            return _check_pass(
                 original,
                 group,
                 dm,
@@ -753,13 +371,7 @@ def _around_gather(original, hidden_states, *args, **kwargs):
         return _step_aside(
             original, "class not verified", hidden_states, *args, **kwargs
         )
-    if ext:
-        out, _ = _ext_form(
-            group, p, _choices[(p["key"], w)], hidden_states, fc.weight, rows
-        )
-        bed.count(NAME, f"ext:chunks{len(p['segs'])}")
-    else:
-        out = _row_form(group, p, hidden_states, fc.weight, rows)
+    out = _row_form(group, p, hidden_states, fc.weight, rows)
     _pending[id(dm)] = out
     bed.count(NAME, f"row:w{w}")
     if rows != expected:
@@ -781,10 +393,6 @@ def _check_pass(
     ref = torch.nn.functional.linear(gathered[:expected], dm.fc.weight)
     weight = dm.fc.weight
     try:
-        if (
-            os.environ.get("MUSE_VR_CTX_PROJ_PREFILL_SHARD_TEST_RAISE") == "1"
-        ):  # tests only: a library error here
-            raise RuntimeError("test-only library error")
         local = _local_fc(p, hidden_states, weight)
         lib_ok = True
     except Exception as e:  # noqa: BLE001 - this rank votes 0; the collective sequence stays the same
@@ -821,8 +429,6 @@ def _check_pass(
 def class_list_hash() -> str:
     """sha256 (16 hex) of the sorted (class key, verdict) list; equal on every rank by construction (agreed verdicts)."""
     items = sorted((repr(k), v) for k, v in _verdicts.items())
-    if _choices:  # extended form: the agreed choices are part of the class list (equal on every rank by construction)
-        items += sorted((repr(k), repr(sorted(v.items()))) for k, v in _choices.items())
     return hashlib.sha256(repr(items).encode()).hexdigest()[:16]
 
 
@@ -835,7 +441,6 @@ def _report_classes() -> None:
         failed=sum(1 for v in _verdicts.values() if not v),
         class_list_sha16=class_list_hash(),
         failed_keys=[repr(k) for k, v in _verdicts.items() if not v][:8],
-        choices=[f"{k!r}:{sorted(v.items())}" for k, v in _choices.items()][:8],
     )
 
 
@@ -888,6 +493,8 @@ def _expected_tokens(batch):
 
 
 def _around_fwd(original, target_worker, *args, **kwargs):
+    if not _on():
+        return original(target_worker, *args, **kwargs)
     from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 
     worker = _workers.get(id(target_worker))
@@ -928,11 +535,12 @@ def _around_fwd(original, target_worker, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hooks register wherever the SGLang sources match the pins; returns False: nothing runs before the flag's
+    build decides."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -950,8 +558,5 @@ def register() -> bool:
     HookRegistry.register(TARGET_FWD, _around_fwd, HookType.AROUND)
     HookRegistry.register(TARGET_GATHER, gather_hook, HookType.AROUND)
     HookRegistry.register(TARGET_PROJ, proj_hook, HookType.AROUND)
-    pick, chunks = _ext_settings()
-    bed.report(
-        NAME, True, min_rows=bed.env_int(ENV_MIN_ROWS, 1), pick=pick, chunks=chunks
-    )
-    return True
+    HOOK_REFUSAL = ""
+    return False

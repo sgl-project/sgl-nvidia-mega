@@ -24,7 +24,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from ..trtllm_ab93b78.megakernel import layer_mk, rl, serving
+from ..trtllm_ab93b78.megakernel import (  # verify_mk tp16: geometry
+    geometry,
+    layer_mk,
+    rl,
+    serving,
+)
 from . import comm as sg_comm
 from . import kv
 
@@ -50,6 +55,12 @@ SGLANG_READS = {
 
 #: The served build of ``serving.DEFAULT_MODE`` reading SGLang's paged KV cache (the vendored library's ``_sg`` modes).
 MODE = serving.DEFAULT_MODE[: -len("_s4")] + "_sg_s4"
+#: The TEP16 build (``geometry.RANKS == 16``) is the min-latency one: the c2 FC2 head cap (library ``MK7_C2_TWINS``,
+#: with the FaAttn phantom split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library ``MK6_KM_TWINS``).
+#: TEP8: the served build above (the PD decode).
+if geometry.RANKS == 16:
+    MODE = MODE[: -len("_sg_s4")] + "_mk4c2_sg_s4"
+    MODE = MODE.replace("_km8_", "_km456_", 1)
 ROWS = serving.ROWS
 HIDDEN = serving.HIDDEN
 
@@ -66,12 +77,13 @@ def sg_workspaces():
 
 
 def mapping_of(tp_rank: int, local_rank: int) -> SimpleNamespace:
-    """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP8 = EP8 group."""
+    """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP = EP group of the build's
+    ``geometry.RANKS`` (the TP size: 8 or 16)."""
     return SimpleNamespace(
         tp_rank=int(tp_rank),
         local_rank=int(local_rank),
-        tp_size=8,
-        moe_ep_size=8,
+        tp_size=geometry.RANKS,
+        moe_ep_size=geometry.RANKS,
         pp_size=1,
     )
 

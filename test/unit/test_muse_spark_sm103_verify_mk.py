@@ -11,6 +11,7 @@ fresh on top of them and dropped again afterwards, so other tests see the real m
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 import sys
 import types
@@ -23,7 +24,6 @@ import torch.distributed as dist
 
 import sgl_nvidia_mega
 import sgl_nvidia_mega.muse_spark.sm103  # noqa: F401 - the real package, so the stand-ins below go inside it
-from sgl_nvidia_mega.muse_spark.components import sgl_compat
 from sgl_nvidia_mega.muse_spark.spec import (  # before the SGLang stand-ins below: the loader reads it
     COMPONENT_ISAS,
 )
@@ -35,6 +35,12 @@ VENDOR = (
     Path(sgl_nvidia_mega.__file__).resolve().parent / "muse_spark/sm103/trtllm_ab93b78"
 )
 ROWS, HIDDEN = 8, 8192
+RANKS = 8  # verify_mk tp16: the TEP group (geometry.configure: the TP size)
+OC = HIDDEN // RANKS  # verify_mk tp16: o_proj input / unpool columns
+KVH = 16 // RANKS  # verify_mk tp16: KV heads a rank (2 / 1)
+QKVC = (
+    2 * (OC // 64) + 2 * KVH
+) * 64  # verify_mk tp16: QKV columns a rank (2304 / 1152)
 
 
 # ---- stand-ins for the vendored host code: the names verify_mk reads ----
@@ -59,8 +65,22 @@ class _Base:  # the vendored workspace classes verify_mk's subclasses extend
     pass
 
 
+def _real_geometry() -> dict:
+    """verify_mk tp16: the vendored ``geometry`` module (pure Python, no GPU) as it is, for the stand-in package."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_sm103_mk_geometry", VENDOR / "megakernel" / "geometry.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.configure(RANKS)
+    return {k: v for k, v in vars(mod).items() if not k.startswith("__")}
+
+
 def _vendor_modules() -> dict:
     return {
+        "geometry": _real_geometry(),
         "serving": dict(
             ServedMegakernel=_ServedMegakernel,
             DEFAULT_MODE="lean_icfpoxaft_rt16_ld479_ue10_et5_nb3_bh11_pb15_rp1_rl1_ah903_xp40_km8_lm2_s4",
@@ -78,15 +98,19 @@ def _vendor_modules() -> dict:
         ),
         "layer_mk": dict(
             HopWorkspace=_Base,
-            HEADS_FIRST_BLOCKS=[2 * h for h in range(16)]
-            + [32, 33, 34, 35]
-            + [2 * h + 1 for h in range(16)],
+            HEADS_FIRST_BLOCKS=[
+                2 * h for h in range(OC // 64)
+            ]  # verify_mk tp16: the rank's heads
+            + list(range(2 * (OC // 64), 2 * (OC // 64) + 2 * KVH))
+            + [2 * h + 1 for h in range(OC // 64)],
             capture_layers=lambda: [1, 16, 30, 44, 59],
         ),
         "library": dict(KernelIo=lambda **kw: types.SimpleNamespace(**kw)),
-        "rl": dict(RlWorkspace=_Base, RANKS=8, COPY_BYTES=128 * 1024, apply=None),
+        "rl": dict(
+            RlWorkspace=_Base, RANKS=RANKS, COPY_BYTES=RANKS * 16 * 1024, apply=None
+        ),
         "moe_hops": dict(
-            RANKS=8,
+            RANKS=RANKS,
             OUTPUTS={  # moe_hops.OUTPUTS
                 "MhOutRes1": ((ROWS, HIDDEN), torch.float32),
                 "MhOutRes2": ((ROWS, HIDDEN), torch.float32),
@@ -144,7 +168,14 @@ def _sglang_modules() -> dict:
                 .req_to_token_pool
             ),
         ),
-        "sglang.srt.runtime_context": dict(get_parallel=None, get_server_args=None),
+        "sglang.srt.runtime_context": dict(
+            get_parallel=None,
+            get_server_args=None,
+            # nothing published: no decision before a build (gate.decided() is None)
+            get_context=lambda: types.SimpleNamespace(
+                is_config_namespace_published=lambda name: False
+            ),
+        ),
         "sglang.srt.environ": dict(
             envs=types.SimpleNamespace(
                 SGLANG_USE_HND_KVCACHE=types.SimpleNamespace(
@@ -209,16 +240,16 @@ class Mode:
         return self.name == "TARGET_VERIFY"
 
 
-# ---- the entry point: refusals, registration, install hook, layer wraps, capture check ----
+# ---- the entry point: refusals, registration, layer wraps ----
 @pytest.fixture
 def server(mods, monkeypatch):
-    """A TP8 = EP8 GB300 server with FP8 KV pages of 128 and 8 draft tokens, and no conflicting component."""
+    """A TP8 = EP8 GB300 server with FP8 KV pages of 128 and 8 draft tokens."""
     rc = sys.modules["sglang.srt.runtime_context"]
     state = types.SimpleNamespace(
         par=types.SimpleNamespace(
-            tp_size=8,
-            moe_ep_size=8,
-            attn_tp_size=8,
+            tp_size=RANKS,  # verify_mk tp16: the build's TEP group (MSO_MK_RANKS)
+            moe_ep_size=RANKS,
+            attn_tp_size=RANKS,
             pp_size=1,
             tp_rank=3,
             moe_ep_rank=3,
@@ -239,9 +270,6 @@ def server(mods, monkeypatch):
         "get_device_properties",
         lambda *a: types.SimpleNamespace(multi_processor_count=state.device.sms),
     )
-    for name in mods.plugin.CONFLICTS:
-        monkeypatch.delenv(f"MUSE_VR_{name.upper()}", raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     monkeypatch.delenv("SGLANG_USE_HND_KVCACHE", raising=False)
     return state
 
@@ -253,16 +281,6 @@ def lm(mods, n=None):
 
 
 def test_refusals_none(mods, server):
-    assert mods.plugin.refusals(lm(mods)) == []
-
-
-@pytest.mark.parametrize("name", ["full_attn_wide", "mid_rs", "moe_ld", "moe_tail"])
-def test_refusals_conflicting_component(mods, server, monkeypatch, name):
-    assert name in mods.plugin.CONFLICTS
-    monkeypatch.setenv(f"MUSE_VR_{name.upper()}", "1")
-    (reason,) = mods.plugin.refusals(lm(mods))
-    assert reason.endswith(f"MUSE_VR_{name.upper()}"), reason
-    monkeypatch.setenv("MUSE_VR_PLUGIN_DISABLE", name)  # forced off: nothing to replace
     assert mods.plugin.refusals(lm(mods)) == []
 
 
@@ -315,62 +333,42 @@ def test_refusals_arch(mods, server, capability, sms, refused):
 
 
 def test_register(mods, monkeypatch):
+    """The replay hook registers on every GB300; the slot runs only through the build, so ``register`` says False."""
     plugin = mods.plugin
     monkeypatch.setattr(HookRegistry, "hooks", [])
-    monkeypatch.delenv("MUSE_VR_VERIFY_MK", raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
-    assert plugin.register() is False and HookRegistry.hooks == []
-    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
-    monkeypatch.setattr(sgl_compat, "target", lambda dotted: "installed:" + dotted)
-    assert plugin.register() is True
-    ((target, hook, hook_type),) = HookRegistry.hooks
-    assert (
-        target == "installed:" + plugin.TARGET
-        and hook is plugin._around_install
-        and hook_type.name == "AROUND"
-    )
+    assert plugin.register() is False
+    assert HookRegistry.hooks == [
+        (plugin.EXECUTE, plugin._execute_around, HookType.AROUND)
+    ]
 
 
 @pytest.fixture
-def compat_cache():
-    sgl_compat.module_name.cache_clear()
-    sgl_compat.target.cache_clear()
+def flag_build():
+    """The flag's Muse Spark build ran in this process with verify_mk (gate), reset after the test."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    gate.activate({"verify_mk"})
+    yield gate
+    gate.reset()
+
+
+@pytest.fixture
+def planned_step(flag_build):
+    """Inside a target-verify step the build planned for verify_mk (its plan holds the slot)."""
+    from sgl_nvidia_mega.muse_spark import plan
+
+    token = flag_build.STEP_PLAN.set(plan.Slots(on=frozenset({"verify_mk"})))
     yield
-    sgl_compat.module_name.cache_clear()
-    sgl_compat.target.cache_clear()
+    flag_build.STEP_PLAN.reset(token)
 
 
-@pytest.mark.parametrize(
-    "installed",
-    ["sglang.srt.megakernels.runtime", "sglang.srt.kernel_plugins.nvidia.binding"],
-)
-def test_install_target_follows_the_binding(mods, monkeypatch, compat_cache, installed):
-    monkeypatch.setattr(sgl_compat, "_exists", lambda name: name == installed)
-    assert sgl_compat.target(mods.plugin.TARGET) == f"{installed}.install_megakernel"
-
-
-def test_around_install(mods, monkeypatch):
-    plugin, seen = mods.plugin, []
-    monkeypatch.setattr(
-        plugin, "install", lambda model, hooks: seen.append(("install", model, hooks))
-    )
-
-    def original(**kwargs):
-        seen.append(("original", kwargs["is_draft"]))
-        return "out"
-
-    hooks = []
-    assert (
-        plugin._around_install(
-            original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=True
-        )
-        == "out"
-    )
-    assert seen == [("original", True)]
-    plugin._around_install(
-        original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=False
-    )
-    assert seen[1:] == [("original", False), ("install", "m", hooks)]
+def test_refusals_take_the_tep_group_from_the_tp_size(mods, server):
+    for tp in (8, 16):
+        server.par.tp_size = server.par.moe_ep_size = server.par.attn_tp_size = tp
+        assert mods.plugin.refusals(lm(mods)) == []
+    server.par.tp_size = server.par.moe_ep_size = server.par.attn_tp_size = 4
+    (reason,) = mods.plugin.refusals(lm(mods))
+    assert "TP4" in reason and "[8, 16]" in reason
 
 
 class FakeDecoderLayer:
@@ -399,13 +397,36 @@ class FakeMk:
         return ("mk", index)
 
 
+class Positions(str):
+    """The fake positions: layer 0 reads the row count (``positions.shape[0]``)."""
+
+    shape = (ROWS,)
+
+
+class Batch(str):
+    """The fake forward batch ("verify", "prefill", ...): layer 0 reads its forward mode."""
+
+    @property
+    def forward_mode(self):
+        return Mode("TARGET_VERIFY" if self == "verify" else self.upper())
+
+
+@pytest.fixture(autouse=True)
+def no_capture(monkeypatch):
+    """Layer 0 asks whether a CUDA graph is being captured; the CPU build of torch cannot answer."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+
 def run_loop(model, forward_batch):
     return [
-        layer.forward("pos", "stream", "x", forward_batch) for layer in model.layers
+        layer.forward(Positions("pos"), "stream", "x", Batch(forward_batch))
+        for layer in model.layers
     ]
 
 
-def test_wrap_layers(mods):
+def test_wrap_layers(mods, planned_step):
+    """In a step the build planned for verify_mk, layer 0 asks the kernel (begin_sg) and layers 1-60 run it when it
+    takes the forward."""
     layers = mods.plugin.LAYERS
     model = types.SimpleNamespace(layers=[FakeDecoderLayer(i) for i in range(layers)])
     mk = FakeMk()
@@ -423,18 +444,105 @@ def test_wrap_layers(mods):
     assert mk.calls == ["begin"]
 
 
-def test_capture_check(mods):
-    mk = types.SimpleNamespace(last_refusal="not the bs-1 verify graph's metadata")
-    check = mods.plugin._capture_check(mk)
-    verify = types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=1)
-    with pytest.raises(RuntimeError, match="verify graph's metadata"):
-        check(None, None, verify, 8)
-    check(None, None, verify, 16)  # another graph
-    check(
-        None, None, types.SimpleNamespace(forward_mode=Mode("DECODE"), batch_size=1), 8
+def test_wrap_layers_under_the_flag_run_only_the_planned_step(mods, flag_build):
+    """With the flag's build the kernel runs only inside a step whose plan holds verify_mk (STEP_PLAN), and is not
+    even asked (begin_sg) elsewhere."""
+    from sgl_nvidia_mega.muse_spark import plan
+
+    layers = mods.plugin.LAYERS
+    model = types.SimpleNamespace(layers=[FakeDecoderLayer(i) for i in range(layers)])
+    mk = FakeMk()
+    mods.plugin._wrap_layers(model, mk)
+    assert run_loop(model, "verify") == [("stock", i) for i in range(layers)]
+    assert mk.calls == [] and mk.last_refusal == "not a planned step"
+    token = flag_build.STEP_PLAN.set(plan.Slots(on=frozenset({"verify_mk"})))
+    try:
+        out = run_loop(model, "verify")
+    finally:
+        flag_build.STEP_PLAN.reset(token)
+    assert out[1:61] == [("mk", i) for i in range(1, 61)] and mk.calls[0] == "begin"
+    token = flag_build.STEP_PLAN.set(plan.Slots())  # a planned width without the slot
+    try:
+        mk.calls.clear()
+        assert run_loop(model, "verify") == [("stock", i) for i in range(layers)]
+        assert mk.calls == []
+    finally:
+        flag_build.STEP_PLAN.reset(token)
+
+
+class FakeRunner:
+    def __init__(self, draft=False):
+        self.model_runner = types.SimpleNamespace(is_draft_worker=draft)
+
+
+@pytest.fixture
+def engage(mods, monkeypatch):
+    """The replay hook's install state, reset around each test."""
+    monkeypatch.setattr(
+        mods.plugin,
+        "_ENGAGE",
+        types.SimpleNamespace(mk=None, rank=0, eng=None, tick=None),
     )
-    mk.last_refusal = ""
-    check(None, None, verify, 8)
+    return mods.plugin
+
+
+def test_execute_hook_passes_through_before_install(engage):
+    seen = []
+
+    def original(*args, **kwargs):
+        seen.append((args, kwargs))
+        return "out"
+
+    runner, batch = (
+        FakeRunner(),
+        types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=1),
+    )
+    assert engage._execute_around(original, runner, batch, 7, key="k") == "out"
+    assert seen == [((runner, batch, 7), {"key": "k"})]
+
+
+def test_execute_hook_ticks_then_replays_then_counts(engage, caplog):
+    order = []
+    mk = types.SimpleNamespace()
+    engage._count_engagement(
+        types.SimpleNamespace(), 5, tick=lambda: order.append("old")
+    )
+    # a later install (a reloaded model) takes over: one rwp entry per replay, the new kernel's counts
+    engage._count_engagement(mk, 0, tick=lambda: order.append("tick"))
+    assert engage._ENGAGE.mk is mk and engage._ENGAGE.rank == 0
+
+    def original(runner, forward_batch):
+        order.append("replay")
+        return "out"
+
+    verify1 = types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=1)
+    verify4 = types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=4)
+    decode = types.SimpleNamespace(forward_mode=Mode("DECODE"), batch_size=1)
+    assert engage._execute_around(original, FakeRunner(), verify1) == "out"
+    assert order == ["tick", "replay"]
+    eng = mk.engage
+    assert (eng.graph_bs1, eng.graph_other) == (
+        0,
+        1,
+    )  # the bs-1 graph was not captured with the kernel
+    eng.graph_ok = True
+    with caplog.at_level(logging.INFO, logger=engage.__name__):
+        engage._execute_around(original, FakeRunner(), verify1)
+    assert (
+        eng.graph_bs1 == 1
+        and "engaged: first one-request verify graph replay" in caplog.text
+    )
+    engage._execute_around(original, FakeRunner(), verify4)
+    engage._execute_around(original, FakeRunner(), decode)  # not a verify forward
+    engage._execute_around(
+        original, FakeRunner(draft=True), verify1
+    )  # the draft's runner
+    assert (eng.graph_bs1, eng.graph_other) == (1, 2)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=engage.__name__):
+        for _ in range(engage.ENGAGE_EVERY - 3):
+            engage._execute_around(original, FakeRunner(), verify4)
+    assert "rank 0: engaged on 1 of 200 target-verify forwards" in caplog.text
 
 
 class FakeTapMk(FakeMk):
@@ -460,6 +568,7 @@ class FakeTextModel:  # MuseSpark1xModel.forward's layer loop and DFlash capture
         self.copies = []
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        positions, forward_batch = Positions(positions), Batch(forward_batch)
         aux = []
         for index, layer in enumerate(self.layers):
             layer.forward(positions, "stream", "x", forward_batch)
@@ -478,7 +587,7 @@ def tapped(plugin, capture):
     return model, mk
 
 
-def test_wrap_taps_verify(mods):
+def test_wrap_taps_verify(mods, planned_step):
     # every capture is a kernel tap: tap_buf itself (their concatenation), not a list
     model, mk = tapped(mods.plugin, [1, 16, 30, 44, 59])
     out = model.forward("ids", "pos", "verify")
@@ -491,7 +600,7 @@ def test_wrap_taps_verify(mods):
     assert list(model.layers_to_capture) == [1, 16, 30, 44, 59]
 
 
-def test_wrap_taps_packed_logged_once(mods, caplog):
+def test_wrap_taps_packed_logged_once(mods, caplog, planned_step):
     model, mk = tapped(mods.plugin, [1, 16, 30, 44, 59])
     with caplog.at_level("INFO", logger=mods.plugin.logger.name):
         for _ in range(3):
@@ -505,7 +614,7 @@ def test_wrap_taps_packed_logged_once(mods, caplog):
     assert "rank 3" in lines[0] and "[1, 16, 30, 44, 59]" in lines[0]
 
 
-def test_wrap_taps_mixed_and_none(mods):
+def test_wrap_taps_mixed_and_none(mods, planned_step):
     # layers 0 and 61 stay stock: the loop's copies, in layer order
     model, mk = tapped(mods.plugin, [0, 16, 61])
     assert model.forward("ids", "pos", "verify") == (
@@ -549,7 +658,7 @@ def sglang_pack(aux):
     return torch.cat(aux, dim=-1)
 
 
-def test_packed_capture_equals_concatenation(mods):
+def test_packed_capture_equals_concatenation(mods, planned_step):
     """What reaches the LM head's caller is bit-identical to SGLang's concatenation of the tap views; the packed form
     is ``tap_buf`` itself."""
     model, mk = FakeTextModel(mods.plugin.LAYERS), RealTapMk(mods.runtime)
@@ -628,8 +737,8 @@ def test_mapping(mods):
     assert (m.tp_rank, m.local_rank, m.tp_size, m.moe_ep_size, m.pp_size) == (
         5,
         1,
-        8,
-        8,
+        RANKS,
+        RANKS,
         1,
     )
     assert runtime.MODE.endswith("_lm2_sg_s4") and not hasattr(runtime, "CHECK_MODE")
@@ -826,16 +935,16 @@ def test_check_build(mods):
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_check_buffer_accepts_sglang_layout(mods, dtype):
-    mods.kv.check_buffer(torch.zeros(3 * 128, 2, 64, dtype=dtype))
+    mods.kv.check_buffer(torch.zeros(3 * 128, KVH, 64, dtype=dtype))
 
 
 @pytest.mark.parametrize(
     "buf",
     [
-        torch.zeros(256, 128, dtype=torch.uint8),  # flattened rows
-        torch.zeros(200, 2, 64, dtype=torch.uint8),  # not whole pages
-        torch.zeros(256, 2, 64, dtype=torch.bfloat16),  # BF16 cache
-        torch.zeros(256, 2, 128, dtype=torch.uint8)[:, :, :64],  # strided
+        torch.zeros(256, KVH * 64, dtype=torch.uint8),  # flattened rows
+        torch.zeros(200, KVH, 64, dtype=torch.uint8),  # not whole pages
+        torch.zeros(256, KVH, 64, dtype=torch.bfloat16),  # BF16 cache
+        torch.zeros(256, KVH, 128, dtype=torch.uint8)[:, :, :64],  # strided
     ],
 )
 def test_check_buffer_rejects(mods, buf):
@@ -845,7 +954,7 @@ def test_check_buffer_rejects(mods, buf):
 
 def test_placeholder(mods):
     pool, table = mods.kv.placeholder(torch.device("cpu"))
-    assert pool.shape == (1, 2, 32, 64) and pool.dtype == torch.float8_e4m3fn
+    assert pool.shape == (1, KVH, 32, 64) and pool.dtype == torch.float8_e4m3fn
     assert table.shape == (2, 1) and table.dtype == torch.int32
 
 
@@ -860,8 +969,8 @@ def test_tensor_map_calls(mods):
         lib=types.SimpleNamespace(msoMkSgKvTensorMap=FakeFn(encode))
     )
     k, v = (
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
     )
     try:
         mods.kv.tensor_maps(lib, k, v, swizzle64=True)
@@ -880,8 +989,8 @@ def test_layer_kv_fields(mods, monkeypatch):
         lambda lib, k, v, swizzle64: torch.zeros(256, dtype=torch.uint8),
     )
     k, v = (
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
-        torch.zeros(256, 2, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
+        torch.zeros(256, KVH, 64, dtype=torch.uint8),
     )
     table = torch.zeros(1, 4, dtype=torch.int32)
     swa = kv.LayerKv(None, k, v, table, sliding=True).fields()
@@ -980,9 +1089,22 @@ MODIFIED = {
     "megakernel/attn_half.py",
     "megakernel/full_half.py",
     "megakernel/qkv.py",
+    # verify_mk tp16: the TEP group as MSO_MK_RANKS (geometry.py)
+    "megakernel/experts.py",
+    "megakernel/moe_hops.py",
+    "megakernel/rl.py",
+    "megakernel/schedule_attn.py",
+    "megakernel/schedule_fa.py",
+    "megakernel/schedule_moe_hops.py",
+    "megakernel/full_attention.py",
+    "megakernel/stages/experts_defs.cuh",
+    "megakernel/stages/experts.cuh",
+    "megakernel/stages/fullAttentionConfig.cuh",
+    "megakernel/stages/moe_hops.cuh",
+    "megakernel/stages/moe_hops_layout.cuh",
 }
 #: sgl-nvidia-mega's own files in the vendored tree (not from TensorRT-LLM)
-ADDED = {"megakernel/fold.py"}
+ADDED = {"megakernel/fold.py", "megakernel/geometry.py"}
 
 
 def test_vendored_files_name_their_origin():
@@ -1019,7 +1141,12 @@ def test_vendored_files_name_their_origin():
 
 def test_verify_mk_is_the_sm103_set():
     components = importlib.import_module(COMPONENTS)
-    assert components.SM103 == frozenset({"verify_mk"})
+    assert components.SM103 == frozenset(
+        {
+            "verify_mk",
+            "selector_proj_overlap",
+        }
+    )
     assert "verify_mk" in components.COMPONENTS
     assert COMPONENT_ISAS["sm103"] == frozenset({"sm_103"})
     assert components.ARCH_SETS["sm103"][1] == "sgl_nvidia_mega.muse_spark.sm103"
@@ -1061,16 +1188,12 @@ def lone_loader(monkeypatch, tmp_path):
     monkeypatch.setitem(
         components.ARCH_SETS, "sm103", (components.SM103, "_sm103_test_pkg", "sm103")
     )
-    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     pkg = tmp_path / "_sm103_test_pkg"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("")
     monkeypatch.syspath_prepend(str(tmp_path))
     yield components, reports, pkg
-    for name in [
-        n for n in sys.modules if n.startswith(("_sm103_test_pkg", "_sm107_test_pkg"))
-    ]:
+    for name in [n for n in sys.modules if n.startswith("_sm103_test_pkg")]:
         del sys.modules[name]
 
 
@@ -1078,46 +1201,35 @@ def test_loader_takes_verify_mk_from_sm103_on_gb300(lone_loader, monkeypatch):
     components, reports, pkg = lone_loader
     (pkg / "verify_mk.py").write_text("def register():\n    return True\n")
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
-    assert components.register_all() == {"verify_mk": True}
-    assert [name for name, _, _ in reports] == ["sm107"]  # only the Rubin set refused
+    assert components.register_hooks() == {"verify_mk": True}
+    assert reports == []  # the one architecture set is admitted
 
 
-@pytest.mark.parametrize("capability", [(10, 7), None])
+@pytest.mark.parametrize("capability", [None])
 def test_loader_leaves_verify_mk_off_elsewhere(lone_loader, monkeypatch, capability):
     # not imported at all: an import would fail here
     components, reports, pkg = lone_loader
     (pkg / "verify_mk.py").write_text("raise AssertionError('imported')\n")
     monkeypatch.setattr(components, "_capability", lambda: capability)
-    assert components.register_all() == {"verify_mk": False}
+    assert components.register_hooks() == {"verify_mk": False}
     refused = {name: info["reason"] for name, engaged, info in reports if not engaged}
     assert "sm_103" in refused["sm103"] and "verify_mk" not in refused
 
 
-@pytest.mark.parametrize("capability, origin", [((10, 3), "sm103"), ((10, 7), "sm107")])
-def test_loader_takes_a_name_in_two_sets_from_the_admitted_one(
-    lone_loader, monkeypatch, tmp_path, capability, origin
-):
-    # one verify_mk per architecture: the node's own set's copy loads, the other is never imported
+def test_loader_runs_the_rubin_loader_on_sm107(lone_loader, monkeypatch):
+    # Rubin runs the Rubin line's loader instead: no slot hook (verify_mk is not imported: an import would fail here),
+    # no msfp plugin
+    from sgl_nvidia_mega.muse_spark.sm103 import msfp
+
     components, reports, pkg = lone_loader
-    rubin = tmp_path / "_sm107_test_pkg"
-    rubin.mkdir()
-    (rubin / "__init__.py").write_text("")
-    for folder, key in ((pkg, "sm103"), (rubin, "sm107")):
-        (folder / "verify_mk.py").write_text(
-            "def register():\n    return True\n"
-            if key == origin
-            else "raise AssertionError('imported')\n"
-        )
-    monkeypatch.setitem(
-        components.ARCH_SETS,
-        "sm107",
-        (components.SM107 | {"verify_mk"}, "_sm107_test_pkg", "Rubin"),
+    (pkg / "verify_mk.py").write_text("raise AssertionError('imported')\n")
+    monkeypatch.setattr(components, "_capability", lambda: (10, 7))
+    monkeypatch.setattr(components, "_register_all_sm107", lambda: {"rubin": True})
+    monkeypatch.setattr(
+        msfp, "register_all", lambda: pytest.fail("msfp registered on sm_107")
     )
-    monkeypatch.setattr(components, "_capability", lambda: capability)
-    assert components.register_all() == {"verify_mk": True}
-    assert [name for name, _, _ in reports] == [
-        {"sm103": "sm107", "sm107": "sm103"}[origin]
-    ]
+    assert components.register_all() == {"rubin": True}
+    assert reports == []
 
 
 def test_loader_reports_an_installed_folder_that_fails(lone_loader, monkeypatch):
@@ -1125,7 +1237,7 @@ def test_loader_reports_an_installed_folder_that_fails(lone_loader, monkeypatch)
     components, reports, pkg = lone_loader
     (pkg / "verify_mk.py").write_text("import _sm103_test_missing_dependency\n")
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
-    assert components.register_all() == {"verify_mk": False}
+    assert components.register_hooks() == {"verify_mk": False}
     ((name, engaged, info),) = [r for r in reports if r[0] == "verify_mk"]
     assert (name, engaged) == ("verify_mk", False)
     assert info["reason"] == (

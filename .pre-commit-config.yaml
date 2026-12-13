@@ -1,6 +1,12 @@
 default_stages: [pre-commit, pre-push, manual]
-# TensorRT-LLM's files stay as received (muse_spark/sm103/README.md)
-exclude: ^sgl_nvidia_mega/muse_spark/sm103/trtllm_ab93b78/
+# TensorRT-LLM's files stay as received (muse_spark/sm103/README.md), as do the TensorRT-LLM kernels of the GB300
+# serving plugins (muse_spark/sm103/msfp)
+exclude: |
+  (?x)^sgl_nvidia_mega/muse_spark/(
+    sm103/trtllm_ab93b78/
+    |sm103/msfp/draft3/draft3_plugin/trtops/
+    |sm103/msfp/dmoe6/dmoe6_pe/_persistent_experts/
+  )
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

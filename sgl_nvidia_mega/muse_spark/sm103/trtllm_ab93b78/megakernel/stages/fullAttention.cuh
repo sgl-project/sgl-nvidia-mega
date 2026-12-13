@@ -419,6 +419,37 @@ __device__ __forceinline__ int faUnitOfSlot(Ctx const& ctx, int slot, int eff)
 
 // ---- end kIFlagFaRevUnits ----
 
+// ---- MSO_MK_FA_PSPLIT (MINK-2; kHkvR == 1 builds only, i.e. verify_mk tp16; 0 = the served code) ----
+// bit 0 (1): the phantom split: the phantom head's rows 64 + x (warps 2, 3, 6, 7) take row x's Q (K atom 0) and the
+//   second 64 keys of every tile, row x the first 64; both with V head 0 into O columns 0 .. 63 and their own (m, l):
+//   four independent softmax streams per (token, query head) row, merged in the epilogue (the two warpgroups' merge
+//   on four streams; Q2: the stream partition only). Halves each SMSP's softmax per tile (the phantom rows' exps were
+//   on zero scores).
+// bit 1 (2): the K atom 1 QK MMAs skipped: every row's atom-1 Q bytes are zero at kHkvR == 1 (exact: S unchanged).
+// bit 2 (4): the phantom head's TMA boxes (K / V head 1: out of bounds, zero fill) not issued, a page's bytes halved
+//   (needs bit 1: the ring's head-1 parts then hold stale bytes, read only by PV into O columns 64 .. 127, unused).
+// bit 3 (8): PV with N = 64 (V head 0 only: O columns 0 .. 63, the only ones read).
+#ifndef MSO_MK_FA_PSPLIT
+#define MSO_MK_FA_PSPLIT 0
+#endif
+static_assert(MSO_MK_FA_PSPLIT == 0 || fa::kHkvR == 1, "MSO_MK_FA_PSPLIT: the phantom head exists at kHkvR == 1 only");
+static_assert((MSO_MK_FA_PSPLIT & 1) == 0 || (!MSO_MK_FA_XQ && MSO_MK_FA_RC == 32 && (MSO_MK_FA_DBG & ~4) == 0),
+    "MSO_MK_FA_PSPLIT bit 0: P in TMEM, 32-column rescale, no attribution bits but 4");
+static_assert((MSO_MK_FA_PSPLIT & 2) == 0 || (MSO_MK_KM & 18) == 0, "MSO_MK_FA_PSPLIT bit 1: the per-MMA QK path");
+static_assert((MSO_MK_KM & 256) == 0 || ((MSO_MK_FA_PSPLIT & 2) != 0 && (MSO_MK_KM & 18) == 0),
+    "MSO_MK_KM bit 256: the MSO_MK_FA_PSPLIT bit 1 QK statement (not with bits 2 / 16)");
+static_assert(fa::kBox % 16 == 0, "MSO_MK_KM bit 256: the slot's K offset is a whole descriptor step");
+static_assert((MSO_MK_FA_PSPLIT & 4) == 0 || ((MSO_MK_FA_PSPLIT & 2) && !fa::kVBox),
+    "MSO_MK_FA_PSPLIT bit 2: per-head boxes, and no QK MMA reads the head-1 K part");
+constexpr uint32_t kFaTxPage = (MSO_MK_FA_PSPLIT & 4) ? fa::kStageBytes / 2 : fa::kStageBytes; // a page's TMA bytes
+__device__ __forceinline__ bool faBoxLive(int part) // per-head boxes: parts 1, 3 = head 1
+{
+    return (MSO_MK_FA_PSPLIT & 4) == 0 || (part & 1) == 0;
+}
+constexpr uint32_t kFaIdescPv
+    = (MSO_MK_FA_PSPLIT & 8) ? ((1u << 4) | (1u << 16) | ((64u >> 3) << 17) | ((128u >> 4) << 24)) : fa::kIdescPv;
+// ---- end MSO_MK_FA_PSPLIT definitions ----
+
 // Box `part` (< kBoxesPerPage) of the unit page whose ids are (blkK, blkV) into ring page p, on barrier bar: parts 0, 1
 // = K head 0, 1 (2 KiB, map K); with kVBox part 2 = V of both heads (4 KiB, map V), else parts 2, 3 = V head 0, 1.
 #if MSO_MK_SG_KV
@@ -467,12 +498,12 @@ __device__ __forceinline__ void faIssueTile(
     uint32_t const bar = base + fa::kOffFull + 8 * slot;
     if (lane == 0)
     {
-        mbarExpectTx(bar, static_cast<uint32_t>(np * fa::kStageBytes));
+        mbarExpectTx(bar, static_cast<uint32_t>(np * kFaTxPage));
     }
     __syncwarp();
     int const q = lane >> 2;
     int const part = lane & 3;
-    if (q < np && part < fa::kBoxesPerPage)
+    if (q < np && part < fa::kBoxesPerPage && faBoxLive(part))
     {
         int const rel = fa::kTilePages * t + q;
         faIssueBox(ctx, base + fa::kOffRing, fa::kTilePages * slot + q, part, ids[rel], ids[fa::kMaxUnitPages + rel],
@@ -662,12 +693,12 @@ __device__ __noinline__ void faPrologueIssue(Ctx const& ctx, uint32_t off)
     {
         int const left = n - fa::kTilePages * lane;
         int const np = left < fa::kTilePages ? left : fa::kTilePages;
-        mbarExpectTx(base + fa::kOffFull + 8 * lane, static_cast<uint32_t>(np * fa::kStageBytes));
+        mbarExpectTx(base + fa::kOffFull + 8 * lane, static_cast<uint32_t>(np * kFaTxPage));
     }
     uint64_t const policy = policyEvictFirst();
     for (int pg = warp; pg < pages; pg += kWarps)
     {
-        if (lane < fa::kBoxesPerPage)
+        if (lane < fa::kBoxesPerPage && faBoxLive(lane))
         {
             faIssueBox(ctx, base + fa::kOffRing, pg, lane, ids[pg], ids[fa::kMaxUnitPages + pg],
                 base + fa::kOffFull + 8 * (pg / fa::kTilePages), policy);
@@ -893,7 +924,8 @@ __device__ __forceinline__ void faLoadQkv(Ctx const& ctx, uint4 (&v)[kN], uint8_
 #pragma unroll
         for (int i = 0; i < kN; ++i)
         {
-            v[i] = *reinterpret_cast<uint4 const*>(a[i]);
+            // verify_mk tp16: a null address (the phantom head's rows) reads zeros, as pollVecs does
+            v[i] = a[i] != nullptr ? *reinterpret_cast<uint4 const*>(a[i]) : make_uint4(0, 0, 0, 0);
         }
     }
 }
@@ -919,10 +951,10 @@ __device__ __forceinline__ void faAppendPrep(
     uint8_t* pool = ptr<uint8_t>(ctx, kPFaPool);
     uint4 kr[fa::kHkv][2], vr[fa::kHkv][2];
     {
-        // the eight vectors through faLoadQkv (polled with kIFlagQkvArena)
-        uint8_t const* a[4 * fa::kHkv];
+        // the eight vectors through faLoadQkv (polled with kIFlagQkvArena); verify_mk tp16: real heads only
+        uint8_t const* a[4 * fa::kHkvR];
 #pragma unroll
-        for (int hk = 0; hk < fa::kHkv; ++hk)
+        for (int hk = 0; hk < fa::kHkvR; ++hk)
         {
             __nv_bfloat16 const* kp = qkv + static_cast<size_t>(row) * fa::kQkvCols + fa::kKCol + hk * fa::kD + 16 * qm;
             __nv_bfloat16 const* vp = qkv + static_cast<size_t>(row) * fa::kQkvCols + fa::kVCol + hk * fa::kD + 16 * qm;
@@ -931,10 +963,10 @@ __device__ __forceinline__ void faAppendPrep(
             a[4 * hk + 2] = reinterpret_cast<uint8_t const*>(vp);
             a[4 * hk + 3] = reinterpret_cast<uint8_t const*>(vp + 8);
         }
-        uint4 w[4 * fa::kHkv];
-        faLoadQkv<4 * fa::kHkv>(ctx, w, a, (icFaFlags(ctx.p[kPIFlags]) & kIFlagQkvArena) != 0);
+        uint4 w[4 * fa::kHkvR];
+        faLoadQkv<4 * fa::kHkvR>(ctx, w, a, (icFaFlags(ctx.p[kPIFlags]) & kIFlagQkvArena) != 0);
 #pragma unroll
-        for (int hk = 0; hk < fa::kHkv; ++hk)
+        for (int hk = 0; hk < fa::kHkvR; ++hk)
         {
             kr[hk][0] = w[4 * hk + 0];
             kr[hk][1] = w[4 * hk + 1];
@@ -943,7 +975,13 @@ __device__ __forceinline__ void faAppendPrep(
         }
     }
 #pragma unroll
-    for (int hk = 0; hk < fa::kHkv; ++hk)
+    for (int hk = fa::kHkvR; hk < fa::kHkv; ++hk) // verify_mk tp16: the phantom head's staged rows are zeros
+    {
+        *reinterpret_cast<uint4*>(stg + ((row * fa::kHkv + hk) * 2 + 0) * 64 + 16 * qm) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(stg + ((row * fa::kHkv + hk) * 2 + 1) * 64 + 16 * qm) = make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int hk = 0; hk < fa::kHkvR; ++hk)
     {
         uint32_t const kw[8]
             = {kr[hk][0].x, kr[hk][0].y, kr[hk][0].z, kr[hk][0].w, kr[hk][1].x, kr[hk][1].y, kr[hk][1].z, kr[hk][1].w};
@@ -1192,7 +1230,7 @@ __device__ __forceinline__ void kmPv4(
         "r"(sW), "r"(sW + 8), "r"(sW + 16), "r"(sW + 24), "l"(dV + static_cast<uint64_t>(kV >> 4)),
         "l"(dV + static_cast<uint64_t>((kV + fa::kVPage) >> 4)),
         "l"(dV + static_cast<uint64_t>((kV + 2 * fa::kVPage) >> 4)),
-        "l"(dV + static_cast<uint64_t>((kV + 3 * fa::kVPage) >> 4)), "r"(acc0), "r"(fa::kIdescPv), "r"(empty),
+        "l"(dV + static_cast<uint64_t>((kV + 3 * fa::kVPage) >> 4)), "r"(acc0), "r"(kFaIdescPv), "r"(empty),
         "r"(odone)
         : "memory");
 }
@@ -1244,7 +1282,7 @@ __device__ __forceinline__ void kmPv4r(
         "@e tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], [a], d, %4, t;\n\t"
         "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%5];\n\t"
         "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%6];\n\t}\n" ::"r"(oW),
-        "r"(sW), "l"(dVs), "r"(acc0), "r"(fa::kIdescPv), "r"(empty), "r"(odone), "n"(fa::kVPage >> 4),
+        "r"(sW), "l"(dVs), "r"(acc0), "r"(kFaIdescPv), "r"(empty), "r"(odone), "n"(fa::kVPage >> 4),
         "n"(2 * fa::kVPage >> 4), "n"(3 * fa::kVPage >> 4)
         : "memory");
 #else
@@ -1260,7 +1298,7 @@ __device__ __forceinline__ void kmPv4r(
         "@e tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], [a3], d3, %4, t;\n\t"
         "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%5];\n\t"
         "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%6];\n\t}\n" ::"r"(oW),
-        "r"(sW), "l"(dVs), "r"(acc0), "r"(fa::kIdescPv), "r"(empty), "r"(odone), "n"(fa::kVPage >> 4),
+        "r"(sW), "l"(dVs), "r"(acc0), "r"(kFaIdescPv), "r"(empty), "r"(odone), "n"(fa::kVPage >> 4),
         "n"(2 * fa::kVPage >> 4), "n"(3 * fa::kVPage >> 4)
         : "memory");
 #endif
@@ -1288,7 +1326,7 @@ __device__ __forceinline__ void kmPv4n(
         "@e3 tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], [a], d, %4, t;\n\t"
         "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%5];\n\t"
         "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%6];\n\t}\n" ::"r"(oW),
-        "r"(sW), "l"(dVs), "r"(acc0), "r"(fa::kIdescPv), "r"(empty), "r"(odone), "n"(fa::kVPage >> 4),
+        "r"(sW), "l"(dVs), "r"(acc0), "r"(kFaIdescPv), "r"(empty), "r"(odone), "n"(fa::kVPage >> 4),
         "n"(2 * fa::kVPage >> 4), "n"(3 * fa::kVPage >> 4), "r"(np)
         : "memory");
 }
@@ -1344,6 +1382,24 @@ __device__ __forceinline__ void kmQk8r(uint32_t sDst, uint64_t dQ, uint64_t dKs,
 #endif
 }
 
+// QK of a tile with MSO_MK_FA_PSPLIT bit 1 (MSO_MK_KM bit 256, MINK-6): the per-MMA path's four MMAs (j = 0, 1, 4, 5:
+// A = Q_hi then Q_lo at K steps 0 and 1 of K atom 0; B = the slot's K steps 0 and 1, read by both; the first one
+// overwriting S) and the s_full commit, in that order, under one elect.sync. dKs = the slot's first K descriptor.
+__device__ __forceinline__ void kmQk4p(uint32_t sDst, uint64_t dQ, uint64_t dKs, uint32_t sFullDst)
+{
+    asm volatile(
+        "{\n\t.reg .pred f, t, e;\n\t.reg .b32 x;\n\t.reg .b64 a1, a4, a5, b1;\n\t"
+        "setp.ne.b32 f, %3, %3;\n\tsetp.eq.b32 t, %3, %3;\n\t"
+        "add.s64 a1, %1, 2;\n\tadd.s64 a4, %1, 1024;\n\tadd.s64 a5, %1, 1026;\n\tadd.s64 b1, %2, 2;\n\t"
+        "elect.sync x|e, 0xffffffff;\n\t"
+        "@e tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], %1, %2, %3, f;\n\t"
+        "@e tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], a1, b1, %3, t;\n\t"
+        "@e tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], a4, %2, %3, t;\n\t"
+        "@e tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], a5, b1, %3, t;\n\t"
+        "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%4];\n\t}\n" ::"r"(sDst),
+        "l"(dQ), "l"(dKs), "r"(fa::kIdescQk), "r"(sFullDst)
+        : "memory");
+}
 // ---- end MSO_MK_KM ----
 #endif
 
@@ -1466,6 +1522,33 @@ __device__ __forceinline__ void faSt16(uint32_t taddr, uint32_t const (&w)[16])
         : "memory");
 }
 
+// 64 columns of this warp's 32 TMEM lanes (one tcgen05.ld 32x32b.x64), waited in the same statement
+// (MSO_MK_FA_PSPLIT bit 0).
+__device__ __forceinline__ void faLd64(uint32_t taddr, float (&v)[64])
+{
+    uint32_t r[64];
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x64.b32 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, "
+        "%13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, "
+        "%33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, "
+        "%53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, [%64];\n\ttcgen05.wait::ld.sync.aligned;"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), "=r"(r[8]),
+        "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]), "=r"(r[16]),
+        "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]), "=r"(r[22]), "=r"(r[23]), "=r"(r[24]),
+        "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]), "=r"(r[29]), "=r"(r[30]), "=r"(r[31]), "=r"(r[32]),
+        "=r"(r[33]), "=r"(r[34]), "=r"(r[35]), "=r"(r[36]), "=r"(r[37]), "=r"(r[38]), "=r"(r[39]), "=r"(r[40]),
+        "=r"(r[41]), "=r"(r[42]), "=r"(r[43]), "=r"(r[44]), "=r"(r[45]), "=r"(r[46]), "=r"(r[47]), "=r"(r[48]),
+        "=r"(r[49]), "=r"(r[50]), "=r"(r[51]), "=r"(r[52]), "=r"(r[53]), "=r"(r[54]), "=r"(r[55]), "=r"(r[56]),
+        "=r"(r[57]), "=r"(r[58]), "=r"(r[59]), "=r"(r[60]), "=r"(r[61]), "=r"(r[62]), "=r"(r[63])
+        : "r"(taddr)
+        : "memory");
+#pragma unroll
+    for (int i = 0; i < 64; ++i)
+    {
+        v[i] = __uint_as_float(r[i]);
+    }
+}
+
 // 128 columns of this warp's 32 TMEM lanes (one tcgen05.ld 32x32b.x128), waited in the same statement.
 __device__ __forceinline__ void faLd128(uint32_t taddr, float (&v)[128])
 {
@@ -1556,7 +1639,19 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
     // ---- end kIFlagQkvArena ----
     int const h = r >> 6;
     int const tok = (r & 63) >> 3;
+#if MSO_MK_FA_PSPLIT & 1 // the phantom rows: row r - 64's Q (K atom 0), keys [64, 128) of every tile
+    int const hq = r & 7;
+    int const hQ = 0;      // the row's Q K atom
+    int const kh = h;      // the row's 64-key half of every tile
+    bool const qPhantom = false;
+#else
     int const hq = h * fa::kG + (r & 7);
+    int const hQ = h;
+#endif
+    bool const phantom = h >= fa::kHkvR; // verify_mk tp16: rows of the phantom head (warp-uniform: warps 2, 3, 6, 7)
+#if (MSO_MK_FA_PSPLIT & 1) == 0
+    bool const qPhantom = phantom;
+#endif
     float const kvScale = __int_as_float(scal[5]);
     float const dequant = 1.0f / kvScale;
     float const sc = fa::kSmScaleLog2 * dequant;
@@ -1617,8 +1712,12 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
         {
             uint4 w[4];
             {
-                uint8_t const* qa = ctx.arena + kArAhQ + 64 * r + 32 * wg;
+                uint8_t const* qa = ctx.arena + kArAhQ + 64 * ((MSO_MK_FA_PSPLIT & 1) ? (r & 63) : r) + 32 * wg;
                 uint8_t const* a[4] = {qa, qa + 16, qa + 8192, qa + 8192 + 16};
+                if (qPhantom) // verify_mk tp16: zeros
+                {
+                    a[0] = a[1] = a[2] = a[3] = nullptr;
+                }
                 faLoadQkv<4>(ctx, w, a, true);
             }
             stampInput(ctx);
@@ -1636,8 +1735,8 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
                 for (int cl = 0; cl < 2; ++cl)
                 {
                     int const c = 2 * wg + cl;
-                    faStS128(qb + h * 8192 + faSw64(r, c), w[2 * t + cl]);
-                    faStS128(qb + (1 - h) * 8192 + faSw64(r, c), make_uint4(0, 0, 0, 0));
+                    faStS128(qb + hQ * 8192 + faSw64(r, c), w[2 * t + cl]);
+                    faStS128(qb + (1 - hQ) * 8192 + faSw64(r, c), make_uint4(0, 0, 0, 0));
                 }
             }
             fenceProxyAsyncSmem();
@@ -1650,7 +1749,7 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
 #pragma unroll
                 for (int c = 0; c < 8; ++c)
                 {
-                    a[c] = reinterpret_cast<uint8_t const*>(qp + 8 * c);
+                    a[c] = qPhantom ? nullptr : reinterpret_cast<uint8_t const*>(qp + 8 * c); // verify_mk tp16
                 }
                 faLoadQkv<8>(ctx, qw, a, qkvPolled);
             }
@@ -1681,7 +1780,7 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
                 {
-                    a[c] = reinterpret_cast<uint8_t const*>(qp + 8 * (4 * wg + c));
+                    a[c] = qPhantom ? nullptr : reinterpret_cast<uint8_t const*>(qp + 8 * (4 * wg + c)); // verify_mk tp16
                 }
                 faLoadQkv<4>(ctx, qh, a, qkvPolled);
             }
@@ -1746,9 +1845,9 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
                 for (int cl = 0; cl < 2; ++cl)
                 {
                     int const c = 2 * wg + cl;
-                    faStS128(qb + h * 8192 + faSw64(r, c),
+                    faStS128(qb + hQ * 8192 + faSw64(r, c),
                         make_uint4(w[4 * cl], w[4 * cl + 1], w[4 * cl + 2], w[4 * cl + 3]));
-                    faStS128(qb + (1 - h) * 8192 + faSw64(r, c), make_uint4(0, 0, 0, 0));
+                    faStS128(qb + (1 - hQ) * 8192 + faSw64(r, c), make_uint4(0, 0, 0, 0));
                 }
             }
             fenceProxyAsyncSmem();
@@ -1824,7 +1923,7 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
         prof.full += tq - tf;
         int const left = n - fa::kTilePages * t;
         int const np = left < fa::kTilePages ? left : fa::kTilePages;
-#if MSO_MK_KM & 16 // bit 16: the tile's pages are consecutive: one compare for "some page is at or past firstNew"
+#if MSO_MK_KM & (16 | 128) // bits 16 / 128: the tile's pages are consecutive: one compare for "some page is at or past firstNew"
         if (np > 0 && g.p0 + fa::kTilePages * t + np - 1 >= firstNew)
 #endif
         {
@@ -1844,6 +1943,15 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
 #if MSO_MK_KM & 16 // bit 16: the 8 MMAs and the commit as one statement, one code copy for every slot
         static_assert(fa::kBox % 16 == 0, "km: the slot's K offset is a whole descriptor step");
         kmQk8r(sDst, dQ, dK + static_cast<uint64_t>((fa::kTilePages * slot * fa::kBox) >> 4), sFullDst);
+#elif MSO_MK_KM & 256 // bit 256 (MINK-6): PSPLIT bit 1's 4 MMAs and the commit as one statement, one code copy
+        kmQk4p(sDst, dQ, dK + static_cast<uint64_t>((fa::kTilePages * slot * fa::kBox) >> 4), sFullDst);
+        KM_TL2(kmTlU, 19);
+#if MSO_MK_FA_ST // MINK-5 st: QK(t + 2) committed in iteration 3 of the warpgroup
+        if (faStOn && (threadIdx.x & 127) == 0 && (t >> 1) - 1 == 3)
+        {
+            faSt(ctx, 101 + 2 * (t & 1), clock64());
+        }
+#endif
 #elif MSO_MK_KM & 2 // bit 2: the 8 MMAs and the commit as one statement
         kmForSlot(slot, [&](auto ks) { kmQk8<decltype(ks)::kValue>(sDst, dQ, dK, sFullDst); });
 #else
@@ -1856,7 +1964,8 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
             uint64_t const a = dQ + static_cast<uint64_t>((tt * 16384 + (ks >> 1) * 8192 + (ks & 1) * 32) >> 4);
             uint64_t const b = dK + static_cast<uint64_t>((kOff + (ks >> 1) * fa::kRingPart + (ks & 1) * 32) >> 4);
 #if (MSO_MK_FA_DBG & 1) == 0
-            if ((MSO_MK_FA_DBG & 8) == 0 || tt == 0) // attribution build: bit 3 skips the Q_lo MMAs
+            if (((MSO_MK_FA_DBG & 8) == 0 || tt == 0) // attribution build: bit 3 skips the Q_lo MMAs
+                && ((MSO_MK_FA_PSPLIT & 2) == 0 || (ks >> 1) == 0)) // MSO_MK_FA_PSPLIT bit 1: atom 1 is zero Q
             {
                 faMmaSSw(sDst, a, b, fa::kIdescQk, j != 0 ? 1u : 0u);
             }
@@ -1942,6 +2051,107 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
         }
         KM_TL(1);
         faFenceAfter();
+#if MSO_MK_FA_PSPLIT & 1 // the row's 64 keys [64 kh, +64) of tile t (the served loop's statements on half the keys)
+        constexpr int kK = fa::kTileKeys / 2;
+        float v[kK];
+        faLd64(sW + kK * kh + laneBase, v);
+        long long const tl = faClk(ctx);
+        prof.ld += tl - ts1;
+        int const lim = vis - (fa::kPage * g.p0 + fa::kTileKeys * t) - kK * kh;
+        if (lim < kK - 1)
+        {
+            asm volatile("" ::: "memory"); // keeps this a branch: the masking runs on edge tiles only
+#pragma unroll
+            for (int k = 0; k < kK; ++k)
+            {
+                v[k] = k <= lim ? v[k] : faNegInf();
+            }
+        }
+        float mx0 = faFmax3(v[0], v[1], v[2]);
+        float mx1 = faFmax3(v[3], v[4], v[5]);
+        float mx2 = faFmax3(v[6], v[7], v[8]);
+        float mx3 = faFmax3(v[9], v[10], v[11]);
+#pragma unroll
+        for (int j = 12; j < kK - 4; j += 8)
+        {
+            mx0 = faFmax3(mx0, v[j], v[j + 1]);
+            mx1 = faFmax3(mx1, v[j + 2], v[j + 3]);
+            mx2 = faFmax3(mx2, v[j + 4], v[j + 5]);
+            mx3 = faFmax3(mx3, v[j + 6], v[j + 7]);
+        }
+        mx0 = faFmax3(mx0, v[kK - 4], v[kK - 3]);
+        mx1 = faFmax3(mx1, v[kK - 2], v[kK - 1]);
+        float const mNew = faFmax3(faFmax3(mx0, mx1, mx2), mx3, m);
+        bool const need = (mNew - m) * sc > fa::kTau;
+        bool const rescale = need && m != faNegInf();
+        if (__any_sync(0xffffffffu, rescale)) // O columns 0 .. 63 (V head 0) of this row
+        {
+            float const factor = rescale ? faEx2((m - mNew) * sc) : 1.f;
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+            {
+                float o[32];
+                uint32_t const ta = oW + 32 * c + laneBase;
+                faLd32(ta, o);
+#pragma unroll
+                for (int j = 0; j < 32; ++j)
+                {
+                    o[j] *= factor;
+                }
+                faSt32(ta, o);
+            }
+            l *= factor;
+            ++rescales;
+        }
+        m = need ? mNew : m;
+        float const mSafe = m == faNegInf() ? 0.f : m;
+        float const bias = fa::kPre - mSafe * sc;
+        if (ppLate && t > 0) // the exps after the other warpgroup's exps of tile t - 1
+        {
+            faPpWait(wg);
+        }
+        uint64_t const b2 = faPack2(bias, bias);
+#pragma unroll
+        for (int j = 0; j < kK; j += 2)
+        {
+            faFma2(v[j], v[j + 1], sc2, b2);
+#if (MSO_MK_FA_DBG & 4) != 0 // attribution build (timing only, wrong results): the exps as one FMUL each
+            v[j] = faMulRn(v[j], 0.5f);
+            v[j + 1] = faMulRn(v[j + 1], 0.5f);
+#else
+            v[j] = faEx2(v[j]);
+            v[j + 1] = faEx2(v[j + 1]);
+#endif
+        }
+        {
+            uint32_t pw[16];
+            uint32_t pz[16];
+#pragma unroll
+            for (int w = 0; w < 16; ++w)
+            {
+                pw[w] = faE4m3x4(v[4 * w], v[4 * w + 1], v[4 * w + 2], v[4 * w + 3]);
+                pz[w] = 0u;
+            }
+            prof.ar += faClk(ctx) - tl;
+            // P columns 16 kh .. + 15 (this half's keys), the other half's columns zero: PV(t) sums row x's keys
+            // [0, 64) into O row x and keys [64, 128) into O row x + 64.
+            faSt16(sW + 16 * kh + laneBase, pw);
+            faSt16(sW + 16 * (1 - kh) + laneBase, pz);
+        }
+        KM_TL(2);
+        if (pingPong && t + 1 < nt) // the other warpgroup's softmax of tile t + 1 may start
+        {
+            faPpPass(wg);
+        }
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+        for (int j = 0; j < kK; j += 4)
+        {
+            faAdd2(a0, a1, v[j], v[j + 1]);
+            faAdd2(a2, a3, v[j + 2], v[j + 3]);
+        }
+        l = l + ((a0 + a1) + (a2 + a3));
+#else // ---- the served per-tile softmax ----
         float v[128];
 #if (MSO_MK_FA_DBG & 32) == 0
         faLd128(sW + laneBase, v);
@@ -2107,6 +2317,7 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
             faAdd2(a2, a3, v[j + 2], v[j + 3]);
         }
         l = l + ((a0 + a1) + (a2 + a3));
+#endif // MSO_MK_FA_PSPLIT
         long long const tw = faClk(ctx);
 #if MSO_MK_FA_XQ // P in shared memory, read by the async proxy
         fenceProxyAsyncSmem();
@@ -2176,10 +2387,10 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
                     {
 #if MSO_MK_FA_XQ // A = P_wg in shared memory (key step q: atom q / 2, bytes 32 (q % 2))
                         faMmaSSw(oW, dP + static_cast<uint64_t>(((q >> 1) * 8192 + (q & 1) * 32) >> 4),
-                            dV + static_cast<uint64_t>((vOff + q * fa::kVPage) >> 4), fa::kIdescPv,
+                            dV + static_cast<uint64_t>((vOff + q * fa::kVPage) >> 4), kFaIdescPv,
                             (u | q) != 0 ? 1u : 0u);
 #else
-                        faMmaTSw(oW, sW + 8 * q, dV + static_cast<uint64_t>((vOff + q * fa::kVPage) >> 4), fa::kIdescPv,
+                        faMmaTSw(oW, sW + 8 * q, dV + static_cast<uint64_t>((vOff + q * fa::kVPage) >> 4), kFaIdescPv,
                             (u | q) != 0 ? 1u : 0u);
 #endif
                     }
@@ -2238,12 +2449,13 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
             if ((refillSib ? (warp & 3) == 1 : issuerWarp) && lane == 0)
             {
                 // attribution build (timing only, wrong results): bit 7 arms the slot without its TMA (stale keys)
-                mbarExpectTx(full, (MSO_MK_FA_DBG & 128) != 0 ? 0u : static_cast<uint32_t>(np * fa::kStageBytes));
+                mbarExpectTx(full, (MSO_MK_FA_DBG & 128) != 0 ? 0u : static_cast<uint32_t>(np * kFaTxPage));
             }
             // with kIFlagF3FaRefillSib warp 1 + w (w < 3) issues pages w and w + 3 (lanes 4 k + part: page w + 3 k)
             int const q = refillSib ? (warp & 3) - 1 + 3 * (lane >> 2) : warp & 3;
             int const part = refillSib ? (lane & 3) : lane;
-            if (q < np && part < fa::kBoxesPerPage && (refillSib ? lane < 8 : true) && (MSO_MK_FA_DBG & 128) == 0)
+            if (q < np && part < fa::kBoxesPerPage && faBoxLive(part) && (refillSib ? lane < 8 : true)
+                && (MSO_MK_FA_DBG & 128) == 0)
             {
                 int const rel = fa::kTilePages * tn + q;
                 faIssueBox(
@@ -2290,6 +2502,96 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
     __syncthreads();
     faFenceAfter();
     subStamp(ctx, 29);
+#if MSO_MK_FA_PSPLIT & 1 // four streams per row x: (warpgroup 0, 1) x (keys [0, 64): row x; [64, 128): row x + 64)
+    int const rA = r & 63;
+    float const mA0 = xml[rA];
+    float const lA0 = xml[fa::kRows + rA];
+    float const mA1 = xml[2 * fa::kRows + rA];
+    float const lA1 = xml[3 * fa::kRows + rA];
+    float const mB0 = xml[rA + 64];
+    float const lB0 = xml[fa::kRows + rA + 64];
+    float const mB1 = xml[2 * fa::kRows + rA + 64];
+    float const lB1 = xml[3 * fa::kRows + rA + 64];
+    int const n0 = (nt + 1) / 2;
+    int const n1 = nt / 2;
+    float const mx = fmaxf(fmaxf(mA0, mA1), fmaxf(mB0, mB1));
+    float const mxSafe = mx == faNegInf() ? 0.f : mx;
+    float const wA0 = n0 > 0 && mA0 != faNegInf() ? faEx2((mA0 - mxSafe) * sc) : 0.f;
+    float const wA1 = n1 > 0 && mA1 != faNegInf() ? faEx2((mA1 - mxSafe) * sc) : 0.f;
+    float const wB0 = n0 > 0 && mB0 != faNegInf() ? faEx2((mB0 - mxSafe) * sc) : 0.f;
+    float const wB1 = n1 > 0 && mB1 != faNegInf() ? faEx2((mB1 - mxSafe) * sc) : 0.f;
+    float const lsum = (wA0 * lA0 + wA1 * lA1) + (wB0 * lB0 + wB1 * lB1);
+    float const inv = (lsum > 0.f ? faRcp(lsum) : 0.f) * dequant;
+    float const c0 = (phantom ? wB0 : wA0) * inv; // this row's half: warpgroup 0's stream
+    float const c1 = (phantom ? wB1 : wA1) * inv; // and warpgroup 1's
+    int const rowOut = tok * fa::kHq + hq;
+    float x[32];
+    {
+        float o0[32], o1[32];
+        faLd32(tmem + 32 * wg + laneBase, o0);
+        faLd32(tmem + 128 + 32 * wg + laneBase, o1);
+#pragma unroll
+        for (int j = 0; j < 32; ++j)
+        {
+            x[j] = c0 * o0[j] + c1 * (n1 > 0 ? o1[j] : 0.f);
+        }
+    }
+    // The phantom rows' half through the drained ring (all PVs and TMA writes of the unit completed before the
+    // __syncthreads above): float4 q of (warpgroup wg, row x) at [q][wg][x] (conflict-free), 16 KiB.
+    static_assert(fa::kRing * fa::kStageBytes >= 8 * 2 * 64 * 16, "psplit: the epilogue's exchange in the ring");
+    float4* xo = reinterpret_cast<float4*>(region + fa::kOffRing);
+    if (phantom)
+    {
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+        {
+            xo[(q * 2 + wg) * 64 + rA] = make_float4(x[4 * q], x[4 * q + 1], x[4 * q + 2], x[4 * q + 3]);
+        }
+    }
+    __syncthreads();
+    if (n > 0 && !phantom)
+    {
+        uint32_t pk[16];
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+        {
+            float4 const b = xo[(q * 2 + wg) * 64 + rA];
+            __half2 const h0 = __floats2half2_rn(x[4 * q] + b.x, x[4 * q + 1] + b.y);
+            __half2 const h1 = __floats2half2_rn(x[4 * q + 2] + b.z, x[4 * q + 3] + b.w);
+            pk[2 * q] = *reinterpret_cast<uint32_t const*>(&h0);
+            pk[2 * q + 1] = *reinterpret_cast<uint32_t const*>(&h1);
+        }
+        float const lse = lsum > 0.f ? mxSafe * sc - fa::kPre + faLg2(lsum) : faNegInf();
+        uint8_t* po
+            = ptr<uint8_t>(ctx, kPFaPartO) + ((static_cast<size_t>(rowOut) * units + unit) * fa::kD + 32 * wg) * 2;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            st128(po + 16 * j,
+                make_uint4(lamport(pk[4 * j]), lamport(pk[4 * j + 1]), lamport(pk[4 * j + 2]), lamport(pk[4 * j + 3])));
+        }
+        if (wg == 0)
+        {
+            st32(ptr<uint8_t>(ctx, kPFaPartL) + 4 * (static_cast<size_t>(rowOut) * units + unit),
+                lamport(__float_as_uint(lse)));
+        }
+        // Debug copy of the partials in the stock op's layout (FP16 [128 rows][units][64], FP32 [128 rows][units]).
+        if (MSO_MK_CKP(ctx.p[kPFaDbgO]) != 0) // MSO_MK_LD_CK
+        {
+            uint8_t* dpo
+                = ptr<uint8_t>(ctx, kPFaDbgO) + ((static_cast<size_t>(rowOut) * units + unit) * fa::kD + 32 * wg) * 2;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                st128(dpo + 16 * j, make_uint4(pk[4 * j], pk[4 * j + 1], pk[4 * j + 2], pk[4 * j + 3]));
+            }
+            if (wg == 0)
+            {
+                ptr<float>(ctx, kPFaDbgL)[static_cast<size_t>(rowOut) * units + unit] = lse;
+            }
+        }
+    }
+#else // ---- the served two-stream epilogue ----
     float const m0 = xml[r];
     float const l0 = xml[fa::kRows + r];
     float const m1 = xml[2 * fa::kRows + r];
@@ -2305,7 +2607,7 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
     float const c0 = w0 * inv;
     float const c1 = w1 * inv;
     int const rowOut = tok * fa::kHq + hq;
-    if (n > 0)
+    if (n > 0 && !phantom) // verify_mk tp16: the phantom head's rows are not stored (warp-uniform)
     {
         float o0[32], o1[32];
         faLd32(tmem + 64 * h + 32 * wg + laneBase, o0);
@@ -2351,6 +2653,7 @@ __device__ __noinline__ void stageFaAttn(Ctx const& ctx, int unit, uint32_t off,
             }
         }
     }
+#endif // MSO_MK_FA_PSPLIT
     subStamp(ctx, 15);
 #if MSO_MK_FA_ST // the loop record
     if (faStOn && tid == 0)

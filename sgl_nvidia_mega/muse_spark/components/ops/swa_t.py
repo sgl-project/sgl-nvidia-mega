@@ -10,7 +10,7 @@ page-table entries and the first K/V tiles of keys older than this step before i
 valid in decode graph replays), and lets its dependents launch right after the wait.
 
 kC per request count: the largest kC <= KC_MAX whose clusters all fit on the device at once (runtime occupancy query of
-the instantiation), or MUSE_VR_SWA_T_KC ("R:kC,..."). Covers 8 query tokens per request, 8 query heads per KV head,
+the instantiation). Covers 8 query tokens per request, 8 query heads per KV head,
 2 KV heads per rank, head_dim 64, e4m3 Q/K/V, page size 128, bf16 output, a sliding window, at most 256 requests.
 Numerics vs full_attn_wide windowed: the same per-tile arithmetic, different piece boundaries.
 """
@@ -18,7 +18,6 @@ Numerics vs full_attn_wide windowed: the same per-tile arithmetic, different pie
 from __future__ import annotations
 
 import functools
-import os
 from pathlib import Path
 
 import torch
@@ -43,10 +42,10 @@ STAGES = 3
 # 32: the e4m3 probabilities to tensor memory instead of shared memory); the softmax arithmetic is the DIET 0 one (fp32
 # exponentials and row sums)
 DIET = 4 | 16 | 32
-# kPf bits: 32 = pre-dependency staging (late-writer class), 256 = bulk DSMEM records (opt-in, see _pf), bits 16-17 = the
-# QK prologue's column class (swa_t_verify_attn_qk)
+# kPf bits: 32 = pre-dependency staging (late-writer class), bits 16-17 = the QK prologue's column class
+# (swa_t_verify_attn_qk). The .cuh's bit 256 (bulk DSMEM records) is not served: compute-sanitizer memcheck reports its
+# bulk shared::cta -> shared::cluster copies; the st.async records are clean.
 PF_STAGE = 32
-PF_BULK = 256
 PF_QK = {2: 1 << 16, 4: 2 << 16, 8: 3 << 16}
 PF_QK_UNFUSED = 1 << 18  # the prologue's unfused arithmetic form
 # Arithmetic form of SGLang's fused QK-norm Triton kernel per (Triton release, FP-fusion default) the prologue was validated
@@ -58,17 +57,8 @@ KC_MAX = 10
 
 
 def _pf() -> int:
-    """kPf of this call: staging always; bulk DSMEM records only with MUSE_VR_SWA_T_BULK=1 (default: st.async records -
-    compute-sanitizer memcheck reports the bulk shared::cta -> shared::cluster copies, the st.async form is clean)."""
-    pf = PF_STAGE
-    if os.environ.get("MUSE_VR_SWA_T_BULK", "0").strip() in ("1", "true", "yes", "on"):
-        pf |= PF_BULK
-    return pf
-
-
-# compute-sanitizer builds only: a small mbarrier poll cap (an instrumented wait that cannot complete traps within seconds),
-# built as its own module; 0 = the normal cap
-SAN_POLLS = int(os.environ.get("MUSE_VR_SWA_T_SAN_POLLS", "0"))
+    """kPf of this call: staging, with st.async records."""
+    return PF_STAGE
 
 
 def _gk(gate) -> int:
@@ -109,19 +99,19 @@ def _module(pairs: int, kc: int, gate: int, use_pdl: bool, pf: int):
     ]
     if (pf >> 16) & 3:
         wrappers.append(("swa_t_qk", f"muse_vr::SwaTKernel<{args}>::run_qk"))
-    extra = [f"-DSWAT_MAX_POLLS={SAN_POLLS}u"] if SAN_POLLS > 0 else []
     return load_jit(
-        "muse_vr_swa_t" + (f"_san{SAN_POLLS}" if SAN_POLLS > 0 else ""),
+        "muse_vr_swa_t",
         *args,
         cuda_files=[str(_CSRC)],
         cuda_wrappers=wrappers,
-        extra_cuda_cflags=extra or None,
+        extra_cuda_cflags=None,
     )
 
 
 def qk_class(num_tokens: int, num_q_heads: int, num_kv_heads: int) -> int | None:
     """Columns per thread of the QK prologue for this many tokens: the column count per thread of SGLang's fused QK-norm
-    Triton kernel, whose block size follows the row count (as ops.swa_verify_attn.qk_class). None: not covered."""
+    Triton kernel, whose block size follows the row count (``fused_qk_norm._triton_config``: 4 / 8 / 16 rows per block
+    below 1024 / 8192 / 65536 rows, 4 warps). None: not covered."""
     n_rows = num_tokens * (num_q_heads + 2 * num_kv_heads)
     if n_rows < 1024:
         return 2
@@ -174,16 +164,6 @@ def _max_clusters(pairs: int, kc: int, device_index: int) -> int:
     return int(out[0])
 
 
-def _kc_override(reqs: int, kv_heads: int = 2):
-    raw = os.environ.get(
-        "MUSE_VR_SWA_T_KC" if kv_heads == 2 else "MUSE_VR_SWA_T_KC_KV4", ""
-    ).strip()
-    if not raw:
-        return None
-    table = dict(tuple(int(x) for x in e.split(":")) for e in raw.split(",") if e)
-    return table.get(reqs)
-
-
 _kc_cache: dict = {}  # (clusters, gate, use_pdl, device index, pf) -> kC (0: none fits)
 _loaded: set = set()  # (kc, gate, use_pdl, pf) modules built
 
@@ -191,12 +171,8 @@ _loaded: set = set()  # (kc, gate, use_pdl, pf) modules built
 def kc_for(
     reqs: int, device, gate: bool = True, use_pdl: bool = True, kv_heads: int = 2
 ) -> int:
-    """kC for `reqs` requests: MUSE_VR_SWA_T_KC's entry (2 KV heads; MUSE_VR_SWA_T_KC_KV4 at 4), else the largest kC in
-    [2, KC_MAX] whose reqs x (kv_heads / 2) clusters are all resident at once (one wave); 0 when even kC = 2 does not fit
-    (the caller runs another path)."""
-    kc = _kc_override(reqs, kv_heads)
-    if kc:
-        return kc
+    """kC for `reqs` requests: the largest kC in [2, KC_MAX] whose reqs x (kv_heads / 2) clusters are all resident at once
+    (one wave); 0 when even kC = 2 does not fit (the caller runs another path)."""
     idx = device.index if device.index is not None else torch.cuda.current_device()
     pf = _pf()
     clusters = reqs * (kv_heads // 2)
@@ -210,7 +186,7 @@ def kc_for(
 
 def _kc_known(reqs: int, device, gate: bool, use_pdl: bool, kv_heads: int) -> int:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    return _kc_override(reqs, kv_heads) or _kc_cache.get(
+    return _kc_cache.get(
         (reqs * (kv_heads // 2), bool(gate), bool(use_pdl), idx, _pf()), 0
     )
 

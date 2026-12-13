@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/experts.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """The megakernel's MoE experts stage on one rank (``stages/experts.cuh``): from the router logits and the gathered pool
 output of the 8 verify rows to this rank's ``[8, 4096]`` BF16 partial of the expert output (the finalize all-reduce's
 input).
@@ -32,7 +32,7 @@ from typing import Dict, List, Optional, Sequence
 
 import torch
 
-from . import library, schedule_experts
+from . import geometry, library, schedule_experts  # verify_mk tp16: geometry
 
 #: Descriptor word indices (``mso_mk::MoeDesc``).
 DESC_FIELDS = (
@@ -161,7 +161,7 @@ def moe_w2_cap(n: int) -> int:
 #: Model constants.
 EXPERTS = 256
 TOP_K = 8
-WINDOW = 96
+WINDOW = 3 * (geometry.EXPERTS // geometry.EP)  # verify_mk tp16: [own | r-1 | r-2] ring blocks = 96 / 48 experts
 HIDDEN = 4096
 PRE_EXPERT_EPS = 1e-5
 POST_EXPERT_EPS = 1e-8
