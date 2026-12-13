@@ -799,6 +799,9 @@ class RoutedExpertGemm:
         # slot gate_route_early: the builds above with GEMM1's release moved
         # (bind_early_release), keyed by quant; empty without the slot
         self.gate_route_early_kernels: dict = {}
+        # slot router_2stage_quant: sm103's only (SLOT_ARCHES), so never bound here; the
+        # shared MoE path reads it on every fast-gate step (MoeSlot.router_2stage_quant)
+        self.router_2stage_spec: Optional[tuple] = None
         # slots draft_moe_front / moe_front: the early router whose ROUTER_FRONT
         # build launches the router, the top-k, the record and the routed-input quant at
         # once (bind_front)
