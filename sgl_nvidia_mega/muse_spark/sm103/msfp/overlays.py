@@ -1,32 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""msfp overlays: the fawx SGLang source overlay of the handoff image, as HookRegistry hooks.
+"""msfp overlays: the fawx SGLang source overlay of the handoff image, as a HookRegistry hook.
 
-The handoff baked it into SGLang's source. Here it is a hook on the function the overlay edited, registered ahead of
+The handoff baked it into SGLang's source. Here it is a hook on the call the overlay edited, registered ahead of
 every msfp plugin (the overlay code sat inside the stock function, so every plugin hook wrapped it):
 
 ``attn1-fawx`` + ``attn2-fawx`` (the ``full_attn_wide`` slot's variant at ``slots.FAWXM_MIN_REQS`` KV heads per rank)
     Full-attention (window < 0) target-verify decode with q_len 8, FP8 KV and q, page 64 / 128 goes to the fawx
-    kernel (``full_attn_wide``) instead of trtllm-gen. Two AROUND hooks, registered on every GB300 by
-    ``register_fawx`` and passing through unless the variant runs: ``TRTLLMHAAttnBackend.forward_extend`` records
-    (backend, layer, forward_batch) for the call; ``_run_fixed_q_len_decode`` takes the target-verify branch's call
-    (the overlay's ``elif`` sat right before it, after the ragged-verify branch). The fawx module is the subpackage
-    ``fawxm``; dswa reaches it through ``fawx_module()``. The smallest request count served: ``slots.FAWXM_MIN_REQS``.
+    kernel (``full_attn_wide``) instead of trtllm-gen. One AROUND hook on ``TRTLLMHAAttnBackend.target_verify_decode``
+    (forward_extend's fixed-length verify decode), registered on every GB300 by ``register_fawx`` and passing through
+    unless the variant runs; it reads the call's inputs from the backend's ``verify_view``. The fawx module is the
+    subpackage ``fawxm``; dswa reaches it through ``fawx_module()``. Every (q heads, KV heads, page) variant the model's
+    full layers can call is built by ``build`` (the Muse Spark build, before any graph capture). The smallest request
+    count served: ``slots.FAWXM_MIN_REQS``.
 """
 
 from __future__ import annotations
 
 import logging
-import os
-import sys
-import threading
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
+    "srt/layers/attention/trtllm_mha_backend.py": (
+        "target_verify_decode",
+        "verify_view",
+        "TRTLLMHAVerifyView",
+    ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
     ),
+}
+# The names that land with the SGLang S19 change
+SGLANG_REQUIRES = {
+    "srt/layers/attention/trtllm_mha_backend.py:target_verify_decode": "sglang S19 P47",
+    "srt/layers/attention/trtllm_mha_backend.py:verify_view": "sglang S19 P46",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAVerifyView": "sglang S19 P46",
 }
 
 
@@ -38,15 +47,9 @@ _MHA = "sglang.srt.layers.attention.trtllm_mha_backend.TRTLLMHAAttnBackend"
 # ------------------------------------------------------------------------------------------- attn1-fawx + attn2-fawx
 _ATTN1 = {
     "mod": None,
-    "failed": False,
     "logged": set(),
     "preloaded": set(),
 }
-_call = threading.local()
-
-
-# The fawx subpackage the full_attn_wide slot runs
-FAWX_PKG = "fawxm"
 
 
 def _fawx_serves(hkv: int) -> bool:
@@ -65,76 +68,76 @@ def _fawx_min_reqs(hkv: int) -> int:
 
 
 def fawx_module():
-    """The fawx module once the overlay loaded it (dswa arms its gate slot on it), else None."""
+    """The fawx module once the build loaded it (dswa arms its gate slot on it), else None."""
     return _ATTN1["mod"]
 
 
-def _fawx_path() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), FAWX_PKG, "fawx.py")
+def _is_full(attn) -> bool:
+    return attn.sliding_window_size is None or attn.sliding_window_size < 0
 
 
-def _attn1_fawx_mod():
-    if _ATTN1["mod"] is None and not _ATTN1["failed"]:
-        try:
-            import importlib.util
+def build(model) -> None:
+    """Load fawx and build every variant the model's full-attention layers can call (every TP rank, before capture)."""
+    import torch
 
-            spec = importlib.util.spec_from_file_location("attn1_fawx", _fawx_path())
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules["attn1_fawx"] = mod
-            spec.loader.exec_module(mod)
-            _ATTN1["mod"] = mod
-            logger.warning(
-                "ATTN-1 fawx: loaded %s (attn2fx pages %s)", spec.origin, mod.PAGES
-            )
-        except Exception as e:  # never break serving: fall back to the stock kernel
-            _ATTN1["failed"] = True
-            sys.modules.pop("attn1_fawx", None)
-            logger.warning("ATTN-1 fawx: load failed (%s); stock trtllm-gen path", e)
-    return _ATTN1["mod"]
+    from sgl_nvidia_mega.muse_spark.sm103 import msfp
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.fawxm import fawx
+
+    page = msfp.facts().page_size
+    device = torch.device("cuda", torch.cuda.current_device())
+    shapes = {
+        (layer.self_attn.attn.tp_q_head_num, layer.self_attn.attn.tp_k_head_num)
+        for layer in model.model.language_model.layers
+        if _is_full(layer.self_attn.attn)
+    }
+    for hq, hkv in sorted(shapes):
+        if _fawx_serves(hkv) and fawx.supported(hq, hkv, fawx.HEAD_DIM, page):
+            fawx.preload(hq, hkv, device, page=page)
+            _ATTN1["preloaded"].add((device.index, hq, hkv, page))
+    if _ATTN1["preloaded"]:
+        _ATTN1["mod"] = fawx
+        logger.warning(
+            "ATTN-1 fawx: built %s (attn2fx pages %s)",
+            sorted(_ATTN1["preloaded"]),
+            fawx.PAGES,
+        )
 
 
 def _attn1_fawx_verify(
-    self,
-    q,
-    layer,
-    forward_batch,
-    page_table,
-    bmm1_scale,
-    bmm2_scale,
-    attention_sink,
-    uses_native_fp4,
+    self, q, layer, forward_batch, page_table, bmm1_scale, bmm2_scale, sinks
 ):
     """The overlay's ``TRTLLMHAAttnBackend._attn1_fawx_verify``: fawx output, or None (stock path)."""
     import torch
 
-    window = layer.sliding_window_size
+    if not forward_batch.forward_mode.is_target_verify() or not _is_full(layer):
+        return None
+    hkv = layer.tp_k_head_num
+    if not _fawx_serves(hkv):
+        return None
+    view = self.verify_view(layer, forward_batch)
     if (
-        not forward_batch.forward_mode.is_target_verify()
-        or (window is not None and window >= 0)
-        or uses_native_fp4
-        or attention_sink is not None
-        or self.is_xqa_impl
-        or self.page_size not in (64, 128)
-        or self.data_type != torch.float8_e4m3fn
+        view is None
+        or view.uses_native_fp4
+        or sinks is not None
+        or view.is_xqa_impl
+        or view.page_size not in (64, 128)
+        or view.kv_dtype != torch.float8_e4m3fn
         or q.dtype != torch.float8_e4m3fn
-        or self.q_data_type != torch.bfloat16
-        or self.forward_metadata.max_seq_len_q != 8
+        or view.out_dtype != torch.bfloat16
+        or view.max_seq_len_q != 8
         or not isinstance(bmm1_scale, float)
         or not isinstance(bmm2_scale, float)
     ):
         return None
     hq, hd = q.shape[-2], q.shape[-1]
-    hkv = layer.tp_k_head_num
     bsz = q.shape[0] // 8
-    if not _fawx_serves(hkv):
-        return None
-    mod = _attn1_fawx_mod()
-    if mod is None or not mod.supported(hq, hkv, hd, self.page_size):
+    mod = _ATTN1["mod"]
+    if mod is None or not mod.supported(hq, hkv, hd, view.page_size):
         return None
     min_reqs = _fawx_min_reqs(hkv)
     if bsz < min_reqs or bsz > mod.MAX_REQUESTS:
         return None
-    k_raw, v_raw = self.kv_layers.read(layer.layer_id).kv()
+    k_raw, v_raw = view.k_cache, view.v_cache
     if k_raw.dim() == 3:
         k_raw = k_raw.view(k_raw.shape[0], -1)
         v_raw = v_raw.view(v_raw.shape[0], -1)
@@ -146,16 +149,10 @@ def _attn1_fawx_verify(
         or k_raw.dtype != torch.float8_e4m3fn
     ):
         return None
-    key = (q.device.index, hq, hkv, self.page_size)
+    key = (q.device.index, hq, hkv, view.page_size)
     if key not in _ATTN1["preloaded"]:
-        if torch.cuda.is_current_stream_capturing():
-            logger.warning(
-                "ATTN-1 fawx: first call inside graph capture (%s); stock path for this graph",
-                key,
-            )
-            return None
-        mod.preload(hq, hkv, q.device, page=self.page_size)
-        _ATTN1["preloaded"].add(key)
+        logger.warning("ATTN-1 fawx: %s was not built; stock path", key)
+        return None
     lk = (hkv, bsz, torch.cuda.is_current_stream_capturing())
     if lk not in _ATTN1["logged"] and len(_ATTN1["logged"]) < 64:
         _ATTN1["logged"].add(lk)
@@ -165,64 +162,36 @@ def _attn1_fawx_verify(
             hkv,
             bsz,
             lk[2],
-            self.page_size,
+            view.page_size,
         )
     return mod.full_attn_wide(
         q,
         k_raw,
         v_raw,
         page_table,
-        self.forward_metadata.cache_seqlens_int32,
+        view.cache_seqlens,
         bmm1_scale,
         bmm2_scale,
-        page=self.page_size,
+        page=view.page_size,
     )
 
 
-def _forward_extend_around(orig, self, *args, **kwargs):
-    # forward_extend(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs)
-    if not _fawx_any():
-        return orig(self, *args, **kwargs)
-    layer = args[3] if len(args) > 3 else kwargs.get("layer")
-    forward_batch = args[4] if len(args) > 4 else kwargs.get("forward_batch")
-    prev = getattr(_call, "ctx", None)
-    _call.ctx = (self, layer, forward_batch)
-    try:
-        return orig(self, *args, **kwargs)
-    finally:
-        _call.ctx = prev
-
-
-def _fixed_q_len_decode_around(
-    orig, self, query, kv_cache, block_tables, seq_lens, **kw
-):
-    ctx = getattr(_call, "ctx", None)
-    # Only forward_extend's target-verify ``else`` branch: whole page table, whole seq-lens tensor, q_len 8 (the
-    # prefill tail call passes slices; forward_decode never sets the context).
-    if (
-        ctx is not None
-        and ctx[0] is self
-        and ctx[1] is not None
-        and ctx[2] is not None
-        and kw.get("q_len_per_req") == 8
-        and seq_lens is self.forward_metadata.cache_seqlens_int32
-        and kw.get("out") is None
-    ):
-        _, layer, forward_batch = ctx
+def _target_verify_decode_around(orig, self, q, kv_cache, layer, forward_batch, **kw):
+    # forward_extend's target-verify branch passes the whole page table and no preallocated output
+    if _fawx_any() and kw["out"] is None:
         o = _attn1_fawx_verify(
             self,
-            query,
+            q,
             layer,
             forward_batch,
-            block_tables,
-            kw.get("bmm1_scale"),
-            kw.get("bmm2_scale"),
-            kw.get("sinks"),
-            kw.get("kv_cache_sf") is not None,
+            kw["page_table"],
+            kw["bmm1_scale"],
+            kw["bmm2_scale"],
+            kw["sinks"],
         )
         if o is not None:
             return o
-    return orig(self, query, kv_cache, block_tables, seq_lens, **kw)
+    return orig(self, q, kv_cache, layer, forward_batch, **kw)
 
 
 # ------------------------------------------------------------------------------------------------------ register
@@ -238,17 +207,14 @@ _fawx_hooks = [False]
 
 
 def register_fawx() -> None:
-    """Register the fawx overlay's two hooks (once; every GB300 process): they pass through unless the full_attn_wide
+    """Register the fawx overlay's hook (once; every GB300 process): it passes through unless the full_attn_wide
     slot's fawxm variant runs."""
     if not _fawx_hooks[0]:
         from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
         HookRegistry.register(
-            f"{_MHA}.forward_extend", _forward_extend_around, HookType.AROUND
-        )
-        HookRegistry.register(
-            f"{_MHA}._run_fixed_q_len_decode",
-            _fixed_q_len_decode_around,
+            f"{_MHA}.target_verify_decode",
+            _target_verify_decode_around,
             HookType.AROUND,
         )
         _fawx_hooks[0] = True

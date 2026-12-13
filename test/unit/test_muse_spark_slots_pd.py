@@ -310,18 +310,8 @@ def test_the_plugins_take_their_flag_values(monkeypatch, point):
 def test_the_fawx_merge_follows_dswa(monkeypatch, point, mode):
     """The per-count merge v3 map (MERGE3) runs on the ungated calls of servers without dswa (the Mooncake decode
     points); dswa's gated calls keep the auto merge (the 1P2D decode)."""
-    import importlib.util
-    import sys
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.fawxm import fawx
 
-    path = importlib.util.find_spec(
-        "sgl_nvidia_mega.muse_spark.sm103.msfp"
-    ).submodule_search_locations[0]
-    spec = importlib.util.spec_from_file_location(
-        "attn1_fawx_test", f"{path}/fawxm/fawx.py"
-    )
-    fawx = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "attn1_fawx_test", fawx)
-    spec.loader.exec_module(fawx)
     slots, _ = runtime._decide(_facts(point))
     _flag_on(monkeypatch, point, slots)
     assert fawx._merge_setting() == mode

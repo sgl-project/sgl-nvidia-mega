@@ -578,6 +578,9 @@ BUILT_AT_LOAD = frozenset(
         "hop2aro",
         "mka",
         "mkb",
+        "fxt1",
+        "m11",
+        "hop3s1",
     }
 )
 

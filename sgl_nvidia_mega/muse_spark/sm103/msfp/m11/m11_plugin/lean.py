@@ -29,6 +29,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+import torch as _torch
 from cutlass import Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
@@ -51,9 +52,6 @@ _SUPPORTED_MMA_N = (8, 16, 32, 48, 64, 96, 128, 144, 160, 192, 256)
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
 _SUPPORTED_SPLIT_K = (1, 2, 4, 8)
 
-#: Additional cluster-K sizes autotuned on SM107, where they were measured.
-_SM107_SPLIT_K = (8,)
-
 #: Largest public M this low-M policy serves.
 _MAX_M = 4096
 
@@ -71,6 +69,9 @@ _TMEM_POINTER_BYTES = 4
 
 #: Bytes per BF16/FP16 element.
 _AB_ELEMENT_BYTES = 2
+
+#: Bytes per FP32 operand element that the MMA reads as TF32 (``tf32=True``).
+_TF32_ELEMENT_BYTES = 4
 
 #: Alignment of the A/B shared-memory buffers.
 _AB_BUFFER_ALIGN_BYTES = 1024
@@ -109,14 +110,15 @@ def _align_up(value: int, alignment: int) -> int:
 def _smem_bytes(
     tactic: SplitKTactic,
     ab_stages: int,
+    ab_element_bytes: int = _AB_ELEMENT_BYTES,
 ) -> int:
     """Mirror the device allocator's shared-memory layout."""
     cursor = (
         _align_up(
-            tactic.mma_m * _CTA_K * _AB_ELEMENT_BYTES * ab_stages,
+            tactic.mma_m * _CTA_K * ab_element_bytes * ab_stages,
             _AB_BUFFER_ALIGN_BYTES,
         )
-        + tactic.mma_n * _CTA_K * _AB_ELEMENT_BYTES * ab_stages
+        + tactic.mma_n * _CTA_K * ab_element_bytes * ab_stages
     )
 
     cursor = _align_up(cursor, _MBARRIER_BYTES)
@@ -138,7 +140,7 @@ def _smem_bytes(
     )
 
 
-def _epi_plan(tactic: "SplitKTactic") -> tuple[int, int, int]:
+def _epi_plan(tactic: SplitKTactic) -> tuple[int, int, int]:
     """(num_chunks, epi_n, values/thread/chunk) of the GEMM-1 chunked reduce-scatter epilogue."""
     s = tactic.split_k
     if getattr(tactic, "ro", 0):
@@ -168,26 +170,16 @@ def _epi_plan(tactic: "SplitKTactic") -> tuple[int, int, int]:
     return nc, epi_n, ve
 
 
-def _arch(device_index: int) -> str:
-    """CuTeDSL arch whose per-CTA SMEM capacity the device provides."""
-    if _torch.cuda.get_device_capability(device_index) == (10, 7):
-        return "sm_107"
-    return "sm_100"
-
-
-def _smem_capacity_bytes(device_index: int) -> int:
-    return utils.get_smem_capacity_in_bytes(_arch(device_index))
-
-
 def _max_ab_stages_for(
     tactic: SplitKTactic,
     smem_capacity: int,
+    ab_element_bytes: int = _AB_ELEMENT_BYTES,
 ) -> int:
     return next(
         (
             stages
             for stages in range(_MAX_AB_STAGES, -1, -1)
-            if _smem_bytes(tactic, stages) <= smem_capacity
+            if _smem_bytes(tactic, stages, ab_element_bytes) <= smem_capacity
         ),
         0,
     )
@@ -199,19 +191,15 @@ def validate_tactic(
     n: int,
     k: int,
     *,
-    smem_capacity: int | None = None,
+    smem_capacity: int = _SMEM_CAPACITY_BYTES,
+    ab_element_bytes: int = _AB_ELEMENT_BYTES,
 ) -> None:
-    """Reject a tactic that cannot serve ``(m, n, k)``.
-
-    ``smem_capacity`` defaults to the current device's per-CTA capacity.
-    """
-    if smem_capacity is None:
-        smem_capacity = _smem_capacity_bytes(_torch.cuda.current_device())
+    """Reject a tactic that cannot serve ``(m, n, k)``."""
     if tactic.mma_m not in _SUPPORTED_MMA_M:
         raise ValueError(f"unsupported mma_m={tactic.mma_m}")
     if tactic.mma_n not in _SUPPORTED_MMA_N:
         raise ValueError(f"unsupported mma_n={tactic.mma_n}")
-    if tactic.split_k not in _SUPPORTED_SPLIT_K + _SM107_SPLIT_K:
+    if tactic.split_k not in _SUPPORTED_SPLIT_K:
         raise ValueError(f"unsupported split_k={tactic.split_k}")
     if not _MIN_AB_STAGES <= tactic.ab_stages <= _MAX_AB_STAGES:
         raise ValueError(
@@ -228,12 +216,12 @@ def validate_tactic(
             f"K={k} with CTA_K={_CTA_K} does not divide evenly across "
             f"split_k={tactic.split_k}"
         )
-    smem_bytes = _smem_bytes(tactic, tactic.ab_stages)
+    smem_bytes = _smem_bytes(tactic, tactic.ab_stages, ab_element_bytes)
     if smem_bytes > smem_capacity:
         raise ValueError(
             f"tactic {tactic} needs {smem_bytes} B of shared memory but only "
             f"{smem_capacity} B are available; max ab_stages is "
-            f"{_max_ab_stages_for(tactic, smem_capacity)}"
+            f"{_max_ab_stages_for(tactic, smem_capacity, ab_element_bytes)}"
         )
 
 
@@ -242,18 +230,11 @@ def autotune_tactics(
     n: int,
     k: int,
     *,
-    smem_capacity: int | None = None,
+    smem_capacity: int = _SMEM_CAPACITY_BYTES,
 ) -> list[SplitKTactic]:
-    """Return valid tactics in the shape-specific stage window.
-
-    ``smem_capacity`` defaults to the current device's per-CTA capacity.
-    """
+    """Return valid tactics in the shape-specific stage window."""
     device = _torch.cuda.current_device()
-    if smem_capacity is None:
-        smem_capacity = _smem_capacity_bytes(device)
     split_ks: tuple[int, ...] = _SUPPORTED_SPLIT_K
-    if _arch(device) == "sm_107":
-        split_ks += _SM107_SPLIT_K
     tactics: list[SplitKTactic] = []
     for mma_m in _SUPPORTED_MMA_M:
         for mma_n in _SUPPORTED_MMA_N:
@@ -431,18 +412,19 @@ __all__ = [
     "SplitKTactic",
     "autotune_tactics",
     "default_tactic",
+    "prepare_splitk_dense",
     "run_splitk_dense",
 ]
 
 
 @dsl_user_op
 def _map_shared_rank(
-    smem_ptr: "cute.Pointer",
-    peer_cta_rank_in_cluster: "Int32",
+    smem_ptr: cute.Pointer,
+    peer_cta_rank_in_cluster: Int32,
     *,
     loc=None,
     ip=None,
-) -> "Int32":
+) -> Int32:
     """Map an SMEM pointer into a peer CTA's address space."""
     return Int32(
         llvm.inline_asm(
@@ -466,9 +448,9 @@ def _store_shared_remote_v4(
     value1,
     value2,
     value3,
-    smem_ptr: "cute.Pointer",
-    mbar_ptr: "cute.Pointer",
-    peer_cta_rank_in_cluster: "Int32",
+    smem_ptr: cute.Pointer,
+    mbar_ptr: cute.Pointer,
+    peer_cta_rank_in_cluster: Int32,
     *,
     loc=None,
     ip=None,
@@ -500,9 +482,9 @@ def _store_shared_remote_v4(
 @dsl_user_op
 def _store_shared_remote_f32(
     value0,
-    smem_ptr: "cute.Pointer",
-    mbar_ptr: "cute.Pointer",
-    peer_cta_rank_in_cluster: "Int32",
+    smem_ptr: cute.Pointer,
+    mbar_ptr: cute.Pointer,
+    peer_cta_rank_in_cluster: Int32,
     *,
     loc=None,
     ip=None,
@@ -529,8 +511,8 @@ def _store_shared_remote_f32(
 
 @dsl_user_op
 def _mbarrier_wait_acquire_cluster(
-    mbar_ptr: "cute.Pointer",
-    phase: "Int32",
+    mbar_ptr: cute.Pointer,
+    phase: Int32,
     *,
     loc=None,
     ip=None,
@@ -659,19 +641,13 @@ class SplitKDenseGemmKernel:
         tactic: SplitKTactic,
         use_pdl: bool,
         has_bias: bool,
-        arch: str = "sm_100",
         stamp: bool = False,
         smem_bytes: int | None = None,
     ) -> None:
         self.stamp = stamp
-        self.smem_bytes = (
-            smem_bytes
-            if smem_bytes is not None
-            else utils.get_smem_capacity_in_bytes(arch)
-        )
+        # Dynamic SMEM requested at launch: the per-CTA capacity unless given.
+        self.smem_bytes = smem_bytes if smem_bytes is not None else _SMEM_CAPACITY_BYTES
         self.acc_dtype = cutlass.Float32
-        # Dynamic SMEM requested at launch: the capacity of ``arch``.
-        self.arch = arch
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -1374,9 +1350,10 @@ class SplitKDenseGemmKernel:
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
 
-import torch as _torch
-
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
+
+#: Operand dtype of a ``tf32=True`` call: FP32 that the MMA reads as TF32.
+_TF32_TORCH_DTYPES = (_torch.float32,)
 
 
 @cute.experimental.jit
@@ -1392,6 +1369,32 @@ def _bmm_no_bias(
     gemm_op(
         cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
         cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        st,
+        stream,
+    )
+
+
+@cute.experimental.jit
+def _bmm_tf32(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    st: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        cute.make_tensor(
+            cute.recast_ptr(a.iterator, dtype=cutlass.TFloat32),
+            cute.select(a.layout, mode=[1, 2, 0]),
+        ),
+        cute.make_tensor(
+            cute.recast_ptr(b.iterator, dtype=cutlass.TFloat32),
+            cute.select(b.layout, mode=[2, 1, 0]),
+        ),
         c,
         cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
         st,
@@ -1505,13 +1508,13 @@ def _get_compiled_splitk_kernel(
     out_dtype=None,
     stamp: bool = False,
     smem_bytes: int | None = None,
+    tf32: bool = False,
 ):
     if has_bias:
         raise ValueError("lean.py: no bias path")
-    if dtype not in _SUPPORTED_TORCH_DTYPES:
-        raise ValueError(
-            f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}"
-        )
+    dtypes = _TF32_TORCH_DTYPES if tf32 else _SUPPORTED_TORCH_DTYPES
+    if dtype not in dtypes:
+        raise ValueError(f"split-K dense GEMM supports {dtypes}; got {dtype}")
 
     with _torch.cuda.device(device_index):
         compile_tensors = _make_compile_repr_tensors(
@@ -1521,12 +1524,11 @@ def _get_compiled_splitk_kernel(
             _torch.empty(64, dtype=_torch.int64, device="cuda"), 0, 16
         )
         return cute_ext.compile(
-            _bmm_no_bias,
+            _bmm_tf32 if tf32 else _bmm_no_bias,
             SplitKDenseGemmKernel(
                 tactic=tactic,
                 use_pdl=use_pdl,
                 has_bias=has_bias,
-                arch=_arch(device_index),
                 stamp=stamp,
                 smem_bytes=smem_bytes,
             ),
@@ -1536,7 +1538,9 @@ def _get_compiled_splitk_kernel(
         )
 
 
-def _validate_runtime_tensors(a, b, bias, out, kwrap: int = 1) -> tuple[int, int, int]:
+def _validate_runtime_tensors(
+    a, b, bias, out, kwrap: int = 1, dtypes: tuple = _SUPPORTED_TORCH_DTYPES
+) -> tuple[int, int, int]:
     tensors = (a, b, out) + ((bias,) if bias is not None else ())
     if any(not isinstance(tensor, _torch.Tensor) for tensor in tensors):
         raise ValueError("a, b, out, and bias must be torch tensors")
@@ -1545,11 +1549,11 @@ def _validate_runtime_tensors(a, b, bias, out, kwrap: int = 1) -> tuple[int, int
     if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
         raise ValueError("all tensors must be on the same CUDA device")
     if (
-        a.dtype not in _SUPPORTED_TORCH_DTYPES
+        a.dtype not in dtypes
         or any(tensor.dtype != a.dtype for tensor in tensors if tensor is not out)
         or out.dtype not in (a.dtype, _torch.float32)
     ):
-        raise ValueError("a, b, out, and bias must share BF16 or FP16 dtype")
+        raise ValueError(f"a, b, and bias must share one dtype of {dtypes}")
     if any(
         not (tensor.is_contiguous() or tensor.t().is_contiguous())
         for tensor in (a, b, out)
@@ -1580,6 +1584,47 @@ def _validate_runtime_tensors(a, b, bias, out, kwrap: int = 1) -> tuple[int, int
     return m, n, k
 
 
+def _compiled_for(a, b, bias, out, pdl, tactic, stamp, lean_smem, tf32):
+    """(the compiled kernel, its cute tensors) for these operands; compiles on the first call."""
+    element_bytes = _TF32_ELEMENT_BYTES if tf32 else _AB_ELEMENT_BYTES
+    dtypes = _TF32_TORCH_DTYPES if tf32 else _SUPPORTED_TORCH_DTYPES
+    validate_tactic(
+        tactic,
+        *_validate_runtime_tensors(a, b, bias, out, tactic.kwrap, dtypes),
+        ab_element_bytes=element_bytes,
+    )
+    tensors = _to_cute_swap(a, b, out, bias)
+    compiled = _get_compiled_splitk_kernel(
+        device_index=a.get_device(),
+        dtype=a.dtype,
+        tactic=tactic,
+        use_pdl=pdl,
+        has_bias=bias is not None,
+        leading_dims=tensors[4],
+        out_dtype=out.dtype,
+        stamp=stamp,
+        smem_bytes=(_smem_bytes(tactic, tactic.ab_stages, element_bytes) + 1024)
+        if lean_smem
+        else None,
+        tf32=tf32,
+    )
+    return compiled, tensors
+
+
+def prepare_splitk_dense(
+    a,
+    b,
+    out,
+    pdl: bool,
+    tactic: SplitKTactic,
+    lean_smem: bool = False,
+    tf32: bool = False,
+) -> None:
+    """Compile the kernel ``run_splitk_dense`` launches for these operands (no bias, no stamps), without launching."""
+    with _torch.cuda.device(a.device):
+        _compiled_for(a, b, None, out, pdl, tactic, False, lean_smem, tf32)
+
+
 def run_splitk_dense(
     a,
     b,
@@ -1589,29 +1634,14 @@ def run_splitk_dense(
     tactic: SplitKTactic,
     st=None,
     lean_smem: bool = False,
+    tf32: bool = False,
 ):
     """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts. st: Int64 stamp buffer (>= grid * 2 * NSLOT) or None.
-    lean_smem: request only the SMEM this tactic needs (+1 KiB alignment slack) instead of the full capacity."""
-    validate_tactic(
-        tactic,
-        *_validate_runtime_tensors(a, b, bias, out, tactic.kwrap),
-        smem_capacity=_smem_capacity_bytes(a.get_device()),
-    )
-    has_bias = bias is not None
+    lean_smem: request only the SMEM this tactic needs (+1 KiB alignment slack) instead of the full capacity.
+    tf32: FP32 ``a`` / ``b`` / ``out`` that the MMA reads as TF32 (4-byte SMEM operands)."""
     with _torch.cuda.device(a.device):
-        tensors = _to_cute_swap(a, b, out, bias)
-        compiled = _get_compiled_splitk_kernel(
-            device_index=a.get_device(),
-            dtype=a.dtype,
-            tactic=tactic,
-            use_pdl=pdl,
-            has_bias=has_bias,
-            leading_dims=tensors[4],
-            out_dtype=out.dtype,
-            stamp=st is not None,
-            smem_bytes=(_smem_bytes(tactic, tactic.ab_stages) + 1024)
-            if lean_smem
-            else None,
+        compiled, tensors = _compiled_for(
+            a, b, bias, out, pdl, tactic, st is not None, lean_smem, tf32
         )
         if st is None:
             st = _dummy_st(a.device)

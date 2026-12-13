@@ -4,23 +4,23 @@
 
 At T = 8B verify rows the pre GEMM (gemm_ag -> gemm_local -> bf16_gemm_dispatch, [T, 8192] x [512, 8192]^T bf16) and
 the router (m9 RK-TC, side stream) run side by side. Served, the two need more than 152 SMs, so the second queues behind
-the first. Both GEMMs here run lean.py (the g1 split-K kernel also used by m11: kernel-N tiles up to 64 tokens, cluster split-K
+the first. Both GEMMs here run m11's lean.py (the g1 split-K kernel: kernel-N tiles up to 64 tokens, cluster split-K
 reduce-scatter or row-owner epilogue, need-sized SMEM), at CTA counts that let the pair co-reside with SMs to spare for
-the all-gather. The router uses a TF32 build of the same file (_TF32_PATCHES: 4-byte A/B SMEM elements, operands
-recast to TFloat32, FP32 out), the operand class of the served router.
+the all-gather. The router runs its TF32 variant (``tf32=True``: 4-byte A/B SMEM elements, operands recast to
+TFloat32, FP32 out), the operand class of the served router.
 
-- pre: an AROUND hook on unquant._bf16_gemm_dispatch_impl takes N 512, K 8192, bf16, no bias / addend, contiguous
-  calls at T in PRE_TAB (136-512).
+- pre: a provider of SGLang's BF16 GEMM dispatch (``register_bf16_gemm_provider``) takes N 512, K 8192, bf16, no
+  bias / addend, contiguous calls at T in PRE_TAB (136-512).
 - router: m9's rk_tc.router_logits (plain path, ctl=None) is replaced at T in RT_TAB (72-512). m9's kernel has no
   tactic above T 256 (rk_tc.MAX_T), so rk_tc.covered / tactic_for are wrapped to admit T 264-512 when the lean32
   router takes the call; a T > 256 call it cannot take runs the stock TF32 F.linear, never m9's kernel. Needs m9's
   router cap at 512 (``m9_plugin.RK_MAX``).
-Each tactic compiles on its first eager call (the warmups of graph capture); a tabled call first seen inside capture
-without a compiled kernel runs stock, logged once. Engage lines (each rank, once per (path, T, tactic,
+Every tactic of both tables is compiled by ``build`` (the Muse Spark build, before the KV cache is sized); a tabled
+call without a compiled kernel runs stock, logged once. Engage lines (each rank, once per (path, T, tactic,
 capture|eager)): "fxt1: PRE lean engaged M=<m> ..." and "fxt1: RT lean32 engaged T=<t> ...".
 
-Slot ``fxt1`` (its rule: ``runtime/slots.py``; it needs the m9 slot): the dispatch hook and the rk_tc wrappers pass
-through (to stock / m9's own functions) unless ``msfp.slot_on("fxt1")``.
+Slot ``fxt1`` (its rule: ``runtime/slots.py``; it needs the m9 slot): the dispatch provider declines and the rk_tc
+wrappers pass through (to m9's own functions) unless ``msfp.slot_on("fxt1")``.
 
 Numerics:
 - pre: FP32 accumulation of exact K slices, a fixed-order DSMEM reduce and one BF16 rounding of the FP32 sum; the
@@ -31,18 +31,15 @@ Numerics:
 
 from __future__ import annotations
 
-import importlib.util
 import logging
-import os
-import sys
-import tempfile
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/plugins/hook_registry.py": (
-        "HookRegistry",
-        "HookType",
-    ),
+    "srt/layers/quantization/unquant.py": ("register_bf16_gemm_provider",),
+}
+# The names that land with the SGLang S19 change
+SGLANG_REQUIRES = {
+    "srt/layers/quantization/unquant.py:register_bf16_gemm_provider": "sglang S19 P50",
 }
 
 
@@ -85,8 +82,8 @@ for _t in range(264, 513, 8):
     )
     PRE_TAB[_t], RT_TAB[_t] = _p, _r
 RK_MAX_T = 256  # m9 rk_tc MAX_T: above it m9's kernel is never called
-# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
-HOOK_REFUSAL = "the hook did not register at plugin load"
+# Why the provider did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the provider did not register at plugin load"
 
 
 def _on() -> bool:
@@ -95,30 +92,9 @@ def _on() -> bool:
     return msfp.slot_on("fxt1")
 
 
-_TF32_PATCHES = (
-    ("_AB_ELEMENT_BYTES = 2", "_AB_ELEMENT_BYTES = 4"),
-    (
-        "_SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)",
-        "_SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16, _torch.float32)",
-    ),
-    (
-        """    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
-    gemm_op(
-        cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
-        cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),""",
-        """    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
-    gemm_op(
-        cute.make_tensor(cute.recast_ptr(a.iterator, dtype=cutlass.TFloat32), cute.select(a.layout, mode=[1, 2, 0])),
-        cute.make_tensor(cute.recast_ptr(b.iterator, dtype=cutlass.TFloat32), cute.select(b.layout, mode=[2, 1, 0])),""",
-    ),
-)
-
-
 class _State:
     def __init__(self):
-        self.l16 = None
-        self.l32 = None
-        self.compiled = set()  # (path, t, tactic)
+        self.compiled = frozenset()  # (path, t, tactic)
         self.logged = set()
         self.n = {"pre": 0, "rt": 0}
         self.orig_router = None
@@ -135,43 +111,10 @@ def _log_once(key, msg, *a):
         logger.warning("fxt1: " + msg, *a)
 
 
-def _l16():
-    if _S.l16 is None:
-        from . import lean
+def _tac(t):
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.m11.m11_plugin import lean
 
-        _S.l16 = lean
-    return _S.l16
-
-
-def _l32():
-    """The TF32 build of lean.py (module fxt1_lean32; the DSL compiler reads kernel source from disk)."""
-    if _S.l32 is None:
-        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lean.py")
-        s = open(src).read()
-        for a, b in _TF32_PATCHES:
-            if a not in s:
-                raise RuntimeError(
-                    "fxt1: lean.py TF32 patch point missing (%r)" % a[:40]
-                )
-            s = s.replace(a, b, 1)
-        # under the recipe's JIT cache (TORCH_EXTENSIONS_DIR) when set, never the node's local temp directory then
-        d = tempfile.mkdtemp(
-            prefix="fxt1_lean32_%d_" % os.getpid(),
-            dir=os.environ.get("TORCH_EXTENSIONS_DIR") or None,
-        )
-        f = os.path.join(d, "fxt1_lean32.py")
-        with open(f, "w") as fh:
-            fh.write(s)
-        sp = importlib.util.spec_from_file_location("fxt1_lean32", f)
-        m = importlib.util.module_from_spec(sp)
-        sys.modules["fxt1_lean32"] = m
-        sp.loader.exec_module(m)
-        _S.l32 = m
-    return _S.l32
-
-
-def _tac(L, t):
-    return L.SplitKTactic(t[0], t[1], t[2], t[3], 0, 1, 1, t[4])
+    return lean.SplitKTactic(t[0], t[1], t[2], t[3], 0, 1, 1, t[4])
 
 
 def _ok_ptr(*ts):
@@ -182,57 +125,43 @@ def _ok_ptr(*ts):
 def _pre_run(x, weight, m, t):
     import torch
 
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.m11.m11_plugin import lean
+
     out = torch.empty((m, 512), dtype=torch.bfloat16, device=x.device)
-    _l16().run_splitk_dense(
-        x.view(m, 8192), weight.t(), None, out, True, _tac(_l16(), t), lean_smem=True
+    lean.run_splitk_dense(
+        x.view(m, 8192), weight.t(), None, out, True, _tac(t), lean_smem=True
     )
     return out.view(*x.shape[:-1], 512)
 
 
-def _dispatch_around(original, x, weight, bias=None, addend=None):
+def _provider(x, weight, bias, addend):
+    """The BF16 GEMM dispatch's provider: the lean pre GEMM for a tabled call, else None (stock)."""
     import torch
 
-    def stock():
-        return (
-            original(x, weight, bias, addend=addend)
-            if addend is not None
-            else original(x, weight, bias)
-        )
-
     if bias is not None or addend is not None or not _on():
-        return stock()
+        return None
     if (
         x.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or weight.dim() != 2
         or not x.is_cuda
     ):
-        return stock()
+        return None
     if tuple(weight.shape) != (512, 8192) or x.shape[-1] != 8192:
-        return stock()
+        return None
     m = x.numel() // 8192
     t = PRE_TAB.get(m)
     if t is None or not PRE_T_MIN <= m <= T_MAX:
-        return stock()
+        return None
     if not _ok_ptr(x, weight):
         _log_once(
             ("pre_layout", m), "PRE M=%d operand not contiguous / 32B aligned: stock", m
         )
-        return stock()
-    key = ("pre", m, t)
+        return None
+    if ("pre", m, t) not in _S.compiled:
+        _log_once(("pre_nocomp", m), "PRE M=%d no kernel compiled at build: stock", m)
+        return None
     capturing = torch.cuda.is_current_stream_capturing()
-    y = None
-    if key not in _S.compiled and not capturing:
-        y = _pre_run(x, weight, m, t)
-        _S.compiled.add(key)
-        _log_once(("pre_comp", m), "PRE M=%d compiled lean tactic %s", m, t)
-    if key not in _S.compiled:
-        _log_once(
-            ("pre_nocomp", m),
-            "PRE M=%d first seen inside graph capture, no compiled kernel: stock",
-            m,
-        )
-        return stock()
     _S.n["pre"] += 1
     _log_once(
         ("pre_use", m, capturing, t),
@@ -241,16 +170,18 @@ def _dispatch_around(original, x, weight, bias=None, addend=None):
         t,
         "capture" if capturing else "eager",
     )
-    return y if y is not None else _pre_run(x, weight, m, t)
+    return _pre_run(x, weight, m, t)
 
 
 # ------------------------------------------------------------------------------------------------------------ router
 def _rt_run(x, w, out, t):
     import torch
 
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.m11.m11_plugin import lean
+
     if out is None:
         out = torch.empty(x.shape[0], 256, dtype=torch.float32, device=x.device)
-    _l32().run_splitk_dense(x, w.t(), None, out, True, _tac(_l32(), t), lean_smem=True)
+    lean.run_splitk_dense(x, w.t(), None, out, True, _tac(t), lean_smem=True, tf32=True)
     return out
 
 
@@ -278,22 +209,10 @@ def _router_logits(x, w, out=None, ctl=None):
             tt,
         )
         return orig(x, w, out=out, ctl=ctl)
-    key = ("rt", tt, t)
-    capturing = torch.cuda.is_current_stream_capturing()
-    if tt > RK_MAX_T:
-        orig = _big_stock  # m9's kernel has no tactic above T 256; the served stock router is TF32 F.linear
-    y = None
-    if key not in _S.compiled and not capturing:
-        y = _rt_run(x, w, out, t)
-        _S.compiled.add(key)
-        _log_once(("rt_comp", tt), "RT T=%d compiled lean32 tactic %s", tt, t)
-    if key not in _S.compiled:
-        _log_once(
-            ("rt_nocomp", tt),
-            "RT T=%d first seen inside graph capture, no compiled kernel: m9 path",
-            tt,
-        )
+    if ("rt", tt, t) not in _S.compiled:
+        _log_once(("rt_nocomp", tt), "RT T=%d no kernel compiled at build: m9 path", tt)
         return orig(x, w, out=out, ctl=ctl)
+    capturing = torch.cuda.is_current_stream_capturing()
     _S.n["rt"] += 1
     _log_once(
         ("rt_use", tt, capturing, t),
@@ -302,7 +221,7 @@ def _router_logits(x, w, out=None, ctl=None):
         t,
         "capture" if capturing else "eager",
     )
-    return y if y is not None else _rt_run(x, w, out, t)
+    return _rt_run(x, w, out, t)
 
 
 def _big_stock(x, w, out=None, ctl=None):
@@ -349,10 +268,10 @@ def _covered(x, w):
         or not _ok_ptr(x, w)
     ):
         return False
-    if torch.cuda.is_current_stream_capturing() and ("rt", tt, t) not in _S.compiled:
+    if ("rt", tt, t) not in _S.compiled:
         _log_once(
             ("rt_big_nocomp", tt),
-            "RT T=%d first seen inside graph capture, no compiled kernel: stock router",
+            "RT T=%d no kernel compiled at build: stock router",
             tt,
         )
         return False
@@ -371,12 +290,11 @@ def _install_router():
     except Exception as e:  # noqa: BLE001
         logger.warning("fxt1: m9_plugin.rk_tc not importable (%s): RT off", e)
         return False
-    if getattr(rk_tc.router_logits, "_fxt1", False):
+    if rk_tc.router_logits is _router_logits:
         return True
     _S.orig_router = rk_tc.router_logits
-    _router_logits._fxt1 = True
     rk_tc.router_logits = _router_logits
-    if int(getattr(rk_tc, "MAX_T", RK_MAX_T)) == RK_MAX_T:
+    if rk_tc.MAX_T == RK_MAX_T:
         _S.orig_covered, _S.orig_tactic_for = rk_tc.covered, rk_tc.tactic_for
         rk_tc.covered, rk_tc.tactic_for = _covered, _tactic_for
         logger.warning(
@@ -390,19 +308,45 @@ def _install_router():
     return True
 
 
+def build(model) -> None:
+    """Compile every tactic of PRE_TAB (BF16) and RT_TAB (TF32) on this rank's device (the Muse Spark build)."""
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.sm103.msfp.m11.m11_plugin import lean
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    compiled = set()
+    for path, tab, dtype, n, tf32 in (
+        ("pre", PRE_TAB, torch.bfloat16, 512, False),
+        ("rt", RT_TAB, torch.float32, 256, True),
+    ):
+        w = torch.empty((n, 8192), dtype=dtype, device=dev)
+        for t, tac in sorted(tab.items()):
+            if not (PRE_T_MIN if path == "pre" else T_MIN) <= t <= T_MAX:
+                continue
+            x = torch.empty((t, 8192), dtype=dtype, device=dev)
+            out = torch.empty((t, n), dtype=dtype, device=dev)
+            lean.prepare_splitk_dense(
+                x, w.t(), out, True, _tac(tac), lean_smem=True, tf32=tf32
+            )
+            compiled.add((path, t, tac))
+    _S.compiled = frozenset(compiled)
+    logger.warning(
+        "fxt1: built %d pre and %d router rows",
+        sum(k[0] == "pre" for k in compiled),
+        sum(k[0] == "rt" for k in compiled),
+    )
+
+
 def register():
     global HOOK_REFUSAL
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.layers.quantization.unquant import register_bf16_gemm_provider
 
-    HookRegistry.register(
-        "sglang.srt.layers.quantization.unquant._bf16_gemm_dispatch_impl",
-        _dispatch_around,
-        HookType.AROUND,
-    )
+    register_bf16_gemm_provider(_provider)
     rt = _install_router()
     HOOK_REFUSAL = ""
     logger.warning(
-        "fxt1 plugin v%s loaded: MoE-entry pair hooks (pre dispatch AROUND; router %s; T %s-%s, pre T >= %s)",
+        "fxt1 plugin v%s loaded: MoE-entry pair (pre dispatch provider; router %s; T %s-%s, pre T >= %s)",
         VERSION,
         "patched (m9 rk_tc)" if rt else "OFF",
         T_MIN,

@@ -474,6 +474,10 @@ def build(model: Any, ctx: Any) -> BuiltMuseSpark:
 
     for module in sorted({_slots.MODULES[s] for s in slots & _slots.BUILT_AT_LOAD}):
         importlib.import_module(module).build(model)
+    if _slots.FULL_ATTN_WIDE in slots:
+        from sgl_nvidia_mega.muse_spark.sm103.msfp import overlays
+
+        overlays.build(model)
     if "verify_mk" in built.step_slots():
         from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
 

@@ -30,8 +30,8 @@ dattn2fm, JIT name dattn4_fawxm8):
   would need a module never built outside capture falls back (merge v3 -> merge v2, L2f off, slot gate -> stock
   norm_gate) and logs it once.
 
-Loaded by ``sm103/msfp/overlays.py`` (module name ``attn1_fawx``) when the ``full_attn_wide`` slot runs: ``supported`` / ``preload`` / ``full_attn_wide`` /
-``MAX_REQUESTS``; dswa uses ``arm_gate`` / ``take_gate`` / ``gate_vec`` / ``_GATE`` / ``full_attn_wide``.
+Imported and preloaded by ``sm103/msfp/overlays.py`` at the build when the ``full_attn_wide`` slot runs: ``supported`` /
+``preload`` / ``full_attn_wide`` / ``MAX_REQUESTS``; dswa uses ``arm_gate`` / ``take_gate`` / ``gate_vec`` / ``_GATE`` / ``full_attn_wide``.
 """
 
 from __future__ import annotations
