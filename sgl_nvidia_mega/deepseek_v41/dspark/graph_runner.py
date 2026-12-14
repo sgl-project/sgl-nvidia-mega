@@ -597,5 +597,5 @@ SGLANG_READS = {
 # SGLang's draft graph input slots (written by the step-input launch): until SGLang
 # main has them, the contract test skips this read, naming the change.
 SGLANG_REQUIRES = {
-    "kernels/ops/speculative/cache_locs.py:DraftSlots": "sglang#TBD-G4",
+    "kernels/ops/speculative/cache_locs.py:DraftSlots": "sglang#58130",
 }

@@ -125,7 +125,7 @@ SGLANG_MIRRORS = {
 # mirrored function as it was.
 SGLANG_REQUIRES = {
     "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy": (
-        "sglang#TBD-BDSpark",
+        "sglang#58130",
         ("c4c795cadf9d1e69",),
     ),
 }

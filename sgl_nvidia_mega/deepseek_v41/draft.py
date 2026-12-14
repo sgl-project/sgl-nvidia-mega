@@ -41,9 +41,9 @@ SGLANG_READS = {
 # The verify ids handoff is SGLang's DSpark binding addition; until SGLang main has
 # it, the contract test skips these reads, naming the change.
 SGLANG_REQUIRES = {
-    'srt/kernel_plugins/nvidia/dspark_binding.py:"takes_verify_ids"': "sglang#TBD-BDSpark",
-    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy(verify_ids)": "sglang#TBD-BDSpark",
-    "srt/kernel_plugins/nvidia/dspark_binding.py:writes_verify_ids": "sglang#TBD-BDSpark",
+    'srt/kernel_plugins/nvidia/dspark_binding.py:"takes_verify_ids"': "sglang#58130",
+    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy(verify_ids)": "sglang#58130",
+    "srt/kernel_plugins/nvidia/dspark_binding.py:writes_verify_ids": "sglang#58130",
 }
 
 NUMERICS = Numerics(

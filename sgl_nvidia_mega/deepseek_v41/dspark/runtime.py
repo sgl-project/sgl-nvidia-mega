@@ -963,11 +963,11 @@ SGLANG_READS = {
 # them, the contract test skips these reads, naming the change.
 SGLANG_REQUIRES = {
     # the FutureMap's step inputs relayed into the step-input launch (G4)
-    "srt/speculative/dflash_info_v2.py:bonus_relay": "sglang#TBD-G4",
-    "srt/speculative/dflash_info_v2.py:seq_lens_relay": "sglang#TBD-G4",
-    "srt/managers/overlap_utils.py:source": "sglang#TBD-G4",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_index)": "sglang#TBD-G4",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_seq_lens)": "sglang#TBD-G4",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_output_tokens)": "sglang#TBD-G4",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(draft_slots)": "sglang#TBD-G4",
+    "srt/speculative/dflash_info_v2.py:bonus_relay": "sglang#58130",
+    "srt/speculative/dflash_info_v2.py:seq_lens_relay": "sglang#58130",
+    "srt/managers/overlap_utils.py:source": "sglang#58130",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_index)": "sglang#58130",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_seq_lens)": "sglang#58130",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_output_tokens)": "sglang#58130",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(draft_slots)": "sglang#58130",
 }

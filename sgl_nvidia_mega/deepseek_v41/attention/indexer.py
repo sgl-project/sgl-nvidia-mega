@@ -134,7 +134,7 @@ SGLANG_READS = {
 }
 
 SGLANG_REQUIRES = {
-    "kernels/ops/attention/dsv4/fp4_indexer_rope.py:index_q_rope_pack_weights(early_trigger)": "sglang#TBD-indexq",
+    "kernels/ops/attention/dsv4/fp4_indexer_rope.py:index_q_rope_pack_weights(early_trigger)": "sglang#58130",
 }
 
 

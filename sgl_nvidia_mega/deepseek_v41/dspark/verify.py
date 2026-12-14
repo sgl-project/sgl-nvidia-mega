@@ -781,6 +781,6 @@ SGLANG_READS = {
 }
 
 SGLANG_REQUIRES = {
-    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_graph(out)": "sglang#TBD-BDSpark",
-    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_width": "sglang#TBD-BDSpark",
+    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_graph(out)": "sglang#58130",
+    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_width": "sglang#58130",
 }

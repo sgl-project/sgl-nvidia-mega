@@ -93,11 +93,11 @@ SGLANG_READS = {
 # SGLang's KV side-row binding (slot attn_e): until SGLang main has it, the contract
 # test skips these reads, naming it.
 SGLANG_REQUIRES = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsKvSideRows": "sglang#TBD-KvSide",
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:kv_side_row_bytes": "sglang#TBD-KvSide",
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:kv_side_bytes_allocated": "sglang#TBD-KvSide",
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsPrefixReady": "sglang#TBD-KvSide",
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:prefix_ready": "sglang#TBD-KvSide",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsKvSideRows": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:kv_side_row_bytes": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:kv_side_bytes_allocated": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsPrefixReady": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:prefix_ready": "sglang#58130",
 }
 
 # Composition parity (test only), see the module docstring

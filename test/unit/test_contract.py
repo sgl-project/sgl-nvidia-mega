@@ -233,7 +233,7 @@ PINNED_TOLERATED = {
         "KvPoolView.get_index_k_with_scale_buffer",
     ),
 }
-# What SGLang's KV side-row view (sglang#TBD-KvSide: the DeepSeek-V4 pool view slot
+# What SGLang's KV side-row view (sglang#58130: the DeepSeek-V4 pool view slot
 # attn_e allocates its rows beside) adds to the tolerated lists; an SGLang without it
 # pins the rest
 KV_SIDE_TOLERATED = ("Dsv4PoolView.translate_full_to_swa",)
