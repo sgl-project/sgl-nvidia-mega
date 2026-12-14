@@ -157,9 +157,9 @@ SGLANG_MIRRORS = {
         # dsa_decode_absorb_under_indexer, a Kimi-K3 class flag) and #49943 (a DCP-only
         # extend gather): the same verify step
         "b5725ae563f87c3f",
-        # sgl-project/sglang#47271: a hook for attention without q_lora (the
-        # spec requires q_lora_rank=2048, so that branch is not taken)
-        "72ff587846d2c81c",
+        # Without q_lora, the Mistral path can fuse its BMM; GLM requires
+        # q_lora_rank=2048 and does not absorb Q on the indexer stream.
+        "1430e5d5073bc2ca",
     ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
@@ -198,16 +198,8 @@ SGLANG_MIRRORS = {
         # only; the served verify and draft steps take the paged top-k
         "b6b7bc6c35a72e2e",
     ),
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
-        "6ac8fd1c71413a93",
-        # sgl-project/sglang#48414: the key/gate GEMM and the query quantization behind
-        # _fused_k_weights / _fused_q_quant; with the fused projections and an
-        # interleaved indexer RoPE (refused otherwise) the same calls
-        "7d65bb3d06e2b7ca",
-        # sgl-project/sglang#47271: SSMax head-gate scaling is an identity
-        # when ssmax_scaling_s is None, as it is for GLM
-        "8f44aa993c42edd8",
-    ),
+    # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "5741d0409ad70f90",
     # before and after sgl-project/sglang#46990, which stores and reads the KV through
     # the pool's layer router: on the DSA pool, the same set_mla_kv_buffer and
     # get_key_buffer calls

@@ -14,6 +14,44 @@ from sgl_nvidia_mega.muse_spark import components
 MUSE_SPARK = Path(components.__file__).resolve().parents[1]
 
 
+def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
+    from types import MethodType, SimpleNamespace
+
+    import torch
+    from sglang.srt.layers import logits_processor
+
+    from sgl_nvidia_mega.muse_spark.sm107 import verify_logits_gather
+
+    tensors = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]])
+    processor = SimpleNamespace(
+        final_logit_softcapping=2.0, vocab_size=4, valid_vocab_size=3
+    )
+    processor._mask_invalid_vocab_columns = MethodType(
+        logits_processor.LogitsProcessor._mask_invalid_vocab_columns, processor
+    )
+    group = SimpleNamespace(world_size=2)
+    monkeypatch.setattr(
+        logits_processor, "get_parallel", lambda: SimpleNamespace(tp_group=group)
+    )
+    monkeypatch.setattr(verify_logits_gather, "_eligible", lambda *_: None)
+    monkeypatch.setattr(
+        verify_logits_gather, "gather_stacked", lambda *_: (tensors, "pull")
+    )
+    monkeypatch.setattr(
+        logits_processor,
+        "gathered_softcap_logits",
+        lambda gathered, softcap, output: output.copy_(
+            softcap * torch.tanh(gathered.reshape_as(output) / softcap)
+        ),
+    )
+    logits = verify_logits_gather.finish_deferred_gather(
+        lambda *_: pytest.fail("expected the fused gather"), processor, tensors[0]
+    )
+    expected = 2.0 * torch.tanh(tensors.reshape(1, 4)[:, :3] / 2.0)
+    torch.testing.assert_close(logits[:, :3], expected)
+    assert torch.isneginf(logits[0, 3])
+
+
 def test_rubin_set_lives_in_sm107():
     assert components.SM107 <= set(components.COMPONENTS)
     for name in components.SM107:

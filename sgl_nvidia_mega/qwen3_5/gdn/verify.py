@@ -83,6 +83,7 @@ SGLANG_READS = {
         "ModelOptFp8LinearMethod",
         "use_marlin",
         "use_sm120_fp8",
+        "should_use_torch_scaled_mm",
         "use_flashinfer_bmm",
         "orig_dtype",
         '"input_scale"',
@@ -145,9 +146,8 @@ SGLANG_MIRRORS = {
         "3934190b77b77393",
         # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
         "a82384cecc5a41da",
-        # sgl-project/sglang#56861: verify_scratch_rows picks the verify writer rows;
-        # it is None unless a pool keeps verify scratch per request unit, and none does
-        "73547e07b363c8f9",
+        # Request-local arena scratch is used by recurrent verify, not ReplaySSM.
+        "7ee4c9674d131e0b",
     ),
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
@@ -167,8 +167,8 @@ SGLANG_MIRRORS = {
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path
     # _out_proj mirrors; the BF16 path remains the stock alternative.
-    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "e93235aca0ccff7a",
-    "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "b047118af7d78abb",
+    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "8b93035af493c283",
+    "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "8990a7a07c5fef74",
 }
 
 RING_LENGTHS, MAX_DRAFT = (16, 32), 8  # aggregate and DEP8 ReplaySSM pools
@@ -222,6 +222,7 @@ def unsupported(gdn) -> str:
         not isinstance(method, ModelOptFp8LinearMethod)
         or method.use_marlin
         or method.use_sm120_fp8
+        or method.should_use_torch_scaled_mm is not None
         or not out.use_flashinfer_bmm
         or out.input_scale.numel() != 1
     ):

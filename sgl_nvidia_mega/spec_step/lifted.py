@@ -35,6 +35,7 @@ SGLANG_READS = {
         "_chain_accept",
         "_apply_joint_top_k_top_p",
         "_verify_coins",
+        "multi_cta_verify_sampling",
     ),
     "srt/speculative/spec_utils.py": (
         "SIMULATE_ACC_LEN",
@@ -45,12 +46,16 @@ SGLANG_READS = {
     "srt/utils/async_probe.py": ("maybe_detect_nan",),
     "srt/speculative/uno_utils.py": ("sample_uno_tree_target_tokens",),
     "kernels/ops/speculative/eagle.py": ("prepare_draft_extend_inputs",),
+    "kernels/ops/speculative/multi_cta_verify_sampling.py": (
+        "applies",
+        "tree_speculative_sampling_target_only",
+    ),
 }
 
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    "srt/speculative/eagle_utils.py:_tree_accept": "4683cd5a140166b7",
+    "srt/speculative/eagle_utils.py:_tree_accept": "e635b1a17caa47b3",
 }
 
 logger = logging.getLogger(__name__)
@@ -327,6 +332,10 @@ def _tree_accept(
             draft_probs = None
         else:
             draft_probs = torch.zeros_like(target_probs)
+            if multi_cta_verify_sampling.applies(target_probs):
+                sampling_fn = (
+                    multi_cta_verify_sampling.tree_speculative_sampling_target_only
+                )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
         if use_rejection_sampling and (
