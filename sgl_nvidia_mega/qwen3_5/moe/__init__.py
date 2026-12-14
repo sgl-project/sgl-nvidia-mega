@@ -83,7 +83,8 @@ SGLANG_MIRRORS = {
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": (
         "afae959064cc8cd7",
         # sgl-project/sglang#52989: no shared-input clone for non-inplace experts; this
-        # mirror keeps the clone
+        # mirror keeps the clone. It also leaves fused_finalize_gate off, as the
+        # upstream gate requires hidden width 2560 and Qwen3.5 serves 4096.
         "83eca97dc31c3801",
     ),
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
