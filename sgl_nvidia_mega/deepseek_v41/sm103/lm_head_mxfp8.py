@@ -237,6 +237,18 @@ def precompile(
     )
 
 
+def grid_for(n: int, v: Variant, sms: int) -> int:
+    """CTA count for ``n`` output rows on ``sms`` SMs: the fewest CTAs (aligned to 8)
+    that keep the minimum pass count at full occupancy, leaving unused SMs free for
+    concurrent side-stream work without adding a weight-streaming pass."""
+    tiles = -(-n // TILE)
+    slots = WARPS // v.split
+    max_grid = min(sms, tiles)
+    passes = -(-tiles // (max_grid * slots))
+    needed = -(-tiles // (passes * slots))
+    return min(max_grid, -(-needed // 8) * 8)
+
+
 def _run(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -267,10 +279,9 @@ def _run(
     assert out.shape == (rows, n) and out.stride(1) == 1 and out.dtype == torch.bfloat16
     sms = _sms(device.index)
     v = variant(n, k, fp8=fp8, sms=sms, xload=xload)
-    tiles = -(-n // TILE)
     _launch(
         load_kernel(device.index, v),
-        (min(sms, tiles), 1, 1),
+        (grid_for(n, v, sms), 1, 1),
         [
             _pointer(weight),
             _pointer(scales) if scales is not None else ctypes.c_void_p(0),

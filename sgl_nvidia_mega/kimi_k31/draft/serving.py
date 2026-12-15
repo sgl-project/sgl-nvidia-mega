@@ -39,25 +39,15 @@ from typing import Optional
 
 import torch
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    Step,
+    get_device_targets,
+    launch_options,
+    make_requirements,
+)
 from sgl_nvidia_mega.common import cute_cache
 from sgl_nvidia_mega.kimi_k31 import spec as target
 from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
@@ -65,7 +55,6 @@ from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -209,14 +198,17 @@ class DraftLayersOnChain:
         group = get_tp_group()
         self.model = model
         device = model.norm.weight.device
+        weights = [self._layer_weights(layer) for layer in model.layers]
         shapes = DraftShapes(
             tp=group.world_size,
             rank=group.rank_in_group,
+            # per-rank widths from the loaded shards, not TP16's defaults
+            inter=int(weights[0].down.shape[1]),
+            heads=int(weights[0].o_proj.shape[1]) // 128,
             eps=float(hf_config.rms_norm_eps),
             # the head box; a default of 16 against a K 32 selector raises in attach_draft_head (walk K check)
             topk=int(getattr(getattr(model, "candidate_selector", None), "top_k", 16)),
         )
-        weights = [self._layer_weights(layer) for layer in model.layers]
         comm = DraftComm(group.device_group, device, shapes, layers=len(weights))
         cos_sin = model.layers[0].self_attn.rotary_emb.cos_sin_cache
         if not INSTANCES:
@@ -700,7 +692,11 @@ class DraftLayersOnChain:
                 raise RuntimeError(
                     "draft MK: a draft hop from a second stream (all-reduce program order)"
                 )
-        if input_embeds is None or input_embeds.shape != self.out.shape:
+        if input_embeds is None:
+            # The runner leaves the embedding to the draft model's forward_embed (the K3.1
+            # DFlash runtime's): it runs inside this graph.
+            input_embeds = self.model.forward_embed(input_ids)
+        if input_embeds.shape != self.out.shape:
             raise RuntimeError(
                 f"draft MK: input_embeds {None if input_embeds is None else tuple(input_embeds.shape)}"
             )
@@ -778,12 +774,30 @@ class DraftLayersOnChain:
             temperatures=temperatures, greedy_mask=greedy_mask
         )
 
+    def attach_corrector(self, *, cross_kv, window, ring):
+        """A corrector's window written by the aux itself (DraftAux.attach_corrector); before
+        the aux graphs capture."""
+        self.aux.attach_corrector(cross_kv, window, ring)
+        logger.info(
+            "NVIDIA megakernel: draft MK aux writes the corrector window (%d columns, ring %d)",
+            int(cross_kv.shape[0]),
+            int(ring),
+        )
+
     def draft_aux(
-        self, *, target_hidden, positions, slots_2d, commit_lens, kv_caches, parity
+        self,
+        *,
+        target_hidden,
+        positions,
+        slots_2d,
+        commit_lens,
+        kv_caches,
+        parity,
+        req_pool_indices=None,
     ):
         """The runtime's aux append: the decode aux append on MK blocks (DraftAux); returns
         the rows' projected context (fc, gathered, hidden_norm), which a corrector's window
-        takes too."""
+        takes too (or the aux writes it itself: attach_corrector, ``req_pool_indices``)."""
         if target_hidden.shape[0] != self.aux.rows:
             raise RuntimeError(
                 f"draft MK aux: target_hidden {tuple(target_hidden.shape)}"
@@ -791,7 +805,13 @@ class DraftLayersOnChain:
         # parity is the gather's one-hop mailbox slot; SGLang alternates it over every call, eager or replayed.
         pools = self._pool_table(kv_caches, torch.cuda.is_current_stream_capturing())
         return self.aux.run(
-            target_hidden, positions, slots_2d, commit_lens, pools, parity=parity
+            target_hidden,
+            positions,
+            slots_2d,
+            commit_lens,
+            pools,
+            parity=parity,
+            req_pool_indices=req_pool_indices,
         )
 
     def _pool_table(self, caches, capturing):
@@ -833,12 +853,14 @@ def _build(model, hf_config, ctx) -> DraftLayersOnChain:
 SPEC = MegakernelSpec(
     name="kimi_k31_dflash2_draft_chain_nvidia",
     # the target's devices: the draft shares its GPUs; stage 1 is built for TP16 full decode graphs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
-        tp_sizes=frozenset({16}),
-        decode_graph_backends=frozenset({"full"}),
+    **launch_options(
+        make_requirements(
+            device_targets=get_device_targets(target.SPEC.requires),
+            tp_sizes=frozenset({16}),
+            decode_graph_backends=frozenset({"full"}),
+        ),
+        "speculative_algorithm",
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     max_rows=ROWS,
     build=_build,

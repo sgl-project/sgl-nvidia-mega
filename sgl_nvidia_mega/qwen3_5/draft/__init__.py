@@ -24,23 +24,14 @@ from __future__ import annotations
 import logging
 from typing import Callable, Optional
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    get_device_targets,
+    launch_options,
+    make_requirements,
+)
 from sgl_nvidia_mega.qwen3_5 import spec as target
 
 logger = logging.getLogger(__name__)
@@ -48,8 +39,6 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -242,15 +231,18 @@ def _build(model, hf_config, ctx) -> MtpDraft:
 SPEC = MegakernelSpec(
     name="Qwen3.5 MTP draft",
     # the target's devices, TP size, dtype and decode graphs: the draft shares its GPUs
-    requires=Requirements(
-        isas=target.REQUIREMENTS.isas,
-        tp_sizes=target.REQUIREMENTS.tp_sizes,
-        dtypes=target.REQUIREMENTS.dtypes,
-        decode_graph_backends=target.REQUIREMENTS.decode_graph_backends,
+    **launch_options(
+        make_requirements(
+            device_targets=get_device_targets(target.REQUIREMENTS),
+            tp_sizes=target.REQUIREMENTS.tp_sizes,
+            dtypes=target.REQUIREMENTS.dtypes,
+            decode_graph_backends=target.REQUIREMENTS.decode_graph_backends,
+        ),
+        "speculative_algorithm",
+        "ep_size",
     ),
     # under expert parallelism the draft MoE and the slots on it stay SGLang's
     # (runtime.EP_STOCK_SLOTS)
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.EXPERT_PARALLEL}),
     numerics=numerics(_requested()),
     # the draft's forward stays SGLang's: no width is built
     max_rows=0,

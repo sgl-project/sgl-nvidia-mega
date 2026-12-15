@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Qwen3.8 specs: the executor owns the target's and the MTP draft's forward."""
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
+from sgl_nvidia_mega._sglang_spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
-    Requirements,
+    launch_options,
+    make_requirements,
+    provider_api_version,
 )
-
 from sgl_nvidia_mega.qwen3_8 import runtime
 
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -21,21 +20,26 @@ SGLANG_READS = {
     ),
 }
 
-_REQUIRES = Requirements(
-    isas=frozenset({"sm_100", "sm_100a", "sm_103", "sm_103a", "sm_107", "sm_107a"}),
+_REQUIRES = make_requirements(
+    device_targets=frozenset(
+        {"sm_100", "sm_100a", "sm_103", "sm_103a", "sm_107", "sm_107a"}
+    ),
     tp_sizes=frozenset({1, 4}),
     dtypes=frozenset({"bfloat16"}),
 )
-# The served recipes' features; the executor's stock step functions are SGLang's
-# own forward, so these change no step it runs.
-_FEATURES = frozenset(
-    {
-        Feature.SPECULATIVE_DECODING,
-        Feature.KV_OFFLOAD,
-        Feature.PD_DISAGGREGATION,
-        Feature.MEMORY_RELEASE,
-        Feature.DETERMINISTIC_INFERENCE,
-    }
+# The executor uses SGLang's stock steps for these launch configurations.
+_LAUNCH_OPTIONS = launch_options(
+    _REQUIRES,
+    "speculative_algorithm",
+    "enable_hierarchical_cache",
+    "disaggregation_decode_enable_offload_kvcache",
+    "enable_lmcache",
+    "enable_flexkv",
+    "disaggregation_mode",
+    "enable_memory_saver",
+    "enable_weights_cpu_backup",
+    "enable_deterministic_inference",
+    "rl_on_policy_target",
 )
 # S0 runs SGLang's own ops; kernel slots declare their tolerances as they land.
 # Slot gdn_native_pdl keeps the reference's pre-sgl-project/sglang#46185 ReplaySSM verify
@@ -65,12 +69,11 @@ _PREFILL_GRAPH = {"prefill_graph": True} if runtime.prefill_graph_supported() el
 
 SPEC = MegakernelSpec(
     name="Qwen3.8 forward executor",
-    requires=_REQUIRES,
-    features=_FEATURES,
+    **_LAUNCH_OPTIONS,
     numerics=_NUMERICS,
     max_rows=runtime.MAX_ROWS,
     build=runtime.build,
-    api_version=4,
+    api_version=provider_api_version(),
     model_disable_reasons=runtime.model_reasons,
     config_disable_reasons=runtime.config_reasons,
     **_TARGET_BINDING,
@@ -80,12 +83,11 @@ SPEC = MegakernelSpec(
 
 DRAFT_SPEC = MegakernelSpec(
     name="Qwen3.8 MTP draft executor",
-    requires=_REQUIRES,
-    features=_FEATURES,
+    **_LAUNCH_OPTIONS,
     numerics=_NUMERICS,
     max_rows=runtime.MAX_ROWS,
     build=runtime.build,
-    api_version=4,
+    api_version=provider_api_version(),
     model_disable_reasons=runtime.model_reasons,
     **_PREFILL_GRAPH,
 )

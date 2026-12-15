@@ -6,7 +6,7 @@ One spec serves DSpark verify steps of 1-16 requests (8 rows a request, 8-128 ro
 one server: slot mega at one request, SGLang's step code with the bitwise MoE slots
 moe_nofill and moe_swap at 2-16 (``plan``, ``runtime``). SGLang checks the
 requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on
 every rank, listing every reason. The checks of slot mega's kernels (their toolchain,
 the config fields they are built for, the context their page tables hold, the
 persistent grid's residency) apply while it is requested; so do those of the DSpark
@@ -21,14 +21,14 @@ import importlib.util
 import os
 from pathlib import Path
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
+from sgl_nvidia_mega._sglang_spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
-    Requirements,
+    launch_options,
+    make_requirements,
+    provider_api_version,
 )
-
 from sgl_nvidia_mega.minimax_m31 import (
     HF_CONFIG,
     MAX_CONTEXT,
@@ -50,8 +50,6 @@ from sgl_nvidia_mega.minimax_m31.runtime import (
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -87,7 +85,7 @@ SGLANG_READS = {
 }
 
 # the SGLang megakernel contract this spec is written against
-API_VERSION = 4
+API_VERSION = provider_api_version()
 # MXFP8 GEMM backends that keep each linear's checkpoint-layout weight (flashinfer_trtllm
 # shuffles it in place)
 MXFP8_GEMM_BACKENDS = frozenset(
@@ -113,9 +111,9 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or parity()
 
 
-REQUIREMENTS = Requirements(
+REQUIREMENTS = make_requirements(
     # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
-    isas=frozenset({"sm_103", "sm_107"}),
+    device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset({TP}),
     # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144)
     resident_blocks=148 if "mega" in SLOTS else 0,
@@ -407,8 +405,10 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="MiniMax-M3.1",
-    requires=REQUIREMENTS,
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    **launch_options(
+        REQUIREMENTS,
+        "speculative_algorithm",
+    ),
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,

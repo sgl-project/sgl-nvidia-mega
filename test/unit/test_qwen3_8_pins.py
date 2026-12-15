@@ -1223,12 +1223,13 @@ class TestStockStepMirrors(_Gemm):
         self.assertEqual(layer.out_proj.calls, 0)
         self.assertEqual(self.runs, [("tgv", 6)] * 4)
 
-    def test_self_attention(self):
-        from sgl_nvidia_mega.qwen3_8.runtime import attention
-
+    def stock_qsa(self, round_trip=None, **layer):
+        """SGLang's qwen4_exp names _self_attention imports, a 6-row pin for o_proj and
+        a QSA layer whose attention returns ``layer.attn_out``."""
         self.fake_module(
             "sglang.srt.models.qwen4_exp",
             _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD=1024,
+            _kv_fp4_round_trip=round_trip,
             _shards_rows_over_cp=lambda fb: False,
             fused_sigmoid_mul=None,
             get_attn_backend=None,
@@ -1238,21 +1239,53 @@ class TestStockStepMirrors(_Gemm):
         self.install([{"m": 6, "n": N, "k": K, "kind": "tgv", "tactic": 1}])
         bp.enable_routes()
         attn_out = _x(6)
-        layer = SimpleNamespace(
+        return SimpleNamespace(
             is_qsa=True,
             alt_stream=None,
             attn_output_gate=False,
-            _prepare_qkv_gate=mock.Mock(return_value=("q", "k", "v", None)),
+            kv_fp4_quant=False,
             _compute_qsa_topk_indices=mock.Mock(return_value="idx"),
             attn=mock.Mock(return_value=attn_out),
+            attn_out=attn_out,
             o_proj=_Linear(),
+            **layer,
+        )
+
+    def test_self_attention(self):
+        from sgl_nvidia_mega.qwen3_8.runtime import attention
+
+        layer = self.stock_qsa(
+            _prepare_qkv_gate=mock.Mock(return_value=("q", "k", "v", None))
         )
         x = _x(6, k=16)
         out = attention._self_attention(layer, x, "pos", "fb")
-        self.assertTrue(torch.equal(out, _gemm(attn_out, layer.o_proj.weight)))
+        self.assertTrue(torch.equal(out, _gemm(layer.attn_out, layer.o_proj.weight)))
         layer.attn.assert_called_once_with("q", "k", "v", "fb", topk_indices="idx")
         layer._compute_qsa_topk_indices.assert_called_once_with(x, "pos", "fb")
         self.assertEqual(layer.o_proj.calls, 0)
+
+    def test_self_attention_rounds_kv_and_hands_the_gate_over(self):
+        """sgl-project/sglang#55684: a Qwen4 checkpoint's K/V round trip through FP4,
+        and a CUDA step's output gate goes to the attention with the selection."""
+        from sgl_nvidia_mega.qwen3_8.runtime import attention
+
+        q = SimpleNamespace(is_cuda=True)
+        layer = self.stock_qsa(
+            round_trip=lambda x, head_dim: ("fp4", x, head_dim),
+            _prepare_qkv_gate=mock.Mock(return_value=(q, "k", "v", "gate")),
+        )
+        layer.kv_fp4_quant, layer.head_dim = True, 256
+        out = attention._self_attention(layer, _x(6, k=16), "pos", "fb")
+        # the attention applied the gate: o_proj takes its output as is
+        self.assertTrue(torch.equal(out, _gemm(layer.attn_out, layer.o_proj.weight)))
+        layer.attn.assert_called_once_with(
+            q,
+            ("fp4", "k", 256),
+            ("fp4", "v", 256),
+            "fb",
+            topk_indices="idx",
+            output_gate="gate",
+        )
 
 
 # -- SM107 small-M BF16 routes ---------------------------------------------------------

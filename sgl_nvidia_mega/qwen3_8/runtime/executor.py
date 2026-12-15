@@ -45,7 +45,7 @@ from __future__ import annotations
 import torch
 
 try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import Step
+    from sgl_nvidia_mega._sglang_spec import Step
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.megakernels.spec import Step
 

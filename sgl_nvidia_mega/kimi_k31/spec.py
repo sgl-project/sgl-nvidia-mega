@@ -8,7 +8,8 @@ from typing import Any
 import msgspec
 from sglang.srt.runtime_context import get_model, get_parallel
 
-from sgl_nvidia_mega.kimi_k31.k3._host import BuildContext, Feature, MegakernelSpec
+from sgl_nvidia_mega._sglang_spec import launch_options
+from sgl_nvidia_mega.kimi_k31.k3._host import BuildContext, MegakernelSpec
 from sgl_nvidia_mega.kimi_k31.k3.spec import SPEC as K3_SPEC
 from sgl_nvidia_mega.kimi_k31.k3.spec import (
     WIDTHS,
@@ -227,27 +228,28 @@ SPEC: MegakernelSpec = msgspec.structs.replace(
     name="Kimi K3.1 packed-MXFP4 decode / TARGET_VERIFY Q5/Q8/Q16",
     # Decode context parallel only for TARGET_VERIFY (DCP8 at TP8, DCP16 at TP16) and PD only
     # in the decode role; verify_spec refuses the rest.
-    features=K3_SPEC.features
-    | frozenset(
-        {
-            Feature.SPECULATIVE_DECODING,
-            Feature.CONTEXT_PARALLEL,
-            Feature.PD_DISAGGREGATION,
-        }
-    ),
-    requires=msgspec.structs.replace(
-        K3_SPEC.requires,
-        server_args={
-            **{
-                key: values
-                for key, values in K3_SPEC.requires.server_args.items()
-                if key not in ("prefill_attention_backend", "decode_attention_backend")
+    **launch_options(
+        msgspec.structs.replace(
+            K3_SPEC.requires,
+            server_args={
+                **{
+                    key: values
+                    for key, values in K3_SPEC.requires.server_args.items()
+                    if key
+                    not in ("prefill_attention_backend", "decode_attention_backend")
+                },
+                "dsa_prefill_backend": frozenset({"trtllm"}),
+                "dsa_decode_backend": frozenset({"trtllm"}),
+                "enable_linear_replayssm": frozenset({False}),
+                "enable_linear_replayssm_spec": frozenset({False, True}),
             },
-            "dsa_prefill_backend": frozenset({"trtllm"}),
-            "dsa_decode_backend": frozenset({"trtllm"}),
-            "enable_linear_replayssm": frozenset({False}),
-            "enable_linear_replayssm_spec": frozenset({False, True}),
-        },
+        ),
+        "nnodes",
+        "speculative_algorithm",
+        "attn_cp_size",
+        "dcp_size",
+        "enable_prefill_cp",
+        "disaggregation_mode",
     ),
     build=_build,
     prepare=_prepare,

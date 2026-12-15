@@ -155,7 +155,7 @@ def reason(engram, tp_size: int, table) -> str:
 class _Layer:
     """One Engram layer's WKV quarter: this rank's output columns."""
 
-    def __init__(self, engram, rank: int, tp_size: int):
+    def __init__(self, engram, rank: int, tp_size: int, *, wkv_ll: bool = False):
         wkv = engram.wkv
         # detached: CuTe DSL's DLPack import refuses tensors that require grad
         weight = wkv.weight.detach()
@@ -170,9 +170,54 @@ class _Layer:
         ].reshape(-1)
         self.cols = slice(start, start + cols)
         self.n = n
+        self.wkv_ll = bool(wkv_ll)
+        self._out = (
+            torch.empty((MAX_ROWS, cols), dtype=torch.bfloat16, device=weight.device)
+            if self.wkv_ll
+            else None
+        )
+        if self.wkv_ll:
+            self._check_wkv_ll()
+
+    def _check_wkv_ll(self) -> None:
+        """Verify slot engram_wkv_ll bit for bit against SGLang's CuTe-DSL WKV GEMM."""
+        from sglang.srt.layers.quantization.fp8_utils import (
+            flashinfer_mxfp8_blockscaled_linear,
+        )
+
+        device = self.weight.device
+        gen = torch.Generator(device=device).manual_seed(53)
+        k = self.weight.size(1)
+        for rows in (1, 6, MAX_ROWS):
+            emb = torch.randn((rows, 1, k), device=device, generator=gen).bfloat16()
+            want = flashinfer_mxfp8_blockscaled_linear(
+                input=emb.flatten(-2),
+                weight=self.weight,
+                weight_scale=self.scale,
+                backend="cute-dsl",
+                pin_tactic=True,
+            )
+            got = self.quarter(emb)
+            torch.cuda.synchronize(device)
+            if not torch.equal(got.view(torch.int16), want.view(torch.int16)):
+                raise RuntimeError(
+                    f"slot engram_wkv_ll differs from SGLang WKV at {rows} rows"
+                )
 
     def quarter(self, emb: torch.Tensor) -> torch.Tensor:
         """This rank's columns of SGLang's ``wkv(emb)`` [rows, n / tp]."""
+        if self.wkv_ll:
+            from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+            from sgl_nvidia_mega.deepseek_v41.sm103.attention.q_norm_quant import (
+                mxfp8_row_tiles,
+            )
+
+            x = emb.flatten(-2)
+            q, sf = mxfp8_row_tiles(x)
+            return mxfp8_ll.linear(
+                q, sf, self.weight, self.scale, out=self._out[: x.size(0)]
+            )
+
         from sglang.srt.layers.quantization.fp8_utils import (
             flashinfer_mxfp8_blockscaled_linear,
         )
@@ -191,13 +236,30 @@ class EngramPrefetch:
     """The side stream, its persistent buffers and the two main-stream points."""
 
     exchange = None  # slot engram_publish: the mailbox exchange
+    wkv_ll = False  # slot engram_wkv_ll: low-latency MXFP8 GEMM with PDL quant
+    fused_gate = (
+        False  # slot engram_gate_fuse: fused collect + gate + hc_combine_norm_mxfp8
+    )
 
-    def __init__(self, engrams: dict, group, first_layer: int, deadline_s: float = 0.0):
+    def __init__(
+        self,
+        engrams: dict,
+        group,
+        first_layer: int,
+        deadline_s: float = 0.0,
+        *,
+        wkv_ll: bool = False,
+        fused_gate: bool = False,
+    ):
         """``deadline_s`` > 0: slot engram_publish, the exchange with that wait deadline."""
         rank, tp_size = group.rank_in_group, group.world_size
         self.group = group
         self.stream = torch.cuda.Stream()
-        self.layers = {i: _Layer(e, rank, tp_size) for i, e in sorted(engrams.items())}
+        self.wkv_ll = bool(wkv_ll)
+        self.layers = {
+            i: _Layer(e, rank, tp_size, wkv_ll=self.wkv_ll)
+            for i, e in sorted(engrams.items())
+        }
         self.index = {i: j for j, i in enumerate(self.layers)}
         self.reduce_at, self.gather_at = first_layer - 1, first_layer
         first = next(iter(self.layers.values()))
@@ -221,7 +283,10 @@ class EngramPrefetch:
         self.kv = None  # this step's rows [layers, rows, n], from ``gather``
         self._emb = None  # ``reduce``'s all-reduced rows, read by the side stream
         if deadline_s > 0:
-            from sgl_nvidia_mega.deepseek_v41.engram.exchange import EngramExchange
+            from sgl_nvidia_mega.deepseek_v41.engram.exchange import (
+                FUSED_WIDTH,
+                EngramExchange,
+            )
 
             self.exchange = EngramExchange(
                 group,
@@ -231,6 +296,7 @@ class EngramPrefetch:
                 deadline_s=deadline_s,
                 device=device,
             )
+            self.fused_gate = bool(fused_gate) and first.n == FUSED_WIDTH
             # each layer's collected rows, persistent: [layers, MAX_ROWS, n]
             self.rows_out = torch.empty(
                 n * MAX_ROWS * first.n, dtype=torch.bfloat16, device=device
@@ -272,12 +338,33 @@ class EngramPrefetch:
                 looked[j].copy_(e.embed._owned_rows(hash_ids[:, e.layer_hash_index]))
             self.looked_up.record(self.stream)
 
-    def reduce(self) -> None:
-        """Main stream at ``reduce_at``: SGLang's reduction of every layer's rows in one
-        all-reduce; then the WKV quarters on the side stream."""
+    def reduce(self, *, on_side_stream: bool = False) -> None:
+        """Reduce every Engram layer's rows in one all-reduce, then run the WKV
+        quarters on the side stream.
+
+        When ``on_side_stream`` is True (caller guarantees no overlapping TP
+        collective on the main stream), the all-reduce runs on ``self.stream`` after
+        a fan-out wait on ``main`` so the main stream keeps its PDL edge."""
         main = torch.cuda.current_stream()
-        main.wait_event(self.looked_up)
         first = next(iter(self.layers.values())).engram
+        if on_side_stream:
+            self.stream.wait_stream(main)
+            with torch.cuda.stream(self.stream):
+                emb = first.embed._reduce_owned_rows(self._looked(self.rows))
+                emb.record_stream(self.stream)
+                self._emb = emb
+                if self.exchange is not None:
+                    for i, at in self.project_at.items():
+                        if at is None:
+                            self._project(i)
+                    return
+                parts = self._parts(self.rows)
+                parts.zero_()
+                for j, layer in enumerate(self.layers.values()):
+                    parts[j, :, layer.cols] = layer.quarter(emb[j])
+                self.wkv_done.record(self.stream)
+            return
+        main.wait_event(self.looked_up)
         emb = first.embed._reduce_owned_rows(self._looked(self.rows))
         # An out-of-place all-reduce returns a DLPack tensor, whose record_stream the
         # caching allocator ignores: hold it until ``gather`` joins the side stream.
@@ -308,23 +395,56 @@ class EngramPrefetch:
         self.exchange.publish(layer_id, columns)
         self.published[layer_id].record(self.stream)
 
-    def at_layer(self, i: int) -> None:
-        """Slot engram_publish, main stream at the start of layer ``i``: a later Engram
-        layer's columns start on the side stream; at an Engram layer its rows are
-        collected (the last one also joins the side stream)."""
+    def start_late_project(self, i: int) -> None:
+        """Slot engram_publish, main stream at the start of layer ``i``: start any
+        later Engram layer's WKV columns scheduled for ``i`` on the side stream."""
         main = torch.cuda.current_stream()
         for layer_id, at in self.project_at.items():
             if at == i:
                 self.stream.wait_stream(main)
                 with torch.cuda.stream(self.stream):
                     self._project(layer_id)
+
+    def join_published(self, i: int) -> None:
+        """Slot engram_publish: join layer ``i``'s side-stream publish event on the
+        main stream and release side-stream buffers at the last Engram layer."""
+        torch.cuda.current_stream().wait_event(self.published[i])
+        if i == self.last_layer:
+            # every side-stream read of these is now ordered before main
+            self._emb = None
+            self._columns.clear()
+
+    def at_layer(self, i: int) -> None:
+        """Slot engram_publish, main stream at the start of layer ``i``: a later Engram
+        layer's columns start on the side stream; at an Engram layer its rows are
+        collected (the last one also joins the side stream)."""
+        self.start_late_project(i)
         if i in self.layers:
-            main.wait_event(self.published[i])
+            self.join_published(i)
             self.exchange.collect(i, self._rows_of(i, self.rows))
-            if i == self.last_layer:
-                # every side-stream read of these is now ordered before main
-                self._emb = None
-                self._columns.clear()
+
+    def collect_gate_combine_norm_mxfp8(
+        self,
+        layer_id: int,
+        x: torch.Tensor,
+        pre: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Slot engram_gate_fuse: collect ``layer_id``'s WKV rows, apply the Engram
+        gate, combine with ``pre``, and run RMSNorm + MXFP8 in one PDL launch."""
+        e = self.layers[layer_id].engram
+        return self.exchange.collect_gate_combine_norm_mxfp8(
+            layer_id,
+            x,
+            pre,
+            e.q_weight,
+            e.k_weight,
+            norm_weight,
+            gate_eps=e.eps,
+            clamp_value=e.clamp_value,
+            norm_eps=norm_eps,
+        )
 
     def gather(self) -> None:
         """Main stream at ``gather_at``: the zero-padded quarters summed into every
@@ -350,6 +470,9 @@ class EngramPrefetch:
         self.parts.view(torch.uint8).fill_(byte)
         if self.exchange is not None:
             self.rows_out.view(torch.uint8).fill_(byte)
+        for layer in self.layers.values():
+            if layer._out is not None:
+                layer._out.view(torch.uint8).fill_(byte)
 
     def run(self, hash_ids: torch.Tensor) -> dict:
         """A whole step's prefetch in layer order (build's check, tests): every Engram
@@ -388,12 +511,35 @@ def _hash_ids(w: int, cols: int, ranges: list) -> torch.Tensor:
     return out
 
 
-def build(model, ctx, group, publish: bool = False):
+def _supports_wkv_ll(engrams: dict) -> bool:
+    """Whether slot engram_wkv_ll can serve these Engram WKV weights."""
+    from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+
+    return (
+        MAX_ROWS <= mxfp8_ll.MAX_ROWS
+        and mxfp8_ll.supported()
+        and all(
+            e.wkv.weight.size(1) % 128 == 0 and e.wkv.weight.is_contiguous()
+            for e in engrams.values()
+        )
+    )
+
+
+def build(
+    model,
+    ctx,
+    group,
+    publish: bool = False,
+    wkv_ll: bool = False,
+    fused_gate: bool = False,
+):
     """The Engram prefetch, or None, and the reason it is off (``publish``: slot
-    engram_publish, the mailbox exchange). Build runs it at every
-    width it takes, with its buffers poisoned (0xFF: a NaN in BF16), and compares each
-    layer's rows with SGLang's inline lookup + WKV bit for bit (which also compiles its
-    GEMMs before capture)."""
+    engram_publish, the mailbox exchange; ``wkv_ll``: slot engram_wkv_ll, the
+    low-latency MXFP8 GEMM with PDL activation quant; ``fused_gate``: slot
+    engram_gate_fuse, fusing mailbox collect + Engram gate + mHC combine-norm-MXFP8).
+    Build runs it at every width it takes, with its buffers poisoned (0xFF: a NaN in
+    BF16), and compares each layer's rows with SGLang's inline lookup + WKV bit for bit
+    (which also compiles its GEMMs before capture)."""
     m = model.model
     engrams = {
         i: m.layers[i].engram
@@ -416,6 +562,7 @@ def build(model, ctx, group, publish: bool = False):
     error = _any_error(group, next((r for r in reasons if r), ""))
     if error:
         return None, error
+    use_wkv_ll = bool(wkv_ll) and _supports_wkv_ll(engrams)
     # the same hash ids on every rank, inside every rank's own rows of each table
     # (SGLang shards the rows on hash-column boundaries, so the ranges differ)
     ranges = [None] * group.world_size
@@ -429,7 +576,7 @@ def build(model, ctx, group, publish: bool = False):
     )
     # rank-local setup only: a failure here is gathered before any collective runs
     try:
-        prefetch = EngramPrefetch(engrams, group, first_layer)
+        prefetch = EngramPrefetch(engrams, group, first_layer, wkv_ll=use_wkv_ll)
         device = prefetch.looked.device
         ids = {w: _hash_ids(w, prefetch.hash_cols, ranges).to(device) for w in widths}
         error = ""
@@ -440,7 +587,14 @@ def build(model, ctx, group, publish: bool = False):
         return None, error
     if publish:
         # collective (the mailboxes' rendezvous): every rank reaches it or none does
-        prefetch = EngramPrefetch(engrams, group, first_layer, ctx.deadline_s)
+        prefetch = EngramPrefetch(
+            engrams,
+            group,
+            first_layer,
+            ctx.deadline_s,
+            wkv_ll=use_wkv_ll,
+            fused_gate=fused_gate,
+        )
     # every collective below runs on the main stream, in the same order on every
     # rank; a mismatch is recorded, not raised, so no rank leaves them early
     mismatch = ""

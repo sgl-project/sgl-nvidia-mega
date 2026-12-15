@@ -79,6 +79,16 @@ __device__ __forceinline__ uint64_t EvictFirstPolicy() {
   return policy;
 }
 
+// Streaming 32-byte weight load covering both k-block fragment halves of a lane's span.
+__device__ __forceinline__ void LoadWeight32(uint8_t const* address, uint4& lo, uint4& hi) {
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v8.u32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+      : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+        "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+      : "l"(address), "l"(EvictFirstPolicy()));
+}
+
 // Streaming 16-byte weight load: bypass L1 allocation, ask L2 to fetch the
 // surrounding 256 bytes, which the next unrolled span of the same warp reads, and
 // mark the lines first to be evicted.
@@ -293,8 +303,7 @@ __device__ __forceinline__ void LoadWarpWeights(WarpWeights<kSpans>& w,
 #pragma unroll
   for (int i = 0; i < kSpans; ++i) {
     if (i < warp_spans) {
-      w.low[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024);
-      w.high[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024 + 16);
+      d41::LoadWeight32(tile_weight + static_cast<int64_t>(i) * 1024, w.low[i], w.high[i]);
       w.block_scales[i] = *reinterpret_cast<const uint16_t*>(tile_scales + 2 * i);
     }
   }
@@ -527,17 +536,28 @@ __device__ __forceinline__ void PushSumStoreB(Shared& smem, uint64_t* inbox,
   }
   WaitInboxB(inbox);
   const float* const slots = &smem.cta_partial[0][0];
+  int32_t const lane = static_cast<int32_t>(threadIdx.x) & 31;
   for (int local = static_cast<int>(threadIdx.x); local < share; local += kThreads) {
     const int output = owner * share + local;
     const int query = output / kCtaRows;
     const int row = output % kCtaRows;
+    float sum = 0.0F;
     if (query < rows) {
-      float sum = 0.0F;
 #pragma unroll
       for (int source = 0; source < kMaxClusterRanks; ++source) {
         if (source < sources) sum += slots[source * share + local];
       }
-      y[static_cast<int64_t>(query) * y_stride + row_base + row] = __float2bfloat16_rn(sum);
+    }
+    uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16_rn(sum));
+    uint32_t const word = bits | (__shfl_down_sync(0xffffffffU, bits, 1) << 16);
+    uint4 pack;
+    pack.x = word;
+    pack.y = __shfl_down_sync(0xffffffffU, word, 2);
+    pack.z = __shfl_down_sync(0xffffffffU, word, 4);
+    pack.w = __shfl_down_sync(0xffffffffU, word, 6);
+    if ((lane & 7) == 0 && query < rows) {
+      *reinterpret_cast<uint4*>(y + static_cast<int64_t>(query) * y_stride + row_base + row) =
+          pack;
     }
   }
 }
@@ -704,8 +724,7 @@ __device__ __forceinline__ void LoadTileWeights(WarpWeights<kSpans>& w,
 #pragma unroll
   for (int i = 0; i < kSpans; ++i) {
     if (i < warp_spans) {
-      w.low[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024);
-      w.high[i] = d41::LoadWeight16(tile_weight + static_cast<int64_t>(i) * 1024 + 16);
+      d41::LoadWeight32(tile_weight + static_cast<int64_t>(i) * 1024, w.low[i], w.high[i]);
       w.block_scales[i] = *reinterpret_cast<const uint16_t*>(tile_scales + 2 * i);
     }
   }
@@ -910,17 +929,32 @@ __device__ __forceinline__ void QClusterProjection(const __nv_bfloat16* qkv,
     // in clusters of 4, when row + 4 is active). The fit build's warps 8 and 9 add none, so
     // threads 0-255 keep that order.
     float squares[kRowSlots] = {};
-    if (!fit_warp) {
+    if constexpr (kRowSlots == 1) {
+      if (active) {
+        float s0 = 0.0F;
 #pragma unroll
-      for (int index = threadIdx.x; index < kQLora; index += kThreads) {
-        const float value = d41attn::Bf16ToFloat(source[index]);
-        squares[0] = __fadd_rn(squares[0], __fmul_rn(value, value));
-        if constexpr (kRowSlots == 2) {
-          if (row + kRowStride < rows) {  // uniform over the CTA
-            const float other = d41attn::Bf16ToFloat(
-                source[static_cast<int64_t>(kRowStride) * qkv_stride + index]);
-            squares[1] = __fadd_rn(squares[1], __fmul_rn(other, other));
+        for (int32_t block = 0; block < 2; ++block) {
+          uint32_t const ws[4] = {raw[block].x, raw[block].y, raw[block].z, raw[block].w};
+#pragma unroll
+          for (int32_t j = 0; j < 4; ++j) {
+            __nv_bfloat162 const pair = *reinterpret_cast<__nv_bfloat162 const*>(&ws[j]);
+            float const v0 = __low2float(pair);
+            float const v1 = __high2float(pair);
+            s0 = __fmaf_rn(v0, v0, s0);
+            s0 = __fmaf_rn(v1, v1, s0);
           }
+        }
+        squares[0] = s0;
+      }
+    } else if (!fit_warp) {
+#pragma unroll
+      for (int32_t index = static_cast<int32_t>(threadIdx.x); index < kQLora; index += kThreads) {
+        float const value = d41attn::Bf16ToFloat(source[index]);
+        squares[0] = __fadd_rn(squares[0], __fmul_rn(value, value));
+        if (row + kRowStride < rows) {  // uniform over the CTA
+          float const other = d41attn::Bf16ToFloat(
+              source[static_cast<int64_t>(kRowStride) * qkv_stride + index]);
+          squares[1] = __fadd_rn(squares[1], __fmul_rn(other, other));
         }
       }
     }
@@ -988,9 +1022,10 @@ __device__ __forceinline__ void QClusterProjection(const __nv_bfloat16* qkv,
         const int exponent = (sub & 1) != 0 ? exponents[1] : exponents[0];
         const uint32_t scale_bits = static_cast<uint32_t>(exponent + 127) << 23;
 #pragma unroll
-        for (int target = 0; target < kClusterTiles; ++target) {
-          const uint32_t rank = static_cast<uint32_t>(half + kQSplits * target);
-          const uint32_t barrier = MapShared(received, rank);
+        for (int32_t i = 0; i < kClusterTiles; ++i) {
+          int32_t const target = (tile + i) % kClusterTiles;
+          uint32_t const rank = static_cast<uint32_t>(half + kQSplits * target);
+          uint32_t const barrier = MapShared(received, rank);
           StoreAsync16(MapShared(fragment, rank), pack, barrier);
           if (sub < 2) StoreAsync4(MapShared(scale_slot, rank), scale_bits, barrier);
         }
@@ -998,13 +1033,13 @@ __device__ __forceinline__ void QClusterProjection(const __nv_bfloat16* qkv,
     }
   }
   WaitReceived(received);
-#if Q_EARLY_TRIGGER
+#if Q_EARLY_TRIGGER == 1
   // The early-trigger build: before the MMAs.
   d41::LaunchDependents();
 #endif
   float acc[1][4];
   if (!fit_warp || carries) WarpMmaB<1>(smem, w, local_first, kWarpSpans, acc);
-#if !Q_EARLY_TRIGGER
+#if Q_EARLY_TRIGGER == 0
   // After the MMAs.
   d41::LaunchDependents();
 #endif

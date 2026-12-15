@@ -98,6 +98,7 @@ SGLANG_READS = {
     "srt/layers/quantization/minimax_m3_nvfp4.py": (
         "MiniMaxM3Nvfp4MoE",
         "use_marlin",
+        "use_flashinfer_cutedsl",
         "use_flashinfer_trtllm",
         "use_mega_moe_prefill",
         "requantizes_experts",
@@ -236,9 +237,7 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.run_moe_core": "7791bbcf5a6441c8",
     "srt/layers/quantization/compressed_tensors/compressed_tensors.py:"
     "CompressedTensorsFusedMoEMethod.apply": "0e18826e48132ded",
-    "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": (
-        "022f63bb0f5b24b8"
-    ),
+    "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": "c9bcbcf7557d0b41",
     # sgl-project/sglang#47588 passes a permute platform that only the SAIL backend sets.
     "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": (
         "23230fc181ea929e",
@@ -247,12 +246,10 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
-    # path too; the routed-top-k path the slot follows already passed it
+    # path too; the routed-top-k path already passed it. The slot uses per-token
+    # scales, so it cannot take the per-tensor Nvfp4RoutedInputPreQuant branch.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "0dfa54f6aadafdb9",
-        "96b22ce858ed7e46",
-    ),
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "014b6007acbdd223",
 }
 
 logger = logging.getLogger(__name__)
@@ -852,16 +849,18 @@ def layer_reasons(layer) -> list[str]:
         ]
     reasons += _overridden(scheme, MiniMaxM3Nvfp4MoE, ("apply_weights",))
     if (
-        getattr(scheme, "requantizes_experts", False)
+        scheme.requantizes_experts
         or scheme.use_marlin
+        or scheme.use_flashinfer_cutedsl
         or not scheme.use_flashinfer_trtllm
         or scheme.use_mega_moe_prefill
     ):
         reasons.append(
             "the NVFP4 experts do not run on the TRT-LLM routed runner alone "
             f"(use_flashinfer_trtllm {scheme.use_flashinfer_trtllm}, marlin "
-            f"{scheme.use_marlin}, MegaMoE prefill {scheme.use_mega_moe_prefill}, "
-            f"requantized {getattr(scheme, 'requantizes_experts', False)})"
+            f"{scheme.use_marlin}, CuteDSL {scheme.use_flashinfer_cutedsl}, "
+            f"MegaMoE prefill {scheme.use_mega_moe_prefill}, "
+            f"requantized {scheme.requantizes_experts})"
         )
     runner = getattr(scheme, "runner", None)
     if not isinstance(runner, MoeRunner):

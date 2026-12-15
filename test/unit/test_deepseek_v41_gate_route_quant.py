@@ -34,9 +34,12 @@ def test_the_slot_needs_gate_route(monkeypatch):
 
 
 def test_built_only_with_the_quant_kernel():
-    def bound(kernel, router=None):
+    def bound(kernel, router=None, router_2stage_spec=None):
         gemm = SimpleNamespace(
-            gate_route_kernel=object(), gemm2_pipe=None, gate_route_quant_kernel=kernel
+            gate_route_kernel=object(),
+            gemm2_pipe=None,
+            gate_route_quant_kernel=kernel,
+            router_2stage_spec=router_2stage_spec,
         )
         slot = SimpleNamespace(gemm=gemm, shared=None, gate=True, router=router)
         return {
@@ -53,6 +56,56 @@ def test_built_only_with_the_quant_kernel():
     # slot gate_route_early: built where a layer's early router built
     assert not runtime.built_slots({}, bound(object()), facts)["gate_route_early"]
     assert runtime.built_slots({}, bound(object(), object()), facts)["gate_route_early"]
+    # slot router_2stage_quant: built where a layer's 2-stage router built
+    assert not runtime.built_slots({}, bound(object(), object()), facts)[
+        "router_2stage_quant"
+    ]
+    assert runtime.built_slots({}, bound(object(), object(), object()), facts)[
+        "router_2stage_quant"
+    ]
+
+
+def test_router_2stage_quant_runs_by_default_and_needs_early_and_quant(monkeypatch):
+    assert "router_2stage_quant" in runtime.DEFAULT_ON_SLOTS
+    assert "router_2stage_quant" in runtime.SHIPPED_SLOTS
+    assert "router_2stage_quant" not in runtime.OPT_IN_SLOTS
+    monkeypatch.setattr(
+        runtime,
+        "SLOTS",
+        frozenset(
+            {"moe", "gate", "gate_route", "gate_route_quant", "router_2stage_quant"}
+        ),
+    )
+    assert any(
+        "'router_2stage_quant' needs slot 'gate_route_early'" in r
+        for r in runtime.slot_reasons()
+    )
+    monkeypatch.setattr(
+        runtime,
+        "SLOTS",
+        frozenset(
+            {"moe", "gate", "gate_route", "gate_route_early", "router_2stage_quant"}
+        ),
+    )
+    assert any(
+        "'router_2stage_quant' needs slot 'gate_route_quant'" in r
+        for r in runtime.slot_reasons()
+    )
+    monkeypatch.setattr(
+        runtime,
+        "SLOTS",
+        frozenset(
+            {
+                "moe",
+                "gate",
+                "gate_route",
+                "gate_route_quant",
+                "gate_route_early",
+                "router_2stage_quant",
+            }
+        ),
+    )
+    assert not any("router_2stage_quant" in r for r in runtime.slot_reasons())
 
 
 def test_gate_route_early_runs_by_default_and_needs_gate_route(monkeypatch):

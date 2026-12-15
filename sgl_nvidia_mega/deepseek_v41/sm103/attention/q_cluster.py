@@ -140,8 +140,21 @@ def pack(weight: torch.Tensor, swizzled_scales: torch.Tensor) -> PackedWeight:
     return PackedWeight(pack_fp8_weight(weight), scales)
 
 
-def fits(n: int) -> bool:
-    return n == FIT_N
+@cache
+def _device_sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def fits(n: int, device_index: int | None = None) -> bool:
+    if n != FIT_N:
+        return False
+    if not torch.cuda.is_available():
+        return True
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    # On >=152-SM GPUs (GB300), all 16 clusters of 8 CTAs (128 CTAs) fit in one wave
+    # without the fit entry's 2 extra warps (256 threads, 3 CTAs/SM vs 320, 2 CTAs/SM).
+    return _device_sm_count(device_index) < 152
 
 
 @cache
@@ -157,14 +170,13 @@ def load_kernel(device_index: int, fit: bool, early_trigger: bool) -> _Kernel:
             NVRTC_OPTIONS + (f"-DQ_EARLY_TRIGGER={int(early_trigger)}",),
         )
         symbol = "dsv41_q_cluster8_fit" if fit else "dsv41_q_cluster8"
-        threads = FIT_THREADS if fit else THREADS
-        return _load(cubin, symbol, (threads, 1, 1), 0)
+        return _load(cubin, symbol, (FIT_THREADS if fit else THREADS, 1, 1), 0)
 
 
 def precompile(n: int, *, device_index: int | None = None, early_trigger: bool = True):
     if device_index is None:
         device_index = torch.cuda.current_device()
-    load_kernel(device_index, fits(n), early_trigger)
+    load_kernel(device_index, fits(n, device_index), early_trigger)
 
 
 def q_cluster(
@@ -201,12 +213,11 @@ def q_cluster(
         raise ValueError(f"q_norm must be a contiguous bf16 [{K}]")
     if out is None:
         out = torch.empty(rows, n, dtype=torch.bfloat16, device=q_lora.device)
-    fit = fits(n)
+    fit = fits(n, q_lora.device.index)
     kernel = load_kernel(q_lora.device.index, fit, early_trigger)
-    grid = (SPLITS, FIT_TILES if fit else n // TILE_N, 1)
     _launch(
         kernel,
-        grid,
+        (SPLITS, FIT_TILES if fit else n // TILE_N, 1),
         [
             _pointer(q_lora),
             _pointer(q_norm),

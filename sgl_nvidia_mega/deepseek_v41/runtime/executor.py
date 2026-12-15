@@ -32,11 +32,7 @@ import os
 
 import torch
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import Step
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import Step
-
+from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.deepseek_v41 import attention, boundary, engram, logits, moe
 from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, bench, embedding, prologue
 from sgl_nvidia_mega.deepseek_v41.runtime.state import StepState
@@ -114,6 +110,8 @@ class MegakernelDecode:
     begin_draft_round = None
     graph_variants = None
     speculative_runtime_hooks = None
+    supports_dspark_projection = True
+    dspark_before_logits = None
 
     def __init__(
         self,
@@ -190,6 +188,10 @@ class MegakernelDecode:
             with get_attn_tp_context().maybe_input_scattered(forward_batch):
                 hidden, pre_hc_head = self._model_forward(st, input_embeds)
             aux = st.aux if lm.capture_aux_hidden_states else None
+            if self.dspark_before_logits is not None:
+                self.dspark_before_logits(
+                    None, (input_ids, hidden, None, forward_batch, aux), {}
+                )
             return logits.logits(st, hidden, pre_hc_head, aux)
 
     def _model_forward(self, st, input_embeds):
@@ -214,10 +216,12 @@ class MegakernelDecode:
                     delattr(st.fb, attr)
             residual, pre = self._layers(st, x)
             collapsed = boundary.final_collapse(st)
+            final_normed = boundary.final_normed(st)
         finally:
+            engram.finish(st)
             boundary.clear(st)
         if collapsed is not None:
-            return boundary.head(st, residual, collapsed)
+            return boundary.head(st, residual, collapsed, normed=final_normed)
         return logits.head(st, residual, pre)
 
     def _layers(self, st, x):
@@ -234,7 +238,7 @@ class MegakernelDecode:
         for i in range(m.start_layer, m.end_layer):
             layer = m.layers[i]
             st.layer_id = i
-            engram.before_layer(i, st)
+            engram.before_layer(i, st, layer)
             if layer.engram is not None or i in capture:
                 boundary.materialize(layer, st)
             if layer.engram is not None:
@@ -248,9 +252,10 @@ class MegakernelDecode:
                 a_in = boundary.pre(layer, "attn", st, aux)
                 part = attention.step(layer, a_in, st)
                 m_in = boundary.post(layer, "attn", part, st)
-                engram.before_moe(i, st)
+                engram.before_moe(i, st, layer)
                 out = moe.step(layer, m_in, st)
                 boundary.post(layer, "ffn", out, st)
+        engram.finish(st)
         return boundary.final(st)
 
     def _with_parity(

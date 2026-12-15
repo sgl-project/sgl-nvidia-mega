@@ -8,7 +8,7 @@
 # (fused_qk_gemma_rmsnorm_rope_gate), python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 # (QSAIndexer._forward_impl's prefill branch and select_prefill_tokens) and
 # python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
-# (QwenSparseAttnBackend.forward_extend and capture_mtp_sparse_indices), routed as the
+# (QwenSparseAttnBackend._forward_extend and capture_mtp_sparse_indices), routed as the
 # source routes them (union prefill and its output alias, row pack, host lengths, scale
 # fold, row-tiled QK norm + RoPE + gate), and the plugin's fast prefill selection and
 # TMA packed prefill.
@@ -213,7 +213,10 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "23e32ac97559d59a",
+    # sgl-project/sglang#55684 rounds a Qwen4 checkpoint's K/V through FP4 (kv_fp4_quant),
+    # which build refuses for slot qsa_prefill (runtime._kv_fp4_reason), and gives the
+    # output gate to forward_extend, which applies it as finish does
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "5affa87b7aae2d28",
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
     "kernels/ops/attention/fused_qk_rmsnorm_rope_gate.py:fused_qk_gemma_rmsnorm_rope_gate": (
@@ -228,7 +231,13 @@ SGLANG_MIRRORS = {
         "5973e131d911edc8",
         "b277c982a10a5b4a",
     ),
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "7573fd747d4d3016",
+    # sgl-project/sglang#55684 moved the body to _forward_extend; forward_extend applies
+    # the output gate after it, as finish does
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "bd9d5d1388ad3003",
+    # sgl-project/sglang#56491's in-place paged prefill for a saved KV has the same output;
+    # this prefill keeps its own packed path. sglang#55684's branches read an FP4 KV pool,
+    # which config_reasons refuses.
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "bf4fdff6cece57fb",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",
         "1fce533c92103213",

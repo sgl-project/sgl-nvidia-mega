@@ -310,7 +310,12 @@ class HostIndexTopk(unittest.TestCase):
         ]
         self.assertEqual(len(scalars), 1)
         self.assertEqual(ast.unparse(scalars[0].elts[7]), "float(indexer.index_topk)")
-        self.assertIn("index_topk=int(sc[7])", (K31 / "verify_weights.py").read_text())
+        reads = [
+            ast.unparse(k.value)
+            for k in ast.walk(ast.parse((K31 / "verify_weights.py").read_text()))
+            if isinstance(k, ast.keyword) and k.arg == "index_topk"
+        ]
+        self.assertEqual(reads, ["int(sc[7])"])
 
 
 def owner_row(slot, size, rank):

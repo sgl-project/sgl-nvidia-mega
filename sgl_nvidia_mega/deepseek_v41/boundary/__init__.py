@@ -30,6 +30,7 @@ SGLANG_READS = {
         "end_layer",
         "attn_hc",
         "ffn_hc",
+        "norm",
     ),
     "srt/models/deepseek_v4_mhc.py": ("materialized", "residual", "pre"),
     "srt/runtime_context.py": (
@@ -95,7 +96,6 @@ def build(model, ctx, group) -> Boundaries:
             hop_b_quad_trigger="hop_b_quad_trigger" in runtime.SLOTS,
             mbarrier_exchange="hop_mbar" in runtime.SLOTS,
             final_collapse="hop_final_collapse" in runtime.SLOTS,
-            tp8_cluster_tuning="hop_tp8_cluster" in runtime.SLOTS,
             wo_b_split="wo_b_publish_split" in runtime.SLOTS
             and _wo_b_split_default_takes(m, runtime),
         )
@@ -115,6 +115,7 @@ def build(model, ctx, group) -> Boundaries:
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
         final_collapse="hop_final_collapse" in runtime.SLOTS,
+        head_norm=m.norm,
     )
 
 
@@ -184,6 +185,30 @@ def set_residual(st, residual) -> None:
     st.state = bs.hc
 
 
+def set_residual_quantized(st, residual, normed, q, sf) -> None:
+    """Replace the streams and stash the fused attention input (slot engram_gate_fuse)."""
+    bs = _state(st)
+    st.bound["boundary"].with_residual_quantized(bs, residual, normed, q, sf)
+    st.state = bs.hc
+
+
+def engram_input_norm(layer, st):
+    """(weight, eps) of ``layer``'s attention input norm for slot engram_gate_fuse, or None."""
+    return st.bound["boundary"].engram_input_norm(layer)
+
+
+def uses_private_hop(layer, kind: str, rows: int, st) -> bool:
+    """Whether ``layer``'s ``kind`` post uses a private hop buffer (no TP all-reduce)."""
+    b = st.bound.get("boundary")
+    return b is not None and b.uses_private_hop(layer, kind, rows)
+
+
+def open_stats_stream(st):
+    """The stats stream of the currently open sublayer, or None."""
+    opened = _state(st).open
+    return None if opened is None else opened.stats_stream
+
+
 def pre(layer, sublayer: str, st, aux=None, need_input: bool = True):
     """The input of ``layer``'s ``sublayer`` ("attn"); sets ``st.x_quant``. With
     ``aux``, appends the streams' mean (a DSpark capture layer). Without ``need_input``,
@@ -231,15 +256,21 @@ def final(st):
 
 
 def final_collapse(st):
-    """The head's mHC collapse the last layer's hop B wrote (slot hop_final_collapse),
-    or None: the head then combines the final streams itself."""
+    """The head's mHC collapse (or folded final RMSNorm) the last layer's hop B wrote
+    (slot hop_final_collapse), or None: the head then combines the final streams itself."""
     return _state(st).final_collapse
 
 
-def head(st, residual, collapsed):
-    """``logits.head`` on the collapse hop B wrote: (hidden, pre_hc_head), SGLang's
-    final RMSNorm on the same BF16 rows its mhc_combine would give."""
-    return st.model.norm(collapsed), residual.flatten(1)
+def final_normed(st) -> bool:
+    """Whether ``final_collapse(st)`` already folded the model's final RMSNorm."""
+    return _state(st).final_normed
+
+
+def head(st, residual, collapsed, *, normed: bool = False):
+    """``logits.head`` on the collapse hop B wrote: (hidden, pre_hc_head). When
+    ``normed``, the last layer's hop B already folded ``st.model.norm``."""
+    hidden = collapsed if normed else st.model.norm(collapsed)
+    return hidden, residual.flatten(1)
 
 
 def clear(st) -> None:

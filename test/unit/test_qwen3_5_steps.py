@@ -11,11 +11,10 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
 from sglang.srt.models import qwen2_moe, qwen3_5
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega._sglang_spec import Step, load_spec
 from sgl_nvidia_mega.qwen3_5 import (
     attention,
     gdn,
@@ -57,6 +56,9 @@ class _CudaMeta:
         return SimpleNamespace(
             is_contiguous=lambda: self.transpose_contiguous,
         )
+
+
+registry = load_spec()
 
 
 @pytest.fixture(autouse=True)
@@ -1066,6 +1068,71 @@ def test_the_route_slot_is_not_built_for_a_layer_it_cannot_serve(monkeypatch, ca
     assert "none (stock)" in built.summary()
     assert "requested slots ['route'] use stock" in caplog.text
     assert want in caplog.text
+
+
+def test_gdn_verify_refuses_an_out_projection_with_a_dynamic_gemm_backend():
+    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
+
+    from sgl_nvidia_mega.qwen3_5.gdn import verify
+
+    method = object.__new__(ModelOptFp8LinearMethod)
+    method.use_marlin = method.use_sm120_fp8 = False
+    method.should_use_torch_scaled_mm = lambda: True
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(head_k_dim=128, head_v_dim=128),
+        norm=SimpleNamespace(group_size=None, norm_before_gate=True),
+        out_proj=SimpleNamespace(quant_method=method, use_flashinfer_bmm=True),
+    )
+
+    assert "FlashInfer's BMM" in verify.unsupported(layer)
+
+
+@pytest.mark.parametrize("hoist", [False, True])
+def test_compiled_gdn_conv_launches_on_dense_storage(monkeypatch, hoist):
+    from sglang.kernels.jit import utils as jit_utils
+    from sglang.kernels.ops.mamba import causal_conv1d_triton as stock
+
+    from sgl_nvidia_mega.qwen3_5.gdn import conv
+
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append(args)
+
+    kernel = Kernel()
+    monkeypatch.setattr(jit_utils, "is_arch_support_pdl", lambda: False)
+    monkeypatch.setattr(stock, "_causal_conv1d_update_kernel", kernel)
+    monkeypatch.setattr(conv, "_HOISTED", [kernel])
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    tokens = torch.arange(112).reshape(2, 7, 8)[..., ::2]
+    state = torch.empty(2, 3, 4)
+    windows = torch.empty(2, 7, 3, 4)
+    indices = torch.arange(2)
+    output = conv.conv_update(
+        tokens.transpose(-1, -2),
+        state.transpose(-1, -2),
+        torch.empty(4, 4),
+        None,
+        None,
+        indices,
+        windows.transpose(-1, -2),
+        indices,
+        token_major_out=True,
+        hoist=hoist,
+    )
+
+    (launch,) = launches
+    assert launch[0].is_contiguous()
+    torch.testing.assert_close(launch[0], tokens)
+    assert launch[3].data_ptr() == state.data_ptr()
+    assert launch[3].is_contiguous()
+    launched_windows = launch[5 if hoist else 7]
+    launched_output = launch[7 if hoist else 12]
+    assert launched_windows.data_ptr() == windows.data_ptr()
+    assert launched_windows.is_contiguous()
+    assert launched_output.data_ptr() == output.data_ptr()
+    assert launched_output.is_contiguous()
 
 
 def _gdn_build_model():
