@@ -26,12 +26,12 @@ NUMERICS_DEFAULT_ON = {
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
-    "attn_compressor_fast",
-    "engram_gate_fuse",
-    "draft_lm_head_bf16",
     "attn_qnorm_defer",
     "attn_wo_b_wide",
     "attn_e",
+    "attn_compressor_fast",
+    "engram_gate_fuse",
+    "draft_lm_head_bf16",
 }
 
 
@@ -61,8 +61,8 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "markov_tail",
         "draft_stage0_table",
         "engram_publish",
-        "engram_wkv_ll",
         "engram_tail",
+        "engram_wkv_ll",
         "gemm2_pipe",
         "attn_indexer_logits_q6",
         "gemm2_reg_pool",
@@ -117,7 +117,6 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
     """Listing the shipped slots without one is a valid request (how a user turns a
     default slot off), unless another listed slot needs it."""
     needed_by = {
-        "gate_route_early": {"router_2stage_quant"},
         "target_lm_head": {
             "target_lm_head_mxfp8",
             "target_lm_head_xload",
@@ -127,7 +126,7 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
         "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},
         "wo_a_g1": {"attn_core_lean", "attn_core_lean_window_split"},
         "attn_core_lean": {"attn_core_lean_window_split"},
-        "gate_route_early": {"draft_moe_front", "moe_front"},
+        "gate_route_early": {"draft_moe_front", "moe_front", "router_2stage_quant"},
     }
     rest = set(runtime.SHIPPED_SLOTS) - {slot} - needed_by.get(slot, set())
     monkeypatch.setattr(runtime, "SLOTS", frozenset(rest))

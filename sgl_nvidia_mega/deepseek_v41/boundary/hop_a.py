@@ -93,10 +93,6 @@ def build(
         logger.info("NVIDIA megakernel: slot hop_a_start_trigger declines (sm107 only)")
         hop_a_start_trigger = False
     seam = seam and arch.directory() == "sm107"
-    # hop_tp8_cluster is sm103's runner's: elsewhere it declines
-    if tp8_cluster_tuning and arch.directory() != "sm103":
-        logger.info("NVIDIA megakernel: slot hop_tp8_cluster declines (sm103 only)")
-        tp8_cluster_tuning = False
     Runner = arch.kernel_module("runner").Runner
     SplitPublisher = arch.kernel_module("runner").SplitPublisher
 

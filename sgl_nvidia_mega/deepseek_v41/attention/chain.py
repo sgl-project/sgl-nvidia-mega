@@ -231,6 +231,20 @@ def core_lean_takes(rows: int, fb, view) -> bool:
     )
 
 
+def core_lean_skips_rope() -> bool:
+    """Slot attn_core_lean's fused wo_a after the core: sm103's kernel skips the RoPE
+    pass on the already inverse-roped output (``skip_rope``); sm107's has no such
+    variant and rotates by the core's identity (``core_lean.identity_rope``)."""
+    return arch.directory() == "sm103"
+
+
+def core_lean_wo_a_rope(rows: int, device) -> dict:
+    """``wo_a``'s RoPE keywords after slot attn_core_lean's core (core_lean_skips_rope)."""
+    if core_lean_skips_rope():
+        return {"skip_rope": True}
+    return {"rope": core_lean_kernel.identity_rope(rows, device)}
+
+
 # Slot attn_e (attnE): vLLM's SparseMlaDecodeCute (sm107/attention/vllm_sparse_mla) on
 # the build's uniform-E4M3 shadow of the V4 KV pools (attention/attnE.py), on attention
 # TP4's 16 heads of a ratio-1/2 layer, at attnE.MIN_ROWS-MAX_ROWS rows; its declines by
@@ -772,14 +786,14 @@ class ChainOps:
         # slot attn_compressor_priority: the high-priority stream the low-ratio prepare
         # runs this layer's compressor on (set by the attention build), else None
         self.compressor_stream = None
-        # slot attn_compressor_fast: fast low-ratio compressor + fused index-K cache
-        # writer (set by the attention build), else None
-        self.compressor = None
         # KV_STORE_EARLY_TRIGGER: at 1-8 rows where QKV_NORM_STORE does not run, this
         # step's window KV rows are stored by QKV_NORM_STORE's KV programs alone, which
         # release their dependents at entry (bitwise SGLang's store; ``store_kv``)
         self.kv_store = kv_store and kv_store_applies(attn)
         self.kv_to_cache = self.store_kv if self.kv_store else ops.kv_to_cache
+        # slot attn_compressor_fast: fast low-ratio compressor + fused index-K cache
+        # writer (set by the attention build), else None
+        self.compressor = None
 
     def index_q_input(self, attn, q_lora, q_for_wqb):
         """The indexer wq_b's input: at 1-8 rows the chain's 128x4 MXFP8 q_lora rows,
@@ -1201,7 +1215,8 @@ def wo_a(
         early_trigger=True,
         row_tile_scales=row_tiles,
         fp8=fp8_weight,
-        skip_rope=skip_rope,
+        # sm103 only (core_lean_skips_rope)
+        **({"skip_rope": True} if skip_rope else {}),
     )
     if row_tiles:
         return mxfp8_ll.RowTileMxfp8(codes, scales)
@@ -1322,9 +1337,12 @@ def precompile(
             wo_a_kernel.precompile(
                 min(max(rows), WO_A_MAX_ROWS), groups=groups, fp8=fp8
             )
-            if core_lean_on and lean_rows:
+            if core_lean_on and lean_rows and core_lean_skips_rope():
                 wo_a_kernel.precompile(
-                    max(lean_rows), groups=groups, fp8=fp8, skip_rope=True
+                    max(lean_rows),
+                    groups=groups,
+                    fp8=fp8,
+                    **({"skip_rope": True} if core_lean_skips_rope() else {}),
                 )
             # hop A's publishing wo_b past 8 rows reads row-tile scales
             tiled = [

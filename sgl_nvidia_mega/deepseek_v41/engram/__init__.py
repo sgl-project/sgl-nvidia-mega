@@ -28,7 +28,7 @@ from typing import NamedTuple
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41 import boundary
+from sgl_nvidia_mega.deepseek_v41 import arch, boundary
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -73,8 +73,9 @@ def build(model, ctx, group):
         # a default start takes engram_split_wkv at attention TP8 only
         # (RUBIN_ATTN_TP8_SLOTS), and engram_tail with it
         split_wkv = runtime.default_takes("engram_split_wkv", heads)
-        wkv_ll = "engram_wkv_ll" in runtime.SLOTS
-        fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS
+        # engram_wkv_ll / engram_gate_fuse: sm103's (SLOT_ARCHES)
+        wkv_ll = runtime.takes("engram_wkv_ll")
+        fused_gate = publish and runtime.takes("engram_gate_fuse")
         built, why = prefetch.build(
             model,
             ctx,
@@ -225,6 +226,7 @@ def before_moe(i: int, st, layer=None) -> None:
                 return
             on_side = (
                 layer is not None
+                and _reduces_on_side()
                 and getattr(prefetch, "exchange", None) is not None
                 and _layer_moe_private_hop(layer, st, prefetch.rows)
             )
@@ -261,16 +263,25 @@ def _tail(i: int, st):
 _served: set = set()
 
 
+def _reduces_on_side() -> bool:
+    """The Engram lookup reduce on the side stream where the layer's posts run on
+    private hops (``before_layer`` / ``before_moe``): sm103's schedule. sm107 keeps the
+    reduce on the main stream at ``reduce_at``, the schedule it was measured with."""
+    return arch.directory() == "sm103"
+
+
 def before_layer(i: int, st, layer=None) -> None:
     """Layer ``i`` before its Engram: the prefetch's WKV gather (with slot
     engram_publish: a later layer's WKV columns, and an Engram layer's collect, which
     slot engram_tail leaves to the tail and slot engram_gate_fuse to its fused kernel,
-    after the late projection it starts here); the lookup reduce on the side stream at
-    ``reduce_at`` when the layer runs on private hops."""
+    after the late projection it starts here); on sm103 (``_reduces_on_side``), the
+    lookup reduce on the side stream at ``reduce_at`` when the layer runs on private
+    hops."""
     if st.slots.engram_prefetch and st.hash_ids is not None:
         prefetch = st.bound["engram"].prefetch
         if (
             layer is not None
+            and _reduces_on_side()
             and i == getattr(prefetch, "reduce_at", None)
             and getattr(prefetch, "exchange", None) is not None
             and _layer_attn_private_hop(layer, st, prefetch.rows)

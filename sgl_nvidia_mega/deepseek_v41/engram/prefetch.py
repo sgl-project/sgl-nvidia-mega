@@ -40,7 +40,11 @@ from __future__ import annotations
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41 import plan
+from sgl_nvidia_mega.deepseek_v41 import arch, plan
+
+# slot engram_wkv_ll's kernels (sm103: runtime.SLOT_ARCHES)
+mxfp8_ll = arch.kernels("mxfp8_ll")
+q_norm_quant = arch.kernels("attention.q_norm_quant")
 
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
@@ -232,13 +236,8 @@ class _Layer:
         """This rank's columns of SGLang's ``wkv(emb)`` [rows, n / tp] (``whole``:
         [rows, n])."""
         if self.wkv_ll:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
-            from sgl_nvidia_mega.deepseek_v41.sm103.attention.q_norm_quant import (
-                mxfp8_row_tiles,
-            )
-
             x = emb.flatten(-2)
-            q, sf = mxfp8_row_tiles(x)
+            q, sf = q_norm_quant.mxfp8_row_tiles(x)
             return mxfp8_ll.linear(
                 q, sf, self.weight, self.scale, out=self._out[: x.size(0)]
             )
@@ -684,9 +683,7 @@ def _build_tail(prefetch, model, ids: dict, group):
 
 
 def _supports_wkv_ll(engrams: dict) -> bool:
-    """Whether slot engram_wkv_ll can serve these Engram WKV weights."""
-    from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
-
+    """Whether slot engram_wkv_ll (sm103) can serve these Engram WKV weights."""
     return (
         MAX_ROWS <= mxfp8_ll.MAX_ROWS
         and mxfp8_ll.supported()

@@ -45,8 +45,8 @@ DEFAULT_ON_SLOTS = (
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
-    "engram_wkv_ll",
     "engram_tail",
+    "engram_wkv_ll",
     "attn_indexer_logits_q6",
     "gemm2_k128_3cta",
     "gemm2_reg_pool",
@@ -106,9 +106,6 @@ DEFAULT_ON_SLOTS = (
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
-    "attn_compressor_fast",
-    "engram_gate_fuse",
-    "draft_lm_head_bf16",
     "attn_qnorm_defer",
     # attn_wo_b_wide: with attn, wo_b's TP-partial past 8 rows on the low-latency GEMM's
     # wide tile where the shape has a wide tactic, in place of SGLang's MXFP8 GEMM (the
@@ -119,6 +116,9 @@ DEFAULT_ON_SLOTS = (
     # uniform-E4M3 copy of the V4 KV rows the build keeps beside SGLang's pool
     # (attention/attnE.py; FP8 query and P: a numerics change)
     "attn_e",
+    "attn_compressor_fast",
+    "engram_gate_fuse",
+    "draft_lm_head_bf16",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -188,12 +188,22 @@ SM103_ONLY_SLOTS = frozenset(
     {
         # sm103 moe.routed_expert_gemm: RoutedExpertGemm(gemm2_k128=), gemm2_k128_applies
         "gemm2_k128_3cta",
-        # sm103 runner.build_hop(tp8_cluster_tuning=), AllReduceMHC(tp8_cluster_tuning=)
-        "hop_tp8_cluster",
         # sm103 mxfp8_ll.pad_weight_k_128, swiglu_mxfp8_buffers(q_stride=)
         "shared_down_ll",
         # sm103 attention.core_lean's window split
         "attn_core_lean_window_split",
+        # sm103 moe.router_mma's 2-stage router + quant + route (load_router_2stage_quant,
+        # EarlyRouter(weight_evict_first=)), RoutedExpertGemm.bind_router_2stage
+        "router_2stage_quant",
+        # sm103 mxfp8_ll on the Engram WKV quarters (engram/prefetch.py)
+        "engram_wkv_ll",
+        # sm103 attention.fused_index_k / fused_compress_index_k (attention/compressor.py)
+        "attn_compressor_fast",
+        # the fused collect + gate + combine-norm-MXFP8 kernels in engram/exchange.cu,
+        # measured and checked on sm103 only
+        "engram_gate_fuse",
+        # sm103 lm_head_bf16 (DraftLmHead.bf16_fused)
+        "draft_lm_head_bf16",
     }
 )
 # The slots of GB300's kernels that Rubin serves too: the sm107 kernel directory holds
@@ -332,12 +342,12 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "attn_core_lean_window_split",
         "hop_final_collapse",
         "moe_balanced",
-        "attn_compressor_fast",
-        "engram_gate_fuse",
         "engram_split_wkv",
         "attn_qnorm_defer",
         "attn_wo_b_wide",
         "attn_e",
+        "attn_compressor_fast",
+        "engram_gate_fuse",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -554,15 +564,15 @@ DRAFT_SLOTS = frozenset(
 # rows' all-reduce at the first Engram layer; a later Engram layer's columns start at
 # the layer 4 before it (muLLM's late-layer schedule), off layer 1's path (engram/exchange.py;
 # bitwise: SGLang's whole WKV GEMM bit for bit);
-# engram_wkv_ll: with the Engram prefetch, each Engram layer's WKV quarter runs on
-# FlashInfer's low-latency MXFP8 GEMM (pinned split_k=1, cta_k=256 tactic) fed by the
-# 8-CTA PDL row-tile quantizer into a persistent per-layer buffer (engram/prefetch.py;
-# bitwise: SGLang's whole WKV GEMM bit for bit);
 # engram_tail: with engram_publish, at 1-8 rows of a text-only step an Engram layer's
 # mailbox collect, SGLang's Triton gate and the attention boundary's combine + RMSNorm +
 # MXFP8 quant in one launch, hop B's programmatic dependent that polls the mailbox before
 # its PDL wait (engram/tail.py; bitwise: the Triton kernels' reduction orders, which build
 # checks per width against SGLang's gate and combine);
+# engram_wkv_ll: with the Engram prefetch, each Engram layer's WKV quarter runs on
+# FlashInfer's low-latency MXFP8 GEMM (pinned split_k=1, cta_k=256 tactic) fed by the
+# 8-CTA PDL row-tile quantizer into a persistent per-layer buffer (engram/prefetch.py;
+# bitwise: SGLang's whole WKV GEMM bit for bit);
 # moe_balanced: when every rank holds its MoE-TP slice of all routed experts (SGLang's
 # --ep-num-redundant-experts 384, which the user passes, or SGLang's balanced expert
 # storage), the route record deals
@@ -854,11 +864,11 @@ def slot_reasons() -> list[str]:
         ("attn_core_lean_window_split", "attn_core_lean"),
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
-        ("engram_wkv_ll", "engram"),
-        ("engram_gate_fuse", "engram_publish"),
         ("engram_tail", "engram"),
         ("engram_tail", "engram_publish"),
         ("engram_split_wkv", "engram"),
+        ("engram_wkv_ll", "engram"),
+        ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
         ("moe_persistent", "moe"),
         ("moe_seam", "moe_persistent"),
@@ -979,14 +989,14 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
         is not None,
+        # slot engram_tail: the one-launch tail built and checked on that exchange
+        "engram_tail": getattr(bound["engram"].prefetch, "tail", None) is not None,
         # slot engram_wkv_ll: the prefetch's WKV quarters on the low-latency MXFP8 GEMM
         "engram_wkv_ll": bool(getattr(bound["engram"].prefetch, "wkv_ll", False)),
         # slot engram_gate_fuse: fused mailbox collect + Engram gate + mHC combine-norm-MXFP8
         "engram_gate_fuse": bool(
             getattr(bound["engram"].prefetch, "fused_gate", False)
         ),
-        # slot engram_tail: the one-launch tail built and checked on that exchange
-        "engram_tail": getattr(bound["engram"].prefetch, "tail", None) is not None,
         # slot moe_balanced: a layer's pair built to deal the step's experts
         "moe_balanced": any(
             getattr(slot.gemm, "deal_group", -1) >= 0

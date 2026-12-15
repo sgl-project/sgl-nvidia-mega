@@ -8,8 +8,9 @@ import pytest
 
 from sgl_nvidia_mega.deepseek_v41 import arch, runtime
 
-# GB300's slot lists as on the main branch before the Rubin slots (each slot served on
-# sm103): a slot added for Rubin alone must leave them as they are.
+# GB300's slot lists as on the main branch (9a9e6a16, with #165), which has no Rubin
+# slots (each slot served on sm103): a slot added for Rubin alone must leave them as
+# they are.
 GB300_SHIPPED = (
     "hop_a",
     "moe",
@@ -67,9 +68,11 @@ GB300_SHIPPED = (
     "attn_q_norm_gemm",
     "attn_compressor_priority",
     "gate_route_early",
+    "router_2stage_quant",
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
+    "engram_wkv_ll",
     "attn_indexer_logits_q6",
     "gemm2_k128_3cta",
     "gemm2_reg_pool",
@@ -94,7 +97,9 @@ GB300_SHIPPED = (
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
-    "hop_tp8_cluster",
+    "attn_compressor_fast",
+    "engram_gate_fuse",
+    "draft_lm_head_bf16",
 )
 GB300_DEFAULT_ON = (
     "gate_route",
@@ -113,9 +118,11 @@ GB300_DEFAULT_ON = (
     "attn_q_norm_gemm",
     "attn_compressor_priority",
     "gate_route_early",
+    "router_2stage_quant",
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
+    "engram_wkv_ll",
     "attn_indexer_logits_q6",
     "gemm2_k128_3cta",
     "gemm2_reg_pool",
@@ -140,7 +147,9 @@ GB300_DEFAULT_ON = (
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
-    "hop_tp8_cluster",
+    "attn_compressor_fast",
+    "engram_gate_fuse",
+    "draft_lm_head_bf16",
 )
 GB300_OPT_IN = (
     "hop_b_cap16",
@@ -155,18 +164,19 @@ GB300_TP8_DEFAULT = (
     "draft_embed",
     "draft_final_collapse",
     "draft_stage0_first",
-    "hop_tp8_cluster",
 )
 GB300_NUMERICS_CHANGE = (
+    "attn_compressor_fast",
     "attn_core_lean",
     "attn_core_lean_window_split",
     "attn_q_cluster",
+    "draft_lm_head_bf16",
     "draft_lm_head_mxfp8",
     "draft_shared_ll",
+    "engram_gate_fuse",
     "hc_prenorm",
     "hop_b_wide",
     "hop_final_collapse",
-    "hop_tp8_cluster",
     "moe_balanced",
     "shared_ll",
     "swapab_h8",

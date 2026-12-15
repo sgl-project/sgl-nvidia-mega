@@ -187,11 +187,6 @@ class Boundaries:
         # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
         # (and folds the model's final RMSNorm when head_norm is a BF16 RMSNorm)
         self.final_collapse = final_collapse and self.hop_b
-        self._head_norm = (
-            head_norm
-            if head_norm is not None and head_norm.weight.dtype == torch.bfloat16
-            else None
-        )
         # slot moe_seam: a seam GEMM2 output a post other than hop B reads is
         # re-armed after it (sm107/moe/persistent_pair.py); None without the slot
         self._seam = None
@@ -199,6 +194,16 @@ class Boundaries:
             self._seam = arch.kernel_module("moe.persistent_pair")
         elif seam:
             logger.info("NVIDIA megakernel: slot moe_seam declines (sm107 only)")
+        self._head_norm = final_norm_fold(head_norm)
+        if (
+            self.final_collapse
+            and head_norm is not None
+            and arch.directory() != "sm103"
+        ):
+            logger.info(
+                "NVIDIA megakernel: slot hop_final_collapse writes the head's collapse "
+                "only (the final RMSNorm fold is sm103's)"
+            )
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
@@ -735,6 +740,14 @@ class Boundaries:
         """Replace the streams (an Engram injection); the pre-mix survives."""
         st.hc = st.hc.with_residual(streams)
 
+    def with_input(self, st: BoundaryState, streams, rows, values, scales) -> None:
+        """``with_residual``, and the next attention's input as SGLang's combine of the
+        new streams with the surviving pre-mix builds it (normed rows, MXFP8): its
+        ``pre`` then takes them as a fused post's (slot engram_tail)."""
+        state = st.hc.with_residual(streams)
+        state.input = _quantized(rows, values, scales)
+        st.hc = state
+
     def with_residual_quantized(
         self,
         st: BoundaryState,
@@ -758,13 +771,15 @@ class Boundaries:
             return None
         return w, float(eps)
 
-    def with_input(self, st: BoundaryState, streams, rows, values, scales) -> None:
-        """``with_residual``, and the next attention's input as SGLang's combine of the
-        new streams with the surviving pre-mix builds it (normed rows, MXFP8): its
-        ``pre`` then takes them as a fused post's (slot engram_tail)."""
-        state = st.hc.with_residual(streams)
-        state.input = _quantized(rows, values, scales)
-        st.hc = state
+
+def final_norm_fold(head_norm):
+    """The model's final RMSNorm that slot hop_final_collapse folds into the last hop
+    B's consumer: a BF16 RMSNorm on sm103, whose hop ``finalize`` takes the norm. None
+    on sm107, where the slot writes the collapse alone and the head runs its RMSNorm
+    (``final_normed`` stays False)."""
+    if head_norm is None or head_norm.weight.dtype != torch.bfloat16:
+        return None
+    return head_norm if arch.directory() == "sm103" else None
 
 
 # SGLang's fused MoE post quantizes the next input up to one 128-row scale tile

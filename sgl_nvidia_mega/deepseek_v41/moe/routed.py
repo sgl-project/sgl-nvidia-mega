@@ -624,12 +624,18 @@ def build_layers(
     FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
     draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
     False or "" for none."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, decode_heads, default_takes
+    from sgl_nvidia_mega.deepseek_v41.runtime import (
+        SLOTS,
+        decode_heads,
+        default_takes,
+        takes,
+    )
 
     gate_route = "gate_route" in SLOTS
     gate_route_quant = "gate_route_quant" in SLOTS
     gate_route_early = "gate_route_early" in SLOTS
-    router_2stage_quant = "router_2stage_quant" in SLOTS
+    # sm103's (SLOT_ARCHES): its router and route kernels have no sm107 build
+    router_2stage_quant = takes("router_2stage_quant")
     deal = "moe_balanced" in SLOTS
     persistent = default_takes("moe_persistent", decode_heads(layers))
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
@@ -750,11 +756,16 @@ def _bind_front(slots: dict, name: str = "draft_moe_front") -> str:
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))
 
 
+# the router bind's failures already warned about (each once)
+_ROUTER_BIND_WARNED: set = set()
+
+
 def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
     """Slot gate_route_early on each built layer whose router takes it (one early router
     per gate weight); why some did not ("" when all did). With ``router_2stage``
-    (slot router_2stage_quant), also binds the fused 2-stage PDL router+quant+route.
-    Bitwise either way, so the ranks need not agree."""
+    (slot router_2stage_quant, sm103), also binds the fused 2-stage PDL
+    router+quant+route. Bitwise either way, so the ranks need not agree; a build that
+    raises leaves that layer on SGLang's router, with a warning (once per error)."""
     router_mma = arch.kernel_module("moe.router_mma")
     EarlyRouter = router_mma.EarlyRouter
     gate_route_release = router_mma.gate_route_release
@@ -769,7 +780,9 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
             continue
         try:
             slot.router, why = EarlyRouter.build(
-                slot.mlp.gate, weight_evict_first=router_2stage
+                slot.mlp.gate,
+                # an option of sm103's router only (router_2stage_quant: SLOT_ARCHES)
+                **({"weight_evict_first": True} if router_2stage else {}),
             )
             if slot.router is not None:
                 slot.gemm.bind_early_release(release)
@@ -785,6 +798,15 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
                     slot.gemm.bind_router_2stage(slot.router, release=release)
         except Exception as e:
             slot.router, why = None, f"{type(e).__name__}: {e}"
+            if why not in _ROUTER_BIND_WARNED:
+                _ROUTER_BIND_WARNED.add(why)
+                logger.warning(
+                    "NVIDIA megakernel: slot gate_route_early not bound on layer %d "
+                    "(SGLang's router serves it): %s",
+                    i,
+                    why,
+                    exc_info=True,
+                )
         if why:
             skipped[i] = why
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))

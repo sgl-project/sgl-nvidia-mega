@@ -125,8 +125,8 @@ def build(model, ctx, group) -> Boundaries:
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
         final_collapse=final_collapse,
-        head_norm=m.norm,
         seam=seam,
+        head_norm=m.norm,
     )
 
 
@@ -198,6 +198,15 @@ def set_residual(st, residual) -> None:
     st.state = bs.hc
 
 
+def set_input(st, residual, rows, values, scales) -> None:
+    """``set_residual``, with the next attention's input already built from it (slot
+    engram_tail): the normed ``rows`` [rows, hidden] BF16 and their MXFP8 ``values`` and
+    swizzled 128x4 ``scales``, as SGLang's combine builds them."""
+    bs = _state(st)
+    st.bound["boundary"].with_input(bs, residual, rows, values, scales)
+    st.state = bs.hc
+
+
 def set_residual_quantized(st, residual, normed, q, sf) -> None:
     """Replace the streams and stash the fused attention input (slot engram_gate_fuse)."""
     bs = _state(st)
@@ -220,15 +229,6 @@ def open_stats_stream(st):
     """The stats stream of the currently open sublayer, or None."""
     opened = _state(st).open
     return None if opened is None else opened.stats_stream
-
-
-def set_input(st, residual, rows, values, scales) -> None:
-    """``set_residual``, with the next attention's input already built from it (slot
-    engram_tail): the normed ``rows`` [rows, hidden] BF16 and their MXFP8 ``values`` and
-    swizzled 128x4 ``scales``, as SGLang's combine builds them."""
-    bs = _state(st)
-    st.bound["boundary"].with_input(bs, residual, rows, values, scales)
-    st.state = bs.hc
 
 
 def pre(layer, sublayer: str, st, aux=None, need_input: bool = True):

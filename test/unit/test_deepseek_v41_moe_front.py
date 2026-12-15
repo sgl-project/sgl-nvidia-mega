@@ -110,7 +110,7 @@ def test_build_layers_names_the_front_slot(monkeypatch):
     monkeypatch.setattr(
         routed, "_bind_front", lambda slots, name: calls.append(name) or ""
     )
-    monkeypatch.setattr(routed, "_bind_router", lambda slots: "")
+    monkeypatch.setattr(routed, "_bind_router", lambda slots, **kw: "")
     monkeypatch.setattr(runtime, "SLOTS", frozenset(NEEDS))
 
     class _Group:

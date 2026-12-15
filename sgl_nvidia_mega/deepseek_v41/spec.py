@@ -389,6 +389,9 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="DeepSeek-V4.1",
+    # TP8 spans two trays (nnodes); its MoE runs TP4 x EP2, or on Rubin TP8
+    # (topology_reasons); disaggregation_mode: the decode role of a PD-disaggregated
+    # deployment
     **launch_options(
         REQUIREMENTS,
         "speculative_algorithm",
@@ -396,7 +399,6 @@ SPEC = MegakernelSpec(
         "ep_size",
         "disaggregation_mode",
     ),
-    # TP8 spans two trays; its MoE runs TP4 x EP2, or on Rubin TP8 (topology_reasons)
     numerics=NUMERICS,
     # the two-shot slot alone covers the widths past the routed-expert pair
     max_rows=max_rows("two_shot" in SLOTS),

@@ -161,7 +161,8 @@ class DraftLmHead:
         self.norm_weight = None
         self.norm_eps = 1e-6
         if bf16_fused and self.low_m and self.mxfp8 is None and norm is not None:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+            # sm103's kernel (the slot's SLOT_ARCHES)
+            lm_head_bf16 = arch.kernels("lm_head_bf16")
 
             norm_w = norm.weight
             eps = norm.variance_epsilon
@@ -184,11 +185,11 @@ class DraftLmHead:
         return self.mxfp8 is not None and rows <= lm_head_mxfp8.MAX_ROWS
 
     def fuses_norm(self, rows: int) -> bool:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+        if not self.bf16_fused:
+            return False
+        lm_head_bf16 = arch.kernels("lm_head_bf16")
 
-        return (
-            self.bf16_fused and rows <= lm_head_bf16.MAX_ROWS and not self.streams(rows)
-        )
+        return rows <= lm_head_bf16.MAX_ROWS and not self.streams(rows)
 
     def kind(self, rows: int) -> str:
         if self.streams(rows):
@@ -206,7 +207,7 @@ class DraftLmHead:
 
             lm_head_mxfp8.precompile(*self.mxfp8.shape, self.lm_head.weight.device)
         if self.bf16_fused:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+            lm_head_bf16 = arch.kernels("lm_head_bf16")
 
             lm_head_bf16.precompile(
                 *self.lm_head.weight.shape, self.lm_head.weight.device, fuse_norm=True
@@ -226,7 +227,7 @@ class DraftLmHead:
                     )
 
     def forward_with_norm(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+        lm_head_bf16 = arch.kernels("lm_head_bf16")
 
         return lm_head_bf16.rmsnorm_matmul(
             hidden_states.contiguous(),
@@ -299,7 +300,7 @@ def build_steps(
     if refusal:
         raise ValueError(refusal)
     cache_dtype = head.step_logits_dtype(torch.bfloat16)
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, takes
 
     # symmetric memory is invisible to memory_allocated
     free_before, _ = torch.cuda.mem_get_info()
@@ -327,7 +328,8 @@ def build_steps(
         low_m=low_m and low_m_lm_head_supported(),
         pinned="lm_head_pinned_tactic" in SLOTS,
         mxfp8=draft_mxfp8_copy(lm.lm_head.weight, SLOTS),
-        bf16_fused="draft_lm_head_bf16" in SLOTS,
+        # sm103's (SLOT_ARCHES)
+        bf16_fused=takes("draft_lm_head_bf16"),
         norm=lm.stages[-1].norm,
     )
     mismatch = mismatch_message(

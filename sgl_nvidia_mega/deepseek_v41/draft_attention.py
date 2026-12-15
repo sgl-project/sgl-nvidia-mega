@@ -303,11 +303,13 @@ def precompile(stages, kernels: dict[int, Kernels], widths) -> None:
             wo_a_kernel.precompile(
                 min(max(rows), chain.WO_A_MAX_ROWS), groups=attn.n_local_groups
             )
-            if k.core_lean:
+            if k.core_lean and chain.core_lean_skips_rope():
                 lean_rows = [w for w in rows if w <= core_lean.MAX_ROWS]
                 if lean_rows:
                     wo_a_kernel.precompile(
-                        max(lean_rows), groups=attn.n_local_groups, skip_rope=True
+                        max(lean_rows),
+                        groups=attn.n_local_groups,
+                        **({"skip_rope": True} if chain.core_lean_skips_rope() else {}),
                     )
         if k.core_lean:
             core_lean.precompile()
@@ -462,7 +464,7 @@ def forward(
                 positions,
                 fb,
                 True,
-                skip_rope=True,
+                **chain.core_lean_wo_a_rope(rows, o.device),
             ),
             kernels.wo_b_ll,
             kernels.wo_b_split,
@@ -574,7 +576,8 @@ def _wo_a(attn, o, positions, fb, fused: bool, rope=None, *, skip_rope: bool = F
             freqs_arg,
             pos_arg,
             early_trigger=True,
-            skip_rope=skip_rope,
+            # sm103 only (chain.core_lean_skips_rope)
+            **({"skip_rope": True} if skip_rope else {}),
         )
         return Mxfp8SwizzledInput(codes, scales)
     if rope is not None or skip_rope:

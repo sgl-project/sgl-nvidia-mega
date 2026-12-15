@@ -56,11 +56,17 @@ _WIDE = (
     "wide_tactic: None off sm107 (qkv_a_wide / wq_b_wide / wo_b_wide, Mxfp8Rows.wide)"
 )
 _SEAM = "Boundaries._seam: seam and sm107 only"
-_SM103_HOP = "draft_step: its slots through runtime.default_takes (SM103_ONLY_SLOTS)"
 _WIDE_HEAD = "LowMLmHeadMethod.wide: logits.WIDE_DIRECTORIES (sm103)"
 _K128 = "moe.gemm2_options: arch_takes('gemm2_k128_3cta') (SM103_ONLY_SLOTS)"
 _DOWN_LL = "SharedLL: takes('shared_down_ll') (SM103_ONLY_SLOTS)"
 _ATTNE = "attnE.Shadow: prepared only where slot attn_e built (attnE_applies: sm107)"
+_SKIP_ROPE = "chain.core_lean_skips_rope (sm103); sm107 takes core_lean.identity_rope"
+_COMPRESSOR_FAST = (
+    "StepCompressor: built where slot attn_compressor_fast runs (SLOT_ARCHES: sm103)"
+)
+_LM_HEAD_BF16 = (
+    "DraftLmHead.bf16_fused: takes('draft_lm_head_bf16') (SLOT_ARCHES: sm103)"
+)
 GATED = {
     ("attention/chain.py", "attnE_decode", "module attention.vllm_sparse_mla.sparse_mla_cute"): "AttentionStep.attnE: attnE_applies (sm107)",
     ("attention/attnE.py", "Shadow.__init__", "module attention.attnE_shadow"): _ATTNE,
@@ -98,8 +104,21 @@ GATED = {
     ("moe/routed.py", "build_layers", "moe.routed_expert_gemm.RoutedExpertGemm.bind_persistent"): "hasattr(gemm, 'bind_persistent')",
     ("moe/routed.py", "localize", "moe.routed_expert_gemm.localize_reason"): "getattr(gemms, 'localize_w13', None) (sm107)",
     # what sm107 lacks
-    ("boundary/draft_hop.py", "_mailbox", "all_reduce_mhc.AllReduceMHC(**tp8_cluster_tuning)"): _SM103_HOP,
-    ("boundary/hop_a.py", "build", "runner.Runner.build_hop(**tp8_cluster_tuning)"): "hop_a.build: off sm103, declined at entry",
+    ("attention/chain.py", "precompile", "attention.wo_a.precompile(**skip_rope)"): _SKIP_ROPE,
+    ("attention/chain.py", "wo_a", "attention.wo_a.fused_rope_wo_a(**skip_rope)"): _SKIP_ROPE,
+    ("draft_attention.py", "precompile", "attention.wo_a.precompile(**skip_rope)"): _SKIP_ROPE,
+    ("draft_attention.py", "_wo_a", "attention.wo_a.fused_rope_wo_a(**skip_rope)"): _SKIP_ROPE,
+    ("attention/compressor.py", "StepCompressor.__init__", "module attention.fused_compress_index_k"): _COMPRESSOR_FAST,
+    ("attention/compressor.py", "StepCompressor.__init__", "module attention.fused_index_k"): _COMPRESSOR_FAST,
+    ("attention/compressor.py", "StepCompressor.check", "module attention.fused_compress_index_k"): _COMPRESSOR_FAST,
+    ("attention/compressor.py", "StepCompressor.check", "module attention.fused_index_k"): _COMPRESSOR_FAST,
+    ("attention/compressor.py", "StepCompressor.fused_compress_and_index_k", "module attention.fused_compress_index_k"): _COMPRESSOR_FAST,
+    ("attention/compressor.py", "StepCompressor.fused_compress_and_index_k", "module attention.fused_index_k"): _COMPRESSOR_FAST,
+    ("attention/compressor.py", "StepCompressor.fused_index_k", "module attention.fused_index_k"): _COMPRESSOR_FAST,
+    ("sampler/__init__.py", "DraftLmHead.__init__", "module lm_head_bf16"): _LM_HEAD_BF16,
+    ("sampler/__init__.py", "DraftLmHead.forward_with_norm", "module lm_head_bf16"): _LM_HEAD_BF16,
+    ("sampler/__init__.py", "DraftLmHead.fuses_norm", "module lm_head_bf16"): _LM_HEAD_BF16,
+    ("sampler/__init__.py", "DraftLmHead.tune", "module lm_head_bf16"): _LM_HEAD_BF16,
     ("logits/__init__.py", "LowMLmHeadMethod.apply", "lm_head_mxfp8.matmul_wide"): _WIDE_HEAD,
     ("logits/__init__.py", "build", "mxfp8_ll.lm_head_tuned"): "slot target_lm_head_ll: default_takes (SM107_ONLY_SLOTS)",
     ("logits/__init__.py", "LowMLmHeadMethod.tune", "lm_head_mxfp8.precompile_wide"): _WIDE_HEAD,
