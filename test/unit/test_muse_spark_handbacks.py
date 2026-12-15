@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Muse Spark components hand a step back to SGLang's own code, with a reason, when the setup is not the one their
+kernels reproduce. Each case below builds a stand-in model on the CPU that differs from a served one in one property
+and checks the reason the component gives for it."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytest.importorskip("sglang")
+
+BF16 = torch.bfloat16
+
+
+def _cuda_rows(m: int, hdim: int = 8192):
+    """The attributes of a CUDA bf16 hidden tensor the eligibility checks read before any launch."""
+    return SimpleNamespace(
+        shape=(m, hdim), dtype=BF16, is_cuda=True, dim=lambda: 2, device=None
+    )
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# draft_boundary
+
+
+@pytest.fixture
+def boundary(monkeypatch):
+    import sglang.srt.runtime_context as rc
+
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary
+
+    monkeypatch.setattr(rc, "get_forward", lambda: SimpleNamespace(sp_active=False))
+    monkeypatch.setattr(draft_boundary, "_jit_norm_schedule_ok", lambda h, m: True)
+    monkeypatch.setattr(draft_boundary, "_plain_residual_norm", lambda n: True)
+    return draft_boundary
+
+
+def _conv(block, **over):
+    conv = dict(
+        taps=2,
+        group_size=16,
+        block_size=block,
+        base_kernel=SimpleNamespace(dtype=BF16),
+        fused=False,
+    )
+    conv.update(over)
+    return SimpleNamespace(**conv)
+
+
+def _draft_layer(block, *, post_norm=None, conv=None):
+    return SimpleNamespace(
+        post_self_attn_layernorm=post_norm,
+        post_feedforward_layernorm=None,
+        input_layernorm=object(),
+        post_attention_layernorm=object(),
+        attention_conv=conv or _conv(block),
+        mlp_conv=_conv(block),
+        self_attn=SimpleNamespace(o_proj=None),
+        mlp=SimpleNamespace(down_proj=None),
+    )
+
+
+def _draft_model(layers, *, is_mla=False):
+    return SimpleNamespace(
+        draft_config=SimpleNamespace(is_mla=is_mla), layers=layers, norm=object()
+    )
+
+
+def test_boundary_hands_back_rows_beyond_its_norm_schedule(boundary, monkeypatch):
+    monkeypatch.setattr(boundary, "_jit_norm_schedule_ok", lambda h, m: False)
+    model = _draft_model([_draft_layer(boundary.BLOCK)])
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK)) == (
+        "norm schedule",
+        None,
+    )
+
+
+def test_boundary_hands_back_an_mla_draft(boundary):
+    model = _draft_model([_draft_layer(boundary.BLOCK)], is_mla=True)
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "mla draft"
+    )
+
+
+def test_boundary_hands_back_a_post_sublayer_norm(boundary):
+    model = _draft_model([_draft_layer(boundary.BLOCK, post_norm=object())])
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "post sublayer norm"
+    )
+
+
+def test_boundary_hands_back_a_fused_convolution(boundary):
+    layer = _draft_layer(boundary.BLOCK, conv=_conv(boundary.BLOCK, fused=True))
+    model = _draft_model([layer])
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "convolution shape"
+    )
+
+
+def test_boundary_hands_back_a_norm_it_does_not_reproduce(boundary, monkeypatch):
+    monkeypatch.setattr(boundary, "_plain_residual_norm", lambda n: False)
+    model = _draft_model([_draft_layer(boundary.BLOCK)])
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "norm configuration"
+    )
+
+
+@pytest.mark.parametrize(
+    "attr, value, plain",
+    [
+        (None, None, True),
+        ("override_orig_dtype", torch.float32, False),
+        ("use_jit_rmsnorm", False, False),
+    ],
+)
+def test_boundary_reproduces_only_the_jit_fused_add_rmsnorm(
+    monkeypatch, attr, value, plain
+):
+    import sglang.srt.batch_invariant_ops as bio
+    from sglang.srt.layers.layernorm import RMSNorm
+
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary
+
+    monkeypatch.setattr(bio, "is_batch_invariant_mode_enabled", lambda: False)
+    norm = RMSNorm(64)
+    norm.weight = torch.nn.Parameter(torch.ones(64, dtype=BF16))
+    norm.use_jit_rmsnorm = True
+    norm.override_orig_dtype = None
+    if attr is not None:
+        setattr(norm, attr, value)
+    assert draft_boundary._plain_residual_norm(norm) is plain
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# draft_candidates
+
+
+@pytest.fixture
+def candidates(monkeypatch):
+    import sglang.kernels.ops.sampling.topk as sampling_topk
+    import sglang.srt.speculative.dflash_candidate_topk as d
+
+    from sgl_nvidia_mega.muse_spark.components import draft_candidates
+
+    monkeypatch.setattr(sampling_topk, "_flashinfer_top_k", object())
+    monkeypatch.setattr(d, "should_apply_lm_head_quant_method", lambda h, q: False)
+    monkeypatch.setattr(d, "is_dense_head_weight", lambda w: True)
+    monkeypatch.setattr(d, "get_parallel", lambda: SimpleNamespace(tp_size=4))
+    return draft_candidates
+
+
+def _head_model(top_k, lm_head, **extra):
+    return SimpleNamespace(
+        lm_head=lm_head, candidate_selector=SimpleNamespace(top_k=top_k), **extra
+    )
+
+
+def test_candidates_hand_back_the_merged_candidates_path(candidates):
+    model = _head_model(candidates.TOP_K, object(), merge_candidates_fused=True)
+    assert candidates._eligible(model, _cuda_rows(8)) == (
+        "merged candidates path",
+        None,
+    )
+
+
+def test_candidates_hand_back_a_replicated_head(candidates):
+    model = _head_model(candidates.TOP_K, torch.nn.Embedding(32, 8))
+    assert candidates._eligible(model, _cuda_rows(8)) == ("replicated head", None)
+
+
+@pytest.mark.parametrize(
+    "head_tp, group_world",
+    [
+        (16, 16),
+        (4, 8),
+        (8, 8),
+    ],  # beyond the kernel's sizes; group mismatch; SGLang's tp_size is 4
+)
+def test_candidates_hand_back_a_tensor_parallel_size_mismatch(
+    candidates, head_tp, group_world
+):
+    head = SimpleNamespace(
+        weight=None, tp_size=head_tp, tp_group=SimpleNamespace(world_size=group_world)
+    )
+    model = _head_model(candidates.TOP_K, head)
+    assert candidates._eligible(model, _cuda_rows(8)) == (
+        "tensor-parallel size",
+        None,
+    )
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# ctx_proj_prefill
+
+
+@pytest.fixture
+def dflash(monkeypatch):
+    dflash = pytest.importorskip("sglang.srt.models.dflash")
+    monkeypatch.setattr(dflash, "muse_gfx95_like", False)
+    return dflash
+
+
+def _dflash_draft(dflash, *, fc_tp_columns=None, shards_context_fc=False):
+    dm = dflash.DFlashDraftModel.__new__(dflash.DFlashDraftModel)
+    torch.nn.Module.__init__(dm)
+    dm.fc_tp_columns = fc_tp_columns
+    dm.shards_context_fc = shards_context_fc
+    return dm
+
+
+def test_ctx_proj_prefill_serves_the_local_fc_projection(dflash, monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as mod
+
+    monkeypatch.setattr(mod, "_eligible_fc", lambda dm: True)
+    assert mod._eligible_draft(_dflash_draft(dflash)) is True
+
+
+@pytest.mark.parametrize(
+    "fc_tp_columns, shards, gfx95",
+    [((0, 128), False, False), (None, True, True)],
+    ids=["tp-split fc", "sharded gfx95 projection"],
+)
+def test_ctx_proj_prefill_hands_back_a_collective_projection(
+    dflash, monkeypatch, fc_tp_columns, shards, gfx95
+):
+    from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as mod
+
+    monkeypatch.setattr(mod, "_eligible_fc", lambda dm: True)
+    monkeypatch.setattr(dflash, "muse_gfx95_like", gfx95)
+    dm = _dflash_draft(dflash, fc_tp_columns=fc_tp_columns, shards_context_fc=shards)
+    assert mod._eligible_draft(dm) is False
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# final_norm
+
+
+def test_final_norm_hands_back_hopper_kernels(monkeypatch):
+    import importlib
+    import sys
+
+    from sgl_nvidia_mega.muse_spark.components import final_norm, sgl_compat
+
+    # the name final_norm imports, as sgl_compat.install_aliases() maps it for the server
+    alias = "sglang.srt.layers.muse_spark_layers"
+    monkeypatch.setitem(
+        sys.modules, alias, importlib.import_module(sgl_compat.MODULE_MOVES[alias][0])
+    )
+
+    mode = SimpleNamespace(is_decode=lambda: True, is_target_verify=lambda: False)
+    model = SimpleNamespace(hopper_kernels=True, layers=[])
+    batch = SimpleNamespace(forward_mode=mode)
+    assert final_norm._eligible(model, batch) == "hopper kernels"
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# draft_boundary: draft QK norm + RoPE
+
+
+def _draft_attention(d, *, save_kv_cache=True, head_dim=128):
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    a = d.DFlashAttention.__new__(d.DFlashAttention)
+    torch.nn.Module.__init__(a)
+    a.use_table_qk_norm_rope = True
+    a.v_scale = None
+    a.attention_sink_bias = None
+    a.save_kv_cache = save_kv_cache
+    a.head_dim = head_dim
+    a.qkv_proj = SimpleNamespace(
+        quant_method=UnquantizedLinearMethod.__new__(UnquantizedLinearMethod),
+        weight=torch.empty(1, dtype=BF16),
+    )
+    a.q_norm = SimpleNamespace(weight=torch.ones(head_dim, dtype=BF16))
+    a.k_norm = SimpleNamespace(weight=torch.ones(head_dim, dtype=BF16))
+    return a
+
+
+@pytest.mark.parametrize("save_kv_cache, eligible", [(True, True), (False, False)])
+def test_draft_qk_hands_back_attention_without_kv_writes(
+    dflash, monkeypatch, save_kv_cache, eligible
+):
+    from sgl_nvidia_mega.muse_spark.components import bed, draft_boundary
+
+    monkeypatch.setattr(bed, "flag", lambda name: True)
+    monkeypatch.setattr(dflash, "_is_npu", False)
+    layer = SimpleNamespace(
+        self_attn=_draft_attention(dflash, save_kv_cache=save_kv_cache)
+    )
+    model = SimpleNamespace(layers=[layer])
+    assert draft_boundary._qk_eligible(model) is eligible
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# draft_kv_append
+
+
+def test_draft_kv_append_hands_back_the_sliding_window_draft_pool():
+    from sgl_nvidia_mega.muse_spark.components import draft_kv_append
+
+    calls = []
+    worker = SimpleNamespace(
+        draft_model_runner=SimpleNamespace(token_to_kv_pool=object()),
+        _fused_kv_helper=object(),
+    )
+    kw = dict(ctx_cache_loc_2d=object(), commit_lens=object(), ctx_swa_cache_loc=1)
+    out = draft_kv_append.append_fused(
+        lambda w, *a, **k: calls.append((w, a, k)) or "stock", worker, **kw
+    )
+    assert out == "stock" and calls == [(worker, (), kw)]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# prefill_qkn / verify_attn: HND-paged KV caches
+
+
+def test_prefill_qkn_hands_back_hnd_pages(monkeypatch):
+    import contextlib
+
+    from sgl_nvidia_mega.muse_spark.components import bed, prefill_qkn
+    from sgl_nvidia_mega.muse_spark.components.ops import prefill_qkn as op
+
+    n, hq, hk, d = 4, 2, 1, op.HEAD_DIM
+    monkeypatch.setattr(
+        prefill_qkn, "_store_view", lambda backend, layer: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(prefill_qkn, "_store_reason", lambda *a: None)
+    monkeypatch.setattr(
+        op,
+        "qk_norm",
+        lambda rows, pos, cs, nq, nk, eps: (
+            torch.zeros(n, nq * d),
+            torch.zeros(n, nk * d),
+        ),
+    )
+    pages = torch.empty(2, hk, 128, d)  # HND: [pages, heads, page, D]
+    backend = SimpleNamespace(
+        token_to_kv_pool=SimpleNamespace(get_kv_buffer=lambda i: (pages, pages))
+    )
+    spec = SimpleNamespace(
+        rows=None, num_q_heads=hq, num_kv_heads=hk, cos_sin=None, eps=1e-6
+    )
+    q, k, v = torch.zeros(n, hq * d), torch.zeros(n, hk, d), torch.zeros(n, hk, d)
+    batch = SimpleNamespace(positions=torch.arange(n))
+    seen = {}
+
+    def original(*args, **kwargs):
+        seen["kwargs"] = kwargs
+        return "stock"
+
+    before = bed.counts().get(prefill_qkn.NAME, {}).get("store:stock:HND pages", 0)
+    out = prefill_qkn._extend_hook(
+        original,
+        backend,
+        q,
+        k,
+        v,
+        SimpleNamespace(layer_id=0),
+        batch,
+        **{prefill_qkn.STORE_KW: spec},
+    )
+    assert out == "stock" and seen["kwargs"] == {"save_kv_cache": True}
+    after = bed.counts()[prefill_qkn.NAME]["store:stock:HND pages"]
+    assert after == before + 1
+
+
+@pytest.mark.parametrize(
+    "shape, dtype, slot_rows",
+    [
+        ((16, 128), torch.float8_e4m3fn, True),
+        ((2, 1, 128, 128), torch.float8_e4m3fn, False),  # HND pages
+        ((16, 128), BF16, False),
+    ],
+)
+def test_verify_attn_reads_only_fp8_slot_rows(shape, dtype, slot_rows):
+    from sgl_nvidia_mega.muse_spark.components import verify_attn
+
+    k = torch.empty(shape, dtype=dtype)
+    assert verify_attn._fp8_slot_rows((k, k)) is slot_rows
+    assert verify_attn._fp8_slot_rows(None) is False
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# sgl_shims
+
+
+def _shim_modules(monkeypatch):
+    import sys
+    import types
+
+    def forward(self, *a, **k):
+        return "main"
+
+    ms = types.ModuleType("sglang.srt.models.muse_spark")
+    for cls in (
+        "MuseSpark1xModel",
+        "MuseSparkTextForCausalLM",
+        "MuseSpark1xAttention",
+        "MuseSpark1xDecoderLayer",
+    ):
+        setattr(ms, cls, type(cls, (), {"forward": forward}))
+    nr = types.ModuleType("sglang.kernels.ops.layernorm.muse_spark_norm_residual")
+    nr.FusedPostNormResidualPreNorm = type("FusedPostNormResidualPreNorm", (), {})
+    monkeypatch.setitem(sys.modules, ms.__name__, ms)
+    monkeypatch.setitem(sys.modules, nr.__name__, nr)
+    return ms, nr, forward
+
+
+def test_sgl_shims_install_main_forwards_at_the_checked_revision(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
+
+    ms, nr, main_forward = _shim_modules(monkeypatch)
+    monkeypatch.setattr(sgl_shims, "_installed", [])
+    monkeypatch.setattr(sgl_compat, "layout", lambda: "main")
+    monkeypatch.setattr(bed, "file_sha256", lambda rel: sgl_shims.MUSE_SPARK_MAIN)
+    installed = sgl_shims.install()
+    assert installed == [
+        "MuseSpark1xModel._forward",
+        "MuseSparkTextForCausalLM._forward",
+        "MuseSpark1xForCausalLM",
+        "MuseSpark1xAttention.gated_attention",
+        "FusedPostNormResidualPreNorm.forward_with_ag",
+        "MuseSpark1xDecoderLayer._megakernel_capable",
+    ]
+    assert ms.MuseSpark1xModel._forward is main_forward
+    assert ms.MuseSpark1xAttention.forward is sgl_shims._attention_forward
+    assert ms.MuseSpark1xDecoderLayer.forward is sgl_shims._decoder_layer_forward
+    assert nr.FusedPostNormResidualPreNorm.forward_with_ag is sgl_shims._forward_with_ag
+
+
+def test_sgl_shims_install_nothing_at_another_revision(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
+
+    ms, nr, main_forward = _shim_modules(monkeypatch)
+    monkeypatch.setattr(sgl_shims, "_installed", [])
+    monkeypatch.setattr(sgl_compat, "layout", lambda: "main")
+    monkeypatch.setattr(bed, "file_sha256", lambda rel: "0" * 64)
+    assert sgl_shims.install() == []
+    assert ms.MuseSpark1xAttention.forward is main_forward
+    assert not hasattr(nr.FusedPostNormResidualPreNorm, "forward_with_ag")
