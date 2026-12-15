@@ -79,13 +79,13 @@ _CUH = Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh"
 # draft model (candidate_topk, its projection and shard top-k, the unary transform), the push plane and its
 # communicator header, and the gather kernel whose protocol the exchange follows.
 PINS = {
-    "sglang/srt/models/dflash.py": "b41da16240caea6444a506f9cb334db6837f535467f9756e11374b3135c4dbb1",
-    "sglang/srt/speculative/dflash_candidate_topk.py": "3bbeffaadd4f56a92317ba056e8acd90abfa3e0747236498a049fbdf896a14fd",
+    "sglang/srt/models/dflash.py": "3259a533ba158a4a3fb36a317d4d5ae78811ce33c0d340ca752cbbcdf2c8c58d",
+    "sglang/srt/speculative/dflash_candidate_topk.py": "9e072ca592829f261c0e51b51f1aa27828c67cf4793310e09dd59714b1ec0cd3",
     "sglang/kernels/ops/sampling/topk.py": "db7f592541574d211e4fa94622ddc6c653ffb24235aa8c2d4ea63260f4d63d3a",
-    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
-    "sglang/srt/distributed/device_communicators/symm_workspace.py": "96aa3a649b0539d87847aabaa541ce804925a25df70cf58c760f3dd56e0f7e58",
+    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",
+    "sglang/srt/distributed/device_communicators/symm_workspace.py": "587989d38d64a6ac96a400c43ede18bdeecdee6e7317e73eafbbef93941073e0",
     "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
-    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
+    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "29e9481ad0e3099d1817f85b0ab88e5dbed084341e6eb45854dab9a5323826a2",
 }
 # PyTorch builds whose torch.topk tie order on the gathered entries the bitwise test matched (torch.version.git_version),
 # with the order each one uses (measured with tests/test_draft_candidates.py at every row count up to 8192):

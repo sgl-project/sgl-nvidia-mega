@@ -72,11 +72,11 @@ TARGET_EXTEND = (
 )
 STORE_KW = "muse_vr_pqk_store"
 STORE_PINS = {
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": "a8f47c0d9bf015271169a9fd591c9fb31139f9c3335e240de8fa459f34fa43e2",
-    "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": "966f4e2bfd5b1c8c80dc203375d112e449a9a133db12033cdfbdafe772a0036e",
-    "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": "9f416d1a67cf9cf6fb8a92316b78574eb7e87daf0f1155881abbb2c1167649e8",
-    "sglang/srt/layers/attention/graph_utils.py": "da50329d973b506ea748890eff015c993cf2e62da04d1ad6d06f4bd8de560785",
-    "sglang/srt/layers/attention/base_attn_backend.py": "95bb8a6516a1ff769284b9a338d11c106570b39bafc50f4f33fd8580b930019c",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "b8974ceb810e89afdeac488fc113a28d651d0371777778fca4771cb226213551",
+    "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": "3da1324272d82dd6cf5dcf14f6d150ecbee1292ccc21a52109006e532b9a4b62",
+    "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": "89ef28410eca6e57267862382ff5a59cf1b5b69591ab1038ee1c731360a95b5f",
+    "sglang/srt/layers/attention/graph_utils.py": "eb723eaf2e69a1548afcbed6bd2cdb6d588703a5e3a95970b6328a4583b50582",
+    "sglang/srt/layers/attention/base_attn_backend.py": "804643cb1acf02da96c9332e0b15c5c7de691f0822c9f49287b52ce6ab974745",
 }
 _store_state = {"engaged": False}
 

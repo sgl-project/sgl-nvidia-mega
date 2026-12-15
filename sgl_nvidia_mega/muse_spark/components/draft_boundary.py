@@ -94,13 +94,13 @@ BLOCK = 8
 # dispatch, the RMSNorm module, the custom all-reduce (plane, protocol, kernel), the convolution's compiled source and
 # the draft QK-norm + RoPE kernel.
 PINS = {
-    "sglang/srt/models/dflash.py": "b41da16240caea6444a506f9cb334db6837f535467f9756e11374b3135c4dbb1",
-    "sglang/srt/layers/linear.py": "4a649b5bc37674a1bef9ba2e76f8d1caf9cd2d77af35b6c3844447ecd7d5ae71",
-    "sglang/srt/distributed/parallel_state.py": "b6269116bc5e428fcd1e06af2fad31ed57ba4ff155086ef66c3aae647c919c61",
-    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "1e25469a3d10d515615cf1974595d034aadc61d89f7be3fa9961af2ce3aeb678",
-    "sglang/srt/distributed/device_communicators/symm_workspace.py": "96aa3a649b0539d87847aabaa541ce804925a25df70cf58c760f3dd56e0f7e58",
+    "sglang/srt/models/dflash.py": "3259a533ba158a4a3fb36a317d4d5ae78811ce33c0d340ca752cbbcdf2c8c58d",
+    "sglang/srt/layers/linear.py": "bc71bc65935862871ca9458648dac8ca6e63ad4035ccbe3947a1df889dc7e66d",
+    "sglang/srt/distributed/parallel_state.py": "44f14621d5fa681f2aff6303dbae4cf1ac53a977a3d2030dc858b6ce8160b4fe",
+    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",
+    "sglang/srt/distributed/device_communicators/symm_workspace.py": "587989d38d64a6ac96a400c43ede18bdeecdee6e7317e73eafbbef93941073e0",
     "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
-    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "43315a3609675cc012be57e88622d19c2fa373126d03de018f87ef371e82f27b",
+    "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "29e9481ad0e3099d1817f85b0ab88e5dbed084341e6eb45854dab9a5323826a2",
     "sglang/kernels/jit/include/sgl_kernel/vec.cuh": "d8a34fa6bdf7bce6c3d68345aa5cda97fa793187365a57767ce29a5625ecf7f1",
     "sglang/kernels/jit/include/sgl_kernel/warp.cuh": "264e64c3f386a70de938ed831f05f7a5f3c4b3ed9cfea58e1fbad433a8f860db",
     "sglang/srt/layers/layernorm.py": "5a2104c36720fa07e11b4e9e8f5c64109165993141dbe3b611727ceb168796b0",
@@ -108,10 +108,10 @@ PINS = {
     "sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh": "7258cf021d9a9cfb2384bdeba20e01f254fd9d0b111a24c3d5828aaec8d2e9ac",
     "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
     "sglang/kernels/ops/attention/table_qk_norm_rope.py": "4ddfcb4fedf04af4c15d700b68fcc1b56964df866411e553e288ad8c805551d9",
-    "sglang/srt/layers/moe/utils.py": "8f99d433a91690a59aeab976e2727cd1d1b0e7c0a794efdf0d0f4c72aaf31442",
-    "sglang/srt/speculative/dflash_utils.py": "f0c8ead6c08ff3b8b9440a123ee1d1de17ae4afa1d11e651cbc19b843d8ad5e3",
+    "sglang/srt/layers/moe/utils.py": "11aefa5fefc61851e3a5518476862b110ff13ab6b33c4f8038a61a5b8703bf73",
+    "sglang/srt/speculative/dflash_utils.py": "98ffbb8bb5a40d566d33f944ba078a0f58e1e0b2ef0561291f401deff0c77c96",
     "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
-    "sglang/srt/layers/quantization/unquant.py": "69ceecffc0584079a8f00edccb0726e71f56c5ede11ab4939c1032e4cb1a0884",
+    "sglang/srt/layers/quantization/unquant.py": "cedea7dce1269a26a0b58ddc2bbd5965757ab47c61b0682daa3995e3605c3f5a",
 }
 
 _state: dict = {"loaded": set()}
