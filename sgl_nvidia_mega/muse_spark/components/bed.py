@@ -1,25 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Shared helpers for plugin components: env gating, SGLang source pins and engagement records.
+"""Shared helpers for plugin components: SGLang source pins, engagement records and, for the Rubin line, env gating.
 
-``enabled(name)``
-    A component is opted in with ``MUSE_VR_<NAME>=1`` (default off). ``MUSE_VR_PLUGIN_DISABLE=<name>[,<name>...]``
-    forces it off even when opted in.
 ``pinned(relpath, sha256_hex)``
     True when the installed SGLang source file (``relpath`` relative to the directory that holds the ``sglang``
     package, e.g. ``sglang/srt/models/muse_spark.py``) has exactly this sha256. The package is located without
     importing it.
 ``report(name, engaged, **info)``
-    Once per process and component: a WARNING-level log line ``muse_vr_plugin: <name> engaged=<bool> ...`` and, when
-    ``MUSE_VR_ENGAGE_DIR`` is set, ``<dir>/install_<pid>.json`` holding every decision this process made. WARNING,
-    because SGLang loads plugins before it configures logging in its worker processes, so INFO records emitted from
-    ``register()`` are dropped by the logging module's last-resort handler.
-``flag(name)`` / ``env_int(var, default)``
-    Cached forms for per-call (hot eager path) checks: the environment is read once per process and name, since a
-    server's environment does not change while it runs.
+    Once per process and component: a WARNING-level log line ``muse_vr_plugin: <name> engaged=<bool> ...`` and, when the
+    test hook ``SGLANG_NVIDIA_MEGAKERNEL_ENGAGE_DIR`` is set (functional checks only; serving never sets it),
+    ``<dir>/install_<pid>.json`` holding every decision this process made. WARNING, because SGLang loads plugins before
+    it configures logging in its worker processes, so INFO records emitted from ``register()`` are dropped by the
+    logging module's last-resort handler. On Rubin (sm_107) the loader points the record at ``MUSE_VR_ENGAGE_DIR``
+    instead (``SM107_ENGAGE_DIR_ENV``), as the Rubin line has it.
 ``count(name, key)``
     Host-side tally of fast-path call sites (e.g. per CUDA-graph capture shape), written to the same JSON record.
     Calls replayed from a captured graph do not reach the host and are not counted.
+
+The Rubin line (sm_107: the ``MUSE_VR_*`` components that ``components._register_all_sm107`` registers) also uses:
+
+``enabled(name)``
+    A component is opted in with ``MUSE_VR_<NAME>=1`` (default off). ``MUSE_VR_PLUGIN_DISABLE=<name>[,<name>...]``
+    forces it off even when opted in.
+``flag(name)`` / ``env_int(var, default)``
+    Cached forms for per-call (hot eager path) checks: the environment is read once per process and name, since a
+    server's environment does not change while it runs.
 """
 
 from __future__ import annotations
@@ -39,6 +44,11 @@ logger = logging.getLogger("muse_vr_plugin")
 _lock = threading.Lock()
 _installs: dict[str, dict] = {}
 _counts: dict[str, dict[str, int]] = {}
+
+
+ENGAGE_DIR_ENV = "SGLANG_NVIDIA_MEGAKERNEL_ENGAGE_DIR"
+# the Rubin line's record directory variable (components._register_all_sm107 sets ENGAGE_DIR_ENV to it)
+SM107_ENGAGE_DIR_ENV = "MUSE_VR_ENGAGE_DIR"
 
 
 def disabled(name: str) -> bool:
@@ -130,7 +140,7 @@ def pinned(relpath: str, sha256_hex) -> bool:
 
 
 def _dump() -> None:
-    d = os.environ.get("MUSE_VR_ENGAGE_DIR")
+    d = os.environ.get(ENGAGE_DIR_ENV)
     if not d:
         return
     try:

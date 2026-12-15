@@ -7,9 +7,10 @@ SGLang checks the requirements at argument resolution and the model at load
 server on every rank, listing every reason. This module stays light: SGLang
 imports it in the launcher.
 
-Scope today is the **target-verify** step. The plugin this is ported from also
-carries nine prefill/extend kernels, which cannot be registered here until
-SGLang's binding dispatches prefill steps; see ``PORT-NOTES.md``.
+``Requirements`` holds only what every slot needs. What one slot needs (the TP
+size, the KV cache dtype and page size, the attention backend, ...) is that
+slot's rule (runtime.SLOT_RULES): a setup is refused when no requested slot
+serves it, with each slot's reason.
 """
 
 from __future__ import annotations
@@ -33,24 +34,59 @@ SGLANG_READS = {
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
+        "TOLERANCE",
         "Requirements",
+        "decode_graph_backends",
+        "config_disable_reasons",
+        "register_hooks",
     ),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
+    # the settings plan.setup_facts reads
+    "srt/model_executor/cuda_graph_config.py": (
+        "decode",
+        "backend",
+        "bs",
+        "max_bs",
+        '"disabled"',
+    ),
+    "srt/arg_groups/fields/*.py": (
+        "cuda_graph_config",
+        "disaggregation_mode",
+        "tp_size",
+        "ep_size",
+        "pp_size",
+        "attn_dp_size",
+        "nnodes",
+        "kv_cache_dtype",
+        "page_size",
+        "attention_backend",
+        "speculative_draft_attention_backend",
+        "speculative_num_draft_tokens",
+        "max_running_requests",
+        "enable_hierarchical_cache",
+        "enable_unified_memory",
+        "enable_layernorm_sp",
+        "enable_megamoe_for_layernorm_sp",
+        "disable_custom_all_reduce",
+    ),
+    "srt/environ.py": (
+        "envs",
+        "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
+        "SGLANG_USE_HND_KVCACHE",
+        "SGLANG_OPT_DFLASH_SPARSE_VERIFY",
+    ),
 }
 
 
 # the SGLang megakernel contract this spec is written against
 API_VERSION = provider_api_version()
 
+# Test-only switch that runs the covered step eagerly (a parity check)
 EAGER_TEST_SWITCHES = ("SGLANG_NVIDIA_MEGAKERNEL_PARITY",)
 
 
 def eager_steps_allowed() -> bool:
     return any(os.environ.get(k, "") not in ("", "0") for k in EAGER_TEST_SWITCHES)
-
-
-def decode_graph_backends() -> frozenset:
-    return frozenset({"full", "disabled"} if eager_steps_allowed() else {"full"})
 
 
 def serves_this_step() -> bool:
@@ -61,19 +97,16 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or eager_steps_allowed()
 
 
-# Every value below is the configuration the kernels were measured with (concurrency 80 to 112). A setup that
-# differs is refused rather than served by kernels that were never measured on it.
-#
-# This line serves GB300 (sm_103) only. The kernels come from the sm_107 (Rubin) line, where they were
-# measured; PORT-NOTES-sm103.md says what was changed and checked for sm_103 and which per-device tuning tables
-# still have no GB300 entry.
+# GB300 only: the kernels come from the sm_107 (Rubin) line and were ported to
+# sm_103 (PORT-NOTES-sm103.md); verify_mk is built for sm_103a's 152 SMs.
 DEVICE_TARGETS = frozenset({"sm_103"})
 
-# The opt-in components (components.register_all installs them as SGLang hooks at plugin load, each behind its own
-# MUSE_VR_* switch) come in sets, by the GPU architectures each is built for. muse_spark/components is the GB300 set;
-# Rubin runs it as well, next to the Rubin set, since its kernels come from the Rubin line. muse_spark/sm107 is the Rubin
-# set and muse_spark/sm103 holds the components built for GB300 only: the loader reads the device's architecture once
-# and registers each of these two only on the architectures listed for it here.
+# The slot components (components.register_hooks installs them as SGLang hooks with the flag, before the model is
+# built) come in sets, by the GPU architectures each is built for: muse_spark/components and muse_spark/sm103 (GB300
+# only). The loader reads the device's architecture once and registers sm103 only on the architectures listed for it
+# here. On Rubin the plugin load runs the Rubin line's loader instead (components._register_all_sm107: the MUSE_VR_* components, with the Rubin set
+# muse_spark/sm107, registered only on the architectures listed for "sm107"; it holds this table as
+# components.SM107_COMPONENT_ISAS).
 COMPONENT_ISAS = {
     "components": frozenset({"sm_103", "sm_107"}),
     "sm107": frozenset({"sm_107"}),
@@ -82,23 +115,18 @@ COMPONENT_ISAS = {
 
 REQUIREMENTS = make_requirements(
     device_targets=DEVICE_TARGETS,
-    tp_sizes=frozenset({4}),
+    # empty: each slot checks the TP sizes it is built for (runtime.SLOT_RULES)
+    tp_sizes=frozenset(),
     dtypes=frozenset({"bfloat16"}),
-    decode_graph_backends=decode_graph_backends(),
+    # a PD prefill server captures no decode graph; a server that runs target
+    # verify needs them (_config_disable_reasons)
+    decode_graph_backends=frozenset({"full", "disabled"}),
     server_args={
-        # NVFP4 on the full-attention layers, FP8 on the sliding-window ones;
-        # the verify kernels read the packed pool directly
-        "kv_cache_dtype": frozenset({"nvfp4"}),
+        # the NVFP4 experts, read in place in the layout of FlashInfer's TRT-LLM MoE
         "quantization": frozenset({"modelopt_fp4"}),
-        # uniform verify steps of batch x draft block
-        "speculative_algorithm": frozenset({"DFLASH"}),
         "moe_runner_backend": frozenset({"flashinfer_trtllm"}),
-        # SGLang names the FlashInfer NVLink one-sided all-to-all
-        # "flashinfer_nvlink_one_sided"; older SGLang names it "flashinfer"
-        "moe_a2a_backend": frozenset({"flashinfer", "flashinfer_nvlink_one_sided"}),
-        "attention_backend": frozenset({"trtllm_mha"}),
-        # the boundary reduction the ar_attn_boundary slot replaces
-        "disable_attn_tp_gather": frozenset({True}),
+        # uniform verify steps of requests x draft block, the DFlash taps and drafter
+        "speculative_algorithm": frozenset({"DFLASH"}),
         # the kernels read weights in place, after SGLang's last conversion
         "startup_weight_load_mode": frozenset({"serial"}),
     },
@@ -111,25 +139,36 @@ REQUIREMENTS = make_requirements(
 NUMERICS = Numerics(
     kind=NumericsKind.TOLERANCE,
     tolerances={
-        # End to end, measured on a GB300 TP4 (SGLang 306ccf6, DFLASH, real weights): GSM8K 5-shot, 1319 questions,
-        # greedy, 0.953 with the components against 0.951 stock. The bound is about one standard error of the
-        # difference of two such runs at this accuracy (sqrt(2 * 0.95 * 0.05 / 1319) ~= 0.0085).
-        # TODO: per-slot bounds from an A/B of each slot against the stock forward on the same GPU.
+        # GSM8K 5-shot (1319 questions, greedy) against the stock forward: about one standard error of the
+        # difference of two runs at an accuracy near 0.95 (sqrt(2 * 0.95 * 0.05 / 1319) ~= 0.0085).
         "gsm8k_5shot.accuracy.abs": 0.01,
     },
 )
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
-    from sgl_nvidia_mega.muse_spark import runtime
+    from sglang.srt.environ import envs
 
+    from sgl_nvidia_mega.muse_spark import runtime
+    from sgl_nvidia_mega.muse_spark.plan import setup_facts
+
+    facts = setup_facts(
+        cfg,
+        envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get(),
+        envs.SGLANG_USE_HND_KVCACHE.get(),
+        envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get(),
+    )
     reasons = runtime.slot_reasons()
-    if cfg.cuda_graph_config.decode.backend == "disabled" and not eager_steps_allowed():
+    if (
+        facts.runs_target_verify
+        and cfg.cuda_graph_config.decode.backend == "disabled"
+        and not eager_steps_allowed()
+    ):
         reasons.append(
             "decode CUDA graphs are disabled: this spec covers the target-verify "
             "step as it is captured; enable decode CUDA graphs"
         )
-    return reasons
+    return reasons + runtime.coverage_reasons(facts)
 
 
 def _model_disable_reasons(model, hf_config) -> list[str]:
@@ -144,11 +183,24 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, ctx)
 
 
+def _register_hooks() -> None:
+    from sgl_nvidia_mega.muse_spark import components
+
+    components.register_hooks()
+
+
 SPEC = MegakernelSpec(
     name="Muse Spark Open",
     **launch_options(
         REQUIREMENTS,
         "speculative_algorithm",
+        "ep_size",
+        "nnodes",
+        "disaggregation_mode",
+        "enable_hierarchical_cache",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_lmcache",
+        "enable_flexkv",
     ),
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
@@ -156,4 +208,5 @@ SPEC = MegakernelSpec(
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,
+    register_hooks=_register_hooks,
 )

@@ -141,44 +141,37 @@ def test_boundary_reproduces_only_the_jit_fused_add_rmsnorm(
 
 @pytest.fixture
 def candidates(monkeypatch):
-    import sglang.kernels.ops.sampling.topk as sampling_topk
-    import sglang.srt.speculative.dflash_candidate_topk as d
-
     from sgl_nvidia_mega.muse_spark.components import draft_candidates
 
-    monkeypatch.setattr(sampling_topk, "_flashinfer_top_k", object())
-    monkeypatch.setattr(d, "should_apply_lm_head_quant_method", lambda h, q: False)
-    monkeypatch.setattr(d, "is_dense_head_weight", lambda w: True)
-    monkeypatch.setattr(d, "get_parallel", lambda: SimpleNamespace(tp_size=4))
+    # the shared kernel's tensor-parallel sizes (sm_103's also serves 16)
+    monkeypatch.setattr(draft_candidates, "_is_sm103", lambda device: False)
     return draft_candidates
 
 
-def _head_model(top_k, lm_head, **extra):
+def _head_model(top_k, lm_head):
     return SimpleNamespace(
-        lm_head=lm_head, candidate_selector=SimpleNamespace(top_k=top_k), **extra
+        lm_head=lm_head, candidate_selector=SimpleNamespace(top_k=top_k)
     )
 
 
-def test_candidates_hand_back_the_merged_candidates_path(candidates):
-    model = _head_model(candidates.TOP_K, object(), merge_candidates_fused=True)
-    assert candidates._eligible(model, _cuda_rows(8)) == (
-        "merged candidates path",
-        None,
-    )
+def _shard(m: int, top_k: int):
+    """The attributes of one rank's candidates (merge_and_transform's shard) the eligibility checks read before any
+    launch."""
+    rows = SimpleNamespace(shape=(m, top_k), is_cuda=True, dim=lambda: 2, device=None)
+    return SimpleNamespace(vals=rows, ids=rows, lse=None)
 
 
 def test_candidates_hand_back_a_replicated_head(candidates):
     model = _head_model(candidates.TOP_K, torch.nn.Embedding(32, 8))
-    assert candidates._eligible(model, _cuda_rows(8)) == ("replicated head", None)
+    assert candidates._eligible(model, _shard(8, candidates.TOP_K)) == (
+        "tensor-parallel size",
+        None,
+    )
 
 
 @pytest.mark.parametrize(
     "head_tp, group_world",
-    [
-        (16, 16),
-        (4, 8),
-        (8, 8),
-    ],  # beyond the kernel's sizes; group mismatch; SGLang's tp_size is 4
+    [(16, 16), (4, 8)],  # beyond the shared kernel's sizes; group mismatch
 )
 def test_candidates_hand_back_a_tensor_parallel_size_mismatch(
     candidates, head_tp, group_world
@@ -187,7 +180,7 @@ def test_candidates_hand_back_a_tensor_parallel_size_mismatch(
         weight=None, tp_size=head_tp, tp_group=SimpleNamespace(world_size=group_world)
     )
     model = _head_model(candidates.TOP_K, head)
-    assert candidates._eligible(model, _cuda_rows(8)) == (
+    assert candidates._eligible(model, _shard(8, candidates.TOP_K)) == (
         "tensor-parallel size",
         None,
     )
@@ -258,44 +251,6 @@ def test_final_norm_hands_back_hopper_kernels(monkeypatch):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# draft_boundary: draft QK norm + RoPE
-
-
-def _draft_attention(d, *, save_kv_cache=True, head_dim=128):
-    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-
-    a = d.DFlashAttention.__new__(d.DFlashAttention)
-    torch.nn.Module.__init__(a)
-    a.use_table_qk_norm_rope = True
-    a.v_scale = None
-    a.attention_sink_bias = None
-    a.save_kv_cache = save_kv_cache
-    a.head_dim = head_dim
-    a.qkv_proj = SimpleNamespace(
-        quant_method=UnquantizedLinearMethod.__new__(UnquantizedLinearMethod),
-        weight=torch.empty(1, dtype=BF16),
-    )
-    a.q_norm = SimpleNamespace(weight=torch.ones(head_dim, dtype=BF16))
-    a.k_norm = SimpleNamespace(weight=torch.ones(head_dim, dtype=BF16))
-    return a
-
-
-@pytest.mark.parametrize("save_kv_cache, eligible", [(True, True), (False, False)])
-def test_draft_qk_hands_back_attention_without_kv_writes(
-    dflash, monkeypatch, save_kv_cache, eligible
-):
-    from sgl_nvidia_mega.muse_spark.components import bed, draft_boundary
-
-    monkeypatch.setattr(bed, "flag", lambda name: True)
-    monkeypatch.setattr(dflash, "_is_npu", False)
-    layer = SimpleNamespace(
-        self_attn=_draft_attention(dflash, save_kv_cache=save_kv_cache)
-    )
-    model = SimpleNamespace(layers=[layer])
-    assert draft_boundary._qk_eligible(model) is eligible
-
-
-# ----------------------------------------------------------------------------------------------------------------------
 # draft_kv_append
 
 
@@ -304,68 +259,23 @@ def test_draft_kv_append_hands_back_the_sliding_window_draft_pool():
 
     calls = []
     worker = SimpleNamespace(
-        draft_model_runner=SimpleNamespace(token_to_kv_pool=object()),
-        _fused_kv_helper=object(),
+        draft_model_runner=SimpleNamespace(token_to_kv_pool=object())
     )
-    kw = dict(ctx_cache_loc_2d=object(), commit_lens=object(), ctx_swa_cache_loc=1)
-    out = draft_kv_append.append_fused(
-        lambda w, *a, **k: calls.append((w, a, k)) or "stock", worker, **kw
+    kw = dict(
+        layer_kv=object(),
+        cache_loc=object(),
+        cache_loc_2d=object(),
+        commit_lens=object(),
+        swa_cache_loc=1,
     )
-    assert out == "stock" and calls == [(worker, (), kw)]
+    out = draft_kv_append.store_all(
+        lambda w, **k: calls.append((w, k)) or "stock", worker, **kw
+    )
+    assert out == "stock" and calls == [(worker, kw)]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# prefill_qkn / verify_attn: HND-paged KV caches
-
-
-def test_prefill_qkn_hands_back_hnd_pages(monkeypatch):
-    import contextlib
-
-    from sgl_nvidia_mega.muse_spark.components import bed, prefill_qkn
-    from sgl_nvidia_mega.muse_spark.components.ops import prefill_qkn as op
-
-    n, hq, hk, d = 4, 2, 1, op.HEAD_DIM
-    monkeypatch.setattr(
-        prefill_qkn, "_store_view", lambda backend, layer: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(prefill_qkn, "_store_reason", lambda *a: None)
-    monkeypatch.setattr(
-        op,
-        "qk_norm",
-        lambda rows, pos, cs, nq, nk, eps: (
-            torch.zeros(n, nq * d),
-            torch.zeros(n, nk * d),
-        ),
-    )
-    pages = torch.empty(2, hk, 128, d)  # HND: [pages, heads, page, D]
-    backend = SimpleNamespace(
-        token_to_kv_pool=SimpleNamespace(get_kv_buffer=lambda i: (pages, pages))
-    )
-    spec = SimpleNamespace(
-        rows=None, num_q_heads=hq, num_kv_heads=hk, cos_sin=None, eps=1e-6
-    )
-    q, k, v = torch.zeros(n, hq * d), torch.zeros(n, hk, d), torch.zeros(n, hk, d)
-    batch = SimpleNamespace(positions=torch.arange(n))
-    seen = {}
-
-    def original(*args, **kwargs):
-        seen["kwargs"] = kwargs
-        return "stock"
-
-    before = bed.counts().get(prefill_qkn.NAME, {}).get("store:stock:HND pages", 0)
-    out = prefill_qkn._extend_hook(
-        original,
-        backend,
-        q,
-        k,
-        v,
-        SimpleNamespace(layer_id=0),
-        batch,
-        **{prefill_qkn.STORE_KW: spec},
-    )
-    assert out == "stock" and seen["kwargs"] == {"save_kv_cache": True}
-    after = bed.counts()[prefill_qkn.NAME]["store:stock:HND pages"]
-    assert after == before + 1
+# verify_attn: HND-paged KV caches
 
 
 @pytest.mark.parametrize(
