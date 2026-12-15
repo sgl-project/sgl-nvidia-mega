@@ -69,6 +69,8 @@ TORCH_VEC = {
     "7bf52b3a9782d3440a17eb3f00983795f3b12af0": 8,
     # PyTorch 2.14.1
     "5c4886908584029761b579af026dcfb627c84070": 4,
+    # PyTorch 2.15.0
+    "d0f2af8b66b20da4baa50644c0cd3f887a2eae2e": 8,
 }
 VALIDATED_TORCH = tuple(TORCH_VEC)
 
