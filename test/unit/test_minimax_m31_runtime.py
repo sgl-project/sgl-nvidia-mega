@@ -17,9 +17,9 @@ import torch
 
 pytest.importorskip("sglang.srt.layers.quantization.minimax_m3_nvfp4")
 
-from sglang.kernels.plugin_kernels.nvidia.spec import Step  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
+from sgl_nvidia_mega._sglang_spec import Step  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import moe as m31_moe  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import plan as m31_plan  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import runtime as m31_runtime  # noqa: E402
@@ -160,7 +160,7 @@ class TestSlotList(CustomTestCase):
         self.assertEqual(m31_runtime.slot_reasons(frozenset()), [])
 
     def test_the_targets_numerics(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import NumericsKind
+        from sgl_nvidia_mega._sglang_spec import NumericsKind
 
         shipped = m31_spec._numerics(frozenset(m31_runtime.SHIPPED_SLOTS))
         self.assertEqual(shipped.kind, NumericsKind.TOLERANCE)

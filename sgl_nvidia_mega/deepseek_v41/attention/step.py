@@ -16,7 +16,6 @@ from typing import Any
 import torch
 
 from sgl_nvidia_mega.deepseek_v41.attention import chain, ops, prepare
-from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean as core_lean_kernel
 
 # The SGLang names this package reads, by file under the sglang package (``f(p)``: a
 # parameter); test/unit/test_contract.py pins them.
@@ -326,7 +325,7 @@ class AttentionStep:
                         tiles,
                         fused=fused,
                         fp8_weight=self.wo_a_fp8_weight,
-                        rope=core_lean_kernel.identity_rope(rows, o.device),
+                        skip_rope=True,
                     ),
                     publish,
                 )

@@ -89,6 +89,8 @@ class DraftDecode(DraftProposal):
     """The draft spec's built object with slot "draft": the draft forward at the
     built widths, and the proposal (``draft_sampler``) as before."""
 
+    can_join_before_kv_write = True
+
     def __init__(self, lm, *, deadline_s: float, slots: frozenset[str], binding=None):
         bench.setup()
         super().__init__(lm, deadline_s=deadline_s, slots=slots)
@@ -140,7 +142,6 @@ class DraftDecode(DraftProposal):
                     slot_plan.HOP_A_BATCH1_ROWS if "hop_b_quad_trigger" in slots else 0
                 ),
                 mbarrier_exchange="hop_mbar" in slots,
-                tp8_cluster_tuning="hop_tp8_cluster" in slots,
             )
         self._bound = {
             # slot draft_post: SGLang's fused all-reduce + mHC posts on the stages;
@@ -230,11 +231,7 @@ class DraftDecode(DraftProposal):
         )
 
     def plan(self, input_ids, forward_batch, *args, **kwargs):
-        try:
-            from sglang.kernels.plugin_kernels.nvidia.spec import Step
-        except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-            from sglang.srt.megakernels.spec import Step
-
+        from sgl_nvidia_mega._sglang_spec import Step
         from sgl_nvidia_mega.deepseek_v41.spec import serves_this_step
 
         if not forward_batch.forward_mode.is_target_verify() or not serves_this_step():
@@ -299,6 +296,8 @@ class DraftDecode(DraftProposal):
         # benchmark only (runtime/bench.py): the draft step's stamps, when requested
         with bench.forward("draft", positions):
             try:
+                if self._stage0_wanted and self.dspark_metadata_join is not None:
+                    self.dspark_metadata_join()
                 # slot draft_stage0_table: the first stage's attention reads its rows
                 # from the token table where this step's width was checked
                 table = self._stage0_table(step.rows, input_ids, forward_batch, view)
@@ -323,6 +322,8 @@ class DraftDecode(DraftProposal):
                 with get_global_expert_distribution_recorder().disable_this_region():
                     for i, stage in enumerate(lm.stages):
                         st.layer_id = stage.layer_id
+                        if i == 0 and self.dspark_metadata_join is not None:
+                            self.dspark_metadata_join()
                         with st.exit:
                             if i == 0 and table is not None:
                                 if side is None:
@@ -334,13 +335,27 @@ class DraftDecode(DraftProposal):
                                     self._attn,
                                     view,
                                     stage0=(table, input_ids),
+                                    before_kv=self.dspark_kv_join if i == 0 else None,
                                 )
                                 if side is not None:
                                     x.record_stream(main)
-                                    main.wait_stream(side)
+                                    # When boundary.pre opened a stats_stream on side,
+                                    # boundary.post joins side transitively via
+                                    # side -> stats_stream -> main; a second
+                                    # main.wait_stream(side) here breaks the PDL edge
+                                    # between wo_b_split and LamportMHC on stage 0.
+                                    if boundary.open_stats_stream(st) is None:
+                                        main.wait_stream(side)
                             else:
                                 a_in = boundary.pre(stage, "attn", st)
-                                part = attention_step(stage, a_in, st, self._attn, view)
+                                part = attention_step(
+                                    stage,
+                                    a_in,
+                                    st,
+                                    self._attn,
+                                    view,
+                                    before_kv=self.dspark_kv_join if i == 0 else None,
+                                )
                             m_in = boundary.post(stage, "attn", part, st)
                             out = moe.step(stage, m_in, st)
                             boundary.post(stage, "ffn", out, st)
@@ -560,7 +575,7 @@ def _shared_table(embed_tokens):
     return table
 
 
-def attention_step(stage, x, st, ported, view=None, stage0=None):
+def attention_step(stage, x, st, ported, view=None, stage0=None, before_kv=None):
     """The draft stage's attention (``DSparkAttention.forward`` with the sum deferred to
     the post): the plugin's port with the stage's kernels over the draft forward's
     ``view`` (the binding's ``ForwardView``), or SGLang's own call. ``stage0`` (slot
@@ -580,11 +595,20 @@ def attention_step(stage, x, st, ported, view=None, stage0=None):
                 kernels=kernels,
                 view=view,
                 stage0=draft_stage0.gather(*stage0),
+                before_kv=before_kv,
             )
         if kernels is None:
+            if before_kv is not None:
+                before_kv()
             return stage._run_boundary_attention(x, st.positions, st.fb, st.x_quant)
         return draft_attention.forward(
-            attn, x, st.positions, st.fb, kernels=kernels, view=view
+            attn,
+            x,
+            st.positions,
+            st.fb,
+            kernels=kernels,
+            view=view,
+            before_kv=before_kv,
         )
 
 

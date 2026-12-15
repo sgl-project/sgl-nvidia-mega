@@ -141,11 +141,9 @@ SGLANG_MIRRORS = {
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_deferred_finalize": "af4b474cbaf33493",
     # sglang#51596 changes only per-token quantization, refused by layer_reasons.
-    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "9cf153ccc3beee6f",
-        "0dfa54f6aadafdb9",
-        "96b22ce858ed7e46",
-    ),
+    # Only DeepseekV2MoE constructs Nvfp4RoutedInputPreQuant; Qwen3.8's router
+    # cannot supply that payload.
+    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": "014b6007acbdd223",
     "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": (
         "1dc4978c61c40ba6",
         "42c4bf5a25d06447",

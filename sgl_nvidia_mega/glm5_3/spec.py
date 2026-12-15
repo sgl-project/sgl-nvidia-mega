@@ -5,7 +5,7 @@ GLM-5.2 as well, whose architecture and pinned config values (``HF_CONFIG``) are
 GLM-5.3's.
 
 SGLang checks the requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on every rank,
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on every rank,
 listing every reason. This module stays light: SGLang imports it in the launcher.
 
 Stated limits of this spec:
@@ -37,23 +37,14 @@ from __future__ import annotations
 import importlib.util
 import logging
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    launch_options,
+    make_requirements,
+    provider_api_version,
+)
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE, ll
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
 from sgl_nvidia_mega.glm5_3.profile import ACCEPTED
@@ -67,11 +58,6 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "KV_OFFLOAD",
-        "PD_DISAGGREGATION",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -144,7 +130,7 @@ SGLANG_READS = {
 
 ARCHITECTURE = "GlmMoeDsaForCausalLM"
 # the SGLang megakernel contract this spec is written against
-API_VERSION = 4
+API_VERSION = provider_api_version()
 
 # The co-resident cooperative grid the served kernels need at one CTA per SM: the
 # 9-16-row MoE fold hop (sm103/hop/moe_fold.py, MoeFoldArBsum) launches rows x CLUSTER
@@ -268,12 +254,12 @@ def decode_graph_backends() -> frozenset:
 # glm5_3/sm107's TP size (sm107.TP_SIZE; the package is imported only at TP16)
 SM107_TP_SIZE = 16
 
-REQUIREMENTS = Requirements(
+REQUIREMENTS = make_requirements(
     # B300 / GB300 (SM103) and Rubin / VR NVL72 (SM107): the same kernels (the TP4
     # kernel units run ll/target.py's measured plans on SM103 and sm107/tp4.py's derived
     # ones on SM107, picked by targets.py);
     # TP16 runs glm5_3/sm107, on SM107 only
-    isas=frozenset({"sm_103", "sm_107"}),
+    device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset(tp for tp, _ in ACCEPTED) | {SM107_TP_SIZE},
     resident_blocks=RESIDENT_BLOCKS,
     dtypes=frozenset({"bfloat16"}),
@@ -471,10 +457,7 @@ def draft_capture_reasons() -> list[str]:
 
     if "draft" not in runtime.SLOTS:
         return []
-    try:
-        import sglang.kernels.plugin_kernels.nvidia.spec as layer
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        import sglang.srt.megakernels.spec as layer
+    from sgl_nvidia_mega import _sglang_spec as layer
 
     if getattr(layer, "EAGLE_DRAFT_CAPTURE_CHECK", False):
         return []
@@ -589,19 +572,15 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="GLM-5.3 / GLM-5.2",
-    requires=REQUIREMENTS,
-    features=frozenset(
-        {
-            # MTP verify steps
-            Feature.SPECULATIVE_DECODING,
-            # TP8 spans the two 4-GPU trays of one NVL72 rack (GB300, Rubin); TP16
-            # (glm5_3/sm107) four Rubin trays
-            Feature.MULTI_NODE_TP,
-            # HiCache: the covered steps read only the running requests' device KV pages
-            Feature.KV_OFFLOAD,
-            # the TP4 and TP8 decode roles of a PD-disaggregated deployment (pd_reasons)
-            Feature.PD_DISAGGREGATION,
-        }
+    **launch_options(
+        REQUIREMENTS,
+        "speculative_algorithm",
+        "nnodes",
+        "enable_hierarchical_cache",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_mode",
     ),
     numerics=NUMERICS,
     # the widest verify step of any accepted profile: whole requests up to 16 verify

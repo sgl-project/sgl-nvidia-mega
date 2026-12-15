@@ -22,6 +22,9 @@ TACTICS = {
         "kv_stack": (128, 8, 4, 6),
         "fc_slice": (64, 8, 8, 11),
         "head": (128, 8, 1, 6),
+        # The corrector's two products over the draft hidden ([256, 7168] each, 8 rows per
+        # request): 4 M tiles x split 8 = 32 CTAs, 7 K tiles per split. Not swept.
+        "corrector_products": (64, 8, 8, 7),
     },
     # VR200, 212 SMs: conv / gate_up / fused_a / kv_stack keep DEFAULT; fc_slice and head
     # are faster with their own tactics.

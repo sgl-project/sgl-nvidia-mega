@@ -15,14 +15,14 @@ light."""
 
 from __future__ import annotations
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
+from sgl_nvidia_mega._sglang_spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
-    Requirements,
+    get_device_targets,
+    launch_options,
+    make_requirements,
 )
-
 from sgl_nvidia_mega.minimax_m31 import DRAFT_ROWS
 from sgl_nvidia_mega.minimax_m31 import spec as target
 from sgl_nvidia_mega.minimax_m31.runtime import SLOTS, draft_tolerances
@@ -30,7 +30,6 @@ from sgl_nvidia_mega.minimax_m31.runtime import SLOTS, draft_tolerances
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -146,13 +145,15 @@ def _build(model, hf_config, ctx):
 SPEC = MegakernelSpec(
     name="MiniMax-M3.1 DSpark draft",
     # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
-        tp_sizes=target.SPEC.requires.tp_sizes,
-        dtypes=target.SPEC.requires.dtypes,
-        decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+    **launch_options(
+        make_requirements(
+            device_targets=get_device_targets(target.SPEC.requires),
+            tp_sizes=target.SPEC.requires.tp_sizes,
+            dtypes=target.SPEC.requires.dtypes,
+            decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+        ),
+        "speculative_algorithm",
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     max_rows=DRAFT_ROWS,
     build=_build,

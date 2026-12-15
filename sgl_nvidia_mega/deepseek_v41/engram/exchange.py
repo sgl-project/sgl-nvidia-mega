@@ -28,15 +28,27 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from sgl_nvidia_mega.common.jit import Kernel as _Kernel
 from sgl_nvidia_mega.common.jit import check as _check
 from sgl_nvidia_mega.common.jit import compile_source as _compile_source
 from sgl_nvidia_mega.common.jit import driver as _driver
+from sgl_nvidia_mega.common.jit import launch as _launch_ex
 
 SOURCE = Path(__file__).resolve().parent / "exchange.cu"
 PUBLISH_SYMBOL = "dsv41_engram_publish"
 COLLECT_SYMBOL = "dsv41_engram_collect"
+FUSED_C4_SYMBOL = "dsv41_engram_collect_gate_norm_mxfp8_c4"
+FUSED_C8_SYMBOL = "dsv41_engram_collect_gate_norm_mxfp8_c8"
+FUSED_SPECS = {
+    4: (FUSED_C4_SYMBOL, 320),
+    8: (FUSED_C8_SYMBOL, 160),
+}
 NVRTC_OPTIONS = ("-std=c++17", "-default-device")
 THREADS = 256  # exchange.cu kThreads
+FUSED_HIDDEN = 5120
+FUSED_HC = 4
+FUSED_WIDTH = (FUSED_HC + 1) * FUSED_HIDDEN
+FUSED_DEFAULT_CLUSTER = 8
 CONTROL_BYTES = 256  # epoch and arrivals, padded to an aligned slice
 # collect: at most this many CTAs (one 4-column group a thread up to this grid)
 MAX_COLLECT_CTAS = 256
@@ -53,10 +65,17 @@ def _kernels(device_index: int) -> dict:
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
         (module,) = _check(cu.cuModuleLoadData(cubin), "cuModuleLoadData")
-        return {
+        funcs = {
             name: _check(cu.cuModuleGetFunction(module, name.encode()), name)[0]
-            for name in (PUBLISH_SYMBOL, COLLECT_SYMBOL)
+            for name in (
+                PUBLISH_SYMBOL,
+                COLLECT_SYMBOL,
+                *(sym for sym, _ in FUSED_SPECS.values()),
+            )
         }
+        for sym, threads in FUSED_SPECS.values():
+            funcs[sym] = _Kernel(funcs[sym], (threads, 1, 1), 0, cubin)
+        return funcs
 
 
 def _launch(function, grid: int, arguments: list, stream: int) -> None:
@@ -180,3 +199,79 @@ class EngramExchange:
             ],
             torch.cuda.current_stream().cuda_stream,
         )
+
+    def collect_gate_combine_norm_mxfp8(
+        self,
+        layer: int,
+        x: torch.Tensor,
+        pre: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        gate_eps: float,
+        clamp_value: float,
+        norm_eps: float,
+        cluster: int = FUSED_DEFAULT_CLUSTER,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Collect ``layer``'s WKV rows from this rank's mailbox, apply the Engram
+        gate, combine the updated streams with ``pre``, and run RMSNorm + MXFP8
+        quantization in one PDL cluster launch; advances the epoch."""
+        if self.n != FUSED_WIDTH:
+            raise ValueError(
+                f"fused collect requires WKV width {FUSED_WIDTH}, got {self.n}"
+            )
+        if (
+            x.shape[1:] != (FUSED_HC, FUSED_HIDDEN)
+            or not 0 < x.shape[0] <= self.max_rows
+        ):
+            raise ValueError(
+                f"fused collect takes [1-{self.max_rows}, {FUSED_HC}, {FUSED_HIDDEN}]"
+            )
+        rows = x.shape[0]
+        if cluster not in FUSED_SPECS:
+            raise ValueError(f"unsupported cluster size {cluster}")
+        kernel = self.kernels[FUSED_SPECS[cluster][0]]
+        device = x.device
+        o_out = torch.empty_like(x)
+        y_out = torch.empty((rows, FUSED_HIDDEN), dtype=torch.bfloat16, device=device)
+        q_out = torch.empty(
+            (rows, FUSED_HIDDEN), dtype=torch.float8_e4m3fn, device=device
+        )
+        s_out = torch.empty(
+            (FUSED_HIDDEN // 32) * 128, dtype=torch.uint8, device=device
+        )
+        qk_fp32_mask = (1 if q_weight.dtype == torch.float32 else 0) | (
+            2 if k_weight.dtype == torch.float32 else 0
+        )
+        payload, control = self.offsets[layer]
+        _launch_ex(
+            kernel,
+            (rows * cluster, 1, 1),
+            [
+                ctypes.c_void_p(self.peers.data_ptr()),
+                ctypes.c_int64(payload),
+                ctypes.c_int64(control),
+                ctypes.c_int(self.rank),
+                ctypes.c_int(rows),
+                ctypes.c_int(self.max_rows),
+                ctypes.c_void_p(x.data_ptr()),
+                ctypes.c_void_p(pre.data_ptr()),
+                ctypes.c_void_p(q_weight.data_ptr()),
+                ctypes.c_void_p(k_weight.data_ptr()),
+                ctypes.c_int(qk_fp32_mask),
+                ctypes.c_void_p(norm_weight.data_ptr()),
+                ctypes.c_float(gate_eps),
+                ctypes.c_float(clamp_value),
+                ctypes.c_float(norm_eps),
+                ctypes.c_float(FUSED_HIDDEN**-0.5),
+                ctypes.c_void_p(o_out.data_ptr()),
+                ctypes.c_void_p(y_out.data_ptr()),
+                ctypes.c_void_p(q_out.data_ptr()),
+                ctypes.c_void_p(s_out.data_ptr()),
+                ctypes.c_int64(self.timeout_ns),
+            ],
+            torch.cuda.current_stream().cuda_stream,
+            cluster=(cluster, 1, 1) if cluster > 1 else None,
+        )
+        return o_out, y_out, q_out, s_out

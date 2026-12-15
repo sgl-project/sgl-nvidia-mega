@@ -83,6 +83,7 @@ SGLANG_READS = {
         "ModelOptFp8LinearMethod",
         "use_marlin",
         "use_sm120_fp8",
+        "should_use_torch_scaled_mm",
         "use_flashinfer_bmm",
         "orig_dtype",
         '"input_scale"',
@@ -143,10 +144,20 @@ SGLANG_MIRRORS = {
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
         "3ea1a8e0a1b5c8c2",
         "3934190b77b77393",
+        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
+        "a82384cecc5a41da",
+        # Request-local arena scratch is used by recurrent verify, not ReplaySSM.
+        "7ee4c9674d131e0b",
     ),
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "2aec3b7168214c1d",
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": (
+        "2aec3b7168214c1d",
+        # sgl-project/sglang#55046: an SM100/SM103 CUDA kernel behind
+        # SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA (off by default); the Triton
+        # kernel this slot mirrors is unchanged
+        "e195d2f3671bc407",
+    ),
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
         "1d5fb1eabbb87ec4",
@@ -156,8 +167,8 @@ SGLANG_MIRRORS = {
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path
     # _out_proj mirrors; the BF16 path remains the stock alternative.
-    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "e93235aca0ccff7a",
-    "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "b047118af7d78abb",
+    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "8b93035af493c283",
+    "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "8990a7a07c5fef74",
 }
 
 RING_LENGTHS, MAX_DRAFT = (16, 32), 8  # aggregate and DEP8 ReplaySSM pools
@@ -211,6 +222,7 @@ def unsupported(gdn) -> str:
         not isinstance(method, ModelOptFp8LinearMethod)
         or method.use_marlin
         or method.use_sm120_fp8
+        or method.should_use_torch_scaled_mm is not None
         or not out.use_flashinfer_bmm
         or out.input_scale.numel() != 1
     ):

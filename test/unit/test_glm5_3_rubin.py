@@ -6,18 +6,22 @@ where SGLang's FlashInfer all-reduce fusion does not apply."""
 
 import pytest
 
+from sgl_nvidia_mega._sglang_spec import get_device_targets
 from sgl_nvidia_mega.glm5_3 import draft, spec
 from sgl_nvidia_mega.glm5_3.runtime import ALLOW_NO_AR_FUSION_ENV, ar_fusion_ok
 
 
 @pytest.mark.parametrize("which", [spec, draft])
 def test_the_specs_admit_sm103_and_sm107(which):
-    assert which.SPEC.requires.isas == frozenset({"sm_103", "sm_107"})
+    assert get_device_targets(which.SPEC.requires) == frozenset({"sm_103", "sm_107"})
 
 
 @pytest.mark.parametrize("which", [spec, draft])
 def test_the_specs_serve_tp8_across_two_trays(which):
-    assert spec.Feature.MULTI_NODE_TP in which.SPEC.features
+    if which.SPEC.api_version == 5:
+        assert "nnodes" in which.SPEC.requires.server_args
+    else:
+        assert "MULTI_NODE_TP" in {feature.name for feature in which.SPEC.features}
 
 
 def test_the_ar_fusion_is_required_by_default(monkeypatch):

@@ -311,6 +311,7 @@ class TestRopeStoreContract(unittest.TestCase):
         layer = SimpleNamespace(
             is_qsa=True,
             alt_stream=None,
+            kv_fp4_quant=False,  # Qwen3.8's qwen4_exp checkpoint (sglang#55684)
             _prepare_qkv_gate=mock.Mock(return_value=(q, k, v, None)),
             _compute_qsa_topk_indices=mock.Mock(return_value=indices),
             attn=mock.Mock(return_value=q),

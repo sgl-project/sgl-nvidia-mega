@@ -45,6 +45,9 @@ SGLANG_READS = {
 }
 
 SOURCE = Path(__file__).resolve().parent / "src" / "router_mma.cu"
+FUSED_SOURCE = Path(__file__).resolve().parent / "src" / "router_gate_route_quant.cu"
+FUSED_STAGE1_SYMBOL = "dsv41_router_stage1_quant"
+FUSED_STAGE2_SYMBOL = "dsv41_router_stage2_route"
 # Where the one-launch top-k behind the early router releases GEMM1 (gate_route.cuh
 # GATE_ROUTE_RELEASE): 3 = after the row's top-k (default; GEMM1's CTAs then no longer
 # take the SMs ahead of the layer's shared expert chain), 1 = after its grid-dependency
@@ -77,6 +80,7 @@ def load_router_mma(
     warps: int,
     cluster: int,
     early_release: bool = True,
+    weight_evict_first: bool = False,
 ):
     """The router GEMM for an [n, k] BF16 weight on SGLang's (warps, cluster) schedule, one
     token tile per CTA; ``early_release`` False keeps SGLang's release point (after the
@@ -85,6 +89,7 @@ def load_router_mma(
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
+        evf = int(bool(weight_evict_first))
         options = (
             "-std=c++17",
             f"-DROUTER_N={n}",
@@ -93,14 +98,81 @@ def load_router_mma(
             f"-DROUTER_CLUSTER={cluster}",
             "-DROUTER_MTILES=1",
             f"-DROUTER_EARLY_RELEASE={int(early_release)}",
+            f"-DROUTER_WEIGHT_EVICT_FIRST={evf}",
         )
-        name = f"router_mma_n{n}_k{k}_w{warps}_c{cluster}" + (
-            "" if early_release else "_late"
+        name = (
+            f"router_mma_n{n}_k{k}_w{warps}_c{cluster}"
+            + ("" if early_release else "_late")
+            + ("_evf" if evf else "")
         )
         cubin = _compile_source(
             SOURCE.read_text(), name, f"sm_{major}{minor}a", options
         )
         return _load(cubin, SYMBOL, (32 * warps, 1, 1), 0)
+
+
+MAX_WS_CANDS = 24 * 6
+
+
+@cache
+def load_router_2stage_quant(
+    device_index: int,
+    n: int,
+    k: int,
+    top_k: int,
+    warps: int,
+    cluster: int,
+    stage2_release: int = 3,
+    zero_before_wait: bool = True,
+):
+    """Slot router_2stage_quant: Stage 1 (MMA + GateScore + local top-k + MXFP8 quant)
+    and Stage 2 (1-CTA clusterless candidate merge + route record)."""
+    from sgl_nvidia_mega.deepseek_v41.sm103.moe import routed_expert_gemm as reg
+
+    if (n // TILE_N) * top_k > MAX_WS_CANDS:
+        raise ValueError(
+            f"router_2stage_quant candidates {(n // TILE_N) * top_k} exceed {MAX_WS_CANDS}"
+        )
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        torch.zeros(1, device=device)
+        major, minor = torch.cuda.get_device_capability(device)
+        zbw = int(bool(zero_before_wait))
+        options = reg.gate_topk_nvrtc_options(n, top_k) + (
+            f"-DROUTER_N={n}",
+            f"-DROUTER_K={k}",
+            f"-DROUTER_TOPK={top_k}",
+            f"-DROUTER_WARPS={warps}",
+            f"-DROUTER_CLUSTER={cluster}",
+            f"-DROUTER_STAGE2_RELEASE={stage2_release}",
+            f"-DROUTER_STAGE2_ZERO_BEFORE_WAIT={zbw}",
+        )
+        headers = {
+            h: (reg.SOURCE_DIR / h).read_text()
+            for h in ("gate_topk.cuh", "route.cuh", "route_quant.cuh")
+        }
+        name = (
+            f"router_2stage_n{n}_k{k}_tk{top_k}_w{warps}_c{cluster}"
+            f"_r{stage2_release}_z{zbw}"
+        )
+        cubin = _compile_source(
+            FUSED_SOURCE.read_text(),
+            name,
+            f"sm_{major}{minor}a",
+            options,
+            headers=headers,
+        )
+        stage1 = _load(cubin, FUSED_STAGE1_SYMBOL, (32 * warps, 1, 1), 0)
+        stage2 = _load(cubin, FUSED_STAGE2_SYMBOL, (256, 1, 1), 0)
+        return stage1, stage2
+
+
+@cache
+def router_2stage_workspace(device_index: int) -> torch.Tensor:
+    """Per-GPU L2-resident packed uint4 candidate buffer (max 8 rows x 24 tiles x 6 cands = 18 KB)."""
+    return torch.empty(
+        (MAX_ROWS, MAX_WS_CANDS, 4), dtype=torch.uint32, device=f"cuda:{device_index}"
+    )
 
 
 def sglang_schedule(n: int, k: int) -> Optional[tuple[int, int, int]]:
@@ -119,16 +191,32 @@ class EarlyRouter:
     """A layer's router GEMM on ``router_mma.cu`` at the widths SGLang's ``MoEGate`` would
     serve on its MMA kernel (``serves``), else None from ``build``."""
 
-    def __init__(self, gate: torch.nn.Module, warps: int, cluster: int, min_rows: int):
+    def __init__(
+        self,
+        gate: torch.nn.Module,
+        warps: int,
+        cluster: int,
+        min_rows: int,
+        weight_evict_first: bool = False,
+    ):
         self.gate = gate
         self.weight = gate.weight
         self.n, self.k = (int(d) for d in gate.weight.shape)
         self.min_rows = min_rows
         self.max_rows = min(MAX_ROWS, int(gate.tiny_router_gemm_max_tokens))
+        self.warps = warps
         self.ctas = self.n // TILE_N * cluster
         self.cluster = cluster
+        self.weight_evict_first = bool(
+            weight_evict_first and gate.weight.data_ptr() % 32 == 0
+        )
         self.kernel = load_router_mma(
-            gate.weight.device.index, self.n, self.k, warps, cluster
+            gate.weight.device.index,
+            self.n,
+            self.k,
+            warps,
+            cluster,
+            weight_evict_first=self.weight_evict_first,
         )
 
     @staticmethod
@@ -153,14 +241,18 @@ class EarlyRouter:
         return ""
 
     @classmethod
-    def build(cls, gate: torch.nn.Module) -> tuple[Optional[EarlyRouter], str]:
+    def build(
+        cls, gate: torch.nn.Module, *, weight_evict_first: bool = False
+    ) -> tuple[Optional[EarlyRouter], str]:
         """The early router of ``gate`` and "" when it serves at least one width bit for
         bit with ``tiny_gemm_bf16``, else None and why."""
         why = cls.why_not(gate)
         if why:
             return None, why
         warps, cluster, min_rows = sglang_schedule(*gate.weight.shape)
-        router = cls(gate, warps, cluster, min_rows)
+        router = cls(
+            gate, warps, cluster, min_rows, weight_evict_first=weight_evict_first
+        )
         if router.min_rows > router.max_rows:
             return None, "no decode width takes SGLang's MMA router"
         why = router.check()

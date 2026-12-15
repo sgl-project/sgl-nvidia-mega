@@ -55,9 +55,13 @@ PACKAGE = Path(sgl_nvidia_mega.__file__).resolve().parent
 def _files(pattern: str) -> list:
     """The files a ``SGLANG_READS`` key names: its first alternative that exists.
     A key like ``"new.py|old.py"`` tries the first path; if no file matches, tries
-    the next, so files that moved between SGLang versions are named newest first."""
+    the next, so files that moved between SGLang versions are named newest first.
+    Resolve NVIDIA spec declarations on both shared and legacy SGLang layouts.
+    """
     for alternative in pattern.split("|"):
         files = sorted(ROOT.glob(alternative))
+        if alternative == "kernels/plugin_kernels/nvidia/spec.py":
+            files.extend(ROOT.glob("kernels/plugin_kernels/megakernel/spec.py"))
         if files:
             return files
     return []
@@ -301,7 +305,7 @@ def _has_m31_host() -> bool:
 
 
 def _has_draft_check() -> bool:
-    return DRAFT_CHECK_NAMES[0] in _provided(_files(DRAFT_CHECK)[0])
+    return any(DRAFT_CHECK_NAMES[0] in _provided(path) for path in _files(DRAFT_CHECK))
 
 
 def _has_dsa_view() -> bool:
@@ -625,6 +629,26 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
     )
 
 
+DSPARK_BINDING = "srt/kernel_plugins/nvidia/dspark_runtime_binding.py"
+DSPARK_RUNTIMES = [
+    path
+    for path in sorted(PACKAGE.rglob("*.py"))
+    if _assigned(_tree(path), "DSPARK_BINDINGS") is not None
+]
+
+
+@pytest.mark.parametrize("path", DSPARK_RUNTIMES, ids=_id)
+def test_the_dspark_binding_exports_what_the_runtime_declares(path):
+    files = _files(DSPARK_BINDING)
+    if not files:
+        pytest.skip(f"this SGLang has no DSpark runtime binding ({DSPARK_BINDING})")
+    binding, runtime = _tree(files[0]), _tree(path)
+    missing = _strings(_assigned(runtime, "DSPARK_BINDINGS")) - _strings(
+        _assigned(binding, "BINDINGS")
+    )
+    assert not missing, f"{_id(path)}: SGLang does not bind {sorted(missing)}"
+
+
 def _built_classes() -> dict:
     """Each package class SGLang may hold as a built megakernel (one with plan,
     forward and summary, its own or a package base's), with what it assigns."""
@@ -738,6 +762,13 @@ def _module_level_names(module: str) -> Optional[frozenset]:
 
 PLUGIN_IMPORTS = _plugin_imports_in_sglang()
 
+# Package modules SGLang main already imports whose Mega PR has not merged yet. Each
+# entry is temporary: the test fails once the module exists, so that PR removes it.
+PENDING_PLUGIN_MODULES = {
+    # sgl-project/sglang#56208 merged first
+    "sgl_nvidia_mega.ernie55": "sgl-project/sgl-nvidia-mega#164",
+}
+
 
 # SGLang's host bindings (the Kimi K3.1 ones) import package modules by path: a move
 # or rename here fails at a GPU server's first covered step, so pin each name.
@@ -758,5 +789,18 @@ PLUGIN_IMPORTS = _plugin_imports_in_sglang()
 )
 def test_the_package_defines_what_sglang_imports_from_it(site, module, name):
     names = _module_level_names(module)
+    pending = next(
+        (
+            pr
+            for prefix, pr in PENDING_PLUGIN_MODULES.items()
+            if module.startswith(prefix)
+        ),
+        None,
+    )
+    if pending is not None:
+        assert names is None, (
+            f"{module} exists now: remove its PENDING_PLUGIN_MODULES entry ({pending})"
+        )
+        pytest.skip(f"SGLang {site} imports {module}, which {pending} adds")
     assert names is not None, f"SGLang {site} imports the missing module {module}"
     assert name in names, f"SGLang {site} imports {module}.{name}, which is not defined"

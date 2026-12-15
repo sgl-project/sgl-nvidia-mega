@@ -91,7 +91,6 @@ def test_tp8_builds_the_draft_mailbox_at_the_draft_top_k(tp8):
         hop_b_start_trigger=False,
         publish_trigger_max_rows=0,
         mbarrier_exchange=False,
-        tp8_cluster_tuning=False,
     ):
         made.append(
             (
@@ -104,7 +103,6 @@ def test_tp8_builds_the_draft_mailbox_at_the_draft_top_k(tp8):
                 hop_b_start_trigger,
                 publish_trigger_max_rows,
                 mbarrier_exchange,
-                tp8_cluster_tuning,
             )
         )
         return SimpleNamespace(capacity=max_rows)
@@ -125,13 +123,12 @@ def test_tp8_builds_the_draft_mailbox_at_the_draft_top_k(tp8):
             hop_b_start_trigger=True,
             publish_trigger_max_rows=8,
             mbarrier_exchange=True,
-            tp8_cluster_tuning=True,
         )
     assert why == "" and hop.capacity == 48
     assert why2 == "" and hop2.capacity == 48
     assert made == [
-        (43, 3, 2.5, 48, False, False, False, 0, False, False),
-        (43, 3, 2.5, 48, False, True, True, 8, True, True),
+        (43, 3, 2.5, 48, False, False, False, 0, False),
+        (43, 3, 2.5, 48, False, True, True, 8, True),
     ]
     assert not hop.final_collapse
 

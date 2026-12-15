@@ -90,6 +90,15 @@ def test_the_kernel_shape_rules():
     assert lh.split_for(16160, 152) == 2
     assert lh.split_for(8080, 152) == 4  # 505 tiles: 4 a CTA
     assert lh.variant(16160, 5120, fp8=True, sms=152) == lh.Variant(5120, True, 2, 4)
+    # grid_for keeps minimum passes while leaving unused SMs free for side-stream work
+    for n in (32320, 16160, 8080):
+        v = lh.variant(n, 5120, fp8=True, sms=152)
+        g = lh.grid_for(n, v, 152)
+        assert g == 128
+        tiles, slots = -(-n // lh.TILE), lh.WARPS // v.split
+        assert -(-tiles // (g * slots)) == -(-tiles // (152 * slots))
+    assert lh.grid_for(1000, lh.variant(1000, 5120, fp8=True, sms=152), 152) == 16
+    assert lh.grid_for(16, lh.variant(16, 5120, fp8=True, sms=152), 152) == 1
 
 
 def test_one_copy_per_weight():

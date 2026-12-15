@@ -27,8 +27,14 @@ from sgl_nvidia_mega.common.jit import cache_dir, check, driver, launch, load
 SOURCE = Path(__file__).resolve().parent / "src" / "hc_coeff.cu"
 BLOCK_M, BLOCK_N, BLOCK_K = 64, 32, 64
 THREADS = 256
-# DeepGEMM's pick for this shape (prenorm.SLICES slices, 12 stages)
-STAGES = 12
+# Default decoupled A/B TMA ring depths:
+#   <=8 rows: A_STAGES=16 (16 KB) + B_STAGES=16 (128 KB) = ~145 KB SMEM.
+#   >8 rows:  A_STAGES=8  (64 KB) + B_STAGES=12 (96 KB)  = ~161 KB SMEM.
+STAGES = 16
+STAGES_WIDE = 12
+A_STAGES = 16
+A_STAGES_WIDE = 8
+CAST_STAGES = 3
 # Calls in flight before a ticket comes round again (one stream orders them anyway)
 TICKETS = 64
 # DeepGEMM's own nvcc build (its headers include the C++ standard library, which
@@ -99,9 +105,13 @@ def _nvcc() -> str:
     return found
 
 
-def smem_bytes(stages: int = STAGES) -> int:
-    stage = BLOCK_M * BLOCK_K * 2 + BLOCK_N * BLOCK_K * 4
-    return stages * stage + (4 * stages + 1) * 8 + 8
+def smem_bytes(stages: int = STAGES, max_rows: int = 8) -> int:
+    box_m_a = 8 if max_rows <= 8 else BLOCK_M
+    a_stages = A_STAGES if max_rows <= 8 else A_STAGES_WIDE
+    a_bytes = a_stages * box_m_a * BLOCK_K * 2
+    b_bytes = stages * BLOCK_N * BLOCK_K * 4
+    barriers = (2 * a_stages + 2 * stages + 2 * CAST_STAGES + 1) * 8
+    return a_bytes + b_bytes + barriers + 8
 
 
 class HcCoeff:
@@ -120,10 +130,15 @@ class HcCoeff:
         rms_eps: float,
         max_rows: int,
         device,
+        stages: int | None = None,
     ) -> None:
         if max_rows > BLOCK_M:
             raise ValueError(f"at most {BLOCK_M} rows")
+        if stages is None:
+            stages = STAGES if max_rows <= 8 else STAGES_WIDE
         self.hc, self.k, self.slices, self.max_rows = hc, k, slices, max_rows
+        self.stages = stages
+        self._box_m_a = 8 if max_rows <= 8 else BLOCK_M
         self.mix = (2 + hc) * hc
         if self.mix > BLOCK_N or k % BLOCK_K:
             raise ValueError(f"unsupported mix {self.mix} or K {k}")
@@ -138,11 +153,14 @@ class HcCoeff:
                 f"-DHC_HC={hc}",
                 f"-DHC_K={k}",
                 f"-DHC_SPLITS={slices}",
-                f"-DHC_STAGES={STAGES}",
+                f"-DHC_STAGES={stages}",
                 f"-DHC_ITERS={iters}",
+                f"-DHC_MAX_ROWS={max_rows}",
             )
             cubin = compile_nvcc(SOURCE, f"sm_{major}{minor}a", options)
-            self._kernel = load(cubin, "dsv41_hc_coeff", (THREADS, 1, 1), smem_bytes())
+            self._kernel = load(
+                cubin, "dsv41_hc_coeff", (THREADS, 1, 1), smem_bytes(stages, max_rows)
+            )
             self._tickets = torch.zeros(TICKETS, dtype=torch.int32, device=device)
         self._next = 0
         self._fn_maps: dict[int, object] = {}
@@ -166,7 +184,15 @@ class HcCoeff:
             (self.slices, 1, 1),
             [
                 ctypes.c_uint32(rows),
-                _map(x_flat.data_ptr(), k, rows, k * 2, BLOCK_K, BLOCK_M, bf16=True),
+                _map(
+                    x_flat.data_ptr(),
+                    k,
+                    rows,
+                    k * 2,
+                    BLOCK_K,
+                    self._box_m_a,
+                    bf16=True,
+                ),
                 self._fn_map(fn),
                 ctypes.c_void_p(part_mix.data_ptr()),
                 ctypes.c_void_p(part_sq.data_ptr()),

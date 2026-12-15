@@ -61,7 +61,7 @@ SGLANG_READS = {
         "_get_fa2_scratch",
         "_cuda_graph_max_tokens",
         "_trtllm_workspace",
-        "fa2_valid_counts",
+        "topk_valid_counts",
         "row_req_pool_indices",
         "sequence_lengths",
         "is_cuda_graph",
@@ -115,7 +115,9 @@ SGLANG_READS = {
 # The SGLang steps the header names, which the glue's draft decode and capture follow
 SGLANG_MIRRORS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._try_fused_kv_attention": "9e95a5891eb572d9",
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_trtllm_sparse": "962c63969e64b551",
+    # sgl-project/sglang#55684's new branches read an FP4 KV pool (kv_scales), which
+    # _fused_kv_pool_eligible rejects (decode declines) and config_reasons refuses
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_trtllm_sparse": "f4acc0f1b39dbe88",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.lookup_mtp_sparse_indices": "e84b903477a95ad8",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": "1fce533c92103213",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._capture_mtp_sparse_indices_from_extend_lens": "e55d974b4a86fbff",
@@ -219,7 +221,7 @@ class DraftGlue:
             or k.shape[0] != rows
             or v.shape[0] != rows
             or md.sequence_lengths.numel() != rows
-            or (md.is_cuda_graph and md.fa2_valid_counts is None)
+            or (md.is_cuda_graph and md.topk_valid_counts is None)
         ):
             return None
         # keyed by the decoder layer's id, as SGLang's lookup is
@@ -270,7 +272,7 @@ class DraftGlue:
         stride = pages_per_row * page
         device = q.device
         if md.is_cuda_graph:
-            counts = md.fa2_valid_counts
+            counts = md.topk_valid_counts
         else:
             counts = torch.empty(rows, dtype=torch.int32, device=device)
         _, block_tables = backend._get_trtllm_sparse_tables(

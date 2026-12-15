@@ -3,42 +3,27 @@
 """The Qwen3.5 megakernel's spec: the setups it serves and its build.
 
 SGLang checks the requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on
 every rank, listing every reason. This module stays light: SGLang imports it in the
 launcher.
 """
 
 from __future__ import annotations
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_nvidia_mega._sglang_spec import (
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    launch_options,
+    make_requirements,
+    provider_api_version,
+)
 from sgl_nvidia_mega.qwen3_5 import TEXT_CONFIG, runtime, topology
 from sgl_nvidia_mega.qwen3_5.plan import MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "DP_ATTENTION",
-        "KV_OFFLOAD",
-        "PD_DISAGGREGATION",
         "MegakernelSpec",
         "Numerics",
         "NumericsKind",
@@ -80,10 +65,10 @@ SGLANG_READS = {
 
 ARCHITECTURE = "Qwen3_5MoeForConditionalGeneration"
 # The SGLang megakernel contract this spec is written against.
-API_VERSION = 4
+API_VERSION = provider_api_version()
 
-REQUIREMENTS = Requirements(
-    isas=frozenset({"sm_100", "sm_103"}),
+REQUIREMENTS = make_requirements(
+    device_targets=frozenset({"sm_100", "sm_103"}),
     # TP8 over the two 4-GPU trays of one NVL72 rack, TP4 on one tray
     tp_sizes=frozenset({1, 2, 4, 8}),
     dtypes=frozenset({"bfloat16"}),
@@ -315,21 +300,18 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="Qwen3.5",
-    requires=REQUIREMENTS,
-    features=frozenset(
-        {
-            Feature.SPECULATIVE_DECODING,
-            Feature.PIPELINE_PARALLEL,
-            # TP8 spans the two 4-GPU trays of one NVL72 rack
-            Feature.MULTI_NODE_TP,
-            # HiCache: covered steps read only running requests' pages
-            Feature.KV_OFFLOAD,
-            # TEP (MoE TP x EP): the slots in runtime.EP_STOCK_SLOTS stay off
-            Feature.EXPERT_PARALLEL,
-            Feature.DP_ATTENTION,
-            # The decode side of PD; pd_reasons refuses the prefill side.
-            Feature.PD_DISAGGREGATION,
-        }
+    **launch_options(
+        REQUIREMENTS,
+        "speculative_algorithm",
+        "pp_size",
+        "nnodes",
+        "enable_hierarchical_cache",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_lmcache",
+        "enable_flexkv",
+        "ep_size",
+        "attn_dp_size",
+        "disaggregation_mode",
     ),
     numerics=NUMERICS,
     max_rows=MAX_ROWS,

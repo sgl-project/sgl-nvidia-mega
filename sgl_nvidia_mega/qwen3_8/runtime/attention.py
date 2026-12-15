@@ -85,6 +85,8 @@ SGLANG_READS = {
         "get_attn_backend",
         "get_is_capture_mode",
         "is_in_breakable_cuda_graph",
+        "kv_fp4_quant",
+        "_kv_fp4_round_trip",
     ),
     "srt/models/qwen3_5.py": (
         "_prepare_qkv_gate",
@@ -124,6 +126,8 @@ SGLANG_READS = {
         "req_to_token_pool",
         "token_to_kv_pool",
         "prefetch_cp_kv",
+        "forward_extend(output_gate)",
+        "forward_decode(output_gate)",
     ),
     "srt/layers/attention/qsa/config.py": ("budget", "block_topk"),
     "srt/layers/attention/qsa/qsa_indexer.py": ("_use_fused_prep", "index_qk_proj"),
@@ -140,9 +144,11 @@ SGLANG_READS = {
 }
 
 # With BF16 pins on, _self_attention mirrors self_attention and _qkv_gate this branch
-# of _prepare_qkv_gate
+# of _prepare_qkv_gate. sgl-project/sglang#55684: a Qwen4 checkpoint's K/V round trip
+# through FP4 (kv_fp4_quant; the QSA slots refuse it at build, runtime._kv_fp4_reason) and
+# the output gate in the backend (the same fused_sigmoid_mul the slots apply after it).
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "23e32ac97559d59a",
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "5affa87b7aae2d28",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "1af0524597d94935",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
 }
@@ -283,6 +289,7 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
     ``bf16_gemm_pins`` (the stock QSA step with BF16 pins on)."""
     from sglang.srt.models.qwen4_exp import (
         _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD,
+        _kv_fp4_round_trip,
         _shards_rows_over_cp,
         fused_sigmoid_mul,
         get_attn_backend,
@@ -303,6 +310,9 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
         layer.alt_stream.wait_stream(current_stream)
 
     q, k, v, gate = _qkv_gate(layer, hidden_states, positions, forward_batch)
+    if layer.kv_fp4_quant:
+        k = _kv_fp4_round_trip(k, layer.head_dim)
+        v = _kv_fp4_round_trip(v, layer.head_dim)
 
     if overlap_indexer:
         with torch.cuda.stream(layer.alt_stream):
@@ -321,6 +331,9 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
             hidden_states, positions, forward_batch
         )
 
+    if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        attention_kwargs["output_gate"] = gate
+        gate = None
     attn_output = layer.attn(q, k, v, forward_batch, **attention_kwargs)
     if gate is not None:
         if attn_output.is_cuda:

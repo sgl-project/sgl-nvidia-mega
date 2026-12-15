@@ -190,7 +190,7 @@ def test_repeat_and_graph_replay(weights):
 def test_draft_moe_two_tokens(weights):
     """DraftMoe on a loaded block's weights: two tokens are two launches in order."""
     # The draft package needs SGLang's NVIDIA megakernel contract.
-    pytest.importorskip("sglang.kernels.plugin_kernels.nvidia.spec")
+    pytest.importorskip("sglang")
     from sgl_nvidia_mega.qwen3_5.draft.moe import DraftMoe
 
     mlp = SimpleNamespace(

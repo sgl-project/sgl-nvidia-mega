@@ -667,6 +667,16 @@ class TestReasons(unittest.TestCase):
         cfg = SimpleNamespace(enable_layernorm_sp=False)
         self.assertEqual(runtime.config_reasons(cfg, None), [])
 
+    def test_fp4_kv_cache_is_refused(self):
+        # sgl-project/sglang#55684's pool; the kernels read BF16 or FP8 ones
+        for arg in ("kv_cache_dtype", "speculative_draft_kv_cache_dtype"):
+            cfg = SimpleNamespace(**{arg: "fp4_e4m3_block16"})
+            (reason,) = runtime.config_reasons(cfg, None)
+            self.assertIn(f"--{arg.replace('_', '-')} fp4_e4m3_block16", reason)
+            for other in ("auto", "bf16", "fp8_e4m3", None):
+                cfg = SimpleNamespace(**{arg: other})
+                self.assertEqual(runtime.config_reasons(cfg, None), [])
+
     def test_slot_ple_refuses_a_table_sglang_gathers_on_the_host(self):
         def model(stages):
             table = SimpleNamespace(_stages_on_host=stages)
@@ -1200,7 +1210,7 @@ class TestQsaPoolFp8(unittest.TestCase):
             self.assertEqual(ex.qsa_union, None if reason else "kernels")
 
     def test_pools_are_checked_at_the_first_verify_or_draft_extend(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         for draft, modes, first in (
             (False, ("decode", "target_verify", "target_verify"), 1),
@@ -1669,7 +1679,7 @@ class TestOwnUcache(unittest.TestCase):
 
     def test_binding_protocols(self):
         try:
-            from sglang.kernels.plugin_kernels.nvidia.spec import (
+            from sgl_nvidia_mega._sglang_spec import (
                 SupportsRecurrentCommit,
                 SupportsStateSlotReset,
             )
@@ -1880,7 +1890,7 @@ class TestPrefillBody(unittest.TestCase):
         self.assertIsNone(self.body(target, _Mode.EXTEND, 8, inputs_embeds="slot"))
 
     def test_draft_forward_body_returns_the_streams(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         ex = _executor(draft=True)
         ex.prefill_graph = True
@@ -1914,7 +1924,7 @@ class TestPrefillBody(unittest.TestCase):
     def test_draft_capture_logs_its_engagement(self):
         from unittest import mock
 
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         ex = _executor(draft=True)
         ex.prefill_graph = True
@@ -1947,7 +1957,7 @@ class TestPrefillBody(unittest.TestCase):
     def run_draft(self, ex, mode=_Mode.EXTEND, breakable=False):
         from unittest import mock
 
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         logits = types.ModuleType("sglang.srt.layers.logits_processor")
         logits.LogitsProcessorOutput = _LogitsOutput
@@ -2090,10 +2100,61 @@ class TestPrefillBody(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "gdn_prefill"):
                     runtime.build(_model(), None, ctx)
 
+    def test_build_refuses_the_qsa_slots_on_fp4_rounded_kv(self):
+        """sgl-project/sglang#55684: SGLang rounds a Qwen4 checkpoint's K/V through FP4
+        before the store; the QSA slots take them as projected, so none of them runs."""
+        from unittest import mock
+
+        from sgl_nvidia_mega.qwen3_8.runtime import qsa_prefill
+
+        context = types.ModuleType("sglang.srt.runtime_context")
+        context.get_parallel = lambda: SimpleNamespace(tp_size=1)
+        context.get_exec = lambda: SimpleNamespace(mamba=None)
+        context.get_server_args = lambda: SimpleNamespace()
+        views = types.ModuleType("sglang.srt.arg_groups.model_override_base")
+        views.resolved_view = lambda args: args
+        binding = types.ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+        agreed = []
+        binding.megakernel_agree = lambda reason, what: agreed.append((reason, what))
+        ctx = SimpleNamespace(widths=(4, 8), binding=None, tokens_per_request=4)
+        env = {
+            k: v for k, v in runtime.os.environ.items() if not k.startswith("SGLANG_")
+        }
+        env[runtime.SLOTS_ENV] = "qsa_indexer,qsa_prefill"
+        fakes = {m.__name__: m for m in (context, views, binding)}
+        with (
+            mock.patch.dict(sys.modules, fakes),
+            mock.patch.dict(runtime.os.environ, env, clear=True),
+            mock.patch.object(runtime, "prefill_graphs_on", return_value=False),
+            mock.patch.object(runtime, "ucache_reasons", return_value=["no u-cache"]),
+            mock.patch.object(runtime, "_build_qsa_indexer", return_value="kernels"),
+            mock.patch.object(qsa_prefill, "build", return_value=""),
+        ):
+            for rounded in (False, True):
+                model = _model()
+                for layer in model.model.layers:
+                    layer.kv_fp4_quant = rounded
+                agreed.clear()
+                with self.assertLogs(runtime.logger, "INFO") as logs:
+                    built = runtime.build(model, None, ctx)
+                stock = [m for m in logs.output if "uses stock" in m]
+                if rounded:
+                    self.assertEqual(
+                        (built.qsa_indexer, built.qsa_prefill), (None, None)
+                    )
+                    self.assertEqual(len(stock), 2)
+                    self.assertTrue(all("through FP4" in m for m in stock))
+                    self.assertEqual(built.slots, frozenset())
+                else:
+                    self.assertEqual(built.qsa_indexer, "kernels")
+                    self.assertIs(built.qsa_prefill, qsa_prefill.DEFAULT)
+                    self.assertEqual(stock, [])
+                self.assertEqual(agreed[0][1], "Qwen3.8 QSA slots")
+
     def run_prefill(self, ex, breakable=False):
         from unittest import mock
 
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         logits = types.ModuleType("sglang.srt.layers.logits_processor")
         logits.LogitsProcessorOutput = _LogitsOutput
@@ -2129,7 +2190,7 @@ class TestPrefillBody(unittest.TestCase):
         )
 
     def test_forward_body_sets_the_streams(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         ex = _executor()
         ex.prefill_graph = True
@@ -2216,8 +2277,7 @@ class TestLayerLoopInGraph(unittest.TestCase):
         return call
 
     def run_loop(self, graph):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
-
+        from sgl_nvidia_mega._sglang_spec import Step
         from sgl_nvidia_mega.qwen3_8.runtime.state import StepState
 
         layers = (_PleLayer("ple0"), _PleLayer("ple1"), _PleLayer(None))
@@ -2457,7 +2517,7 @@ def _draft_backend(rows, **kw):
         ),
         sequence_lengths=torch.arange(rows) + 41,
         is_cuda_graph=kw.pop("graph", True),
-        fa2_valid_counts=kw.pop("counts", torch.zeros(16, dtype=torch.int32)),
+        topk_valid_counts=kw.pop("counts", torch.zeros(16, dtype=torch.int32)),
         row_req_pool_indices=kw.pop("row_requests", None),
     )
     scratch = lambda capacity, heads, dim, dtype, device, in_graph: (
@@ -2579,7 +2639,7 @@ class TestQsaDraft(unittest.TestCase):
         )
         self.assertEqual((lookup.shape, lookup.tail_width), ((3, 2055), 4))
         self.assertIs(lengths, backend.md.sequence_lengths)
-        self.assertIs(counts, backend.md.fa2_valid_counts)
+        self.assertIs(counts, backend.md.topk_valid_counts)
         # 2055 columns in 33 pages of 64; the graph's scratch capacity, BF16 pool
         self.assertEqual(tuple(pk.shape), (3 * 2112, 2, 256))
         self.assertEqual(
