@@ -29,11 +29,12 @@ SGLANG_READS = {
         "Numerics",
         "NumericsKind",
         "Requirements",
+        # the verify ids handoff: SGLang hands the steps its verify ids buffer where
+        # the factory takes it (SupportsVerifyIds: takes_verify_ids below)
+        "SupportsVerifyIds",
+        "takes_verify_ids",
     ),
-    # the verify ids handoff: SGLang hands the steps its verify ids buffer where the
-    # factory takes it (takes_verify_ids below)
     "srt/kernel_plugins/nvidia/dspark_binding.py": (
-        '"takes_verify_ids"',
         "bind_dspark_draft_strategy(verify_ids)",
         "writes_verify_ids",
     ),
@@ -41,7 +42,8 @@ SGLANG_READS = {
 # The verify ids handoff is SGLang's DSpark binding addition; until SGLang main has
 # it, the contract test skips these reads, naming the change.
 SGLANG_REQUIRES = {
-    'srt/kernel_plugins/nvidia/dspark_binding.py:"takes_verify_ids"': "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsVerifyIds": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:takes_verify_ids": "sglang#58130",
     "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy(verify_ids)": "sglang#58130",
     "srt/kernel_plugins/nvidia/dspark_binding.py:writes_verify_ids": "sglang#58130",
 }

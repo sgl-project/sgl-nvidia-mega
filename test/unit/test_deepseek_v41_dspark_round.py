@@ -492,8 +492,8 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _proposer=NS(
             propose=lambda **kw: None,
             draft_block_ids_view=lambda **kw: None,
-            fused_input_slots=lambda **kw: None,
         ),
+        _fused_input_slots=lambda **kw: None,
         _draft_sampler=None,
         _wait_result_readback=lambda: False,
         _take_step_input_relay=lambda batch, *, launches: None,
@@ -658,8 +658,8 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         _proposer=NS(
             propose=lambda **kw: None,
             draft_block_ids_view=lambda **kw: None,
-            fused_input_slots=lambda **kw: None,
         ),
+        _fused_input_slots=lambda **kw: None,
         _draft_sampler=None,
         _wait_result_readback=lambda: False,
         _take_step_input_relay=lambda batch, *, launches: None,
