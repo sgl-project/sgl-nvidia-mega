@@ -88,7 +88,7 @@ class DSparkRuntime:
             "commit_target_mamba_states"
         )
         self._proposer = pull("proposer")
-        self._gather_step_inputs = pull("gather_step_inputs")
+        self._take_step_input_relay = pull("take_step_input_relay")
         self._note_relay_step_inputs = pull("note_relay_step_inputs")
         self._fused_input_slots = pull("fused_input_slots")
         self._wait_result_readback = pull("wait_result_readback")
@@ -357,16 +357,9 @@ class DSparkRuntime:
             bs=bs, device=prefix_lens.device
         )
         # The FutureMap left this step's bonus (and seq_lens) for the step-input launch
-        # below to read from the verify relay; a step that does not run the launch, or
-        # whose seq_lens are not the relay's output, gathers them here first.
-        seq_lens_relay = draft_input.seq_lens_relay
-        bonus_relay = draft_input.bonus_relay
-        if anchor_ids is None or (
-            seq_lens_relay is not None and seq_lens_relay.out is not batch.seq_lens
-        ):
-            self._gather_step_inputs(batch)
-            seq_lens_relay = bonus_relay = None
-        draft_input.seq_lens_relay = draft_input.bonus_relay = None
+        # below to read from the verify relay; SGLang gathers them here instead for a
+        # step that does not run the launch, or whose seq_lens are not the relay's.
+        step_relay = self._take_step_input_relay(batch, launches=anchor_ids is not None)
         window_seq_lens_cpu = (
             batch.seq_lens_cpu
             if batch.seq_lens_cpu is not None
@@ -391,13 +384,7 @@ class DSparkRuntime:
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
-            relay_index=(
-                draft_input.future_indices
-                if seq_lens_relay is not None or bonus_relay is not None
-                else None
-            ),
-            relay_seq_lens=None if seq_lens_relay is None else seq_lens_relay.source,
-            relay_output_tokens=bonus_relay,
+            relay=step_relay,
             draft_slots=draft_slots,
         )
         # the draft replay's load takes it (DraftGraphRunner._take_staged_inputs)
@@ -409,10 +396,8 @@ class DSparkRuntime:
                     "The step-input launch writes the draft graph's input slots "
                     "(first step)."
                 )
-        if seq_lens_relay is not None or bonus_relay is not None:
-            self._note_relay_step_inputs(
-                seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
-            )
+        if step_relay is not None:
+            self._note_relay_step_inputs(step_relay)
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
@@ -825,10 +810,8 @@ SGLANG_READS = {
     "srt/managers/hisparse_coordinator.py": ("commit_spec_accept_lens",),
     "srt/managers/overlap_utils.py": (
         "adopted",
-        "out",
         "published_bonus",
         "published_seq_lens",
-        "source",
     ),
     "srt/managers/schedule_batch.py": (
         "batch_size",
@@ -886,11 +869,8 @@ SGLANG_READS = {
     ),
     "srt/speculative/dflash_info_v2.py": (
         "DFlashDraftInputV2",
-        "bonus_relay",
         "bonus_tokens",
-        "future_indices",
         "nxt_kv_lens_cpu",
-        "seq_lens_relay",
         "create_idle_input",
     ),
     "srt/speculative/draft_worker_common.py": ("build_block_pos_offsets",),
@@ -919,9 +899,7 @@ SGLANG_READS = {
     ),
     "srt/speculative/dspark_components/dspark_planner.py": (
         "alloc_verify_window",
-        "alloc_verify_window(relay_index)",
-        "alloc_verify_window(relay_seq_lens)",
-        "alloc_verify_window(relay_output_tokens)",
+        "alloc_verify_window(relay)",
         "alloc_verify_window(draft_slots)",
         "mode_value",
         "resolve_verify_token_budget",
@@ -963,11 +941,6 @@ SGLANG_READS = {
 # them, the contract test skips these reads, naming the change.
 SGLANG_REQUIRES = {
     # the FutureMap's step inputs relayed into the step-input launch (G4)
-    "srt/speculative/dflash_info_v2.py:bonus_relay": "sglang#58130",
-    "srt/speculative/dflash_info_v2.py:seq_lens_relay": "sglang#58130",
-    "srt/managers/overlap_utils.py:source": "sglang#58130",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_index)": "sglang#58130",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_seq_lens)": "sglang#58130",
-    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay_output_tokens)": "sglang#58130",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay)": "sglang#58130",
     "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(draft_slots)": "sglang#58130",
 }

@@ -150,8 +150,8 @@ def test_the_gate_is_open_only_while_a_served_round_runs():
         # Neither a seed nor logprobs takes the accept out of its graph.
         ("region", False, False, dict(facts=SamplingFacts(seeded=True))),
         ("folded", False, False, dict(return_logprob=True)),
-        # The FutureMap deferred the step inputs: the launch reads the relay rows, or
-        # (seq_lens not the relay's output) the round gathers them first.
+        # The FutureMap deferred the step inputs: SGLang hands the step-input launch
+        # the relay rows, or gathers the inputs itself (seq_lens not the relay's).
         ("folded", False, False, dict(relay="launch")),
         ("folded", False, False, dict(relay="gather")),
     ],
@@ -212,16 +212,6 @@ def test_verify_step_commits_round_data(
     batch.seq_lens, batch.seq_lens_cpu = lens, lens
     batch.spec_info = draft_input
     relay = asks.get("relay")
-    if relay is not None:
-        seq_lens_relay = NS(
-            out=lens if relay == "launch" else lens.clone(), source=torch.zeros(4)
-        )
-        bonus_relay = torch.zeros(4, dtype=torch.int64)
-        draft_input.seq_lens_relay, draft_input.bonus_relay = (
-            seq_lens_relay,
-            bonus_relay,
-        )
-        draft_input.future_indices = torch.tensor([3, 0])
     batch.req_pool_indices = torch.tensor([1, 2])
     batch.reqs = [object(), object()]
     batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
@@ -366,8 +356,16 @@ def test_verify_step_commits_round_data(
     obj._verify_inputs_ready = obj._deferred_draft_kv = None
     obj._step_inputs = runtime.StepInputSlots()
     draft_slots = object()
-    obj._fused_input_slots = Mock(return_value=draft_slots)
-    obj._gather_step_inputs = Mock()
+    # SGLang's take_step_input_relay: the relay for the launch, or None once it has
+    # gathered the inputs (or none were deferred)
+    step_relay = object() if relay == "launch" else None
+    order = []
+    obj._take_step_input_relay = Mock(
+        side_effect=lambda batch, *, launches: order.append("take") or step_relay
+    )
+    obj._fused_input_slots = Mock(
+        side_effect=lambda **kw: order.append("slots") or draft_slots
+    )
     obj._note_relay_step_inputs = Mock()
     obj._wait_result_readback = Mock(
         side_effect=lambda: events.append("readback") or True
@@ -399,21 +397,14 @@ def test_verify_step_commits_round_data(
     )
     assert len(windows) == 1 and windows[0]["draft_slots"] is draft_slots
     assert obj._step_inputs.written  # for the draft replay's load
-    # the round consumed the deferred inputs either way
-    assert draft_input.seq_lens_relay is None and draft_input.bonus_relay is None
-    if relay == "launch":
-        assert windows[0]["relay_index"] is draft_input.future_indices
-        assert windows[0]["relay_seq_lens"] is seq_lens_relay.source
-        assert windows[0]["relay_output_tokens"] is bonus_relay
-        obj._gather_step_inputs.assert_not_called()
-        obj._note_relay_step_inputs.assert_called_once_with(
-            seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
-        )
+    # The round takes the deferred inputs once, before anything reads batch.seq_lens,
+    # hands the launch what SGLang returned, and notes a relay after the launch.
+    obj._take_step_input_relay.assert_called_once_with(batch, launches=True)
+    assert order == ["take", "slots"]
+    assert windows[0]["relay"] is step_relay
+    if step_relay is not None:
+        obj._note_relay_step_inputs.assert_called_once_with(step_relay)
     else:
-        assert windows[0]["relay_index"] is None
-        assert windows[0]["relay_seq_lens"] is None
-        assert windows[0]["relay_output_tokens"] is None
-        assert obj._gather_step_inputs.call_count == (relay == "gather")
         obj._note_relay_step_inputs.assert_not_called()
     assert obj.num_readback_waits_before_verify == 1
     # Only an all-greedy step without a logits stage accepts in the verify graph.
@@ -505,8 +496,8 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         ),
         _draft_sampler=None,
         _wait_result_readback=lambda: False,
-        _gather_step_inputs_now=lambda batch: None,
-        _note_relay_step_inputs=lambda **kw: None,
+        _take_step_input_relay=lambda batch, *, launches: None,
+        _note_relay_step_inputs=lambda relay: None,
     )
     parallel = NS(
         attn_dp_enabled=setup.get("attn_dp_enabled", False),
@@ -671,8 +662,8 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         ),
         _draft_sampler=None,
         _wait_result_readback=lambda: False,
-        _gather_step_inputs_now=lambda batch: None,
-        _note_relay_step_inputs=lambda **kw: None,
+        _take_step_input_relay=lambda batch, *, launches: None,
+        _note_relay_step_inputs=lambda relay: None,
     )
     binding = host.DSparkBinding(worker, runtime.DSPARK_BINDINGS)
     with (
