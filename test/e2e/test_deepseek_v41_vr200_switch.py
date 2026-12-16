@@ -8,9 +8,14 @@ rows).
 
 The running batch ramps one request at a time: request k + 1 is sent once request k has
 had a verify step (a second token), and every request asks for more tokens than the
-ramp takes, so the batch runs each size from 1 to 8 whatever the prefill admission
-does (GB300's test sends batches of 1, 2, 4 and 8 at once, and how the scheduler
-admits them decides which widths run)."""
+ramp takes, so the batch runs each size from 1 to 8 (GB300's test sends batches of 1,
+2, 4 and 8 at once, and how the scheduler admits them decides which widths run). The
+launch turns off SGLang's min-free-slots delay, which DSpark turns on: at 8 slots it
+holds a queued request until 2 are free, so the 8th would wait for 2 others to end.
+
+Every sequence stays below 512 tokens (a 20-token prompt and RAMP_TOKENS). Past that,
+SGLang's own forward, run twice on the same verify step (SGLANG_NVIDIA_MEGAKERNEL_PARITY
+"control"), differs from itself on VR200, so no comparison can be bitwise there."""
 
 import concurrent.futures
 import json
@@ -24,8 +29,9 @@ import test_deepseek_v41_switch as gb300
 from deepseek_v41_server import VR200_REQUESTS, VR200_TP4_ARGS
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 
-# More tokens than the ramp takes, so no request finishes before the batch is full
-RAMP_TOKENS = 1024
+# More tokens than the ramp takes, so no request finishes before the batch is full,
+# and few enough that every sequence stays below 512 tokens
+RAMP_TOKENS = 448
 # Seconds a request may take to reach its first verify step
 RAMP_WAIT = 600
 # Verify rows of each running-batch size the ramp covers (6 a request)
@@ -33,7 +39,7 @@ RAMP_ROWS = {6 * n for n in range(1, VR200_REQUESTS + 1)}
 
 
 class TestStockStepIsSGLangsOnVR200(gb300.TestStockStepIsSGLangs):
-    args = VR200_TP4_ARGS
+    args = VR200_TP4_ARGS + ["--min-free-slots-delay", "1"]  # 1 turns the delay off
 
     def _stream(self, i: int, decoding: threading.Event, finished: threading.Event):
         """Stream request ``i`` to the end; ``decoding`` is set at its second token
