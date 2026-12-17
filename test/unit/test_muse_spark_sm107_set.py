@@ -83,6 +83,31 @@ def test_prefill_hook_leaves_native_fp4_with_sglang(monkeypatch):
     )
 
 
+def test_fp8_prefill_dispatch_preserves_stock_addend(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.sm107 import fp8_prefill
+
+    x = torch.ones((2, 4), dtype=torch.bfloat16)
+    weight = torch.ones((3, 4), dtype=torch.bfloat16)
+    addend = torch.full((2, 3), 2, dtype=torch.bfloat16)
+    ctx = SimpleNamespace(reg={(weight.data_ptr(), tuple(weight.shape)): ("pool", 0)})
+    monkeypatch.setitem(fp8_prefill._state, "ctx", ctx)
+    monkeypatch.setitem(fp8_prefill._state, "pass", True)
+    monkeypatch.setitem(fp8_prefill._state, "groups", ("pool",))
+    monkeypatch.setattr(fp8_prefill.bed, "count", lambda *_: None)
+
+    def stock(x, weight, bias, addend):
+        assert bias is None
+        return torch.addmm(addend, x, weight.t(), out=addend)
+
+    output = fp8_prefill._wrap_dispatch(stock)(x, weight, None, addend)
+    assert output is addend
+    torch.testing.assert_close(output, torch.full_like(output, 6))
+
+
 def test_rubin_set_lives_in_sm107():
     assert components.SM107 <= set(components.COMPONENTS)
     for name in components.SM107:
