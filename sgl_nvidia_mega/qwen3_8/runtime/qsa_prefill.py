@@ -19,7 +19,8 @@ EXTEND or MIXED step, or None when it does not serve the step (nothing launched;
 caller runs ``self_attention``). It declines: no options (``executor.qsa_prefill`` is
 None), a non-QSA layer, any other mode, a stream capture outside a breakable prefill
 graph, CP, batch-invariant mode, MLP-sync padded rows, missing host lengths, a non-CUDA
-input, and an attention backend that is not SGLang's ``QwenSparseAttnBackend``. Inside a
+input, SM120 batches large enough for SGLang's sparse prefill kernel, and an attention
+backend that is not SGLang's ``QwenSparseAttnBackend``. Inside a
 breakable prefill graph (the executor's prefill body) the indexer and the attention (2
 and 3) run as one graph break on the batch's real rows (``prefill_graph.qsa``), the rest
 in the captured segments. Otherwise it runs, in self_attention's order (the indexer is
@@ -208,6 +209,7 @@ SGLANG_READS = {
         "is_in_breakable_cuda_graph",
     ),
     "srt/utils/device.py|srt/utils/common.py": ("async_h2d", "is_sm100_supported"),
+    "srt/utils/device.py": ("is_sm120",),
 }
 
 # The SGLang functions whose body this module mirrors, by the digest of their code
@@ -235,9 +237,9 @@ SGLANG_MIRRORS = {
     # the output gate after it, as finish does
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "bd9d5d1388ad3003",
     # sgl-project/sglang#56491's in-place paged prefill for a saved KV has the same output;
-    # this prefill keeps its own packed path. sglang#55684's branches read an FP4 KV pool,
-    # which config_reasons refuses.
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "bf4fdff6cece57fb",
+    # this prefill keeps its own packed path. FP4 KV pools are refused at startup,
+    # and batches eligible for the SM120 sparse prefill kernel stay with SGLang.
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "89a836faa265a955",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",
         "1fce533c92103213",
@@ -414,6 +416,7 @@ def decline_reason(layer, x, fb, backend, *, graph=False) -> str:
         is_in_breakable_cuda_graph,
     )
     from sglang.srt.models.qwen4_exp import _shards_rows_over_cp
+    from sglang.srt.utils import is_sm120
 
     if not layer.is_qsa:
         return "not a QSA layer"
@@ -429,6 +432,8 @@ def decline_reason(layer, x, fb, backend, *, graph=False) -> str:
         return "batch-invariant mode"
     if not x.is_cuda:
         return "not a CUDA input"
+    if x.shape[0] > 512 and is_sm120():
+        return "SGLang SM120 sparse prefill"
     if not graph and (fb.extend_seq_lens_cpu is None or fb.seq_lens_cpu is None):
         return "no host lengths"
     if not graph and padded_extend_real_tokens(x.shape[0], fb) is not None:
