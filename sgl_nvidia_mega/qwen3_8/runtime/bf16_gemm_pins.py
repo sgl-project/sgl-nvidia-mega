@@ -116,6 +116,9 @@ SGLANG_READS = {
         "block_inject_weight",
         "hc_lowrank",
         "hc_per_branch_norm",
+        "_sm120_boundary_ok",
+        "_sm120_mix_ok",
+        "_PendingCombine",
     ),
     "kernels/ops/gemm/hc_mix_splitk.py": ("hc_mix", "permute_pad_up_weight"),
     "kernels/ops/elementwise/hc_combine_decode.py": ("hc_combine_gate",),
@@ -146,11 +149,7 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#56465: the mm out-dtype test moved to a helper (same test)
         "4c0f2bea04efcc36",
     ),
-    "srt/layers/hyperconnection.py:GatedResidual.mix": (
-        "0c29cc57ab308f11",
-        # sgl-project/sglang#55191: a BLAS prefill mix on HIP only; CUDA is unchanged
-        "b51dc73d657abe29",
-    ),
+    "srt/layers/hyperconnection.py:GatedResidual.mix": "cf32fbe122b96548",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "c7b8a9994049394f",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "72f0a0d8ae06d42a",
     "srt/models/qwen4_exp.py:_MixStreams.__call__": "ce8ab88fd77307b5",
@@ -648,6 +647,7 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
     if not (tuned or (_routed and _mix_gemms_pinned(gr))):
         return gr.mix(hyper_input, prepared_norm=prepared_norm)
     from sglang.srt.layers.hyperconnection import (
+        _PendingCombine,
         flydsl_hc_mix_supported,
         fused_hc_mix,
         fused_hc_mix_supported,
@@ -662,6 +662,12 @@ def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
         return gr.mix(hyper_input, prepared_norm=prepared_norm)
     assert hyper_input.shape[-1] == gr.hc_count * gr.hidden_size
     if hyper_input.shape[0] == 0:
+        return gr.mix(hyper_input, prepared_norm=prepared_norm)
+    if (
+        gr._sm120_boundary_ok
+        or gr._sm120_mix_ok
+        or isinstance(prepared_norm, _PendingCombine)
+    ):
         return gr.mix(hyper_input, prepared_norm=prepared_norm)
     if prepared_norm is not None:
         assert gr.config.hc_per_branch_norm

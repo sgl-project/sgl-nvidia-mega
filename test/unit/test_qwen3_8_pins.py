@@ -868,6 +868,10 @@ class TestLmHead(_Gemm):
         self.assertEqual(self.processor.stock_calls, 2)
 
 
+class _PendingCombine:
+    pass
+
+
 class _GatedResidual:
     def __init__(self, hc=2, hidden=8, lowrank=4, jit=True):
         g = torch.Generator().manual_seed(4)
@@ -881,6 +885,8 @@ class _GatedResidual:
         )
         self.hc_norm = lambda t: t * 2
         self._jit_mix_ok = jit
+        self._sm120_boundary_ok = False
+        self._sm120_mix_ok = False
         self._mix_up_weight_padded = None
         self._gate_stream = None
         self._flydsl_mix_ok = lambda: False
@@ -894,6 +900,7 @@ class TestGatedMix(_Gemm):
         self.fused = {"rows": 16}
         self.fake_module(
             "sglang.srt.layers.hyperconnection",
+            _PendingCombine=_PendingCombine,
             flydsl_hc_mix_supported=lambda t, ok: False,
             fused_hc_mix_supported=lambda t, d, u: t.shape[0] <= self.fused["rows"],
             fused_hc_mix=lambda t, d, u, hc, hs: self.route("fused", t, hs),
@@ -941,6 +948,22 @@ class TestGatedMix(_Gemm):
         ):
             self.assertEqual(bp.gated_mix(self.gr, x, prepared_norm=sums), "sglang")
         self.gr.mix.assert_called_once_with(x, prepared_norm=sums)
+        self.assertEqual(self.routes, [])
+
+    def test_sm120_mix_and_pending_combine_use_sglang(self):
+        bp.enable_routes()
+        x = _x(8, k=16)
+        for flag, prepared in (
+            ("_sm120_boundary_ok", None),
+            ("_sm120_mix_ok", None),
+            (None, _PendingCombine()),
+        ):
+            with self.subTest(flag=flag):
+                gr = _GatedResidual()
+                if flag is not None:
+                    setattr(gr, flag, True)
+                self.assertEqual(bp.gated_mix(gr, x, prepared_norm=prepared), "sglang")
+                gr.mix.assert_called_once_with(x, prepared_norm=prepared)
         self.assertEqual(self.routes, [])
 
     def test_routes_in_sglangs_order(self):
