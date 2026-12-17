@@ -35,7 +35,6 @@ SGLANG_READS = {
         "_PAD_NUM_HEADS",
         "_compute_q",
         "kv_proj_only",
-        "freqs_cis",
         "alt_streams",
         "_multi_stream_bs_limit",
         # SGLang after 858073e4 runs the fast kernels unconditionally on CUDA
@@ -51,6 +50,7 @@ SGLANG_READS = {
         "wq_a",
         "wkv",
         "rope_head_dim",
+        "freqs_cis",
         "use_flashinfer_mxfp8_wo_b",
         # the draft window store's arguments (DSparkAttention._store_block_kv)
         "kv_norm",
