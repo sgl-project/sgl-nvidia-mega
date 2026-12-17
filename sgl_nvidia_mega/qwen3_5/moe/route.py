@@ -129,7 +129,7 @@ SGLANG_MIRRORS = {
         # on ROCm passes)
         "066065864dbe2a0b",
     ),
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
+    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "e12cb50e47a673a9",
 }
 
 
@@ -385,6 +385,8 @@ def shared_unsupported(mlp) -> str:
     if not isinstance(expert, Qwen2MoeMLP) or mlp.shared_expert_gate is None:
         return "no gated Qwen2MoeMLP shared expert"
     gu = expert.gate_up_proj
+    if gu is None:
+        return "the shared expert uses separate gate and up projections"
     method = getattr(gu, "quant_method", None)
     weight = getattr(gu, "weight", None)
     input_scale = getattr(gu, "input_scale", None)

@@ -138,7 +138,7 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#55193: a row-major GEMM on gfx950 only; CUDA is unchanged
         "b1f9dcacdb758eca",
     ),
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
+    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "e12cb50e47a673a9",
     "srt/layers/logits_processor.py:LogitsProcessor._compute_lm_head": (
         "b4fe8c96270053f7",
         "d6485ed1c8a88abe",
