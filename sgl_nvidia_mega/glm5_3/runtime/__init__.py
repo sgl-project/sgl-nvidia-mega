@@ -51,6 +51,7 @@ LL_SLOTS = (
     "ll.attention",
     "ll.attention.kv_norm_fold",
     "ll.sparse_mla_fd",
+    "ll.uv_proj",
     "ll.hops",
     "ll.moe.nvfp4",
     "ll.moe",
@@ -62,8 +63,63 @@ LL_SLOTS = (
     "ll.gemm.eh_proj",
     "ll.gemm.lm_head",
     "ll.gemm.q_b",
+    "ll.gemm.wq_b",
+    "ll.gemm.shared_gate_up",
+    "ll.gemm.shared_down",
 )
 SHIPPED_SLOTS += LL_SLOTS
+# The DP-attention steps' kernels (glm5_3/dp), each filling one of SGLang's slots in its
+# own forward (dp.slots): the MoE dispatch and combine by one-way pushes over symmetric
+# memory, and the push dispatch quantizing the MoE input itself; the MoE router GEMM on
+# the tiny GEMM up to dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
+DP_SLOTS = (
+    "dp.push_a2a",
+    "dp.push_fused_quant",
+    # the CuTe DSL MoE's finalize and the push combine as one kernel (dp.push_tail),
+    # which also adds the shared experts' output, and the dispatch writing the expert
+    # body's routing
+    "dp.push_fused_tail",
+    "dp.push_fused_shared_add",
+    "dp.push_fused_recv",
+    "dp.router_tiny_gemm",
+    # the router masks the CUDA graph's padded rows in its own launch (dp.router)
+    "dp.router_mask_padded_rows",
+    # at attention TP 1: the attention's o_proj and q_b GEMMs on SGLang's TGV kernel,
+    # the o_proj rows padded (dp.tp1_proj)
+    "dp.tp1_proj_tgv",
+    # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
+    "dp.shared_gate_up_silu",
+    # at attention TP > 1: the attention-TP reduce-scatters and all-gathers on push
+    # kernels over the group's symmetric workspace (dp.collectives), and the MLP input's
+    # reduce-scatter, residual add and RMSNorm in one of them
+    "dp.attn_tp_push",
+    "dp.attn_tp_fused_rs_norm",
+    # at attention TP > 1: the o_proj GEMM pushing its rows into the fused
+    # reduce-scatter
+    "dp.attn_tp_oproj_push",
+    # uk_qpack (W_UK absorb, RoPE, FP8 query and KV write in one kernel) and kmla (sparse
+    # MLA over 8 or 4 KV splits), each at up to 16 attention heads a rank (dp.attention)
+    "dp.attn_tp_uk_qpack",
+    "dp.attn_tp_kmla",
+    # at attention TP > 1: the qkv_a projection of the layer's slice of the rows,
+    # gathered after the GEMM with the indexer's key / gate (dp.qkv_a; its weights move
+    # into one storage per layer at build), the GEMM pushing
+    # its rows into the gather, and the push layers' input add + RMSNorm letting that
+    # GEMM launch at its start (dp.qkv_a.EarlyNorm)
+    "dp.attn_tp_qkv_a_gather",
+    "dp.attn_tp_qkv_a_push",
+    "dp.attn_tp_input_norm_early",
+    # at attention TP > 1: the indexer's top-k computed on each rank's share of the
+    # verify rows and gathered (dp.indexer_split, from MIN_ROWS rows a DP group)
+    "dp.attn_tp_indexer_split",
+    # the indexer's top-k on the build that drops its scores from L2 after their last
+    # read
+    "dp.attn_tp_topk_discard",
+    # the NextN draft decode's top-1 reduced from the LM head's vocabulary shards and
+    # exchanged as keys, in place of the logits all-gather (dp.draft_top1)
+    "dp.draft_top1_vocab_shards",
+)
+SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
 # MoE's shared expert on a stream of the greatest priority at <= 6 rows; it gains with
 # FlashInfer's small-batch routing kernel and loses on stock FlashInfer 0.7.2 (+1.2%
@@ -81,6 +137,15 @@ SLOT_NEEDS = (
     ("dnorm", "hops"),
     ("draft_rowselect", "draft"),
     ("ll.attention.kv_norm_fold", "ll.attention"),
+    ("dp.push_fused_quant", "dp.push_a2a"),
+    ("dp.push_fused_tail", "dp.push_a2a"),
+    ("dp.push_fused_shared_add", "dp.push_fused_tail"),
+    ("dp.push_fused_recv", "dp.push_fused_tail"),
+    ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
+    ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
+    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
+    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
+    ("dp.attn_tp_input_norm_early", "dp.attn_tp_qkv_a_push"),
 )
 
 
@@ -94,6 +159,7 @@ def _requested_slots() -> frozenset:
 
 
 SLOTS = _requested_slots()
+
 
 # Opt-in for nodes without NVLink multicast, where SGLang's FlashInfer all-reduce +
 # RMSNorm fusion does not apply: the covered steps run anyway, the stock residual
@@ -199,6 +265,36 @@ def target_hops(weight):
     return entry[1]()
 
 
+class LazyZeroAllocator:
+    """SGLang's ``BumpAllocator`` (``srt/utils/common.py``: slices of one zeroed fp32
+    buffer) with the buffer made at the first ``allocate``, not at construction.
+
+    A captured step builds one per forward, and only the FP8 ``w_kc`` / ``w_vc`` absorb
+    paths of the stock attention bodies allocate from it; GLM-5.2's are BF16, so the
+    eager zero fill only recorded a memset node per graph forward. A kernel node after a
+    memset node waits for it with a plain edge, which cost 5-15 us of idle GPU per node
+    on GB300 (measured: 15 us at the target-verify graph's start, 5-6 us before each draft
+    forward's front kernel). Without the node, each first kernel follows a non-PDL
+    launch (the graph's input copies, ``_small_copy_kernel``, the embedding gather), so
+    its grid-dependency wait still orders it after all earlier work."""
+
+    def __init__(self, buffer_size: int, dtype, device) -> None:
+        self._size = int(buffer_size)
+        self._dtype, self._device = dtype, device
+        self._buffer: Optional[torch.Tensor] = None
+        self._pointer = 0
+
+    def allocate(self, size: int) -> torch.Tensor:
+        if self._buffer is None:
+            self._buffer = torch.zeros(
+                (self._size,), dtype=self._dtype, device=self._device
+            )
+        assert self._pointer + size <= self._size
+        output = self._buffer[self._pointer : self._pointer + size]
+        self._pointer += size
+        return output
+
+
 def tp_gather(obj) -> list:
     """``obj`` of every tensor-parallel rank (host only, on the CPU group; legal
     inside a graph capture)."""
@@ -238,14 +334,12 @@ class DerivedWeights:
         mib = self.mib()
         if not mib:
             logger.info(
-                "NVIDIA megakernel: GLM-5.3 / GLM-5.2: no derived weight copies "
-                "(rank %d)",
+                "NVIDIA megakernel: GLM-5.3 / GLM-5.2: no derived weight copies (rank %d)",
                 rank,
             )
             return
         logger.info(
-            "NVIDIA megakernel: GLM-5.3 / GLM-5.2: derived weight copies on rank %d: "
-            "%s (total %.1f MiB)",
+            "NVIDIA megakernel: GLM-5.3 / GLM-5.2: derived weight copies on rank %d: %s (total %.1f MiB)",
             rank,
             ", ".join(f"{k} {v:.1f} MiB" for k, v in mib.items()),
             sum(mib.values()),
@@ -292,8 +386,7 @@ class ErrorReporter:
                     record = read()
                 except Exception as e:  # noqa: BLE001
                     logger.warning(
-                        "NVIDIA megakernel: GLM-5.3 / GLM-5.2: error record "
-                        "unreadable: %s",
+                        "NVIDIA megakernel: GLM-5.3 / GLM-5.2: error record unreadable: %s",
                         e,
                     )
                     self.sources.remove(read)
@@ -329,8 +422,7 @@ def model_disable_reasons(model) -> List[str]:
     reasons: List[str] = []
     if getattr(model, "num_fused_shared_experts", 0) != 0:
         reasons.append(
-            "requires shared-experts fusion off (num_fused_shared_experts == 0; "
-            "pass --disable-shared-experts-fusion)"
+            "requires shared-experts fusion off (num_fused_shared_experts == 0; pass --disable-shared-experts-fusion)"
         )
     mm = model.model
     if getattr(model, "capture_aux_hidden_states", False):
@@ -565,17 +657,29 @@ def _hops_for_draft(model, family) -> None:
     registered for the draft under the shared embedding table."""
     import cutlass.cute as cute
 
-    from sgl_nvidia_mega.glm5_3.draft_step import SITE_NAMES
+    from sgl_nvidia_mega.glm5_3.draft_step import SITE_NAMES, draft_front_mode
     from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
     from sgl_nvidia_mega.glm5_3.sm103.hop import api as hop_api
 
-    unit = {s.name: s for s in hop_api.unit_specs(plain_allreduce=True)}["allreduce"]
-    family.kernels.compiled.setdefault(
-        "allreduce",
-        compile_cached(
-            unit.obj, unit.constexprs, lambda: cute.compile(unit.obj, *unit.args)
-        ),
-    )
+    # DRAFT_FRONT_ENV=rowpar: also the residual-free all-reduce + RMSNorm (the
+    # row-parallel eh_proj sum through the draft layer's input norm)
+    names = ("allreduce", "allreduce_rmsnorm") if draft_front_mode() else ("allreduce",)
+    units = {
+        s.name: s
+        for s in hop_api.unit_specs(
+            plain_allreduce=True, allreduce_rmsnorm="allreduce_rmsnorm" in names
+        )
+    }
+    for name in names:
+        unit = units[name]
+        family.kernels.compiled.setdefault(
+            name,
+            compile_cached(
+                unit.obj,
+                unit.constexprs,
+                lambda unit=unit: cute.compile(unit.obj, *unit.args),
+            ),
+        )
     family.register_sites(SITE_NAMES)
     register_target_hops(model.model.embed_tokens.weight, family.kernels)
 
