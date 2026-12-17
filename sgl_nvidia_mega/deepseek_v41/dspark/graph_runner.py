@@ -517,6 +517,7 @@ SGLANG_READS = {
         "_global_num_tokens_for_graph",
         "_init_capture_attn_metadata(forward_batch)",
         "_init_replay_attn_metadata(attention_variant)",
+        "_keeps_verify_input_ids_private(private_slots)",
         "_private_input_slots",
         "_process_output_after_replay(forward_batch)",
         "_record_in_graph_metadata_prep_done",

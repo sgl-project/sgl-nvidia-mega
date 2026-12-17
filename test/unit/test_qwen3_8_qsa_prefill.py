@@ -126,7 +126,6 @@ def _install(test):
         backend=_Backend(),
         md=None,
         sm100=True,
-        sm120=False,
         tile=(16, 1, 2),
     )
     calls = _STATE["calls"] = []
@@ -220,7 +219,6 @@ def _install(test):
     for name, value in (
         ("async_h2d", h2d),
         ("is_sm100_supported", lambda: _STATE["sm100"]),
-        ("is_sm120", lambda: _STATE["sm120"]),
     ):
         patcher = mock.patch.object(sglang_utils, name, value)
         patcher.start()
@@ -445,17 +443,6 @@ class TestDecline(unittest.TestCase):
 class TestExtend(unittest.TestCase):
     def setUp(self):
         _install(self)
-
-    def test_sm120_sparse_prefill_declines_before_projection(self):
-        _STATE["sm120"] = True
-        layer = SimpleNamespace(is_qsa=True)
-        ex = SimpleNamespace(qsa_prefill=qp.DEFAULT)
-        st = _St(_fb())
-        x = _cuda(torch.zeros(513, 16))
-        with mock.patch.object(qp, "qkv_gate") as project:
-            self.assertIsNone(qp.extend(ex, layer, x, st))
-        project.assert_not_called()
-        self.assertEqual(_STATE["backend"].calls, [])
 
     def test_breakable_graph_runs_indexer_and_attention_as_a_break(self):
         _STATE.update(breakable=True, padded=7)  # bucket rows past the batch's
