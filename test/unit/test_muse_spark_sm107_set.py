@@ -52,6 +52,37 @@ def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
     assert torch.isneginf(logits[0, 3])
 
 
+def test_prefill_hook_leaves_native_fp4_with_sglang(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.layers.attention import trtllm_mha_backend
+
+    from sgl_nvidia_mega.muse_spark.sm107 import prefill_attn
+
+    monkeypatch.setitem(prefill_attn._state, "window", object())
+    monkeypatch.setitem(prefill_attn._state, "preloaded", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(trtllm_mha_backend, "is_cp_active", lambda _: False)
+    backend = SimpleNamespace(
+        data_type=torch.float8_e4m3fn,
+        use_fmha_v2=False,
+        _forward_extend_uses_native_fp4=lambda _: True,
+    )
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"))
+    monkeypatch.setattr(
+        prefill_attn,
+        "_host_lens",
+        lambda _: pytest.fail("native FP4 must bypass the Mega hook"),
+    )
+    assert (
+        prefill_attn._around_extend(
+            lambda *args: "stock", backend, None, None, None, None, batch
+        )
+        == "stock"
+    )
+
+
 def test_rubin_set_lives_in_sm107():
     assert components.SM107 <= set(components.COMPONENTS)
     for name in components.SM107:

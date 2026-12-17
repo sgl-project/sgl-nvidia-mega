@@ -40,6 +40,8 @@ SGLANG_READS = {
         "head_dim",
         "scaling",
         "sliding_window_size",
+        "AttentionType",
+        "attn_type",
     ),
     "kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": (
         "fused_fp8_qkv_kv_cache",
@@ -82,11 +84,9 @@ SGLANG_MIRRORS = {
     # this module mirrors is unchanged by the dispatch around the fixed-q-length call.
     # sgl-project/sglang#53185/#53249/#53314 size its trtllm-gen max_seq_len from the
     # req_to_token row width (max_kv_len); this module passes no max_seq_len of its own.
-    # sgl-project/sglang#53489 folds ENCODER_ONLY verify; this copy reads only base decode metadata.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": (
-        "4e969397e09f4fed",
-        "aa94a9eec637b17c",
-    ),
+    # SKV2 uses causal decode metadata. SGLang initializes Prims-TS only for
+    # Ergo models, and its prefill counters are for the context kernel.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5e9b98143fc5a04e",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "e0b14791d523a019",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fused_fp8_qkv_kv_cache": (
         "363661c3585e6a0f",
@@ -109,9 +109,12 @@ def unsupported(attn, tokens_per_request: int) -> str:
     """Why SKV2 cannot run this RadixAttention ("" when it can): the branch's
     ``_run_fixed_q_len_decode`` support check, on what build knows."""
     from sglang.srt.environ import envs
+    from sglang.srt.layers.radix_attention import AttentionType
 
     if tokens_per_request != ROWS:
         return f"{tokens_per_request} rows a request (SKV2 runs 7)"
+    if attn.attn_type != AttentionType.DECODER:
+        return "SKV2 requires causal decoder attention"
     if attn.tp_q_head_num not in (4, 8) or attn.tp_k_head_num != 1:
         return (
             f"{attn.tp_q_head_num} query / {attn.tp_k_head_num} KV heads a rank "
