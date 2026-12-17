@@ -51,7 +51,7 @@ TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
 _CUH = Path(__file__).resolve().parent / "csrc" / "final_norm.cuh"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
+    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
     "sglang/srt/layers/muse_spark_layers.py": "db0e136f91df2c1d1459ad5a2fff6eb9ac58b7d50e19b4ff8cac9803308d32f4",
     "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
 }

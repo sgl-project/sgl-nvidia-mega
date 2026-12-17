@@ -51,7 +51,7 @@ logger = logging.getLogger("muse_vr_plugin")
 NAME = "prefill_qkn"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 PINS = {
-    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
+    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
     "sglang/srt/layers/radix_attention.py": "ebb5a505ff3ac10433a360511c64bfaba2b8efb0dfdfa381bec4b71c96515ce5",
 }
@@ -72,7 +72,7 @@ TARGET_EXTEND = (
 )
 STORE_KW = "muse_vr_pqk_store"
 STORE_PINS = {
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": "b8974ceb810e89afdeac488fc113a28d651d0371777778fca4771cb226213551",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "f1ea9eba8cffb62124801a1c1d67ef1f53a075d2c8d82052a639aaf8152eb45b",
     "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": "3da1324272d82dd6cf5dcf14f6d150ecbee1292ccc21a52109006e532b9a4b62",
     "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": "89ef28410eca6e57267862382ff5a59cf1b5b69591ab1038ee1c731360a95b5f",
     "sglang/srt/layers/attention/graph_utils.py": "eb723eaf2e69a1548afcbed6bd2cdb6d588703a5e3a95970b6328a4583b50582",

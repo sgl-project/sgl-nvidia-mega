@@ -64,6 +64,7 @@ SGLANG_READS = {
     "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
         "CustomAllReduceV2",
     ),
+    "srt/models/dflash.py": ("hot_head_weight",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 
@@ -79,8 +80,8 @@ _CUH = Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh"
 # draft model (candidate_topk, its projection and shard top-k, the unary transform), the push plane and its
 # communicator header, and the gather kernel whose protocol the exchange follows.
 PINS = {
-    "sglang/srt/models/dflash.py": "3259a533ba158a4a3fb36a317d4d5ae78811ce33c0d340ca752cbbcdf2c8c58d",
-    "sglang/srt/speculative/dflash_candidate_topk.py": "9e072ca592829f261c0e51b51f1aa27828c67cf4793310e09dd59714b1ec0cd3",
+    "sglang/srt/models/dflash.py": "9c61df9c602204eb07d6e4056d96ff50020df39f792d8ca22de9b46514785b51",
+    "sglang/srt/speculative/dflash_candidate_topk.py": "e5210e3b39e1c3f9a16489f145633016246488ccd97c2137d428a2080348d16d",
     "sglang/kernels/ops/sampling/topk.py": "db7f592541574d211e4fa94622ddc6c653ffb24235aa8c2d4ea63260f4d63d3a",
     "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",
     "sglang/srt/distributed/device_communicators/symm_workspace.py": "587989d38d64a6ac96a400c43ede18bdeecdee6e7317e73eafbbef93941073e0",
@@ -301,6 +302,9 @@ def _eligible(model, hidden: torch.Tensor):
     # the ROCm merged-candidates path (always off on CUDA) is not the one this component reproduces
     if getattr(model, "merge_candidates_fused", False):
         return "merged candidates path", None
+    # --speculative-token-map: SGLang takes the top-k over the hot vocabulary only
+    if model.hot_head_weight is not None:
+        return "hot vocab", None
     lm_head = getattr(model, "lm_head", None)
     selector = getattr(model, "candidate_selector", None)
     if lm_head is None or selector is None or int(selector.top_k) != TOP_K:

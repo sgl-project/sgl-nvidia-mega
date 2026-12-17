@@ -64,10 +64,18 @@ def _draft_layer(block, *, post_norm=None, conv=None):
     )
 
 
-def _draft_model(layers, *, is_mla=False, use_hc=False):
+def _draft_model(layers, *, is_mla=False, use_hc=False, target_width=None):
+    # A draft as wide as its target has identity width adapters; a narrower one widens with a Linear
+    adapter = (
+        torch.nn.Identity()
+        if target_width is None
+        else torch.nn.Linear(8, target_width, bias=False)
+    )
     return SimpleNamespace(
         draft_config=SimpleNamespace(is_mla=is_mla),
         use_hc=use_hc,
+        input_adapter=adapter,
+        output_adapter=adapter,
         layers=layers,
         norm=object(),
     )
@@ -95,6 +103,14 @@ def test_boundary_hands_back_an_hc_draft(boundary):
     model = _draft_model([SimpleNamespace()], use_hc=True)
     assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
         "hc draft"
+    )
+
+
+def test_boundary_hands_back_a_narrow_draft(boundary):
+    # A draft narrower than its target runs width adapters around its layers, which the fused forward does not.
+    model = _draft_model([_draft_layer(boundary.BLOCK)], target_width=16)
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "narrow draft"
     )
 
 
@@ -166,6 +182,7 @@ def candidates(monkeypatch):
 
 
 def _head_model(top_k, lm_head, **extra):
+    extra.setdefault("hot_head_weight", None)
     return SimpleNamespace(
         lm_head=lm_head, candidate_selector=SimpleNamespace(top_k=top_k), **extra
     )
@@ -177,6 +194,12 @@ def test_candidates_hand_back_the_merged_candidates_path(candidates):
         "merged candidates path",
         None,
     )
+
+
+def test_candidates_hand_back_a_hot_vocabulary(candidates):
+    # --speculative-token-map: SGLang takes the top-k over the hot rows only.
+    model = _head_model(candidates.TOP_K, object(), hot_head_weight=torch.zeros(4, 8))
+    assert candidates._eligible(model, _cuda_rows(8)) == ("hot vocab", None)
 
 
 def test_candidates_hand_back_a_replicated_head(candidates):
@@ -216,8 +239,11 @@ def dflash(monkeypatch):
     return dflash
 
 
-def _dflash_draft(dflash, *, fc_tp_columns=None, shards_context_fc=False):
-    dm = dflash.DFlashDraftModel.__new__(dflash.DFlashDraftModel)
+def _dflash_draft(
+    dflash, *, fc_tp_columns=None, shards_context_fc=False, cls_name="DFlashDraftModel"
+):
+    cls = getattr(dflash, cls_name)
+    dm = cls.__new__(cls)
     torch.nn.Module.__init__(dm)
     dm.fc_tp_columns = fc_tp_columns
     dm.shards_context_fc = shards_context_fc
@@ -229,6 +255,22 @@ def test_ctx_proj_prefill_serves_the_local_fc_projection(dflash, monkeypatch):
 
     monkeypatch.setattr(mod, "_eligible_fc", lambda dm: True)
     assert mod._eligible_draft(_dflash_draft(dflash)) is True
+
+
+@pytest.mark.parametrize(
+    "projected_by_target, eligible", [(False, True), (True, False)]
+)
+def test_ctx_proj_prefill_follows_the_dflash2_projection(
+    dflash, monkeypatch, projected_by_target, eligible
+):
+    # DFlash2's project_target_hidden is DFlashDraftModel's unless the target already projected the context
+    # (project_context_shard): then it applies only hidden_norm and the component has nothing to project.
+    from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as mod
+
+    monkeypatch.setattr(mod, "_eligible_fc", lambda dm: True)
+    dm = _dflash_draft(dflash, cls_name="DFlash2DraftModel")
+    dm.context_projected_by_target = projected_by_target
+    assert mod._eligible_draft(dm) is eligible
 
 
 @pytest.mark.parametrize(

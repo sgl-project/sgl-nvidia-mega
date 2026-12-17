@@ -66,7 +66,14 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("DFlashAttention", "_is_npu", "muse_gfx95_like", "use_hc"),
+    "srt/models/dflash.py": (
+        "DFlashAttention",
+        "_is_npu",
+        "muse_gfx95_like",
+        "use_hc",
+        "input_adapter",
+        "output_adapter",
+    ),
     "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
     "srt/layers/linear.py": ("ReplicatedLinear",),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
@@ -94,7 +101,7 @@ BLOCK = 8
 # dispatch, the RMSNorm module, the custom all-reduce (plane, protocol, kernel), the convolution's compiled source and
 # the draft QK-norm + RoPE kernel.
 PINS = {
-    "sglang/srt/models/dflash.py": "3259a533ba158a4a3fb36a317d4d5ae78811ce33c0d340ca752cbbcdf2c8c58d",
+    "sglang/srt/models/dflash.py": "9c61df9c602204eb07d6e4056d96ff50020df39f792d8ca22de9b46514785b51",
     "sglang/srt/layers/linear.py": "bc71bc65935862871ca9458648dac8ca6e63ad4035ccbe3947a1df889dc7e66d",
     "sglang/srt/distributed/parallel_state.py": "44f14621d5fa681f2aff6303dbae4cf1ac53a977a3d2030dc858b6ce8160b4fe",
     "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",
@@ -109,9 +116,9 @@ PINS = {
     "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
     "sglang/kernels/ops/attention/table_qk_norm_rope.py": "4ddfcb4fedf04af4c15d700b68fcc1b56964df866411e553e288ad8c805551d9",
     "sglang/srt/layers/moe/utils.py": "11aefa5fefc61851e3a5518476862b110ff13ab6b33c4f8038a61a5b8703bf73",
-    "sglang/srt/speculative/dflash_utils.py": "98ffbb8bb5a40d566d33f944ba078a0f58e1e0b2ef0561291f401deff0c77c96",
+    "sglang/srt/speculative/dflash_utils.py": "f8ee6c14b1d2bbb213e3798e8991c8485dd9689e12ee0594ab548ca51ea557db",
     "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
-    "sglang/srt/layers/quantization/unquant.py": "cedea7dce1269a26a0b58ddc2bbd5965757ab47c61b0682daa3995e3605c3f5a",
+    "sglang/srt/layers/quantization/unquant.py": "f1b5ca2c9860638aa340e92bc21f59187b3e133e017867564be1b5347d689108",
 }
 
 _state: dict = {"loaded": set()}
@@ -223,6 +230,12 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "mla draft", None
     if model.use_hc:
         return "hc draft", None
+    # A draft narrower than its target widens its input and output with adapters that the fused forward does not run
+    if (
+        type(model.input_adapter) is not torch.nn.Identity
+        or type(model.output_adapter) is not torch.nn.Identity
+    ):
+        return "narrow draft", None
     layers = list(model.layers)
     for ly in layers:
         if (

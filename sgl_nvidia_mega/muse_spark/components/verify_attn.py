@@ -136,8 +136,8 @@ SWAT6 = "swa_t6"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": "b8974ceb810e89afdeac488fc113a28d651d0371777778fca4771cb226213551",
+    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "f1ea9eba8cffb62124801a1c1d67ef1f53a075d2c8d82052a639aaf8152eb45b",
     "sglang/srt/layers/radix_attention.py": "ebb5a505ff3ac10433a360511c64bfaba2b8efb0dfdfa381bec4b71c96515ce5",
     "sglang/srt/layers/attention/base_attn_backend.py": "804643cb1acf02da96c9332e0b15c5c7de691f0822c9f49287b52ce6ab974745",
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
@@ -147,7 +147,7 @@ PINS_NORM_GATE = {
     "sglang/kernels/ops/muse_spark_v12/fused_norm_gate.py": "1eb3adc381d043c471418545bb4e08df6ee5c9cd6f19d58b8f05ea08d1b18ec7",
     "sglang/kernels/ops/muse_spark_v12/norm_gate.py": "b2d61d17ba015b72a35a04e44fdb45da1a39e970e959aecc93ec461d3ae19317",
     "sglang/kernels/jit/csrc/muse_spark_v12/norm_gate.cuh": "21ce450fd635867ced22c7808192d2c30b869f5e7019eb3110e5ee3b8cbfc9bd",
-    "sglang/kernels/fused_op.py": "c65952fb980d45def9d4005b226c99b2c648910ec71acd0696f9bd71cf68dd8f",
+    "sglang/kernels/fused_op.py": "21db754ca4650596f65f25ca7283f23afe4aa036c35e80a4f5f0add6979310d1",
 }
 # The prologue arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
 # (ops/swa_verify_attn.py, QK_ARITH / qk_arith); other releases keep the stock call.

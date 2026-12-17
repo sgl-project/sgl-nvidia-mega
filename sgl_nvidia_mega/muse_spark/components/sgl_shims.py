@@ -58,7 +58,7 @@ SGLANG_READS = {
 
 MODEL_RELPATH = "sglang/srt/models/muse_spark.py"
 # sha256 of the revision of MODEL_RELPATH these splits were checked against, line by line
-MUSE_SPARK_MAIN = "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541"
+MUSE_SPARK_MAIN = "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c"
 
 _installed: list = []
 

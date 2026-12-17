@@ -47,7 +47,7 @@ TARGET = (
 _CUH = Path(__file__).resolve().parent / "csrc" / "draft_kv_append.cuh"
 
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": "5d71ea7c70641ba42acfd7211755cde9547e6f45669c3b6bb5990e8034a75c96",
+    "sglang/srt/speculative/dflash_worker_v2.py": "12a1f915775c62c626d2c4beb2d96817ff816171b1c355a6969df0e98ae48cca",
     "sglang/srt/mem_cache/memory_pool.py": "5d2cd4bc00031bb4ef3defb07ae2625ed82e27becce56b248601e166e776ac42",
     "sglang/kernels/ops/speculative/fused_kv_materialize.py": "97293a99e79c17f42f4298d756cc71c8dd3b8e6fd0ba4fab0ac01108727d2164",
 }
