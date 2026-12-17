@@ -64,9 +64,12 @@ def _draft_layer(block, *, post_norm=None, conv=None):
     )
 
 
-def _draft_model(layers, *, is_mla=False):
+def _draft_model(layers, *, is_mla=False, use_hc=False):
     return SimpleNamespace(
-        draft_config=SimpleNamespace(is_mla=is_mla), layers=layers, norm=object()
+        draft_config=SimpleNamespace(is_mla=is_mla),
+        use_hc=use_hc,
+        layers=layers,
+        norm=object(),
     )
 
 
@@ -83,6 +86,15 @@ def test_boundary_hands_back_an_mla_draft(boundary):
     model = _draft_model([_draft_layer(boundary.BLOCK)], is_mla=True)
     assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
         "mla draft"
+    )
+
+
+def test_boundary_hands_back_an_hc_draft(boundary):
+    # An HC draft's layers have no post sublayer norms and its forward ends in the HC mixer: it is handed back before
+    # the layers are read.
+    model = _draft_model([SimpleNamespace()], use_hc=True)
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "hc draft"
     )
 
 

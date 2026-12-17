@@ -35,7 +35,7 @@ SGLANG_READS = {
         "load_jit",
         "make_cpp_args",
     ),
-    "srt/layers/muse_spark/muse_spark_layers.py|srt/layers/muse_spark_layers.py": (
+    "srt/layers/muse_spark/muse_spark_layers.py": (
         "MuseSpark1xNormPreservingResidualConnection",
         "MuseSpark1xRMSNorm",
         "MuseSpark1xRMSNormWithInputScale",

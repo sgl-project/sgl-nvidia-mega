@@ -119,7 +119,7 @@ SGLANG_READS = {
     "srt/layers/attention/trtllm_mha_backend.py": ("TRTLLMHAAttnBackend",),
     "srt/layers/cp/utils.py": ("is_cp_active",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "kernels/ops/layernorm/muse_spark_norm_gate.py|kernels/ops/muse_spark_v12/fused_norm_gate.py": (
+    "kernels/ops/layernorm/muse_spark_norm_gate.py": (
         "FusedRMSNormGate",
     ),
     "srt/environ.py": ("envs",),

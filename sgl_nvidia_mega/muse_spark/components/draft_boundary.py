@@ -66,7 +66,7 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("DFlashAttention", "_is_npu", "muse_gfx95_like"),
+    "srt/models/dflash.py": ("DFlashAttention", "_is_npu", "muse_gfx95_like", "use_hc"),
     "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
     "srt/layers/linear.py": ("ReplicatedLinear",),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
@@ -221,6 +221,8 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "norm schedule", None
     if model.draft_config.is_mla:
         return "mla draft", None
+    if model.use_hc:
+        return "hc draft", None
     layers = list(model.layers)
     for ly in layers:
         if (
@@ -338,6 +340,7 @@ def _gemv_eligible(model, m: int) -> bool:
         or m % BLOCK
     ):
         return False
+    from sglang.srt.layers.linear import ReplicatedLinear
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     from .ops import draft_gemv
@@ -355,17 +358,10 @@ def _gemv_eligible(model, m: int) -> bool:
             kp = conv.kernel_projection
             # SGLang builds it as a ReplicatedLinear (unquantized: one [out, in] bf16 weight, no bias); only the
             # weight is read
-            if type(kp) is torch.nn.Linear:
-                kp_ok = True
-            else:
-                from sglang.srt.layers.linear import ReplicatedLinear
-
-                kp_ok = type(kp) is ReplicatedLinear and isinstance(
-                    getattr(kp, "quant_method", None), UnquantizedLinearMethod
-                )
             if (
-                not kp_ok
-                or getattr(kp, "bias", None) is not None
+                type(kp) is not ReplicatedLinear
+                or not isinstance(kp.quant_method, UnquantizedLinearMethod)
+                or kp.bias is not None
                 or kp.weight.dtype != torch.bfloat16
                 or not kp.weight.is_contiguous()
             ):
