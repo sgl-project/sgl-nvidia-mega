@@ -246,10 +246,11 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
-    # path too; the routed-top-k path already passed it. The slot uses per-token
-    # scales, so it cannot take the per-tensor Nvfp4RoutedInputPreQuant branch.
+    # path too; the routed-top-k path already passed it. This slot uses per-token
+    # scales and always defers its finalize, so SGLang's in-order finalize for
+    # top_k > 8 does not apply.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": "014b6007acbdd223",
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "f88a95db2b8e06d5",
 }
 
 logger = logging.getLogger(__name__)
@@ -620,6 +621,7 @@ def routed_fp4(
         runner_config.activation, is_gated=runner_config.is_gated
     )
     routing = fit._get_routing_for_flashinfer_routed(topk_output)
+    top_k = fit._routing_top_k(routing)
     num_tokens, hidden_size = hs_fp4.shape[0], hs_fp4.shape[-1] * 2
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=hs_fp4.device
@@ -643,7 +645,7 @@ def routed_fp4(
         output2_scale_scalar=quant_info.g2_alphas,
         per_token_scale=per_token_scale,
         num_experts=quant_info.global_num_experts,
-        top_k=fit._routing_top_k(routing),
+        top_k=top_k,
         n_group=0,
         topk_group=0,
         intermediate_size=quant_info.intermediate_size_per_partition,
@@ -657,9 +659,7 @@ def routed_fp4(
         enable_pdl=fit.trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         output=output,
     )
-    result = fit._make_deferred_finalize_output(
-        result, top_k=fit._routing_top_k(routing)
-    )
+    result = fit._make_deferred_finalize_output(result, top_k=top_k)
     return StandardCombineInput(hidden_states=result)
 
 
