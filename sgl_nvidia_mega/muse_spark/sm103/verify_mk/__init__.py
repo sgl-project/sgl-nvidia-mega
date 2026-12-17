@@ -87,8 +87,9 @@ SGLANG_MIRRORS = {
         "a2a4beb31ffa8901",
         "f875ef4966498a40",  # with the HND pages' branch (SGLANG_USE_HND_KVCACHE, refused)
     ),
-    # MoE: the FP32 router, routing, pooler, the NVFP4 experts and their finalize, unpooler
-    "srt/models/muse_spark.py:MuseSpark1xRouter.forward": "a662bcde1176fec9",
+    # The fused router uses FP32 products. Admission requires highest matmul
+    # precision so stock multi-row routing cannot switch to TF32.
+    "srt/models/muse_spark.py:MuseSpark1xRouter.forward": "4de551d5e117eb43",
     "srt/models/muse_spark.py:MuseSpark1xMoE.forward": "72a174aadac5ceae",
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
@@ -181,6 +182,11 @@ def refusals(lm) -> List[str]:
     from sglang.srt.runtime_context import get_parallel, get_server_args
 
     reasons = []
+    if torch.get_float32_matmul_precision() != "highest":
+        reasons.append(
+            "verify_mk requires FP32 router products; disable TF32 with "
+            "--no-enable-tf32-matmul"
+        )
     cap = tuple(torch.cuda.get_device_capability())
     if cap not in ARCHS:
         reasons.append(
