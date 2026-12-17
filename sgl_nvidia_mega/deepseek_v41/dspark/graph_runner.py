@@ -205,6 +205,10 @@ class TargetGraphRunner(_RoundRunner):
         # The early verify metadata writes these slots beside the draft graph.
         return STAGED_SLOTS
 
+    def _keeps_verify_input_ids_private(self, private_slots: frozenset) -> bool:
+        """Keep the draft sampler's verify IDs out of the shared buffer pool."""
+        return True
+
     def capture(self) -> None:
         refusal = target_metadata_refusal(self)
         if refusal:
