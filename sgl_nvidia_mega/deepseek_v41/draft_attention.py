@@ -33,7 +33,6 @@ SGLANG_READS = {
         "_PAD_NUM_HEADS",
         "_compute_q",
         "kv_proj_only",
-        "freqs_cis",
         "alt_streams",
         "_multi_stream_bs_limit",
         # SGLang after 858073e4 runs the fast kernels unconditionally on CUDA
@@ -45,6 +44,7 @@ SGLANG_READS = {
         "_fused_wo_a_arch_supported",
         "is_dsv41",
         "attn_tp_size",
+        "freqs_cis",
         "wo_b",
         "wq_a",
         "wkv",
