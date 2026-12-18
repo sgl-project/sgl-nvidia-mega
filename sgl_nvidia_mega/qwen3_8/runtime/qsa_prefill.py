@@ -218,7 +218,9 @@ SGLANG_MIRRORS = {
     # output gate to forward_extend, which applies it as finish does
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "5affa87b7aae2d28",
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
+    # AITER now unwraps fused-AR tuples. CUDA still receives a tensor whose
+    # row count equals q_out.shape[0].
+    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "83a650ab04886f81",
     "kernels/ops/attention/fused_qk_rmsnorm_rope_gate.py:fused_qk_gemma_rmsnorm_rope_gate": (
         "191b6d63a9473398",
         "7d985b797c7ae63c",

@@ -140,7 +140,7 @@ SGLANG_READS = {
 # The SGLang function bodies this module's stock steps copy, by the digest of their
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
-    # GLM verify requires BF16 W_UK, so SGLang's XPU upcast of FP8 W_UK is outside this slice.
+    # XPU's FP8 upcast branch does not change the CUDA BF16 absorb served here.
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "4c84bff43d4aecb9",
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
@@ -181,7 +181,7 @@ SGLANG_MIRRORS = {
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "5741d0409ad70f90",
-    # SGLang only supplies a caller-owned output to this launch during prefill.
+    # The caller-owned output is used only for prefill; this step serves verify/draft.
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "08ee3b5219247d10",
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below

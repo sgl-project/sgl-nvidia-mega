@@ -40,6 +40,8 @@ SGLANG_READS = {
         "attn",
     ),
     "srt/models/deepseek_v4.py": (
+        # Inherited from MqaAttentionBase, which owns the RoPE buffer.
+        "freqs_cis",
         "_apply_wo_a_bf16_matmul",
         "_fused_wo_a_arch_supported",
         "is_dsv41",
