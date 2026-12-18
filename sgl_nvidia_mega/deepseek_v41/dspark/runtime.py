@@ -332,7 +332,22 @@ class DSparkRuntime:
             return False
         epilogue = self._verify_epilogue
         graph_bs = min((b for b, _ in epilogue.static_io if b >= bs), default=None)
-        return graph_bs in epilogue.sampled_fold_bs
+        if graph_bs is None:
+            return False
+        if all(
+            key in epilogue.sampled_fold_io
+            for key in epilogue.static_io
+            if key[0] == graph_bs
+        ):
+            return True
+        reason = "the target verify graph cannot switch accept branches"
+        if reason not in self._declines:
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DSpark sampled accept stays outside target verify: %s", reason
+                )
+            self._declines.add(reason)
+        return False
 
     def _sampling_graph_eligible(
         self,

@@ -120,7 +120,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         self._sampled_fold_accept: Optional[Callable] = None
         self._sampled_fold_gate: Optional[torch.Tensor] = None
         self._sampled_fold_stream: Optional[torch.cuda.Stream] = None
-        self.sampled_fold_bs: set[int] = set()
+        self.sampled_fold_io: set[tuple[int, int]] = set()
         self.sampled_fold_engram = False
         self._relay_taken = False
         self._commit_tail: Optional[CommitTail] = None
@@ -187,20 +187,19 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         main = torch.cuda.current_stream()
         if not capturing:
             self._fork_sampled_fold()
-        with (
-            torch.cuda.stream(self._sampled_fold_stream),
-            SKIPPABLE.region(_SAMPLED_FOLD),
-        ):
-            committed_engram = self.run_static(
-                io,
-                accept=self._sampled_fold_accept,
-                gate=self._sampled_fold_gate,
-                rejoin=True,
-            )
+        with torch.cuda.stream(self._sampled_fold_stream):
+            with SKIPPABLE.region(_SAMPLED_FOLD) as skippable:
+                if skippable or not capturing:
+                    committed_engram = self.run_static(
+                        io,
+                        accept=self._sampled_fold_accept,
+                        gate=self._sampled_fold_gate,
+                        rejoin=True,
+                    )
         main.wait_stream(self._sampled_fold_stream)
-        if capturing:
+        if capturing and skippable:
             bs = io.candidates.shape[0]
-            self.sampled_fold_bs.add(bs)
+            self.sampled_fold_io.add((bs, io.hidden.data_ptr()))
             self.sampled_fold_engram = committed_engram
             logger.info("DSpark verify graph bs=%d: sampling accept folded in.", bs)
 
@@ -226,9 +225,12 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             else contextlib.nullcontext()
         )
         fold = self._sampled_fold_accept is not None
-        if fold and capturing:
-            self._fork_sampled_fold()
-        with region:
+        with region as skippable:
+            # Both branches must be switchable before either can share the
+            # accept buffers with the other on replay.
+            fold = fold and (not capturing or skippable)
+            if fold and capturing:
+                self._fork_sampled_fold()
             greedy_io = io
             vp = self.vocab_parallel
             if vp is not None and vp.is_shard(io.logits):

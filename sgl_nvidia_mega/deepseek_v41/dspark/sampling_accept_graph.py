@@ -335,7 +335,7 @@ class DsparkSamplingAcceptGraph:
         regions recorded over it."""
         self._epilogue.static_io.clear()
         self._epilogue.greedy_full_logits.clear()
-        self._epilogue.sampled_fold_bs.clear()
+        self._epilogue.sampled_fold_io.clear()
         self._graphs.clear()
         self._warmed_up.clear()
 
