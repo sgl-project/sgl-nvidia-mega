@@ -567,8 +567,7 @@ class DSparkRuntime:
                         sampled_fold
                         and simulate_bonus_sampling_info is not None
                         and not (
-                            self._sim_draw_ahead
-                            and self._verify_epilogue.simulate_fold
+                            self._sim_draw_ahead and self._verify_epilogue.simulate_fold
                         )
                     ):
                         self._verify_epilogue.begin_sim_bonus(
@@ -602,7 +601,10 @@ class DSparkRuntime:
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
         )
-        if self._vocab_parallel is not None and logits_output.next_token_logits is not None:
+        if (
+            self._vocab_parallel is not None
+            and logits_output.next_token_logits is not None
+        ):
             logits_output.next_token_logits = epilogue.materialize_verify_logits(
                 logits_output.next_token_logits,
                 graph_replayed=can_run_cuda_graph,
@@ -623,10 +625,12 @@ class DSparkRuntime:
         region_engram = False
         if sampled_fold and can_run_cuda_graph:
             graph_bs = min(b for b, _ in epilogue.static_io if b >= bs)
-            io = epilogue.static_io.get((graph_bs, logits_output.hidden_states.data_ptr()))
-            assert io is not None and target_logits.data_ptr() == io.logits.data_ptr(), (
-                "the folded sampling accept read another replay's logits"
+            io = epilogue.static_io.get(
+                (graph_bs, logits_output.hidden_states.data_ptr())
             )
+            assert (
+                io is not None and target_logits.data_ptr() == io.logits.data_ptr()
+            ), "the folded sampling accept read another replay's logits"
             region_accept = epilogue.read_accept(bs)
             region_engram = epilogue.sampled_fold_engram
         elif sampled_region_eligible:
@@ -884,7 +888,13 @@ SGLANG_READS = {
         "sampling_pipeline",
         "token_to_kv_pool",
     ),
-    "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec", "tp_rank", "tp_size"),
+    "srt/runtime_context.py": (
+        "get_exec",
+        "get_parallel",
+        "get_spec",
+        "tp_rank",
+        "tp_size",
+    ),
     "srt/sampling/sampling_batch_info.py": (
         "SamplingBatchInfo",
         "all_greedy",

@@ -28,6 +28,7 @@ import os
 import pytest
 import torch
 import torch.distributed as dist
+from sglang.test.kernels.utils import multigpu_pytest_main
 
 from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
     RejectionNoise,
@@ -44,7 +45,6 @@ from sgl_nvidia_mega.deepseek_v41.dspark.kernels.vocab_parallel_rejection import
     vocab_parallel_accept_fused,
     vocab_parallel_rejection,
 )
-from sglang.test.kernels.utils import multigpu_pytest_main
 
 VOCAB = 129280
 STRIDE = 6  # DSpark block 5: anchor + 5 drafts

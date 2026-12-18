@@ -33,9 +33,9 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 import triton
 import triton.language as tl
+from sglang.kernels.arch import current_arch
 from triton.language.extra import libdevice
 
-from sglang.kernels.arch import current_arch
 from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
     _RESAMPLE_BLOCK,
     _STATS_BLOCK,
