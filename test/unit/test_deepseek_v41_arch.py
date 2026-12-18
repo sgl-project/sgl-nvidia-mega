@@ -4,7 +4,9 @@
 two architecture directories never import each other."""
 
 import ast
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,26 @@ PACKAGE = Path(arch.__file__).resolve().parent
 def fresh(monkeypatch):
     monkeypatch.setattr(arch, "_chosen", None)
     return arch
+
+
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        ({"get_device_target": "sm_107"}, "sm107"),
+        ({"device_isa": "sm_107"}, "sm107"),
+        ({"get_device_target": "sm_107", "device_isa": "sm_103"}, "sm107"),
+        ({"get_device_target": None, "device_isa": "sm_107"}, "sm103"),
+    ],
+)
+def test_binding_target_across_sglang_versions(fresh, monkeypatch, names, expected):
+    binding = SimpleNamespace(**{k: lambda v=v: v for k, v in names.items()})
+    module = "sglang.srt.kernel_plugins.nvidia.binding"
+    while "." in module:
+        monkeypatch.setitem(sys.modules, module, binding)
+        module, _, name = module.rpartition(".")
+        binding = SimpleNamespace(**{name: binding})
+    monkeypatch.setitem(sys.modules, module, binding)
+    assert fresh.directory() == expected
 
 
 @pytest.mark.parametrize(

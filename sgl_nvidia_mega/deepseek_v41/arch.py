@@ -19,7 +19,7 @@ from types import ModuleType
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
+    "srt/kernel_plugins/nvidia/binding.py": ("get_device_target|device_isa",),
 }
 
 # device ISA -> kernel directory
@@ -31,9 +31,12 @@ _chosen: str | None = None
 
 
 def _device_isa() -> str | None:
-    from sglang.srt.kernel_plugins.nvidia.binding import device_isa
+    import sglang.srt.kernel_plugins.nvidia.binding as nvidia_binding
 
-    return device_isa()
+    get_target = getattr(nvidia_binding, "get_device_target", None)
+    if get_target is None:
+        get_target = nvidia_binding.device_isa
+    return get_target()
 
 
 def directory() -> str:
