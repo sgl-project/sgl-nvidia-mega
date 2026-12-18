@@ -1208,6 +1208,11 @@ def leader_front_body(
                         rs_boundary(
                             storage, candidates, topk_mc, global_hist, completion, dry
                         )
+            # rs_selection_emit ends with every thread reading bytes [0, 63488) of storage, with no barrier
+            # after it. These CTAs skip the qb pair below; their thread 0 next bulk-copies the O weights there.
+            if (cta < 128) | ((cta >= 136) & (cta < 164)):
+                proxy_fence()
+                cute.arch.sync_threads()
     if ((cta >= 164) & (cta < 204)) | ((cta >= 128) & (cta < 136)):
         proxy_fence()
         cute.arch.sync_threads()
