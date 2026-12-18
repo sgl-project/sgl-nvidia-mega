@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the release
+# of the routed experts at the routing kernel's entry (EARLY_ROUTE). The rest follows the
+# same module as this package's Kimi K3 base.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): per-(TP, verify) EARLY_ROUTE tables.
 """MoE front: the weight-stationary [router shard; down shard] GEMM publishes logits
 and the latent shard into a multicast mailbox row; the routing kernel polls all 896
 logits, ranks the top16 (sigmoid + bias, renormalized) and Lamport-copies the latent."""
@@ -434,6 +443,23 @@ SHARED_TACTICS = {
 }
 
 
+# Batches whose routing kernel releases the persistent routed experts at entry
+# (``RouteSitu.early``), per TP for (q = 1, verify steps); B<=2 always do. Their launch
+# and prologue (mbarriers, tensor maps, TMEM, a routeless pass of the grouping) overlap
+# the cross-rank logit wait and the ranking, and their dependency wait returns as the
+# routing kernel ends. Verify 9-40 rows then group the routes in the experts kernel
+# (``experts_runtime.CLAIMED``), and skip the gate/up join (``prepared.JOIN``), so
+# nothing serializes between routing and the experts. TP8 verify 5-8 rows gain nothing:
+# the early experts lengthen routing as much.
+EARLY_ROUTE = {8: ("", "9-40:1"), 16: ("", "")}
+
+
+def route_early(tp, q, batch):
+    """Whether ``batch``'s routing kernel releases the persistent experts at entry, for a
+    deployment whose steps carry ``q`` rows per request (q > 1: verify)."""
+    return batch <= 2 or bool(batch_table(EARLY_ROUTE[tp][q > 1]).get(batch))
+
+
 @functools.cache
 def front_table(n):
     return batch_table(FRONT.get(n, ""))
@@ -473,12 +499,14 @@ def compile_route(
     plan=False,
     deadline_ns=0,
     fp32=False,
+    early=False,
 ):
+    """``early``: release the persistent experts at entry (B<=2 always do)."""
     kernel = RouteSitu(
         batch,
         shared,
         renorm,
-        batch <= 2,
+        batch <= 2 or early,
         roles,
         polled,
         plan,
@@ -559,6 +587,8 @@ class SharedFront:
             geometry = (n, n - shard, valid, box.buffer.shape[-1])
         self.plans: dict[int, tuple] = {}
         self.pushed: dict[int, tuple] = {}  # prepare_push
+        self.verify = verify
+        self.released = {b for b in batches if route_early(tp, q, b)}
         for b in batches:
             views = tuple(t[:b] for t in storage)
             logits, gate, ids, weights, h, _, latent = map(to_cute, views)
@@ -566,7 +596,16 @@ class SharedFront:
             planned = plan is not None and (b > 8 or plan_b8(tp, b))
             roles = (True, True, False)
             route = compile_route(
-                b, shared, renorm, roles, dev, True, planned, deadline_ns, fp32=tp == 8
+                b,
+                shared,
+                renorm,
+                roles,
+                dev,
+                True,
+                planned,
+                deadline_ns,
+                fp32=tp == 8,
+                early=b in self.released,
             )
             situ = compile_route(
                 b,

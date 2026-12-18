@@ -9,6 +9,11 @@ import torch
 
 from .verify_contract import served_request_batches
 
+# Read by SGLang's K31 verify binding (optional): the verify host pads the packed MLA in-projection
+# [qkv-a | gate | wk | weights_proj] with zero rows to a multiple of this, so the TP-sharded latent's GEMM
+# (dsa/latent.py) tiles it in whole 64-row M tiles (TP8 3808 -> 3840, TP16 3040 -> 3072).
+MLA_PROJECTION_ROW_ALIGN = 64
+
 
 @dataclass(frozen=True)
 class KdaVerifyWeights:

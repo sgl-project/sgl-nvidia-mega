@@ -36,8 +36,9 @@ _EXACT_LOGGED = []
 # push + experts + WaveMoeTail, max over ranks, multicast vs two-shot: multicast is faster
 # at every TP8 batch and at TP16 B16-32; two-shot wins at TP16 B64.
 TWOSHOT = {8: "", 16: "33-64:1"}
-# WaveMoeTail batches that release the next AttnRes at entry.
-EARLY = {8: "9-64:1", 16: "9-64:1"}
+# WaveMoeTail batches that release the next AttnRes at entry (every published TP8 batch: the experts wait
+# before they release this tail, so the o-proj rows the AttnRes reads before its poll are complete).
+EARLY = {8: "5-64:1", 16: "9-64:1"}
 # WaveMoeTail batches whose up projection runs on tcgen05 (B9+; 1-GPU WaveMoeTail time,
 # mma.sync vs tcgen05, B16/32/64: tcgen05 is faster at every TP8 batch; at TP16 two-shot
 # it ties at B16-32 and wins at B64).

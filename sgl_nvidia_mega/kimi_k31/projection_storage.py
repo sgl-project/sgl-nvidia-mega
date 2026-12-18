@@ -32,6 +32,11 @@ def qf_columns(heads: int) -> tuple[int, int, int]:
     return key, key + _INDEX_K_ROWS, key + _INDEX_K_ROWS + _HEAD_GATE_ROWS
 
 
+def padded_pitch(pitch: int, align: int = 64) -> int:
+    """``pitch`` rounded up to the verify host's MLA row alignment (verify_binding.MLA_PROJECTION_ROW_ALIGN)."""
+    return pitch + (-pitch % align)
+
+
 def _layout(heads: int) -> _Layout:
     mla = mla_layout(heads)
     return _Layout(

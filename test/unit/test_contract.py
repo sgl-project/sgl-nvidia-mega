@@ -621,12 +621,41 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
         _assigned(binding, "GUARDS")
     )
     assert not unguarded, f"{_id(path)}: SGLang has no guard key {sorted(unguarded)}"
-    # SGLang's own phases: an SGLang before them binds none, one with them binds all.
-    stock = _strings(_assigned(runtime, "DFLASH_STOCK_BINDINGS"))
-    bound = stock & _strings(_assigned(binding, "BINDINGS"))
-    assert bound in (frozenset(), stock), (
-        f"{_id(path)}: SGLang binds only {sorted(bound)} of {sorted(stock)}"
-    )
+    # SGLang's own phases, its corrector with the corrector's window (sglang#52165), its
+    # corrector sampler's builder, its draft KV ring and its draft window ring: an SGLang
+    # before each binds none of it, one with it binds all.
+    offered = _strings(_assigned(binding, "BINDINGS"))
+    for group in (
+        "DFLASH_STOCK_BINDINGS",
+        "DFLASH_CORRECTOR_BINDINGS",
+        "DFLASH_CORRECTOR_SAMPLER_BINDINGS",
+        "DFLASH_RING_BINDINGS",
+        "DFLASH_WINDOW_RING_BINDINGS",
+        "DFLASH_SPLIT_AUX_BINDINGS",
+    ):
+        names = _strings(_assigned(runtime, group))
+        bound = names & offered
+        assert bound in (frozenset(), names), (
+            f"{_id(path)}: SGLang binds only {sorted(bound)} of {group} {sorted(names)}"
+        )
+    # Binding the corrector and its window is what serving a corrector draft takes:
+    # SGLang's binding lifts its default corrector guard on exactly this set.
+    corrector = _strings(_assigned(runtime, "DFLASH_CORRECTOR_BINDINGS"))
+    lifted = _strings(_assigned(binding, "CORRECTOR_BINDINGS"))
+    if corrector and lifted:
+        assert corrector == lifted, (
+            f"{_id(path)}: binds {sorted(corrector)}, SGLang serves a corrector draft "
+            f"to a runtime binding {sorted(lifted)}"
+        )
+    # Binding the window ring is what serving a draft that attends rank-local over it
+    # takes: SGLang's binding lifts its default window-ring guard on exactly this set.
+    window_ring = _strings(_assigned(runtime, "DFLASH_WINDOW_RING_BINDINGS"))
+    lifted = _strings(_assigned(binding, "WINDOW_RING_BINDINGS"))
+    if window_ring and lifted:
+        assert window_ring == lifted, (
+            f"{_id(path)}: binds {sorted(window_ring)}, SGLang serves a rank-local "
+            f"window draft to a runtime binding {sorted(lifted)}"
+        )
 
 
 DSPARK_BINDING = "srt/kernel_plugins/nvidia/dspark_runtime_binding.py"

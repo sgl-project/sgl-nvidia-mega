@@ -161,6 +161,7 @@ def _tactics(capability):
             "SM103_TP16_TACTICS",
             "SM103_TP8_TACTICS",
             "_SM103_TP16_LOGGED",
+            "_PADDED_MLA_PITCHES",
             "projection_tactic",
         ),
         {"torch": fake_torch, "logger": logger},
@@ -187,12 +188,27 @@ class QfTactics(unittest.TestCase):
         self.assertEqual(tactic("mla", 8, 0, rows=3040), (128, 8, 4, 6))
         self.assertEqual(tactic("mla", 24, 0, rows=3808), (64, 24, 2, 9))
 
+    def test_padded_pitches_take_the_unpadded_tactic(self):
+        for capability in ((10, 3), (10, 0)):
+            tactic = _tactics(capability)
+            for padded, plain in ((3072, 3040), (3840, 3808)):
+                for rows in self.ROWS:
+                    with self.subTest(capability=capability, pitch=padded, rows=rows):
+                        self.assertEqual(
+                            tactic("mla", rows, 0, rows=padded),
+                            tactic("mla", rows, 0, rows=plain),
+                        )
+
 
 def _enable_qf():
     s = _storage()
     return _exec(
         _nodes(K31 / "dsa/verify.py", "_enable_qf"),
-        {"qf_columns": s["qf_columns"], "mla_pitch": lambda heads: 2112 + 128 * heads},
+        {
+            "qf_columns": s["qf_columns"],
+            "mla_pitch": lambda heads: 2112 + 128 * heads,
+            "padded_pitch": lambda pitch: pitch + (-pitch % 64),
+        },
     )["_enable_qf"]
 
 
@@ -201,6 +217,7 @@ def _core(pitch, heads=6, widths=(5, 8, 16)):
         r: types.SimpleNamespace(
             qf=None,
             fused_index=r <= 8,
+            front=False,
             index_projection=types.SimpleNamespace(gate_col=None),
         )
         for r in widths
@@ -213,7 +230,13 @@ class EnableQf(unittest.TestCase):
     KEY = types.SimpleNamespace(norm="w", bias="b", eps=1e-6)
 
     def test_on_every_profile_at_the_qf_pitch(self):
-        for heads, pitch, key, gate in ((6, 3040, 2880, 3008), (12, 3808, 3648, 3776)):
+        for heads, pitch, key, gate in (
+            (6, 3040, 2880, 3008),
+            (12, 3808, 3648, 3776),
+            # zero rows padded after weights_proj (verify_binding.MLA_PROJECTION_ROW_ALIGN)
+            (6, 3072, 2880, 3008),
+            (12, 3840, 3648, 3776),
+        ):
             core = _core(pitch, heads)
             self.assertEqual(_enable_qf()(core, self.KEY), (True, None))
             for rows, profile in core.profiles.items():

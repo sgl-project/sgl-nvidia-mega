@@ -111,10 +111,18 @@ _SM103_TP16_LOGGED: set = set()
 logger = logging.getLogger(__name__)
 
 
+# Padded -> unpadded per-rank MLA pitch, TP8 and TP16 ([qkv-a | gate | wk | weights_proj], then zero rows).
+_PADDED_MLA_PITCHES = {3840: 3808, 3072: 3040}
+
+
 def projection_tactic(kind, batch, device, rows=None):
     """The split-K tactic of the packed ``kind`` ("mla" / "kda") projection at ``batch``
     (``rows``: the per-rank pitch, for the shape-keyed SM103 entries)."""
     capability = torch.cuda.get_device_capability(device)
+    if kind == "mla":
+        # The host's zero-padded MLA pitch (verify_binding.MLA_PROJECTION_ROW_ALIGN) takes its unpadded pitch's
+        # tactic: same M tile and split K, so the real columns are bitwise those of the unpadded projection.
+        rows = _PADDED_MLA_PITCHES.get(rows, rows)
     sm103 = (SM103_TP8_TACTICS, SM103_TP16_TACTICS) if capability == (10, 3) else ()
     wider = [b for table in sm103 for k, r, b in table if (k, r) == (kind, rows)]
     wider = [b for b in wider + list(GB300_TACTICS[kind]) if b >= batch]

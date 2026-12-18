@@ -224,6 +224,8 @@ def _schedule(
         dcp_size=step.dcp_size,
         dcp_rank=3 if dcp else 0,
         index_projection=projection,
+        front=False,
+        mailbox=None,
         fused_index=fused,
         index_q_on_main=fused,
         hidden=None,
@@ -462,8 +464,14 @@ def _build(*, heads, dcp, padded=False, rows=16, topk=2048, deep_gemm="0.2.9"):
         "__package__": "sgl_nvidia_mega.kimi_k31.dsa",
         "torch": torch,
         "CORE_TOPK": 2048,
-        "VerifySelection": lambda device, rows, split=None, topk=None, scratch=None: (
+        "VerifySelection": lambda device, rows, split=None, topk=None, scratch=None, **kw: (
             types.SimpleNamespace(rows=rows, topk=topk)
+        ),
+        "INDEX_SCORE_ROWS": 64,
+        "VERIFY_SCORE_WIDTHS": (5, 6, 8),
+        "FUSED_FRONT_MAX_ROWS": 16,
+        "TcIndexerScore": lambda device: types.SimpleNamespace(
+            prepare=lambda widths: "tc index score"
         ),
         "IndexProjection": lambda weights, rows, scratch=None: "stock index query",
         "SparseMla": record("SparseMla"),
@@ -566,6 +574,7 @@ def _writer_run(qf, sparse=True):
     core = types.SimpleNamespace(
         step=types.SimpleNamespace(sparse=sparse),
         qf=(2880, 3008, "norm") if qf else None,
+        front=False,
     )
     base = types.SimpleNamespace(run=lambda hidden, slots: log.append("dense_writer"))
     writer = types.SimpleNamespace(core=core, base=base, packed_weight=None)
@@ -846,9 +855,13 @@ def _verify_logs(active):
     )
     _compile([ast.fix_missing_locations(node)], scope)
     built = scope["Built"]()
+    # The DCP-only index front, index score and mailbox: off in these DCP1 builds.
+    active.front, active.mailbox = False, None
+    active.selection = types.SimpleNamespace(score=None, exchange=None)
     built.sparse_cores = {3: types.SimpleNamespace(active=active)}
     built.split, built.qf = None, True
     built._fused_logged, built._dcp_logged, built._core_logged = set(), set(), set()
+    built._score_logged = set()
     built.run_verify("embeddings", Step())
     return logs
 

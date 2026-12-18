@@ -308,7 +308,7 @@ class _Layer:
             raise ValueError(f"o_proj {tuple(self.o_proj.shape)}")
         if self.down.shape != (HIDDEN, shapes.inter):
             raise ValueError(f"down {tuple(self.down.shape)}")
-        if w.gate_up.shape != (2 * shapes.inter, HIDDEN):
+        if tuple(w.gate_up.shape) != (2 * shapes.inter, HIDDEN):
             raise ValueError(f"gate_up {tuple(w.gate_up.shape)}")
         bases = (w.attn_conv_base, w.mlp_conv_base)
         self.attn_base, self.mlp_base = (

@@ -13,7 +13,7 @@ from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
 
 from .dflash.protocol import RUNTIME
 from .verify_binding import KdaVerifyWeights
-from .verify_contract import supported_query_width, verify_keys
+from .verify_contract import SERVED_BLOCKS, supported_query_width, verify_keys
 from .verify_executor import K31VerifyExecutor
 from .verify_indexer import IndexKeyWeights, PreparedVerifyIndexKey
 
@@ -33,7 +33,7 @@ def config_disable_reasons(cfg, hf_config):
         reasons.append("K31 verify requires DFLASH")
     q = int(cfg.speculative_num_draft_tokens or 0)
     if not supported_query_width(q):
-        reasons.append("K31 verify requires Q5, Q8 or Q16")
+        reasons.append("K31 verify requires Q5, Q6, Q8 or Q16")
     if not cfg.enable_linear_replayssm_spec:
         reasons.append("K31 verify requires KDA ReplaySSM spec rings")
     if cfg.enable_linear_replayssm:
@@ -52,15 +52,15 @@ def config_disable_reasons(cfg, hf_config):
     prefill_cp = bool(getattr(cfg, "enable_prefill_cp", False))
     if dcp > 1 or cp > 1 or prefill_cp:
         # Sparse verify's context-parallel path: index-K / latent KV token-strided over the
-        # whole TP group, Q5/Q8 rows (dsa/verify.py PreparedSparseVerifyMla).
+        # whole TP group, Q5/Q6/Q8 rows (dsa/verify.py PreparedSparseVerifyMla).
         if not (
             dcp == int(cfg.tp_size)
             and dcp in DCP_SIZES
-            and q in (5, 8)
+            and q in SERVED_BLOCKS
             and cp == 1
             and not prefill_cp
         ):
-            reasons.append("K31 verify supports DCP8/TP8 or DCP16/TP16 at Q5 or Q8")
+            reasons.append("K31 verify supports DCP8/TP8 or DCP16/TP16 at Q5, Q6 or Q8")
     reasons += _disaggregation_reasons(cfg)
     return reasons
 
@@ -84,6 +84,17 @@ def _disaggregation_reasons(cfg):
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         reasons.append("K31 verify under PD decode does not support host receive")
     return reasons
+
+
+def _row_view_of(tensor, packed, row, shape):
+    """Whether ``tensor`` is the ``shape`` row block of ``packed`` starting at ``row``."""
+    return (
+        tuple(tensor.shape) == shape
+        and tensor.dtype == packed.dtype
+        and tensor.stride() == packed.stride()
+        and tensor.data_ptr()
+        == packed.data_ptr() + row * packed.stride(0) * packed.element_size()
+    )
 
 
 class BuiltK31Verify:
@@ -112,7 +123,7 @@ class BuiltK31Verify:
 
         self.query_width = int(weights.query_width)
         if not supported_query_width(self.query_width):
-            raise ValueError("K31 verify requires Q5, Q8 or Q16")
+            raise ValueError("K31 verify requires Q5, Q6, Q8 or Q16")
         self.keys = verify_keys(self.query_width, weights.request_batches)
         self.request_batches = tuple(b for b, _, _ in self.keys)
         self.widths = tuple(r for _, _, r in self.keys)
@@ -225,6 +236,22 @@ class BuiltK31Verify:
                 self.executor.kda_pools[layer.layer_id] = layer.kda[0]
         self.resources.binding_fingerprint = "k31-verify-abi1"
         self._prepare_front_kda()
+        self._log_records()
+
+    def _log_records(self):
+        """The ReplaySSM record dtype the KDA verify writes, as SGLang's pool declares
+        it (rank-uniform: every rank allocates the same pool); once, on TP rank 0."""
+        from sglang.srt.runtime_context import get_parallel
+
+        pools = next(iter(self.executor.kda_pools.values()), None)
+        if pools is None or int(get_parallel().tp_rank) != 0:
+            return
+        logger.info(
+            "NVIDIA megakernel: KDA verify ReplaySSM records %s (raw k/v, as SGLang's "
+            "pool declares them; g/beta %s; KDA commit folds them as stored)",
+            str(pools.rawv.dtype).removeprefix("torch."),
+            str(pools.log_g.dtype).removeprefix("torch."),
+        )
 
     def _prepare_front_kda(self):
         # front owns this module. Missing implementation must fail loudly before
@@ -302,6 +329,7 @@ class BuiltK31Verify:
         from sglang.srt.runtime_context import get_parallel
 
         from .sm103.draft.sampled import (
+            BLOCKS,
             POOL_TOPKS,
             SLICE,
             TOPKS,
@@ -311,6 +339,14 @@ class BuiltK31Verify:
 
         parallel = get_parallel()
         if int(parallel.tp_size) < 2:
+            return False
+        if self.query_width != 16 and self.query_width not in BLOCKS:
+            # Rank-uniform (the server's draft tokens): its kernels hold blocks BLOCKS only.
+            logger.info(
+                "NVIDIA megakernel: sampled accept off (block %d; it serves blocks %s)",
+                self.query_width,
+                BLOCKS,
+            )
             return False
         # Rank-uniform: the draft and the head shard are the same on every rank.
         if pool and int(unary):
@@ -430,12 +466,14 @@ class BuiltK31Verify:
         self._count_round("rank-0 broadcast")
 
     def kda_commit_serves(self, spec_state):
-        """Whether kda_commit's kernel folds the target's speculative KDA state (its ring and
-        verify steps; draft.commit.kda_commit_serves)."""
+        """Whether kda_commit's kernel folds the target's speculative KDA state (its ring,
+        record dtype and verify steps; draft.commit.kda_commit_serves)."""
         from .sm103.draft.commit import kda_commit_serves
 
         return kda_commit_serves(
-            spec_state.replayssm_rawk, spec_state.intermediate_conv_window[0]
+            spec_state.replayssm_rawk,
+            spec_state.replayssm_rawv,
+            spec_state.intermediate_conv_window[0],
         )
 
     def kda_commit(self, **kwargs):

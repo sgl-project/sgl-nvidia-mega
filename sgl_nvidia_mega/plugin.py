@@ -45,7 +45,8 @@ SPECS = (
     # architectures share SGLang's DFlash backbone (DFlashDraftModel.forward); they differ
     # only in the proposal head (selector, or the Domino transformer corrector).
     ("DFlash2DraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
-    ("DFlash2DominoDraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
+    # the Kimi K3.1 DFlash2 Domino (corrector) draft: its decoder layers on the chain
+    ("DFlash2DominoDraftModel", "sgl_nvidia_mega.kimi_k31.draft.domino:SPEC"),
 )
 
 # Test only: with SGLANG_NVIDIA_MEGAKERNEL_PARITY_SORT_TOPK=1, the composition check

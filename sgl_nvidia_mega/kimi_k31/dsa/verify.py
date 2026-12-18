@@ -29,7 +29,8 @@ from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import fake, layout, stream, 
 from sgl_nvidia_mega.kimi_k31.sm103.k3.mla.value import MlaValue, MlaValueFold
 
 from ..k3.projection_storage import mla_pitch
-from ..projection_storage import qf_columns
+from ..projection_storage import padded_pitch, qf_columns
+from ..sm103.dsa.index_score_tc import TcIndexerScore
 from ..verify_binding import VerifyStepView
 from ..verify_contract import served_request_batches, verify_keys
 from ..verify_spec import BuiltK31Verify
@@ -291,12 +292,27 @@ def store_index_k(key, cache, slots, norm):
     )
 
 
+# DCP verify widths (rows) the index front serves: FusedIndexFront (256 CTAs) up to FUSED_FRONT_MAX_ROWS,
+# SmallIndexFront (64 CTAs, wq_b streamed through a cp.async ring) above; wider widths run the index query and the
+# stock chain.
+FRONT_MAX_ROWS = 32
+FUSED_FRONT_MAX_ROWS = 16
+# DCP verify widths (rows) up to which the tcgen05 IndexerScore replaces DeepGEMM's paged MQA logits.
+INDEX_SCORE_ROWS = 64
+# Query widths the tcgen05 IndexerScore is compiled for: every served block (verify_contract.SERVED_BLOCKS: Q5, Q6, Q8).
+VERIFY_SCORE_WIDTHS = (5, 6, 8)
+
+
 class VerifySelection:
     """Verify top-k: stock topk_transform_paged_v2 (the stock target-verify method, deterministic=False,
     over the stock per-row plan), so the MK matches stock, also on tie-heavy rows where topk_v2 is inexact.
-    ``topk``: the slots selected per row (the model's index top-k)."""
+    ``topk``: the slots selected per row (the model's index top-k). Under DCP: the stock DCP selection, or with
+    ``exchange`` (dsa.exchange.DcpTopKExchange) its push and merge kernels, which select the same set; ``score``
+    (sm103/dsa/index_score_tc.TcIndexerScore) replaces DeepGEMM's paged MQA logits at the widths it serves."""
 
-    def __init__(self, device, rows, split=None, *, topk, scratch=None):
+    def __init__(
+        self, device, rows, split=None, *, topk, scratch=None, exchange=None, score=None
+    ):
         self.rows, self.topk = rows, topk
         self.selected = row_buffer(
             scratch, "selection.selected", rows, (topk,), torch.int32, device
@@ -304,6 +320,38 @@ class VerifySelection:
         self.row_tables = {}
         # (dsa.split.LocalIndexer, 16-rank merge), shared by the layers; None keeps the replicated selection
         self.split = split
+        self.exchange = (
+            exchange if exchange is not None and exchange.usable(rows) else None
+        )
+        self.exchange_out = None
+        # The tcgen05 index score in place of DeepGEMM's paged MQA logits, or None.
+        self.score = score
+        if self.exchange is not None:
+            # (widened slots, local rows, counts): the merge's outputs, reused by every step
+            self.exchange_out = (
+                row_buffer(
+                    scratch,
+                    "selection.exchange_slots",
+                    rows,
+                    (2048,),
+                    torch.int32,
+                    device,
+                ),
+                row_buffer(
+                    scratch,
+                    "selection.exchange_local",
+                    rows,
+                    (2048,),
+                    torch.int32,
+                    device,
+                ),
+                row_buffer(
+                    scratch, "selection.exchange_counts", rows, (), torch.int32, device
+                ),
+            )
+
+    def score_serves(self, step):
+        return self.score.serves(step.batch_requests, step.query_width)
 
     def row_table(self, table, q):
         """Stock top-k's per-row page table: row r reads request r // q."""
@@ -350,21 +398,36 @@ class VerifySelection:
             )
 
         contexts = step.score_contexts if step.dcp_size == 1 else step.local_contexts
-        score_fn = deep_gemm.fp8_paged_mqa_logits
-        scores = score_fn(
-            query.view(step.batch_requests, step.query_width, 32, 128),
-            cache.view(-1, 64, 1, 132),
-            gates.squeeze(-1),
-            contexts,
-            table,
-            step.score_schedule,
-            table.shape[1] * 64,
-            clean_logits=False,
-        )
-        scores = _restore_row_stride(scores)
+        if self.score is not None and self.score_serves(step):
+            # PDL behind the index query on this stream: DeepGEMM's logits bit for bit.
+            scores = self.score.run(query, gates, cache, table, contexts)
+        else:
+            score_fn = deep_gemm.fp8_paged_mqa_logits
+            scores = score_fn(
+                query.view(step.batch_requests, step.query_width, 32, 128),
+                cache.view(-1, 64, 1, 132),
+                gates.squeeze(-1),
+                contexts,
+                table,
+                step.score_schedule,
+                table.shape[1] * 64,
+                clean_logits=False,
+            )
+            scores = _restore_row_stride(scores)
         if scored is not None:
-            scored.record()
+            scored.record(torch.cuda.current_stream(scores.device))
         if step.dcp_size > 1:
+            if self.exchange is not None:
+                # No group collective: nothing to order against the query gather. A request's
+                # query rows read its block-table row (no per-row copy).
+                return self.exchange(
+                    scores,
+                    step.local_contexts.view(-1),
+                    step.causal_lengths,
+                    table,
+                    step.query_width,
+                    self.exchange_out,
+                )
             if collective_after is not None:
                 torch.cuda.current_stream(scores.device).wait_event(collective_after)
             return self.select_dcp(scores, table, step)
@@ -442,14 +505,51 @@ class PreparedSparseVerifyMla:
         index_topk,
         scratch=None,
         padded_core=False,
+        exchange=None,
+        mailbox=None,
+        front=None,
+        poll=False,
+        deadline_ns=0,
     ):
         """``index_topk``: the model's index top-k (keys selected per row). ``split``: the context-split indexer,
-        built only for the split indexer's own top-k (BuiltSparseVerify._build_split)."""
+        built only for the split indexer's own top-k (BuiltSparseVerify._build_split). Under DCP: ``exchange``
+        (the top-k push / merge), ``mailbox`` (the layer's q mailbox, sm103/dsa/mailbox.MailboxDcp), ``front``
+        (index-K weights, key column, gate column: the index front over the packed projection) and ``poll`` (the
+        projected [qkv-a] columns are the TP-sharded latent box's, dsa/latent.py)."""
         self.base = base
-        # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
-        # the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
-        self.fused_index = rows <= 8
-        if self.fused_index:
+        self.dcp_size, self.dcp_rank = dcp_layout()
+        if poll and front is None:
+            raise ValueError("sparse verify: the polled latent needs the index front")
+        # ``front``: one FusedIndexFront / SmallIndexFront kernel (sm103/dsa/index_front.py) stores the index keys
+        # and computes the index query from the projected row; no index-K writer, gate GEMM or stock chain runs.
+        self.front = front is not None
+        # Otherwise, up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head
+        # gate from the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
+        self.fused_index = not self.front and rows <= 8
+        if self.front:
+            from ..sm103.dsa.index_front import (
+                SMALL_MAX_ROWS,
+                FusedIndexFront,
+                SmallIndexFront,
+            )
+
+            key, key_col, gate_col = front
+            # SmallIndexFront above FUSED_FRONT_MAX_ROWS rows: it runs on main right behind the projection, and the
+            # MLA query forks after the index score (stream order only).
+            small = FUSED_FRONT_MAX_ROWS < rows <= SMALL_MAX_ROWS
+            kind = SmallIndexFront if small else FusedIndexFront
+            self.front_on_main = self.query_after_score = small
+            self.index_projection = kind(
+                weights,
+                key,
+                rows,
+                key_col=key_col,
+                gate_col=gate_col,
+                scratch=scratch,
+                poll=poll,
+                deadline_ns=deadline_ns,
+            )
+        elif self.fused_index:
             from ..sm103.dsa.index_q import FusedIndexQuery
 
             self.index_projection = FusedIndexQuery(weights, rows)
@@ -464,10 +564,20 @@ class PreparedSparseVerifyMla:
         # in-projection also computes the indexer's wk / weights_proj rows; set by BuiltSparseVerify (_enable_qf).
         # The index query then reads the gate from the projection and stores this step's index-K rows itself.
         self.qf = None
+        score = None
+        if self.dcp_size > 1 and rows <= INDEX_SCORE_ROWS:
+            # Built for the served query widths before capture; other widths keep DeepGEMM. DCP only: the DCP1
+            # one-stream schedule relies on DeepGEMM's logits releasing their dependents at exit.
+            score = TcIndexerScore(base.device).prepare(VERIFY_SCORE_WIDTHS)
         self.selection = VerifySelection(
-            base.device, rows, split=split, topk=index_topk, scratch=scratch
+            base.device,
+            rows,
+            split=split,
+            topk=index_topk,
+            scratch=scratch,
+            exchange=exchange,
+            score=score,
         )
-        self.dcp_size, self.dcp_rank = dcp_layout()
         # One-stream sparse schedule: in-projection -> index query -> paged logits -> top-k -> MLA query
         # (late_wait) -> core -> value, all on main, with no fork, join or event: the top-k releases its PDL
         # dependents at entry, so the MLA query still co-runs with the selection (not with the logits: the MLA query
@@ -547,6 +657,8 @@ class PreparedSparseVerifyMla:
         # LSE-merge back to their head owners (built when the attention group is DCP).
         self.cp_mla = None
         self.direct_qag = None
+        # DCP: the layer's q mailbox + DcpSparseValue (sm103/dsa/mailbox.MailboxDcp), or None
+        self.mailbox = mailbox if self.dcp_size > 1 else None
         if self.dcp_size > 1:
             self.cp_mla = CpSparseMla(
                 base.device,
@@ -554,11 +666,15 @@ class PreparedSparseVerifyMla:
                 rows,
                 heads=self.dcp_size * base.heads,
                 top_k=index_topk,
+                dcp_size=self.dcp_size,
                 scratch=scratch,
             )
             # Each rank multicasts its FP8 heads straight into the core's query rows; CpSparseMla
-            # bounds the heads and rows to the buffer's.
-            self.direct_qag = _direct_query_state(get_parallel().dcp_group, base.device)
+            # bounds the heads and rows to the buffer's. The mailbox path publishes them itself.
+            if self.mailbox is None:
+                self.direct_qag = _direct_query_state(
+                    get_parallel().dcp_group, base.device
+                )
             if self.direct_qag is not None:
                 # Bind the full padded buffer before capture, not the 96-head
                 # slice returned by all_gather_inner. No copy or rebind at run time.
@@ -648,7 +764,10 @@ class PreparedSparseVerifyMla:
                     self.base.device.index,
                     q,
                 )
-            if self.cp_mla is not None:  # the merged rows hold this rank's heads only
+            if self.mailbox is not None:
+                # the publishing query, QueryWait and DcpSparseValue
+                self.mailbox.prepare(self.base, cache, rows, q)
+            elif self.cp_mla is not None:  # the merged rows hold this rank's heads only
                 self.cp_values[rows, q] = _padded_value(
                     rows,
                     self.base.heads,
@@ -663,6 +782,8 @@ class PreparedSparseVerifyMla:
     def early_gather(self, rows):
         """The selection's merge is the one-shot kernel for ``rows`` (no NCCL on the index stream that could run
         concurrently with a gather on main)."""
+        if self.selection.exchange is not None:
+            return True
         merge = DCP_SHARDED._TOPK_MERGE
         if merge is None or not merge.usable(rows):
             return False
@@ -718,7 +839,12 @@ class PreparedSparseVerifyMla:
         )
 
     def prepare_gate(self, hidden):
-        if self.step is not None and self.step.sparse and not self.fused_index:
+        if (
+            self.step is not None
+            and self.step.sparse
+            and not self.fused_index
+            and not self.front
+        ):
             self.index_projection.prepare_gate(hidden)
 
     def index_query(self, projected, slots, prefetch=None):
@@ -805,6 +931,18 @@ class PreparedSparseVerifyMla:
             )
         # Under DCP the latent row of a written token lives on its owning rank only.
         write_slots = step.local_slots if dcp else slots
+        if dcp and self.mailbox is not None:
+            return self._run_mailbox(
+                projected,
+                out,
+                cache=cache,
+                block_table=block_table,
+                lengths=lengths,
+                q=q,
+                step=step,
+                slots=slots,
+                write_slots=write_slots,
+            )
         args = (
             to_cute(projected[:, :2112]),
             qnorm,
@@ -951,6 +1089,118 @@ class PreparedSparseVerifyMla:
         value(to_cute(latent), uv, gate, to_cute(lengths, 4), to_cute(out), s)
         return out
 
+    def _run_mailbox(
+        self,
+        projected,
+        out,
+        *,
+        cache,
+        block_table,
+        lengths,
+        q,
+        step,
+        slots,
+        write_slots,
+    ):
+        """DCP on the q mailbox: this rank's query publishes into every rank's q mailbox on
+        main (beside the indexer chain on the index stream); the CP core reads the gathered
+        mailbox; DcpSparseValue pushes the partial rows to their head owners, merges this
+        rank's heads and applies W_UV + gate into ``out``. No group collective."""
+        b, mbox = self.base, self.mailbox
+        rows = projected.shape[0]
+        s = stream(b.device)
+        main = torch.cuda.current_stream(b.device)
+        if self.front and self.front_on_main:
+            return self._run_mailbox_front_on_main(
+                projected,
+                out,
+                cache=cache,
+                block_table=block_table,
+                lengths=lengths,
+                q=q,
+                step=step,
+                slots=slots,
+                write_slots=write_slots,
+            )
+        self.index_stream.wait_stream(main)
+        # Without QF the gate stream writes the stock chain's gate; under QF or the front it is a projection column.
+        if self.qf is None and not self.packed_index_gate and not self.front:
+            self.index_stream.wait_stream(self.gate_stream)
+        mbox.query(b, rows, q, projected, cache, write_slots, s)
+        with torch.cuda.stream(self.index_stream):
+            if self.front:
+                iq, gates = self.index_projection.run(
+                    projected, self.index_cache, write_slots
+                )
+            else:
+                iq, gates = self.index_query(projected, slots)
+            selected = self.selection.run(
+                iq, gates, self.index_cache, block_table, step
+            )
+        main.wait_stream(self.index_stream)
+        local_rows, counts = selected
+        partial, lse = mbox.core(
+            self.cp_mla, cache, local_rows, counts, b.stock_scales, rows
+        )
+        self.cp_latent = None  # merged in DcpSparseValue's shared memory only
+        mbox.value(b, rows, q, partial, lse, counts, projected, lengths, out, s)
+        return out
+
+    def _run_mailbox_front_on_main(
+        self,
+        projected,
+        out,
+        *,
+        cache,
+        block_table,
+        lengths,
+        q,
+        step,
+        slots,
+        write_slots,
+    ):
+        """``_run_mailbox`` with the streams swapped for the folded front: the front (index-K store + index query),
+        scoring and top-k exchange run on main right behind the projection, so the front's PDL launch stages wq_b
+        while the projection drains, and the MLA query (KV insert, q mailbox publish, QueryWait) forks onto the
+        index stream; the core joins it. Same kernels and inputs as ``_run_mailbox``."""
+        b, mbox = self.base, self.mailbox
+        rows = projected.shape[0]
+        main = torch.cuda.current_stream(b.device)
+        side = self.index_stream
+        if self.query_after_score:
+            # The query forks after the index score: the score keeps the SMs the front frees, and the query (slack
+            # until the core) runs beside the top-k push / exchange.
+            iq, gates = self.index_projection.run(
+                projected, self.index_cache, write_slots
+            )
+            selected = self.selection.run(
+                iq, gates, self.index_cache, block_table, step, scored=self._scored
+            )
+            side.wait_event(self._scored)
+            with torch.cuda.stream(side):
+                mbox.query(b, rows, q, projected, cache, write_slots, stream(b.device))
+            main.wait_stream(side)
+        else:
+            side.wait_stream(main)  # the projection
+            iq, gates = self.index_projection.run(
+                projected, self.index_cache, write_slots
+            )
+            with torch.cuda.stream(side):
+                mbox.query(b, rows, q, projected, cache, write_slots, stream(b.device))
+            selected = self.selection.run(
+                iq, gates, self.index_cache, block_table, step
+            )
+            main.wait_stream(side)
+        local_rows, counts = selected
+        partial, lse = mbox.core(
+            self.cp_mla, cache, local_rows, counts, b.stock_scales, rows
+        )
+        self.cp_latent = None  # merged in DcpSparseValue's shared memory only
+        mbox.value(
+            b, rows, q, partial, lse, counts, projected, lengths, out, stream(b.device)
+        )
+        return out
+
 
 class SparseVerifyIndexKey:
     def __init__(self, base, core):
@@ -959,7 +1209,7 @@ class SparseVerifyIndexKey:
         # Under QF the core stores the sparse steps' index-K rows from the in-projection: no writer GEMM here.
         # The non-QF sparse writer below (packed writer GEMM, ``packed_index_gate``, the gate stream) runs when the
         # host packed no indexer rows (QF off). The dense steps' writer (``base.run``) stays.
-        if core.qf is None and core.selection.rows == 8:
+        if core.qf is None and core.selection.rows == 8 and not core.front:
             # Preparation only. Both outputs retain the stock BF16 GEMM rounding.
             self.packed_weight = torch.cat(
                 (base.weights.projection, core.index_projection.weights.gate), dim=0
@@ -978,6 +1228,8 @@ class SparseVerifyIndexKey:
         return self.base.bind(cache, page_size, rows)
 
     def run(self, hidden, slots):
+        if self.core.step is not None and self.core.step.sparse and self.core.front:
+            return  # the index front stores this step's keys from the projection
         if self.core.step is not None and self.core.qf is not None:
             # QF: the core stores this step's index-K rows from the in-projection (sparse steps in index_query, dense
             # steps beside the dense MLA in PreparedSparseVerifyMla.run); no GEMM on the layer input here.
@@ -1029,6 +1281,12 @@ class MultiSparseVerifyMla:
         padded_core=False,
         *,
         index_topk,
+        exchange=None,
+        mailbox=None,
+        front=None,
+        front_widths=(),
+        latent_widths=frozenset(),
+        deadline_ns=0,
     ):
         self.base = base
         split = split or {}
@@ -1044,6 +1302,11 @@ class MultiSparseVerifyMla:
                 index_topk=index_topk,
                 scratch=scratch,
                 padded_core=padded_core,
+                exchange=exchange,
+                mailbox=mailbox,
+                front=front if rows in front_widths else None,
+                poll=rows in latent_widths,
+                deadline_ns=deadline_ns,
             )
             for rows in widths
         }
@@ -1101,15 +1364,17 @@ def _enable_qf(core, key_weights):
     pitches = set(core.base.pitches.values())
     if pitches == {mla_pitch(heads)}:
         return False, "the host packed no indexer rows (wk | weights_proj) after them"
-    if pitches != {pitch}:
+    # The host may pad the rows after weights_proj with zeros (verify_binding.MLA_PROJECTION_ROW_ALIGN).
+    if pitches not in ({pitch}, {padded_pitch(pitch)}):
         raise ValueError(
             f"sparse verify: MLA projection pitch {sorted(pitches)} at {heads} heads is neither "
-            f"[qkv-a | gate] ({mla_pitch(heads)}) nor [qkv-a | gate | wk | weights_proj] ({pitch})"
+            f"[qkv-a | gate] ({mla_pitch(heads)}) nor [qkv-a | gate | wk | weights_proj] ({pitch}, or "
+            f"{padded_pitch(pitch)} padded)"
         )
     norm = (key_weights.norm, key_weights.bias, key_weights.eps)
     for profile in core.profiles.values():
         profile.qf = (key_col, gate_col, norm)
-        if not profile.fused_index:
+        if not profile.fused_index and not profile.front:
             profile.index_projection.gate_col = gate_col
     return True, None
 
@@ -1125,6 +1390,18 @@ class BuiltSparseVerify(BuiltK31Verify):
         self.split_device = None
         self.qf = False  # the query front (_enable_qf): one packed pitch, so every layer alike
         qf_off = None  # why QF is off (_enable_qf)
+        self._score_logged = set()
+        # DCP: the index front's widths (the host packed the indexer rows), the selection's push/merge buffer, the q /
+        # partial mailboxes and the TP-sharded MLA latent's box, shared by the layers (collectives).
+        self.front_widths = self._front_widths(weights)
+        self.exchange = self._build_exchange(weights, deadline_s)
+        self.dcp_box = self._build_dcp_box(weights)
+        self.latent_box, self.latent_widths = self._build_latent_box(weights)
+        from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
+
+        deadline_ns = _deadline_ns(deadline_s)
+        parity_of = {}
+        mla_index = 0
         for record in weights.layers:
             if record.attention_kind != 0:
                 continue
@@ -1137,6 +1414,34 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.split = self._build_split(
                     self.split_device, weights.context_length
                 )
+            mailbox = None
+            if self.dcp_box is not None:
+                from ..sm103.dsa.mailbox import MailboxDcp
+
+                # MLA layer i uses mailbox parity i % 2 (24 layers a step: it also
+                # alternates across steps)
+                mailbox = MailboxDcp(
+                    self.dcp_box,
+                    mla_index % 2,
+                    attention.core,
+                    deadline_ns,
+                    latent_widths=self.latent_widths,
+                )
+            parity_of[record.layer_id] = (
+                mla_index % 3
+            )  # the latent box's parity (dsa/latent.py PARITIES)
+            mla_index += 1
+            front = None
+            if self.front_widths:
+                from ..verify_spec import _row_view_of
+
+                key_col, gate_col, _ = qf_columns(attention.core.heads)
+                if not _row_view_of(a[11], a[0], gate_col, (32, 7168)):
+                    raise ValueError(
+                        f"layer {record.layer_id}: the packed projection's gate rows are not the indexer's "
+                        "weights_proj"
+                    )
+                front = (self.indexers[record.layer_id].weights, key_col, gate_col)
             core = MultiSparseVerifyMla(
                 attention.core,
                 IndexWeights(a[10], a[11], a[1], sc[0]),
@@ -1144,6 +1449,12 @@ class BuiltSparseVerify(BuiltK31Verify):
                 weights.context_length,
                 self.split,
                 index_topk=self.index_topk,
+                exchange=self.exchange,
+                mailbox=mailbox,
+                front=front,
+                front_widths=self.front_widths,
+                latent_widths=self.latent_widths,
+                deadline_ns=deadline_ns,
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
@@ -1151,6 +1462,19 @@ class BuiltSparseVerify(BuiltK31Verify):
             self.qf, qf_off = _enable_qf(core, self.indexers[record.layer_id].weights)
             self.indexers[record.layer_id] = MultiSparseVerifyIndexKey(
                 self.indexers[record.layer_id], core
+            )
+        if self.latent_box is not None:
+            from .latent import install
+
+            group = get_parallel().dcp_group
+            install(
+                self.resources,
+                self.latent_box,
+                parity_of,
+                self.latent_widths,
+                group.world_size,
+                group.rank_in_group,
+                deadline_ns,
             )
         # One head count and one packed pitch on all 24 MLA layers.
         heads = next(iter(self.sparse_cores.values())).base.heads
@@ -1170,6 +1494,104 @@ class BuiltSparseVerify(BuiltK31Verify):
                 mla_pitch(heads),
                 qf_off,
             )
+
+    def _front_widths(self, weights):
+        """The DCP verify widths the index front serves (up to FRONT_MAX_ROWS), or empty: DCP1 (the query front of
+        _enable_qf serves it) or a projection without the indexer rows."""
+        records = [r for r in weights.layers if r.attention_kind == 0]
+        if dcp_layout()[0] <= 1 or not records:
+            return frozenset()
+        core = self.resources.attention[records[0].layer_id].core
+        pitch = qf_columns(core.heads)[2]
+        if set(core.pitches.values()) not in ({pitch}, {padded_pitch(pitch)}):
+            return frozenset()
+        return frozenset(w for w in self.widths if w <= FRONT_MAX_ROWS)
+
+    def _build_latent_box(self, weights):
+        """(LatentBox, widths) of the TP-sharded MLA latent (dsa/latent.py), or (None, empty): no DCP mailbox or
+        index front, or a reason (logged) it cannot serve, decided the same way on every rank."""
+        records = [r for r in weights.layers if r.attention_kind == 0]
+        if dcp_layout()[0] <= 1 or not records or not self.front_widths:
+            return None, frozenset()
+        from .latent import (
+            LATENT_MAX_ROWS,
+            create_latent_box,
+            folded_projection,
+            latent_reasons,
+        )
+
+        parallel = get_parallel()
+        group = parallel.dcp_group
+        folded = folded_projection(
+            self.resources.attention[records[0].layer_id].projection
+        )
+        pitch = int(folded.weight.shape[0])
+        tactics = dict(folded.policies)
+        widths = frozenset(
+            w
+            for w in self.front_widths
+            if w <= LATENT_MAX_ROWS and tactics.get(w, (0,))[0] == 64
+        )
+        reasons = latent_reasons(
+            group.world_size,
+            self.dcp_box,
+            bool(self.front_widths),
+            widths,
+            tactics,
+            pitch,
+            len(records),
+        )
+        if group.world_size != int(parallel.tp_size):
+            reasons.append(f"DCP{group.world_size} is not TP{parallel.tp_size}")
+        box = create_latent_box(
+            group,
+            folded.weight.device,
+            group.rank_in_group,
+            widths,
+            max(widths, default=1),
+            pitch,
+            reasons,
+        )
+        return box, (widths if box is not None else frozenset())
+
+    def _build_exchange(self, weights, deadline_s):
+        """The DCP top-k exchange (dsa.exchange), or None: no DCP, or a reason (logged) the kernels or the
+        group cannot serve it, in which case the selection keeps SGLang's DCP chain."""
+        if dcp_layout()[0] <= 1 or not any(
+            record.attention_kind == 0 for record in weights.layers
+        ):
+            return None
+        from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
+
+        from .exchange import DcpTopKExchange
+
+        return DcpTopKExchange.create(
+            get_parallel().dcp_group,
+            max_rows=max(self.widths),
+            topk=self.index_topk,
+            page_size=64,
+            context_length=weights.context_length,
+            deadline_ns=_deadline_ns(deadline_s),
+        )
+
+    def _build_dcp_box(self, weights):
+        """The DCP q mailbox (sm103/dsa/mailbox), or None: no DCP, or a reason (logged) the
+        kernels or the group cannot serve it, in which case the verify gathers the query and
+        merges the heads with SGLang's all-to-all reduce."""
+        records = [r for r in weights.layers if r.attention_kind == 0]
+        if dcp_layout()[0] <= 1 or not records:
+            return None
+        from ..sm103.dsa.mailbox import create_box
+
+        parallel = get_parallel()
+        heads = self.resources.attention[records[0].layer_id].core.heads
+        return create_box(
+            parallel.dcp_group,
+            heads,
+            max(self.widths),
+            int(parallel.tp_size),
+            int(parallel.tp_rank),
+        )
 
     def _build_split(self, device, context_length):
         """The context-split indexer (a collective: every TP rank builds the merge's symmetric buffer), or {}
@@ -1258,21 +1680,59 @@ class BuiltSparseVerify(BuiltK31Verify):
             self._prepare_split(view)
         result = super().run_verify(embeddings, view)
         key = (view.batch_requests, view.query_width)
+        front = view.sparse and any(c.active.front for c in self.sparse_cores.values())
         fused = view.sparse and any(
             c.active.fused_index for c in self.sparse_cores.values()
         )
-        if fused and key not in self._fused_logged:  # engagement tag for A/B runs
+        if front and key not in self._fused_logged:  # engagement tag for A/B runs
+            kinds = sorted(
+                {
+                    type(c.active.index_projection).__name__
+                    for c in self.sparse_cores.values()
+                    if c.active.front
+                }
+            )
+            logger.info(
+                "NVIDIA megakernel: sparse verify index front %s (packed wk/weights_proj "
+                "projection, in-kernel index-K LayerNorm + FP8 store) Breq=%d Q=%d",
+                "/".join(kinds),
+                *key,
+            )
+            self._fused_logged.add(key)
+        elif fused and key not in self._fused_logged:  # engagement tag for A/B runs
             logger.info(
                 "NVIDIA megakernel: sparse verify index query FusedIndexQuery%s Breq=%d Q=%d",
                 " (QF: index-K stored in the kernel)" if self.qf else "",
                 *key,
             )
             self._fused_logged.add(key)
-        if view.sparse and view.dcp_size > 1 and key not in self._dcp_logged:
+        score = view.sparse and any(
+            c.active.selection.score is not None
+            and c.active.selection.score_serves(view)
+            for c in self.sparse_cores.values()
+        )
+        if score and key not in self._score_logged:  # engagement tag for A/B runs
             logger.info(
-                "NVIDIA megakernel: sparse verify under DCP%d (rank %d): CP sparse core + LSE merge Breq=%d Q=%d",
+                "NVIDIA megakernel: sparse verify index score TcIndexerScore (PDL behind the index query, "
+                "settled index-K pages staged before its wait) Breq=%d Q=%d",
+                *key,
+            )
+            self._score_logged.add(key)
+        if view.sparse and view.dcp_size > 1 and key not in self._dcp_logged:
+            exchange = any(
+                c.active.selection.exchange is not None
+                for c in self.sparse_cores.values()
+            )
+            mailbox = any(
+                c.active.mailbox is not None for c in self.sparse_cores.values()
+            )
+            logger.info(
+                "NVIDIA megakernel: sparse verify under DCP%d (rank %d): %s + CP sparse core + %s "
+                "Breq=%d Q=%d",
                 view.dcp_size,
                 view.dcp_rank,
+                "top-k exchange" if exchange else "DcpTopKMerge selection",
+                "q mailbox / DcpSparseValue" if mailbox else "LSE merge",
                 *key,
             )
             self._dcp_logged.add(key)

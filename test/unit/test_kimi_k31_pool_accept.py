@@ -310,6 +310,7 @@ class VerifySpecPrepare(unittest.TestCase):
         self.log = _Log()
         sampled = types.ModuleType("pool_test.sm103.draft.sampled")
         sampled.SLICE, sampled.TOPKS, sampled.POOL_TOPKS = 1024, (16, 32), (2048,)
+        sampled.BLOCKS = (5, 8)
         sampled.SampledAccept = lambda *a, **k: _Built("selector", a, k)
         sampled.PoolAccept = lambda *a, **k: _Built("pool", a, k)
         self.parallel = types.SimpleNamespace(

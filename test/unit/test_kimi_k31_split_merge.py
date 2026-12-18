@@ -179,6 +179,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
     BLOCK = 8
     # SGLang binds its own phases (DFLASH_STOCK_BINDINGS); False: an SGLang without them.
     STOCK = True
+    # SGLang's corrector, its window and the draft KV ring, bound where SGLang has them.
+    EXTRA = frozenset()
 
     def setUp(self):
         try:
@@ -195,6 +197,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
 
         self.rt, self.kb, self.calls = rt, kimi_k31_dflash_binding, []
         bound = rt.DFLASH_BINDINGS | (rt.DFLASH_STOCK_BINDINGS if self.STOCK else set())
+        bound |= self.EXTRA
         bindings = patch.object(rt.K31DFlashRuntime, "bindings", bound)
         bindings.start()
         self.addCleanup(bindings.stop)
@@ -282,6 +285,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "draft_model_runner": types.SimpleNamespace(
                 runner_ids=types.SimpleNamespace(space=lambda kind: None),
                 token_to_kv_pool="draft pool",
+                capture_head_hooks=[],
                 forward=lambda fb: (
                     log("draft_forward") or types.SimpleNamespace(can_run_graph=True)
                 ),
@@ -333,6 +337,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "corrector_context": None,
             # the corrector's sampler, which the runtime may give the MK pool head
             "corrector_sampler": None,
+            # the draft KV ring: none unless a test says so
+            "draft_kv_ring": None,
         }
         self.graphs = graphs = types.SimpleNamespace(
             graph=types.SimpleNamespace(
@@ -348,6 +354,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             speculative_use_block_verification=False,
         )
         self.kda_state = ("linear", "speculative state")
+        self.disagg = types.SimpleNamespace(disaggregation_mode="null")
         self.swa_loc = None  # no sliding-window draft sub-pool
         self.hidden_rows = self.BLOCK  # bs 1 x block
         kda_state = patch.object(rt.KdaCommit, "_kda_state", lambda kda: self.kda_state)
@@ -366,7 +373,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         for name, value in {
             "megakernel_agree": lambda value, what: log(("agree", what)),
             "built_megakernel": lambda model: self.chain,
-            "get_parallel": lambda: types.SimpleNamespace(tp_rank=0),
+            "get_parallel": lambda: types.SimpleNamespace(tp_rank=0, dcp_enabled=False),
             "get_exec": lambda: graphs,
             "get_spec": lambda: self.spec,
             "_prepare_dflash_draft_block_unchecked": lambda **kw: log("prepare_block"),
@@ -436,7 +443,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         runtime = self.rt.K31DFlashRuntime(self._binding(), self.target)
         log = self.calls.append
         runtime.draft_sampler(lm_head="lm_head")
-        runtime._kda._megakernel_kda_commit = lambda **kw: log("kda_commit") or True
+
+        def kda_commit(**kw):
+            # The commit launch writes the round's lengths (base + commit).
+            kw["new_lens"].copy_(kw["base_lens"] + kw["commit_lens"].to(torch.int64))
+            log("kda_commit")
+            return True
+
+        runtime._kda._megakernel_kda_commit = kda_commit
         # With a corrector the aux graph derives the window's ring slots itself, from the
         # requests (CorrectorContext.verify_locs inside the graph).
         runtime._aux._append_target_hidden_megakernel = lambda **kw: log(
@@ -1033,13 +1047,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         _, line = self._phases()
         self.assertEqual(
             line,
-            "draft=mk aux=mk accept=mk broadcast=mk kda_commit=mk (batch sizes [1])",
+            "draft=mk verify=mk aux=mk accept=mk broadcast=mk kda_commit=mk "
+            "(batch sizes [1])",
         )
         self.graphs.graph.cuda_graph_config.decode.bs = [1, 2, 4]
         runtime, line = self._phases()
         self.assertEqual(
             line,
-            "draft=sglang aux=mk at batch sizes [1], else sglang accept=mk "
+            "draft=sglang verify=mk aux=mk at batch sizes [1], else sglang accept=mk "
             "broadcast=mk kda_commit=mk (batch sizes [1, 2, 3, 4])",
         )
         self.assertIsNone(runtime._sampler)  # the worker folds its own sampler in
@@ -1048,8 +1063,9 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         runtime, line = self._phases()
         self.assertEqual(
             line,
-            "draft=sglang aux=sglang accept=sglang broadcast=mk kda_commit=mk "
-            "(batch sizes [1, 2, 3, 4, 5, 6, 7, 8])",
+            "draft=sglang verify=mk aux=sglang (one piece: no aux side stream) "
+            "accept=sglang broadcast=mk "
+            "kda_commit=mk (batch sizes [1, 2, 3, 4, 5, 6, 7, 8])",
         )
         self.assertNotIn("attach_head", self.calls)
 
@@ -1463,7 +1479,8 @@ class K31DFlashRuntimeRoundOnOlderSGLang(K31DFlashRuntimeRound):
         _, line = self._phases()
         self.assertEqual(
             line,
-            "draft=mk aux=mk accept=mk broadcast=- kda_commit=mk (batch sizes [1])",
+            "draft=mk verify=mk aux=mk accept=mk broadcast=- kda_commit=mk "
+            "(batch sizes [1])",
         )
 
     def test_a_tp8_round_composes_sglangs_phases_with_the_megakernel(self):
@@ -1551,15 +1568,25 @@ class K31KdaCommitInputs(unittest.TestCase):
                     ),
                     patch.object(commit, "mamba_track_grid", lambda page: 256),
                 ):
+                    new_lens = torch.empty(2, dtype=torch.int64)
                     used = kda._megakernel_kda_commit(
-                        batch=batch, seq_lens_pre_verify=prefix, commit_lens=commit_lens
+                        batch=batch,
+                        seq_lens_pre_verify=prefix,
+                        commit_lens=commit_lens,
+                        base_lens=prefix,
+                        new_lens=new_lens,
                     )
                 self.assertTrue(used)
                 (kw,) = seen
                 self.assertEqual(kw["slots"].data_ptr(), working.data_ptr())
                 self.assertIs(kw["commit_lens"], commit_lens)
                 self.assertIs(kw["prefix_lens"], prefix)
-                self.assertEqual(kw["track_slots"].dtype, torch.int32)
+                self.assertIs(kw["base_lens"], prefix)
+                self.assertIs(kw["new_lens"], new_lens)
+                # The forward's int64 track slots pass as they are (no cast launch).
+                self.assertEqual(kw["track_slots"].dtype, torch.int64)
+                if track is not None:
+                    self.assertEqual(kw["track_slots"].data_ptr(), track.data_ptr())
                 want = [-1, -1] if track is None else [4, -1]
                 self.assertEqual(kw["track_slots"].tolist(), want)
                 self.assertEqual((kw["window"], kw["conv"]), ("window", "conv"))
@@ -1750,6 +1777,7 @@ class K31VerifyQ5(unittest.TestCase):
             "verify_spec.py",
             {"config_disable_reasons", "_disaggregation_reasons", "DCP_SIZES"},
             supported_query_width=verify_contract.supported_query_width,
+            SERVED_BLOCKS=verify_contract.SERVED_BLOCKS,
         )["config_disable_reasons"]
         r5 = types.SimpleNamespace(
             speculative_algorithm="DFLASH",
@@ -1777,7 +1805,13 @@ class K31VerifyQ5(unittest.TestCase):
                 verify_contract.verify_keys(
                     5, verify_contract.served_request_batches(5)
                 ),
-                tuple((b, 5, 5 * b) for b in range(1, 9)),
+                tuple((b, 5, 5 * b) for b in range(1, 13)),
+            )
+            self.assertEqual(
+                verify_contract.verify_keys(
+                    8, verify_contract.served_request_batches(8)
+                ),
+                tuple((b, 8, 8 * b) for b in range(1, 9)),
             )
             for name, change, refused in (
                 ("TP16/DCP1", {"tp_size": 16, "dcp_size": 1}, False),
@@ -1785,6 +1819,8 @@ class K31VerifyQ5(unittest.TestCase):
                 ("DCP below TP", {"dcp_size": 4}, True),
                 ("prefill CP", {"enable_prefill_cp": True}, True),
                 ("Q4", {"speculative_num_draft_tokens": 4}, True),
+                ("Q6 TP8/DCP8", {"speculative_num_draft_tokens": 6}, False),
+                ("Q7", {"speculative_num_draft_tokens": 7}, True),
             ):
                 with self.subTest(name):
                     cfg = copy.copy(r5)
@@ -1843,7 +1879,58 @@ class K31VerifyQ5(unittest.TestCase):
             )
             self.assertEqual(tactic("mla", 24, 0, rows=2880), gb300["mla"][32])
 
-    def test_q5_breq3_runs_four_ctas_per_kda_head(self):
+    def test_tp8_verify_schedules_are_the_measured_bitwise_ones(self):
+        scope = _load(
+            "sm103/k3/kda/verify.py",
+            {
+                "SM103_TP8_HEADS",
+                "SM103_TP8_VERIFY",
+                "early_schedule",
+                "verify_schedule",
+            },
+            torch=torch,
+        )
+        table, early = scope["SM103_TP8_VERIFY"], scope["early_schedule"]
+
+        def schedule(requests, queries, *args, **kwargs):
+            # main's early ReplaySSM (early_schedule) on top of the table entry
+            return scope["verify_schedule"](requests, queries, *args, **kwargs)
+
+        with (
+            patch.dict("os.environ", clear=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+        ):
+            # Every TP8 entry runs 4 or 8 CTAs per head (bitwise vs the default 8; 2 are not).
+            for (requests, queries), entry in table.items():
+                with self.subTest(requests=requests, queries=queries):
+                    self.assertEqual(
+                        schedule(requests, queries, 0, heads=12),
+                        early(requests, queries, entry),
+                    )
+                    self.assertIn(entry[3], (4, 8))
+                    self.assertIn(entry[1], (8, 16))
+                    self.assertEqual(
+                        entry[0], 0
+                    )  # ReplaySSM reads its checkpoint after the wait
+            # Q5 serves Breq 1-12, Q8 Breq 1-8: every multi-request width has a measured entry.
+            self.assertEqual({b for b, q in table if q == 5}, set(range(3, 13)))
+            self.assertEqual({b for b, q in table if q == 8}, set(range(2, 9)))
+            # The in-proj -> KdaSplit -> o-proj chain's picks where the R3-E table was not the fastest.
+            self.assertEqual(schedule(6, 5, 0, heads=12), early(6, 5, (0, 8, 1, 4)))
+            self.assertEqual(schedule(10, 5, 0, heads=12), early(10, 5, (0, 8, 4, 4)))
+            self.assertEqual(schedule(2, 8, 0, heads=12), early(2, 8, (0, 16, 2, 8)))
+            self.assertEqual(schedule(6, 8, 0, heads=12), early(6, 8, (0, 8, 3, 4)))
+            # One and two Q5 requests keep the default 8 CTAs per head; other GPUs and TP16 too.
+            self.assertEqual(schedule(1, 5, 0, heads=12), early(1, 5, (0, 8, 2, 8)))
+            self.assertEqual(schedule(2, 5, 0, heads=12), early(2, 5, (0, 8, 2, 8)))
+            self.assertEqual(schedule(4, 5, 0, heads=6), early(4, 5, (0, 8, 2, 8)))
+        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+            self.assertEqual(schedule(4, 5, 0, heads=12), early(4, 5, (0, 8, 2, 8)))
+
+    def test_q6_kda_schedules(self):
+        """Q6 (K5) Breq 3-10 take the swept TP8 schedules (4 CTAs per head: bitwise vs the default 8); Breq 1-2 run
+        8 CTAs per head with the token-owned prologue below the cluster (own_below), and other head counts keep the
+        default."""
         scope = _load(
             "sm103/k3/kda/verify.py",
             {
@@ -1855,12 +1942,71 @@ class K31VerifyQ5(unittest.TestCase):
             torch=torch,
         )
         schedule = scope["verify_schedule"]
+        expected = {
+            1: (0, 8, 2, 8, 0, 1),
+            2: (0, 8, 2, 8, 0, 1),
+            3: (0, 8, 2, 4),
+            4: (0, 8, 2, 4),
+            5: (0, 8, 1, 4),
+            6: (0, 8, 3, 4),
+            7: (0, 8, 3, 4),
+            8: (0, 8, 3, 4),
+            9: (0, 8, 3, 4),
+            10: (0, 16, 4, 4),
+        }
         with (
             patch.dict("os.environ", clear=True),
             patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
         ):
-            self.assertEqual(schedule(3, 5, 0, heads=12), (0, 8, 2, 4))
-            self.assertEqual(schedule(2, 5, 0, heads=12), (0, 8, 2, 8))
+            for requests, tactic in expected.items():
+                with self.subTest(requests=requests):
+                    self.assertEqual(schedule(requests, 6, 0, heads=12), tactic)
+                    self.assertIn(tactic[3], (4, 8))  # bitwise CTA counts only
+            self.assertEqual(schedule(4, 6, 0, heads=6), (0, 8, 2, 8))
+        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+            self.assertEqual(schedule(1, 6, 0, heads=12), (0, 8, 2, 8))
+
+    def test_kda_owned_prologue_below_the_cluster(self):
+        """own_below (schedule[5]) runs the token-owned prologue with fewer tokens than cluster CTAs; without it
+        only q == cluster does, and it never applies past the cluster or outside ReplaySSM."""
+        try:
+            from sgl_nvidia_mega.kimi_k31.sm103.k3.kda.kernel import KdaSplit
+        except ImportError as error:  # the CuTe DSL is not installed
+            self.skipTest(f"KdaSplit needs the CuTe DSL: {error}")
+
+        owned = lambda batch, schedule, tokens, replay=True: (
+            KdaSplit(  # noqa: E731
+                12, batch, 0, False, schedule, tokens, replayssm=replay
+            ).owned_tokens
+        )
+        self.assertTrue(
+            owned(1, (0, 8, 2, 8, 0, 1), 6)
+        )  # Q6 B1: CTAs 0-5 own tokens 0-5
+        self.assertTrue(owned(2, (0, 8, 2, 8, 0, 1), 6))
+        self.assertTrue(owned(1, (0, 8, 2, 8, 0, 1), 5))
+        self.assertFalse(
+            owned(1, (0, 8, 2, 8), 6)
+        )  # the shipped default: every CTA redoes all tokens
+        self.assertFalse(owned(2, (0, 8, 2, 4, 0, 1), 6))  # more tokens than CTAs
+        self.assertTrue(
+            owned(1, (0, 8, 2, 8), 8)
+        )  # Q8 on 8 CTAs, with or without the field
+        self.assertTrue(owned(1, (0, 8, 2, 8, 0, 1), 8))
+        self.assertFalse(owned(1, (0, 8, 2, 8, 0, 1), 6, replay=False))
+
+    def test_every_published_tp8_tail_releases_the_next_attnres_at_entry(self):
+        from sgl_nvidia_mega.kimi_k31.sm103.k3.common.policy import batch_table
+
+        scope = _load(
+            "sm103/k3/moe/tail_runtime.py",
+            {"EARLY", "early_batches", "wave_published", "exact", "published"},
+            batch_table=batch_table,
+        )
+        early, published = scope["early_batches"], scope["published"]
+        # TP8 Q5 / Q8 one-request verify rows (5, 8) included: every WaveMoeTail batch.
+        self.assertEqual(early(8), {b for b in range(5, 65) if published(8, b)})
+        self.assertEqual(min(early(8)), 5)
+        self.assertEqual(early(16), set(range(9, 65)))
 
 
 class K31DcpQueryGather(unittest.TestCase):
@@ -1887,11 +2033,17 @@ class K31DcpQueryGather(unittest.TestCase):
             scope,
         )
         early = scope["early_gather"]
+        # the selection without the DCP top-k exchange: SGLang's chain decides
+        core = types.SimpleNamespace(selection=types.SimpleNamespace(exchange=None))
         with patch.dict("os.environ", clear=True):
-            self.assertFalse(early(None, 40))  # no one-shot merge: NCCL candidates
+            self.assertFalse(early(core, 40))  # no one-shot merge: NCCL candidates
             host._TOPK_MERGE = types.SimpleNamespace(usable=lambda rows: rows <= 32)
-            self.assertTrue(early(None, 32))
-            self.assertFalse(early(None, 40))
+            self.assertTrue(early(core, 32))
+            self.assertFalse(early(core, 40))
+            # the exchange issues no group collective: always early
+            core.selection.exchange = object()
+            host._TOPK_MERGE = None
+            self.assertTrue(early(core, 40))
 
     def test_the_direct_gather_needs_one_clique_with_multicast_on_every_rank(self):
         import functools

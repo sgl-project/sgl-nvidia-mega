@@ -38,8 +38,11 @@ class MoEScratch:
             self.views[b] = (self.latent[:b], self.expanded[: b * 16], self.experts)
 
 
-# TP8 B16: the experts start beside the split gate/up half (+1% E2E).
-JOIN = {8: "9-16:0", 16: ""}
+# Split batches whose routed experts wait for the shared expert's gate/up half, per TP
+# for (q = 1, verify steps). TP8 B16: the experts start beside the split gate/up half.
+# TP8 verify 9-40 rows: the routing kernel releases the experts at entry
+# (``front.EARLY_ROUTE``); the gate/up kernel has taken its SMs by then.
+JOIN = {8: ("9-16:0", "9-40:0"), 16: ("", "")}
 # Opt-in order of the split-K shared-expert chain (gate/up, SiTU, down, push): "side"
 # (default) beside the front and the routed experts; "oproj": on the main stream right
 # after the o-proj, with the front GEMM and routing beside it (vLLM's GB300 TP16 order);
@@ -58,7 +61,7 @@ class PreparedMoE:
         self.small_batch = None  # optional small-batch chain
         # Split batches whose routed experts launch beside the shared expert's
         # gate/up half instead of after it.
-        self.join = batch_table(JOIN[state.tp])
+        self.join = batch_table(JOIN[state.tp][front.verify])
         self.order = os.environ.get(SHARED_ORDER, "side") or "side"
         if self.order not in ("side", "oproj", "after"):
             raise ValueError(f"{SHARED_ORDER}={self.order!r}: unknown order")
@@ -90,7 +93,10 @@ class PreparedMoE:
             _, expanded, buffers = state.views[b]
             publish, planned = tail.publish.get(b, ()), front.planned(b)
             twoshot = b in tail.twoshots
-            experts.prepare(b, buffers, expanded, publish, planned, twoshot, True)
+            experts.prepare(
+                b, buffers, expanded, publish, planned, twoshot, True, front.verify,
+                released=b in front.released,
+            )  # fmt: skip
 
     def run(self, x, out, *, consume=None):
         state, b = self.state, x.shape[0]
