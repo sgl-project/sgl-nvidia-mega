@@ -11,7 +11,8 @@ only) runs SGLang's forward and then the megakernel's on every covered step and
 compares the logits and the hidden rows bit for bit: an eager step logs it at once; a
 captured step records both forwards and the comparison, and the next eager forward (a
 request's prefill) logs what the replays added. Requests run one at a time, so every
-verify step is the covered width (7 rows).
+verify step is the covered width (7 rows). With slot ``gdn_prefill_split_conv``, a
+prefill's GDN mixers are compared against SGLang's the same way.
 
 A server launched elsewhere (TP8 spans two GB300 trays) is read through
 ``SGLANG_NVIDIA_MEGAKERNEL_E2E_URL`` and its rank logs
@@ -54,6 +55,12 @@ GRAPH = re.compile(
     r"NVIDIA megakernel parity graph target_verify rows=(\d+) steps=(\d+) "
     r"logits_differ=(\d+) hidden_differ=(\d+) "
     r"logits_compared=(\d+) hidden_compared=(\d+)"
+)
+# with slot gdn_prefill_split_conv a prefill's GDN mixers run the plugin's and are
+# compared against SGLang's (runtime/prefill.py)
+PREFILL = re.compile(
+    r"NVIDIA megakernel prefill parity rows=(\d+) output_differ=(\d+) "
+    r"state_differ=(\d+) outputs_compared=(\d+) state_compared=(\d+)"
 )
 REQUESTS = 6
 
@@ -106,12 +113,12 @@ class _StockParity(CustomTestCase):
         for i in range(REQUESTS + 1):
             self._generate(i)
         text = "".join(Path(p).read_text(errors="replace") for p in self.log_paths)
-        return EAGER.findall(text), GRAPH.findall(text)
+        return EAGER.findall(text), GRAPH.findall(text), PREFILL.findall(text)
 
     def check(self, graph):
         """graph: the lines of captured steps (True), of eager ones (False), or
         either (None, for a server launched elsewhere)."""
-        eager, graphs = self._parity_lines()
+        eager, graphs, prefill = self._parity_lines()
         found = {True: graphs, False: eager, None: eager + graphs}[graph]
         self.assertTrue(found, "no parity line: the covered steps did not run")
         differ = [line for line in eager + graphs if any(int(n) for n in line[-4:-2])]
@@ -121,6 +128,9 @@ class _StockParity(CustomTestCase):
         self.assertGreater(sum(int(line[-2]) for line in found), 0)
         if graphs:
             self.assertGreater(sum(int(line[1]) for line in graphs), 0)
+        if "gdn_prefill_split_conv" in PARITY_ENV["SGLANG_NVIDIA_MEGAKERNEL_SLOTS"]:
+            self.assertTrue(prefill, "no prefill parity line: the prefill did not run")
+        self.assertEqual([line for line in prefill if int(line[1]) or int(line[2])], [])
 
 
 @unittest.skipIf(URL, "launches its own server with the parity switch")

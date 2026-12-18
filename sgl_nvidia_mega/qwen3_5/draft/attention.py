@@ -83,17 +83,7 @@ class Q1Variants:
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/models/qwen3_5.py": (
-        "forward_prepare_cuda_fused",
-        "attn_output_gate",
         "o_proj",
-        "qkv_proj",
-        "q_size",
-        "kv_size",
-        "q_norm",
-        "k_norm",
-        "rotary_emb",
-        "num_heads",
-        "num_kv_heads",
         "head_dim",
     ),
     "srt/layers/radix_attention.py": (
@@ -135,12 +125,7 @@ SGLANG_READS = {
     # width built from it (sgl-project/sglang#53185, #53249)
     "srt/configs/model_config.py": ("context_len",),
     "srt/mem_cache/allocation_sizing.py": ("get_req_to_token_row_width",),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.self_attention": "db0f4d98e0fb1abf",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -214,17 +199,18 @@ class Attention:
         [rows, hidden]; writes this step's KV rows at ``cache_loc``. ``o_proj`` (the
         draft hop's GEMV) stands in for SGLang's when given."""
         from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
         layer = self.layer
         if self.front:
             q8, gate = self._front(x, positions, cache_loc, kv)
             o = self.decode(q8, meta, kv, rows_per_request)
         else:
-            q, k, v, gate = layer.forward_prepare_cuda_fused(
+            q, k, v, gate = member(layer, "attention.forward_prepare_cuda_fused")(
                 positions=positions, hidden_states=x
             )
             o = self.core(q, k, v, cache_loc, meta, kv, rows_per_request)
-        if layer.attn_output_gate:
+        if member(layer, "attention.attn_output_gate"):
             if (
                 o_proj is not None
                 and GATE_FOLD
@@ -238,36 +224,49 @@ class Attention:
             o = fused_sigmoid_mul(o, gate, inplace=True)
         if o_proj is not None:
             return o_proj(o)
-        out, _ = layer.o_proj(o)
+        out, _ = member(layer, "attention.o_proj")(o)
         return out
 
     def _front(self, x, positions, cache_loc, kv):
         """Slot draft_front (2.2's ATTN_FRONT): the qkv projection, then one Triton launch for
         the q / k Gemma RMSNorm, RoPE, gate split, FP8 q, and K / V into the FP8 cache
         at ``cache_loc``: (q8 [rows, heads * head_dim], gate)."""
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
         from sgl_nvidia_mega.qwen3_5.sm103.draft.front import (
             fused_qk_gemma_rmsnorm_rope_gate,
         )
 
         layer = self.layer
-        qkv, _ = layer.qkv_proj(x)
-        q_gate_size = layer.q_size * (2 if layer.attn_output_gate else 1)
-        q_gate, k, v = qkv.split([q_gate_size, layer.kv_size, layer.kv_size], dim=-1)
+        qkv, _ = member(layer, "attention.qkv_proj")(x)
+        q_gate_size = member(layer, "attention.q_size") * (
+            2 if member(layer, "attention.attn_output_gate") else 1
+        )
+        q_gate, k, v = qkv.split(
+            [
+                q_gate_size,
+                member(layer, "attention.kv_size"),
+                member(layer, "attention.kv_size"),
+            ],
+            dim=-1,
+        )
         q8, _, gate = fused_qk_gemma_rmsnorm_rope_gate(
             q_gate,
             k,
-            layer.q_norm.weight.data,
-            layer.k_norm.weight.data,
-            layer.rotary_emb.cos_sin_cache,
+            member(layer, "attention.q_norm").weight.data,
+            member(layer, "attention.k_norm").weight.data,
+            member(layer, "attention.rotary_emb").cos_sin_cache,
             positions,
-            layer.q_norm.variance_epsilon,
-            layer.num_heads,
-            layer.num_kv_heads,
-            layer.head_dim,
-            layer.rotary_emb.rotary_dim,
-            has_gate=layer.attn_output_gate,
+            member(layer, "attention.q_norm").variance_epsilon,
+            member(layer, "attention.num_heads"),
+            member(layer, "attention.num_kv_heads"),
+            member(layer, "attention.head_dim"),
+            member(layer, "attention.rotary_emb").rotary_dim,
+            has_gate=member(layer, "attention.attn_output_gate"),
             mrope_axis_map=(
-                layer.rotary_emb.axis_map if positions.dim() == 2 else None
+                member(layer, "attention.rotary_emb").axis_map
+                if positions.dim() == 2
+                else None
             ),
             v=v,
             kv_cache=(kv.k[0], kv.v[0]),
@@ -277,7 +276,7 @@ class Attention:
             early_trigger=x.shape[0] == 1 and self.q1 is not None and Q1_PDL,
             pdl_wait=x.shape[0] == 1 and QKN_PDL,
         )
-        if x.shape[0] == 1 and QKN_PDL and layer.attn_output_gate:
+        if x.shape[0] == 1 and QKN_PDL and member(layer, "attention.attn_output_gate"):
             self._note(
                 "slot draft_front launches the one-row front as a programmatic "
                 "dependent of the qkv GEMM"

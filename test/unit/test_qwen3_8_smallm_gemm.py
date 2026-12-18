@@ -10,6 +10,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+# The Qwen steps read SGLang's model members through its Qwen binding: import it before
+# any fake below replaces one of SGLang's Qwen modules.
+import sglang.srt.kernel_plugins.nvidia.qwen_binding  # noqa: F401
 import torch
 import torch.nn.functional as F
 

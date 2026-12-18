@@ -473,7 +473,7 @@ def slot_reasons(requested=None) -> list[str]:
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py": (
         "widths",
         "tokens_per_request",
         "deadline_s",
@@ -485,15 +485,13 @@ SGLANG_READS = {
         '"attn_tp_size"',
         '"moe_ep_size"',
     ),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "page_size",
         "tp_rank",
         "tp_size",
         "tp_device_group",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
-        "megakernel_agree",
-    ),
+    "srt/kernel_plugins/nvidia/binding.py": ("megakernel_agree",),
 }
 
 

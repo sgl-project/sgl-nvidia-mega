@@ -53,15 +53,12 @@ SHARED_NO_CLONE = os.environ.get(SHARED_NO_CLONE_ENV, "false").lower() in ("true
 SGLANG_READS = {
     "srt/models/qwen2_moe.py": (
         "Qwen2MoeSparseMoeBlock",
-        "_forward_shared_experts",
         "shared_expert",
-        "_forward_router_experts",
         "supports_deferred_finalize",
         "shared_expert_gate",
         "alt_stream",
         "TopKOutputChecker",
         "gate",
-        "topk",
         "experts",
     ),
     "srt/layers/moe/topk.py": ("format_is_bypassed",),
@@ -80,25 +77,7 @@ SGLANG_READS = {
     ),
     "kernels/jit/utils/__init__.py": ("is_arch_support_pdl",),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
-}
-
-
-# With BF16 pins on, _router_experts and _shared_experts mirror these
-SGLANG_MIRRORS = {
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_shared_experts": (
-        "3b55a78638831ffa",
-        "00d61d159f796c94",
-    ),
-}
-
-# Reads and mirrors that need an SGLang change newer than the unit job's pin: the
-# contract test skips each, naming the change, only where the installed SGLang lacks it.
-SGLANG_REQUIRES = {
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": (
-        "sglang#48366",
-        ("32d09f01b77d76b5",),
-    ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -321,27 +300,31 @@ def _finalize(mlp, x, shared, deferred, chunk=0, **launch):
 def _router_experts(mlp, x):
     """``mlp._forward_router_experts(x, defer_finalize=True)``; with BF16 pins on, here
     with the router GEMM through ``bf16_gemm_pins``."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if not bf16_gemm_pins.routed():
-        return mlp._forward_router_experts(x, defer_finalize=True)
+        return member(mlp, "moe.forward_router_experts")(x, defer_finalize=True)
     from sglang.srt.models.qwen2_moe import TopKOutputChecker
 
-    router_logits = bf16_gemm_pins.linear(mlp.gate, x)
-    topk_output = mlp.topk(x, router_logits)
-    if not mlp.supports_deferred_finalize:
+    router_logits = bf16_gemm_pins.linear(member(mlp, "moe.gate"), x)
+    topk_output = member(mlp, "moe.topk")(x, router_logits)
+    if not member(mlp, "moe.supports_deferred_finalize"):
         raise RuntimeError(
             "Qwen deferred finalize requires a compatible FlashInfer "
             "TRTLLM MoE producer and a separate shared expert"
         )
     if not TopKOutputChecker.format_is_bypassed(topk_output):
         raise RuntimeError("Qwen deferred finalize requires logits-based bypassed TopK")
-    return mlp.experts.forward_deferred_finalize(x, topk_output)
+    return member(mlp, "moe.experts").forward_deferred_finalize(x, topk_output)
 
 
 def _shared_experts(mlp, x):
     """``mlp._forward_shared_experts(x, apply_gate=False)``; with BF16 pins on, the
     shared expert's projections through ``bf16_gemm_pins``."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if not bf16_gemm_pins.routed():
-        return mlp._forward_shared_experts(x, apply_gate=False)
-    if mlp.shared_expert is None:
+        return member(mlp, "moe.forward_shared_experts")(x, apply_gate=False)
+    if member(mlp, "moe.shared_expert") is None:
         return None
-    return bf16_gemm_pins.mlp(mlp.shared_expert, x)
+    return bf16_gemm_pins.mlp(member(mlp, "moe.shared_expert"), x)

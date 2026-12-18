@@ -65,7 +65,7 @@ SGLANG_READS = {
     "kernels/ops/mamba/mamba_state_scatter_triton.py": (
         "fused_conv_window_scatter_with_mask",
     ),
-    "srt/utils/device.py|srt/utils/common.py": ("async_h2d",),
+    "srt/utils/device.py": ("async_h2d",),
 }
 # Binding v2 (fn-binding-v2-20261112), not on SGLang main yet: what SGLang hands this
 # module. Move them into SGLANG_READS when it lands.

@@ -66,7 +66,7 @@ STOCK = "stock"
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+    "srt/model_executor/forward_mode.py": (
         "ForwardMode",
         "TARGET_VERIFY",
     ),
@@ -124,11 +124,6 @@ SGLANG_READS = {
         "is_in_breakable_cuda_graph",
     ),
 }
-
-# The SGLang functions whose body this executor mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang). Filled in from
-# the pinned SGLang revision by test/unit/test_contract.py --update.
-SGLANG_MIRRORS = {}
 
 
 class Qwen3_8Executor:

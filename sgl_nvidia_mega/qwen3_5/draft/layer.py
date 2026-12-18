@@ -34,14 +34,7 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/models/qwen3_5_mtp.py": (
-        "embed_tokens",
-        "pre_fc_norm_embedding",
-        "pre_fc_norm_hidden",
-        "fc",
-        "logits_processor",
-        "lm_head",
-    ),
+    "srt/models/qwen3_5_mtp.py": ("embed_tokens",),
     "srt/layers/logits_processor.py": (
         "_compute_lm_head",
         "_compute_lm_head(embedding_bias)",
@@ -51,7 +44,6 @@ SGLANG_READS = {
         "tensor_model_parallel_all_reduce",
         "tensor_model_parallel_all_gather",
     ),
-    "srt/models/qwen2_moe.py": ("supports_deferred_finalize",),
     "srt/layers/layer_boundary/fusions/moe_finalize.py": (
         "MoeDeferredFinalize",
         "routed_output",
@@ -61,11 +53,7 @@ SGLANG_READS = {
         "m",
         "complete",
     ),
-    "srt/layers/layernorm.py": (
-        '"gemma_weight"',
-        "gemma_rmsnorm",
-        "variance_epsilon",
-    ),
+    "srt/layers/layernorm.py": ('"gemma_weight"', "gemma_rmsnorm", "variance_epsilon"),
     "srt/layers/flashinfer_mnnvl_cutedsl.py": (
         "_WORKSPACE",
         "supports",
@@ -73,33 +61,24 @@ SGLANG_READS = {
         "moe_finalize_all_reduce_rms_norm",
     ),
     "srt/runtime_context.py": ("get_parallel", '"tp_size"', '"moe_ep_size"'),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": (
-        "95a8ba199326ac1f",
-        # sgl-project/sglang#55787 changes the quantization lookup in the NPU-only
-        # branch; CUDA is unchanged
-        "080301b404e5a2c4",
-    ),
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward": "6473f673a1a0796b",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
 def fc_input(parts, token_ids, hidden):
     """The fc output [rows, hidden] of the tokens ``token_ids`` [rows] and the hidden
     rows ``hidden`` [rows, hidden] they follow."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     lm = parts.lm
     _note_fc_cat()
     # fc is a ReplicatedLinear: it returns (output, output bias)
-    out, _ = lm.fc(
+    out, _ = member(lm, "mtp.fc")(
         norms_into_cat(
             parts.embed(token_ids),
             hidden,
-            lm.pre_fc_norm_embedding,
-            lm.pre_fc_norm_hidden,
+            member(lm, "mtp.pre_fc_norm_embedding"),
+            member(lm, "mtp.pre_fc_norm_hidden"),
         )
     )
     return out
@@ -151,6 +130,7 @@ EXTEND_MNNVL = True
 def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
     """The decoder layer on the fc output ``x`` [rows, hidden]: the final-norm rows."""
     from sglang.srt.distributed import tensor_model_parallel_all_reduce
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
     lay = parts.layer
     residual = x
@@ -179,14 +159,14 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
         _mnnvl_workspace(parts, rows) if hop is None and extend_hop is None else None
     )
     attn_out = parts.attention(
-        lay.input_layernorm(x),
+        member(lay, "layer.input_layernorm")(x),
         positions,
         cache_loc,
         meta,
         kv,
         rows_per_request=rows_per_request,
         o_proj=(
-            partial(push.o_proj, weight=lay.o_proj.weight)
+            partial(push.o_proj, weight=member(lay, "attention.o_proj").weight)
             if push is not None and push.gemv
             else None
         ),
@@ -209,28 +189,31 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
         moe_in, residual = hop.ffn_input(
             attn_out,
             residual,
-            lay.post_attention_layernorm,
+            member(lay, "layer.post_attention_layernorm"),
             moe_single_launch=push is not None
             and moe is not None
             and moe.single_launch(1),
         )
     elif extend_hop is not None:
         moe_in, residual = extend_hop.ffn_input(
-            attn_out, residual, lay.post_attention_layernorm, moe_single_launch=False
+            attn_out,
+            residual,
+            member(lay, "layer.post_attention_layernorm"),
+            moe_single_launch=False,
         )
     elif cfuse is not None:
         moe_in, residual = cfuse.all_reduce_residual_rms_norm(
             local_contribution=attn_out,
             residual=residual,
-            gamma=lay.post_attention_layernorm.gemma_weight,
+            gamma=member(lay, "layer.post_attention_layernorm").gemma_weight,
         )
     else:
-        moe_in, residual = lay.post_attention_layernorm(
+        moe_in, residual = member(lay, "layer.post_attention_layernorm")(
             tensor_model_parallel_all_reduce(attn_out), residual
         )
     fin_hop = hop if hop is not None else extend_hop
     fin = fin_hop is not None and moe is None and "draft_fin" in parts.slots
-    if fin and not lay.mlp.supports_deferred_finalize:
+    if fin and not member(member(lay, "layer.mlp"), "moe.supports_deferred_finalize"):
         _note_fin(
             rows, "SGLang's: the experts do not defer their finalize", hop is None
         )
@@ -239,7 +222,7 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
         owed = (
             mkm(lay, moe_in)
             if mkm is not None
-            else lay.mlp(moe_in, defer_finalize=True)
+            else member(lay, "layer.mlp")(moe_in, defer_finalize=True)
         )
         if _hop_takes(fin_hop.hop, owed):
             _note_fin(rows, "in the final norm's hop (slot draft_fin)", hop is None)
@@ -249,7 +232,7 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
                 permuted_indices=owed.permuted_indices,
                 gated_shared_output=owed.gated_shared_output,
                 residual=residual,
-                gamma=parts.model.norm.gemma_weight,
+                gamma=member(parts.model, "model.norm").gemma_weight,
             )
             return out
         _note_fin(
@@ -258,15 +241,15 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
         moe_out = owed.complete()
         if hop is None and mkm is None:
             # SGLang's deferred finish already applies its configured reduction.
-            out, _ = parts.model.norm(moe_out, residual)
+            out, _ = member(parts.model, "model.norm")(moe_out, residual)
             return out
     elif (
         cfuse is not None
         and mkm is None
         and moe is None
-        and lay.mlp.supports_deferred_finalize
+        and member(member(lay, "layer.mlp"), "moe.supports_deferred_finalize")
     ):
-        owed = lay.mlp(moe_in, defer_finalize=True)
+        owed = member(lay, "layer.mlp")(moe_in, defer_finalize=True)
         _note_fin(rows, "in SGLang's MNNVL CuTe DSL final norm", True)
         out, _ = cfuse.moe_finalize_all_reduce_rms_norm(
             routed_output=owed.routed_output,
@@ -274,18 +257,18 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
             permuted_indices=owed.permuted_indices,
             gated_shared_output=owed.gated_shared_output,
             residual=residual,
-            gamma=parts.model.norm.gemma_weight,
+            gamma=member(parts.model, "model.norm").gemma_weight,
         )
         return out
     elif mkm is not None:
         moe_out = mkm(lay, moe_in).complete()
     else:
-        moe_out = moe(moe_in) if moe is not None else lay.mlp(moe_in)
+        moe_out = moe(moe_in) if moe is not None else member(lay, "layer.mlp")(moe_in)
     if hop is not None:
         out, _ = hop.final_norm(
             moe_out,
             residual,
-            parts.model.norm,
+            member(parts.model, "model.norm"),
             head_follows=push is not None
             and parts.mkd is not None
             and parts.mkd.head_follows(),
@@ -296,10 +279,12 @@ def layer(parts, x, positions, cache_loc, meta, kv, *, rows_per_request: int):
         out, _ = cfuse.all_reduce_residual_rms_norm(
             local_contribution=moe_out,
             residual=residual,
-            gamma=parts.model.norm.gemma_weight,
+            gamma=member(parts.model, "model.norm").gemma_weight,
         )
         return out
-    out, _ = parts.model.norm(tensor_model_parallel_all_reduce(moe_out), residual)
+    out, _ = member(parts.model, "model.norm")(
+        tensor_model_parallel_all_reduce(moe_out), residual
+    )
     return out
 
 
@@ -344,11 +329,14 @@ def _hop_takes(hop, owed) -> bool:
 def top1(parts, hidden):
     """SGLang's draft top-1 [rows] int64 of the final-norm rows ``hidden``."""
     from sglang.srt.distributed import tensor_model_parallel_all_gather
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
     lm = parts.lm
-    logits = lm.logits_processor._compute_lm_head(hidden, lm.lm_head, None)
+    logits = member(lm, "mtp.logits_processor")._compute_lm_head(
+        hidden, member(lm, "mtp.lm_head"), None
+    )
     logits = tensor_model_parallel_all_gather(logits)
-    logits = logits[:, : lm.logits_processor.vocab_size]
+    logits = logits[:, : member(lm, "mtp.logits_processor").vocab_size]
     return torch.argmax(logits, dim=-1)
 
 
@@ -356,6 +344,10 @@ def top1_into(parts, hidden, tokens, column: int, *, nan_key: int, **outputs) ->
     """Slot draft_multi's top-1 of the final-norm rows ``hidden``: the LM head on this
     rank's vocabulary shard, then the sharded argmax exchange, which writes the tokens
     into ``tokens[:, column]`` (and ``outputs``: topk_p, positions, mrope_positions)."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     lm = parts.lm
-    logits = lm.logits_processor._compute_lm_head(hidden, lm.lm_head, None)
+    logits = member(lm, "mtp.logits_processor")._compute_lm_head(
+        hidden, member(lm, "mtp.lm_head"), None
+    )
     parts.top1x(logits, tokens, column, nan_key=nan_key, **outputs)

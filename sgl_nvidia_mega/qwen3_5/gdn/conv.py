@@ -28,12 +28,6 @@ SGLANG_READS = {
     "kernels/jit/utils/__init__.py": ("is_arch_support_pdl",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "kernels/ops/mamba/causal_conv1d_triton.py:causal_conv1d_update": "fd1b09c0a3012ce3",
-}
-
 
 def conv_update(
     x: torch.Tensor,

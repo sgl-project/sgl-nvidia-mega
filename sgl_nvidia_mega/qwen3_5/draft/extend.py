@@ -28,7 +28,7 @@ from sgl_nvidia_mega.qwen3_5.draft import MULTI_LOOP_BS, SERVED_BS, layer
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "EagleDraftExtendIO",
         "num_requests",
         "tokens_per_request",
