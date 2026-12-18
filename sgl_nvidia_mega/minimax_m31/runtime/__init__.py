@@ -27,7 +27,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from sgl_nvidia_mega.minimax_m31 import TP
+from sgl_nvidia_mega.minimax_m31 import TP, kernels
+from sgl_nvidia_mega.minimax_m31.kernels import SM103, SM107
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -52,6 +53,13 @@ SGLANG_READS = {
 #   MoE (runtime/mega.py, sm103/), every MoE layer two persistent launches, with a
 #   copy of the routed experts in the kernels' layout (about 1 GiB a layer, built only
 #   with this slot). Not bitwise: spec.NUMERICS states its tolerances
+# - mega16: two requests' verify step (16 rows) on MegaAttention's sixteen-row build and
+#   the expert-grouped MoE at sixteen rows (runtime/mega.py), sharing slot mega's
+#   weights; every row's result is exactly that of the request's own eight-row kernels.
+#   Not bitwise against SGLang (spec.NUMERICS). Only a kernel directory with the
+#   sixteen-row builds (sm107/) serves it, on a GPU with the SMs its grids take, and only
+#   where the widths have two requests' rows; elsewhere width 16 keeps moe_lowbatch or
+#   moe_nofill
 # - moe_lowbatch: at 2-4 requests (16-32 rows; at 8 rows too where mega is off) every
 #   MoE layer's routed experts on three CuTe DSL launches (moe/moe_lowbatch.py,
 #   sm103/low_batch_ffn/): after SGLang's router GEMM, one front launch (the top-4, the
@@ -60,7 +68,7 @@ SGLANG_READS = {
 #   shared expert is unchanged. Not bitwise (BF16 routing weights, per-tile
 #   quantization of FC1's rows): spec.LOWBATCH_TOLERANCES
 # - moe_nofill: at 2-16 requests (16-128 rows; at 8 rows too where mega is off; not
-#   where moe_lowbatch serves) the
+#   where mega16 or moe_lowbatch serves) the
 #   routed experts' per-token NVFP4 input quantized into buffers built once, without
 #   the chain's fill launch (its global scale's torch.full) and allocations per MoE
 #   layer (moe/moe_nofill.py). Bitwise: SGLang's kernels with SGLang's arguments, the
@@ -72,6 +80,7 @@ SGLANG_READS = {
 # - markov: a slot of the DSpark draft (DRAFT_SLOTS below)
 SHIPPED_SLOTS: tuple[str, ...] = (
     "mega",
+    "mega16",
     "moe_lowbatch",
     "moe_nofill",
     "moe_swap",
@@ -95,6 +104,8 @@ DRAFT_SLOTS: tuple[str, ...] = ("markov",)
 NEEDS: dict[str, tuple[str, ...]] = {
     # it swaps the streams of moe_nofill's MoE
     "moe_swap": ("moe_nofill",),
+    # slot mega's step builds both widths and shares their weights
+    "mega16": ("mega",),
 }
 # The slots whose kernels agree with SGLang's bit for bit; slots mega and moe_lowbatch
 # make the spec's numerics TOLERANCE (spec.NUMERICS)
@@ -127,12 +138,22 @@ DRAFT_TOLERANCES: dict[str, dict[str, float]] = {
 # backbone) are TP4's
 SLOT_TP_SIZES: dict[str, frozenset[int]] = {
     "mega": frozenset({TP}),
+    "mega16": frozenset({TP}),
     "markov": frozenset({TP}),
+}
+
+# slot -> the compute capabilities its kernels are built for; a slot not named here runs
+# on every device target the spec admits (including SM100 / GB200). Slots mega, mega16
+# and markov are built for SM103 (GB300) and SM107 (Rubin) only
+SLOT_SMS: dict[str, frozenset[tuple[int, int]]] = {
+    "mega": frozenset({SM103, SM107}),
+    "mega16": frozenset({SM103, SM107}),
+    "markov": frozenset({SM103, SM107}),
 }
 
 # slot -> the kernel directories (kernels.DIRECTORIES) that hold its kernels; a slot
 # not named here has them in every directory, or launches SGLang's and FlashInfer's.
-# Slot moe_lowbatch's kernels exist for SM103 alone: they have not been built for SM107
+# Slot moe_lowbatch's kernels live in sm103/ (used by both SM100 and SM103), not sm107/
 SLOT_DIRECTORIES: dict[str, frozenset[str]] = {
     "moe_lowbatch": frozenset({"sm103"}),
 }
@@ -158,22 +179,33 @@ LISTED = SLOTS_ENV in os.environ
 
 def _directory() -> str:
     """This process's kernel directory (``kernels.directory``)."""
-    from sgl_nvidia_mega.minimax_m31 import kernels
-
     return kernels.directory()
 
 
+def _sm(sm: tuple[int, int] | None) -> tuple[int, int]:
+    return kernels.capability() if sm is None else (int(sm[0]), int(sm[1]))
+
+
+def _sm_tag(sm: tuple[int, int]) -> str:
+    return f"sm_{sm[0]}{sm[1]}"
+
+
 def slots_at(
-    tp_size: int, slots: frozenset[str] | None = None, directory: str | None = None
+    tp_size: int,
+    slots: frozenset[str] | None = None,
+    directory: str | None = None,
+    sm: tuple[int, int] | None = None,
 ) -> frozenset[str]:
-    """The requested slots whose kernels run at this TP size (``SLOT_TP_SIZES``) on
-    this GPU's kernel directory (``SLOT_DIRECTORIES``)."""
+    """The requested slots whose kernels run at this TP size (``SLOT_TP_SIZES``),
+    compute capability (``SLOT_SMS``) and kernel directory (``SLOT_DIRECTORIES``)."""
     slots = SLOTS if slots is None else slots
+    cap = _sm(sm)
     directory = _directory() if directory is None else directory
     return frozenset(
         name
         for name in slots
         if tp_size in SLOT_TP_SIZES.get(name, (tp_size,))
+        and cap in SLOT_SMS.get(name, (cap,))
         and directory in SLOT_DIRECTORIES.get(name, (directory,))
     )
 
@@ -183,6 +215,7 @@ def tp_reasons(
     slots: frozenset[str] | None = None,
     listed: bool | None = None,
     directory: str | None = None,
+    sm: tuple[int, int] | None = None,
 ) -> list[str]:
     """Why ``SLOTS_ENV``'s list cannot be served at this TP size on this GPU ([] when
     it can, and with the shipped list, of which ``slots_at`` keeps the slots that run
@@ -190,14 +223,15 @@ def tp_reasons(
     slots = SLOTS if slots is None else slots
     if not (LISTED if listed is None else listed):
         return []
+    cap = _sm(sm)
     directory = _directory() if directory is None else directory
-    runs = ", ".join(_shipped_at(tp_size, directory)) or "none"
+    runs = ", ".join(_shipped_at(tp_size, directory, cap)) or "none"
     reasons = [
         f"{SLOTS_ENV}: slot {name!r} runs at TP"
         f"{'/'.join(map(str, sorted(SLOT_TP_SIZES[name])))} only, and tp_size is "
         f"{tp_size} (the slots that run there: {runs})"
         for name in sorted(slots)
-        if tp_size not in SLOT_TP_SIZES.get(name, (tp_size,))
+        if name in SLOT_TP_SIZES and tp_size not in SLOT_TP_SIZES[name]
     ]
     reasons += [
         f"{SLOTS_ENV}: slot {name!r} has kernels in "
@@ -209,22 +243,57 @@ def tp_reasons(
     return reasons
 
 
-def _shipped_at(tp_size: int, directory: str) -> tuple[str, ...]:
-    """The shipped slots that run at this TP size on this kernel directory, in
-    ``SHIPPED_SLOTS``' order."""
-    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS), directory)
+def sm_reasons(
+    sm: tuple[int, int] | None = None,
+    tp_size: int = TP,
+    slots: frozenset[str] | None = None,
+    listed: bool | None = None,
+    directory: str | None = None,
+) -> list[str]:
+    """Why ``SLOTS_ENV``'s list cannot be served on this compute capability ([] when it
+    can, and with the shipped list, of which ``slots_at`` keeps the slots that run here)."""
+    slots = SLOTS if slots is None else slots
+    if not (LISTED if listed is None else listed):
+        return []
+    cap = _sm(sm)
+    directory = _directory() if directory is None else directory
+    runs = ", ".join(_shipped_at(tp_size, directory, cap)) or "none"
+    return [
+        f"{SLOTS_ENV}: slot {name!r} runs on "
+        f"{'/'.join(_sm_tag(s) for s in sorted(SLOT_SMS[name]))} only, and the GPU is "
+        f"{_sm_tag(cap)} (the slots that run there: {runs})"
+        for name in sorted(slots)
+        if name in SLOT_SMS and cap not in SLOT_SMS[name]
+    ]
+
+
+def _shipped_at(
+    tp_size: int,
+    directory: str | None = None,
+    sm: tuple[int, int] | None = None,
+) -> tuple[str, ...]:
+    """The shipped slots that run at this TP size on this GPU, in ``SHIPPED_SLOTS``'
+    order."""
+    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS), directory, sm)
     return tuple(name for name in SHIPPED_SLOTS if name in at)
 
 
 def off_at(
-    tp_size: int, slots: frozenset[str] | None = None, directory: str | None = None
+    tp_size: int,
+    slots: frozenset[str] | None = None,
+    directory: str | None = None,
+    sm: tuple[int, int] | None = None,
 ) -> str:
-    """For the startup line: the requested slots that do not run at this TP size or on
-    this GPU's kernel directory, or ""."""
+    """For the startup line: the requested slots that do not run at this TP size,
+    compute capability or kernel directory, or ""."""
     slots = SLOTS if slots is None else slots
+    cap = _sm(sm)
     directory = _directory() if directory is None else directory
     by_tp = sorted(
         name for name in slots if tp_size not in SLOT_TP_SIZES.get(name, (tp_size,))
+    )
+    by_sm = sorted(
+        name for name in slots if cap not in SLOT_SMS.get(name, (cap,))
     )
     by_directory = sorted(
         name
@@ -234,6 +303,8 @@ def off_at(
     parts = []
     if by_tp:
         parts.append(f"slots {by_tp} off at TP{tp_size} (built for TP{TP})")
+    if by_sm:
+        parts.append(f"slots {by_sm} off at {_sm_tag(cap)} (built for sm_103/sm_107)")
     if by_directory:
         parts.append(f"slots {by_directory} off on {directory}/ (no kernels there)")
     return "; ".join(parts)
@@ -339,15 +410,31 @@ def build(model: Any, hf_config: Any, ctx: Any):
             f"1-{MAX_REQUESTS} requests ({ROWS} rows a request)"
         )
     mega = None
+    sixteen, sixteen_off = False, None
     if "mega" in slots:
         if ROWS not in widths:
             raise RuntimeError(
                 f"NVIDIA megakernel: slot mega serves one request's {ROWS} verify "
                 f"rows, which the widths {list(widths)} miss"
             )
-        from sgl_nvidia_mega.minimax_m31.runtime.mega import MegaStep
+        from sgl_nvidia_mega.minimax_m31.runtime.mega import (
+            MegaStep,
+            sixteen_row_reason,
+        )
 
-        mega = MegaStep(model, hf_config, ctx)
+        # slot mega16 serves two requests' rows where the GPU's kernels and the widths
+        # allow; elsewhere (SM103, or no 16-row width) it is off, not failed
+        if "mega16" in slots:
+            sixteen_off = (
+                f"the widths miss {2 * ROWS} rows"
+                if 2 * ROWS not in widths
+                else sixteen_row_reason()
+            )
+        sixteen = "mega16" in slots and sixteen_off is None
+        if sixteen:
+            mega = MegaStep(model, hf_config, ctx, sixteen=True)
+        else:
+            mega = MegaStep(model, hf_config, ctx)
     # each slot's build result (None with its slot off) and the widths it serves
     bound: dict[str, Any] = {
         "moe_lowbatch": moe.build_lowbatch(model, widths, slots),
@@ -356,6 +443,11 @@ def build(model: Any, hf_config: Any, ctx: Any):
     bound["moe_swap"] = moe.build_swap(model, widths, slots, bound["moe"])
     facts = Facts(
         mega=frozenset({ROWS}) if mega is not None else frozenset(),
+        mega16=(
+            frozenset({2 * ROWS})
+            if mega is not None and sixteen and mega.serves(2 * ROWS)
+            else frozenset()
+        ),
         moe_lowbatch=frozenset(
             w for w in widths if moe.serves(bound["moe_lowbatch"], w)
         ),
@@ -366,10 +458,13 @@ def build(model: Any, hf_config: Any, ctx: Any):
     agree_tp(facts, what="slot plans (widths per slot)")
     plan = slot_plan.plan(widths, facts)
     # a requested slot whose build serves no width refuses the server (one whose
-    # widths slot mega takes over is built, not failed); the draft's slots build with
-    # the draft spec (draft.SPEC), which refuses on its own
+    # widths slot mega takes over is built, not failed; slot mega16 is off where the GPU
+    # or the widths cannot take it, which the summary names); the draft's slots build
+    # with the draft spec (draft.SPEC), which refuses on its own
     draft = sorted(draft_slots(slots))
-    missing = sorted(name for name in target_slots(slots) if not getattr(facts, name))
+    missing = sorted(
+        name for name in target_slots(slots) - {"mega16"} if not getattr(facts, name)
+    )
     if missing:
         why = {
             "mega": "built" if mega is not None else "not requested",
@@ -389,6 +484,8 @@ def build(model: Any, hf_config: Any, ctx: Any):
     )
     if mega is not None:
         summary += f"; mega: {mega.summary()}"
+        if sixteen_off:
+            summary += f"; mega16 off: {sixteen_off}"
     if off := off_at(tp_size):
         summary += f"; {off}"
     engagement = None

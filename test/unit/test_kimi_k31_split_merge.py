@@ -237,7 +237,10 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         )
         runner = types.SimpleNamespace(
             model=types.SimpleNamespace(
-                lm_head=types.SimpleNamespace(num_embeddings_per_partition=128),
+                lm_head=types.SimpleNamespace(
+                    num_embeddings_per_partition=128,
+                    shard_indices=types.SimpleNamespace(org_vocab_start_index=0),
+                ),
                 get_input_embeddings=lambda: (
                     lambda ids: log("embed") or torch.zeros(*ids.shape, 4)
                 ),
@@ -283,7 +286,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     log("draft_forward") or types.SimpleNamespace(can_run_graph=True)
                 ),
             ),
-            "draft_parallel_layout": None,
+            "draft_parallel_layout": types.SimpleNamespace(tp_group=None),
             "draft_block_spec_info": None,
             "target_worker": types.SimpleNamespace(
                 model_runner=runner,
@@ -434,8 +437,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         log = self.calls.append
         runtime.draft_sampler(lm_head="lm_head")
         runtime._kda._megakernel_kda_commit = lambda **kw: log("kda_commit") or True
+        # With a corrector the aux graph derives the window's ring slots itself, from the
+        # requests (CorrectorContext.verify_locs inside the graph).
         runtime._aux._append_target_hidden_megakernel = lambda **kw: log(
-            ("draft_aux", kw.get("corrector_locs") is not None)
+            (
+                "draft_aux",
+                kw.get("req_pool_indices") is not None
+                and kw.get("corrector_context") is not None,
+            )
             if self.mk_aux_window
             else "draft_aux"
         )
@@ -507,6 +516,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 ("agree", "DFlash draft chain offers"),
                 "prepare_sampled",
                 "prepare_bcast",
+                "embed",  # the draft block's constant mask rows
                 "attach_head",
             ],
         )
@@ -514,6 +524,67 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self.assertEqual(runtime._round_bs, {1})
         self.assertEqual(runtime._aux._draft_kv_pool, "draft pool")
         self.assertEqual(runtime._kda._target_attn_backend, "target attention")
+
+    def test_the_draft_graph_embeds_the_block(self):
+        # The draft model's forward_embed: the bonus row looked up (one row per request),
+        # the mask rows one constant computed at build.
+        model = self.bindings["target_worker"].model_runner.model
+        looked_up = []
+
+        def embed(ids):
+            looked_up.append(ids.tolist())
+            return ids[:, None].float().expand(-1, 4) * 10
+
+        model.get_input_embeddings = lambda: embed
+        runtime = self._runtime()
+        self.assertEqual(looked_up, [[3] * (self.BLOCK - 1)])
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1), [9] + [3] * (self.BLOCK - 1)])
+        rows = runtime.draft_model.forward_embed(ids.flatten())
+        self.assertEqual(looked_up[1:], [[5, 9]])
+        self.assertTrue(
+            torch.equal(rows, ids.flatten()[:, None].float().expand(-1, 4) * 10)
+        )
+
+    def test_the_draft_graph_embedding_refuses_an_independent_draft_tp_group(self):
+        # Its all-reduce would span the draft's group, not the embedding's vocab shards.
+        self.bindings["draft_parallel_layout"] = types.SimpleNamespace(
+            tp_group="attn tp"
+        )
+        with self.assertRaisesRegex(RuntimeError, "in-graph draft embedding"):
+            self._runtime()
+
+    def test_the_draft_graph_embeds_whole_blocks_only(self):
+        runtime = self._runtime()
+        with self.assertRaisesRegex(RuntimeError, "whole draft blocks"):
+            runtime.draft_model.forward_embed(
+                torch.zeros(self.BLOCK + 1, dtype=torch.long)
+            )
+
+    def test_the_draft_graph_writes_the_verify_block_in_place(self):
+        # The draft graph's tail hook writes [bonus, the draft's tokens] into the verify
+        # graph's input_ids buffer; the round's draft_tokens is that buffer, no eager copy.
+        if "draft_sampler" not in self.bindings:
+            self.skipTest(
+                "this SGLang binds no draft sampler (the worker installs no tail hook)"
+            )
+        verify_ids = torch.full((32,), -1, dtype=torch.int64)
+        self.bindings[
+            "target_worker"
+        ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
+            buffers=types.SimpleNamespace(input_ids=verify_ids)
+        )
+        runtime = self._runtime()
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1)])
+        runtime.draft_graph_tail_hook(
+            None, None, types.SimpleNamespace(input_ids=ids.flatten()), self.BLOCK
+        )
+        out = self.bindings["draft_sampler"].out
+        want = [5] + out[: self.BLOCK - 1].tolist()
+        self.assertEqual(verify_ids[: self.BLOCK].tolist(), want)
+        self.assertEqual(runtime._draft_tokens_in_graph, {1})
+        draft_tokens = runtime._block_buffers(1)[3]
+        self.assertEqual(draft_tokens.data_ptr(), verify_ids.data_ptr())
+        self.assertEqual(tuple(draft_tokens.shape), (1, self.BLOCK))
 
     def test_a_sampled_round_runs_the_measured_order(self):
         runtime = self._runtime()
@@ -523,7 +594,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1017,7 +1087,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1102,9 +1171,10 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
     """A Domino transformer-corrector draft (no selector) on the draft chain: the draft
     layers on the megakernel inside SGLang's draft graph with the corrector's own
     rollout; SGLang's aux, which also appends the committed rows to the corrector's
-    window; SGLang's sampled accept with the rollout's candidates and q (the megakernel
-    accept serves only 16 or 32 candidates), then the megakernel's rank-0 broadcast;
-    the megakernel KDA commit."""
+    window; the megakernel's pool sampled accept on the rollout's block-shared pool and
+    q (built with pool=True and the draft's unary rows; where the build declines,
+    SGLang's sampled accept, then the megakernel's rank-0 broadcast); the megakernel KDA
+    commit."""
 
     def setUp(self):
         super().setUp()
@@ -1115,10 +1185,17 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
         self.spec.speculative_domino_candidate_pool_size = 2048
         self.bindings["draft_model"] = types.SimpleNamespace(
             candidate_selector=None,
-            draft_config=types.SimpleNamespace(is_domino=True),
+            draft_config=types.SimpleNamespace(is_domino=True, pure_draft_prefix_len=0),
         )
-        self.bindings["corrector"] = object()
+        cross_kv = types.SimpleNamespace(weight=torch.zeros(4, 7168))
+        self.bindings["corrector"] = types.SimpleNamespace(
+            blocks=[types.SimpleNamespace(cross_kv=cross_kv)] * 2
+        )
+        self.attached = []
+        self.chain.attach_corrector = lambda **kw: self.attached.append(kw)
         self.bindings["corrector_context"] = types.SimpleNamespace(
+            ring=types.SimpleNamespace(paged=False, dcp_size=1, rows_per_req=16),
+            kv=torch.zeros(1 + 4 * 16, 2, 4, dtype=torch.bfloat16),
             verify_locs=lambda req_pool_indices, positions, commit_lens: (
                 log(("corrector_locs", tuple(positions.shape)))
                 or torch.zeros(positions.numel(), dtype=torch.int64)
@@ -1133,27 +1210,81 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
         self.bindings["draft_sampler"].candidate_out = torch.zeros(8, 7, 2048)
         self.bindings["draft_sampler"].q_out = torch.zeros(8, 7, 2048)
 
-    def test_init_builds_no_megakernel_accept_for_the_pool(self):
-        """The pool's 2048 candidates are not a width the megakernel accept serves:
-        it declines; the broadcast is built for SGLang's accept; no head attaches."""
+    def test_the_megakernel_aux_writes_the_corrector_window(self):
+        # A plain ring (DCP 1, BF16 window): the aux writes it itself, with the blocks'
+        # cross_kv rows stacked in block order; a paged ring keeps the graph's verify_locs.
+        runtime = self._runtime()
+        (kw,) = self.attached
+        self.assertEqual(tuple(kw["cross_kv"].shape), (8, 7168))
+        self.assertIs(kw["window"], self.bindings["corrector_context"].kv)
+        self.assertEqual(kw["ring"], 16)
+        self.assertTrue(runtime._aux.corrector_in_aux)
+        del self.attached[:]
+        self.bindings["corrector_context"].ring.paged = True
+        runtime = self._runtime()
+        self.assertEqual(self.attached, [])
+        self.assertFalse(runtime._aux.corrector_in_aux)
+
+    def test_init_builds_the_megakernel_pool_accept(self):
+        """The pool's 2048 candidates build the megakernel's pool accept (pool=True,
+        the draft's unary rows); the broadcast is built for SGLang's accept, which
+        serves what the build declines; no head attaches."""
         self.target.prepare_sampled_accept = lambda **kw: (
-            self.calls.append(("prepare_sampled", kw["topk"])) or False
+            self.calls.append(("prepare_sampled", kw["topk"], kw["pool"], kw["unary"]))
+            or True
         )
         runtime = self._runtime()
         self.assertEqual(
             self.calls,
             [
                 ("agree", "DFlash draft chain offers"),
-                ("prepare_sampled", 2048),
+                ("prepare_sampled", 2048, True, 0),
                 "prepare_bcast",
+                "embed",  # the draft block's constant mask rows
             ],
         )
+        self.assertIs(runtime._megakernel_sampled, self.target)
+        # Unary rows reach the build, which declines them (verify_spec.prepare_sampled_accept).
+        self.bindings["draft_model"].draft_config.pure_draft_prefix_len = 2
+        del self.calls[:]
+        self.target.prepare_sampled_accept = lambda **kw: (
+            self.calls.append(("prepare_sampled", kw["topk"], kw["pool"], kw["unary"]))
+            and False
+        )
+        runtime = self._runtime()
+        self.assertIn(("prepare_sampled", 2048, True, 2), self.calls)
         self.assertIsNone(runtime._megakernel_sampled)
         # The megakernel aux serves the rows and appends the corrector's window too.
         self.assertEqual(runtime._aux_rows, frozenset({self.BLOCK}))
         self.assertIsNotNone(runtime._broadcast)
 
-    def test_a_sampled_corrector_round(self):
+    def test_a_sampled_corrector_round_on_the_megakernel_pool_accept(self):
+        """No gather, no adjust, no SGLang accept or broadcast: the megakernel's pool
+        accept reads the shard, the rollout's q rows and row 0 of its candidates (the
+        block-shared pool)."""
+        sampler = self.bindings["draft_sampler"]
+        seen = []
+        self.target.sampled_accept = lambda **kw: (
+            self.calls.append("sampled_accept")
+            or seen.append(kw)
+            or (torch.tensor([2], dtype=torch.int32), torch.tensor([9]), None)
+        )
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch())
+        accept = self.calls[self.calls.index("verify") + 1 :]
+        self.assertEqual(
+            accept[:3], ["is_deferred_shard", "sampled_accept", "simulate"]
+        )
+        for absent in ("gather", "adjust", "sglang_sampled_accept", "rank0_broadcast"):
+            self.assertNotIn(absent, self.calls)
+        (kw,) = seen
+        self.assertEqual(tuple(kw["pool"].shape), (1, 2048))
+        self.assertEqual(kw["pool"].data_ptr(), sampler.candidate_out.data_ptr())
+        self.assertEqual(kw["pool"].stride(), (7 * 2048, 1))
+        self.assertEqual(tuple(kw["q_rows"].shape), (1, 7, 2048))
+
+    def test_a_sampled_corrector_round_the_pool_build_declined(self):
         self.target.prepare_sampled_accept = lambda **kw: False
         runtime = self._runtime()
         del self.calls[:]
@@ -1162,7 +1293,6 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1181,7 +1311,6 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
                 "simulate",
                 "kda_commit",
                 "publish",
-                ("corrector_locs", (1, self.BLOCK)),
                 ("draft_aux", True),
             ],
         )
@@ -1255,7 +1384,12 @@ class K31DFlashRuntimeRoundOnOlderSGLang(K31DFlashRuntimeRound):
         self._runtime()
         self.assertEqual(
             self.calls,
-            [("agree", "DFlash draft chain offers"), "prepare_sampled", "attach_head"],
+            [
+                ("agree", "DFlash draft chain offers"),
+                "prepare_sampled",
+                "embed",
+                "attach_head",
+            ],
         )
 
     def test_sampled_rounds_the_megakernel_accept_does_not_serve_take_sglangs(self):
@@ -1441,6 +1575,11 @@ def _rank0_broadcast_rank(rank, world, init, results):
     dist.init_process_group("nccl", init_method=init, rank=rank, world_size=world)
     device = torch.device("cuda", rank)
     bcast = Rank0Bcast(dist.group.WORLD, device, rank, deadline_ns=10**10)
+    # The kernel's contract: every rank has read a round before rank 0 publishes the next (in
+    # serving the verify's collectives lie between). Without the barriers rank 0 can run all three
+    # rounds before rank 1 reads the first, which then waits for a round the box no longer holds
+    # and fail-stops at its deadline.
+    dist.barrier()
     got = []
     for round_ in range(3):
         b = 3 + round_
@@ -1450,6 +1589,7 @@ def _rank0_broadcast_rank(rank, world, init, results):
         bonus = torch.arange(b, dtype=torch.int64, device=device) + 1000 * rank + 7
         bcast.run(accept_len, bonus)
         got.append((accept_len.tolist(), bonus.tolist()))
+        dist.barrier()
     torch.cuda.synchronize(device)
     results[rank] = got
     dist.destroy_process_group()

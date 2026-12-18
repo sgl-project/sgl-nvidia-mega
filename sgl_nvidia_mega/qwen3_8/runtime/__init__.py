@@ -26,6 +26,7 @@ SGLANG_READS = {
         "attn_hyper_connection",
         "mlp_hyper_connection",
         "hyper_connection_mixer",
+        "kv_fp4_quant",
     ),
     "srt/models/qwen3_vl.py": ("lm_head",),
     "srt/models/qwen2_moe.py": (
@@ -46,6 +47,9 @@ SGLANG_READS = {
     "srt/layers/attention/qsa/qsa_indexer.py": ("index_qk_proj",),
     "kernels/plugin_kernels/nvidia/spec.py": ("MegakernelSpec",),
     "srt/environ.py": ("envs", "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND"),
+    "srt/arg_groups/fields/model.py": ("kv_cache_dtype",),
+    "srt/arg_groups/fields/spec.py": ("speculative_draft_kv_cache_dtype",),
+    "srt/arg_groups/choices.py": ('"fp4_e4m3_block16"',),
 }
 
 # For tests and bisecting: comma-separated kernel slots replace the shipped list; "" runs
@@ -107,6 +111,12 @@ KNOWN_SLOTS: tuple[str, ...] = (
     "draft_fold",
 )
 SHIPPED_SLOTS: tuple[str, ...] = KNOWN_SLOTS
+# The slots that run a QSA layer's attention from the K/V as projected
+QSA_SLOTS = frozenset(
+    {"qsa_indexer", "qsa_pool", "qsa_pool_fp8", "qsa_prefill", "qsa_draft"}
+)
+# sgl-project/sglang#55684's FP4 KV cache (E2M1 with E4M3 block-16 scales)
+FP4_KV_CACHE = "fp4_e4m3_block16"
 # The widest covered step: 4 rows a request x 256 requests.
 MAX_ROWS = 1024
 # Test only: compare every covered step with SGLang's forward (tools/parity.py)
@@ -196,6 +206,13 @@ def config_reasons(cfg, hf_config) -> list[str]:
             "--enable-layernorm-sp is not supported: the executor's layers and PLE "
             "do not shard token rows"
         )
+    for arg in ("kv_cache_dtype", "speculative_draft_kv_cache_dtype"):
+        if getattr(cfg, arg, None) == FP4_KV_CACHE:
+            reasons.append(
+                f"--{arg.replace('_', '-')} {FP4_KV_CACHE} is not supported: the QSA "
+                "kernels and the executor's copies of SGLang's steps read a BF16 or "
+                "FP8 KV pool"
+            )
     prefill = _prefill_backend(getattr(cfg, "cuda_graph_config", None))
     if prefill == "breakable" and prefill_graph_supported():
         # the executor's prefill body is captured (Qwen3_8Executor.plan_body)
@@ -263,6 +280,16 @@ def build(model, hf_config, ctx):
 
     draft = type(model).__name__.endswith("MTP")
     slots = requested_slots()
+    qsa_slots = slots & QSA_SLOTS
+    if qsa_slots:
+        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
+
+        reason = _kv_fp4_reason(model)
+        megakernel_agree(reason, what="Qwen3.8 QSA slots")
+        if reason:
+            for slot in sorted(qsa_slots):
+                unavailable(slot, reason)
+            slots -= qsa_slots
     if draft:
         # A draft decode step has one row a request; its draft-extend rows a
         # request are the target's verify width.
@@ -546,6 +573,20 @@ def _build_qsa_draft(model):
             "NVIDIA megakernel: Qwen3.8 slot qsa_draft: stock lookup (%s)", lookup
         )
     return qsa_draft.DraftGlue(lookup=not lookup)
+
+
+def _kv_fp4_reason(model) -> str:
+    """'' unless SGLang rounds the attention layers' K/V through FP4 before the store
+    (``kv_fp4_quant``, sgl-project/sglang#55684: a Qwen4 checkpoint without an FP4 KV
+    cache); the QSA slots take the K/V as projected."""
+    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
+
+    m = model.model
+    for i in range(m.start_layer, m.end_layer):
+        layer = m.layers[i]
+        if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.kv_fp4_quant:
+            return "SGLang rounds this checkpoint's attention K/V through FP4"
+    return ""
 
 
 def _qsa_layers_reason(model) -> str:

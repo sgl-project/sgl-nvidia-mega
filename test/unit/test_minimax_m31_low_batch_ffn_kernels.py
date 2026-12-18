@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot moe_lowbatch's kernels on one SM103 GPU (skipped elsewhere, and on CPU).
+"""Slot moe_lowbatch's kernels on one SM100/SM103 GPU (skipped elsewhere, and on CPU).
 
 Random NVFP4 weights in the TRT-LLM-gen layout at both intermediate widths the
 kernels are built for (768 columns a rank at TP4, 384 at TP8) and 1-32 rows: the
@@ -26,7 +26,7 @@ ROWS = (1, 7, 8, 16, 24, 32)
 def _runs() -> bool:
     return (
         torch.cuda.is_available()
-        and torch.cuda.get_device_capability() == (10, 3)
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
         and all(
             importlib.util.find_spec(name) is not None
             for name in ("cutlass", "flashinfer")

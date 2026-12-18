@@ -6,10 +6,12 @@ GB300, TP4, DSpark: each covered step against SGLang's forward on the same step.
 With SGLANG_NVIDIA_MEGAKERNEL_PARITY=1 (test only) and eager decode steps, the server
 runs SGLang's forward and then the megakernel's on every covered step and logs their
 difference: the 8-row steps (slot mega) and the draft blocks within the tolerances the
-specs declare, the 40-128-row steps (slots moe_nofill and moe_swap) bitwise. At the
-16-32-row steps (slot moe_lowbatch) every MoE layer also runs SGLang's routed chain on
-its input and logs the cosine of the two finalized outputs, which stays above the
-declared bound; those steps' logits statistics are reported, with no bound declared
+specs declare, the 40-128-row steps (slots moe_nofill and moe_swap) bitwise. On Rubin
+the 16-row steps are slot mega16's, which log one line a request ("rows=8 of 16") and
+which test_minimax_m31_mega16.py checks. At the 16-32-row steps on GB300 (or 8-32-row
+steps at TP8 / on GB200; slot moe_lowbatch) every MoE layer also runs SGLang's routed
+chain on its input and logs the cosine of the two finalized outputs, which stays above
+the declared bound; those steps' logits statistics are reported, with no bound declared
 for them yet.
 
 It supplements the task accuracy test, test_minimax_m31_acc.py, and does not replace

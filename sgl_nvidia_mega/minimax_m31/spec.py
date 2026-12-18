@@ -49,6 +49,7 @@ from sgl_nvidia_mega.minimax_m31.runtime import (
     draft_slots,
     slot_reasons,
     slots_at,
+    sm_reasons,
     target_slots,
     tp_reasons,
 )
@@ -121,13 +122,15 @@ def serves_this_step() -> bool:
 
 
 REQUIREMENTS = make_requirements(
-    # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
-    device_targets=frozenset({"sm_103", "sm_107"}),
+    # GB200 (SM100, MoE slots only), GB300 (SM103) and Rubin (SM107)
+    device_targets=frozenset({"sm_100", "sm_103", "sm_107"}),
     # TP4 with every slot; TP8 with the MoE slots (runtime.SLOT_TP_SIZES)
     tp_sizes=frozenset(TP_SIZES),
-    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes
-    # 144). SGLang reads one value for every TP size, so a TP8 server, where the slot
-    # is off, is asked for whole GPUs too
+    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144);
+    # slot mega16's sixteen-row grids take every SM, which its build checks
+    # (runtime.mega.sixteen_row_reason), leaving the slot off where they do not fit.
+    # SGLang reads one value for every TP size, so a TP8 server, where the slot is off,
+    # is asked for whole GPUs too
     resident_blocks=148 if "mega" in SLOTS else 0,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=frozenset({"full", "disabled"} if parity() else {"full"}),
@@ -371,7 +374,7 @@ def layout_reasons(cfg) -> list[str]:
             f"TP{TP} serves one node (its kernels map every rank's memory); nnodes is "
             f"{cfg.nnodes}"
         )
-    return reasons + tp_reasons(cfg.tp_size)
+    return reasons + tp_reasons(cfg.tp_size) + sm_reasons(tp_size=cfg.tp_size)
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:

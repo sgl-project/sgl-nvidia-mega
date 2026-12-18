@@ -21,7 +21,6 @@ from sgl_nvidia_mega._sglang_spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
-    get_device_targets,
     launch_options,
     make_requirements,
 )
@@ -146,13 +145,14 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="MiniMax-M3.1 DSpark draft",
-    # the target's device, dtype and decode graphs: the draft shares its GPUs. The
-    # backbone is built for four ranks (its arena, 16 Q heads a rank), so the draft spec
-    # serves TP4 alone: at the target's other TP sizes SGLang logs that this spec does
-    # not serve the setup and the draft keeps its own forward and proposal
+    # the target's dtype and decode graphs: the draft shares its GPUs. The backbone is
+    # built for four ranks on SM103/SM107 (its arena, 16 Q heads a rank), so the draft
+    # spec serves TP4 on SM103/SM107 alone: at the target's other TP sizes or on SM100
+    # SGLang logs that this spec does not serve the setup and the draft keeps its own
+    # forward and proposal
     **launch_options(
         make_requirements(
-            device_targets=get_device_targets(target.SPEC.requires),
+            device_targets=frozenset({"sm_103", "sm_107"}),
             tp_sizes=frozenset({TP}),
             dtypes=target.SPEC.requires.dtypes,
             decode_graph_backends=target.SPEC.requires.decode_graph_backends,

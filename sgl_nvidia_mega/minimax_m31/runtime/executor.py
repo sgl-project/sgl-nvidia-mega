@@ -215,7 +215,7 @@ class MegakernelDecode:
     def _forward(self, step: Step, input_ids, positions, forward_batch):
         """``MiniMaxM3SparseForConditionalGeneration.forward`` for a covered step."""
         slots = self.slot_plan[step.rows]
-        if slots.mega:
+        if slots.mega or slots.mega16:
             return self.mega.run(step, input_ids, positions, forward_batch)
         return self._stock(step, slots, input_ids, positions, forward_batch)
 
@@ -292,13 +292,25 @@ class MegakernelDecode:
             parity.log_bitwise(step, want, got, control=True)
             return got
         slots = self.slot_plan[step.rows]
-        if slots.mega or slots.moe_lowbatch:
+        if slots.mega or slots.mega16 or slots.moe_lowbatch:
+            # SGLang's output holds no logits on an occasional step (a warm-up's dummy
+            # run): nothing to compare there
             want = parity.clone(want.next_token_logits)
             got = self._forward(step, input_ids, positions, forward_batch)
-            what = "target logits" if slots.mega else "lowbatch logits"
-            # A warm-up step's output holds no logits: nothing to compare.
             if want is not None and got.next_token_logits is not None:
-                parity.log_parity(what, want, got.next_token_logits)
+                if slots.moe_lowbatch:
+                    parity.log_parity("lowbatch logits", want, got.next_token_logits)
+                else:
+                    # one line a request: the per-step maxima compare with one-request steps'
+                    requests = step.rows // ROWS
+                    for r in range(requests):
+                        rows = slice(r * ROWS, (r + 1) * ROWS)
+                        parity.log_parity(
+                            "target logits",
+                            want[rows],
+                            got.next_token_logits[rows],
+                            of=step.rows if requests > 1 else 0,
+                        )
             return got
         want = (parity.clone(want.next_token_logits), parity.clone(want.hidden_states))
         got = self._forward(step, input_ids, positions, forward_batch)
