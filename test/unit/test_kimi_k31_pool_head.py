@@ -132,6 +132,10 @@ def test_pool_matches_the_reference(world, name):
         picks, scores, ids = sel.run(shard, bs)
         torch.cuda.synchronize()
         for b in range(bs):
+            # The pool's ids are distinct and ascending: the megakernel sampled accept (draft/sampled.py PoolAccept)
+            # relies on distinct ids (one writer per id, one q per id).
+            if not bool((ids[b, 1:] > ids[b, :-1]).all()):
+                bad.append((call, b, "ids not strictly ascending"))
             ref_picks, ref_scores, ref_ids = _reference(
                 logits, b, slots, unary, pool, ranks, width
             )

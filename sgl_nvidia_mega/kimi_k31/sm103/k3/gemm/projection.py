@@ -148,9 +148,10 @@ def projection_tactic(kind, batch, device, rows=None):
 
 @cache
 @compile_factory
-def compile_projection(tactic, output_dtype, arch, late_release=False):
+def compile_projection(tactic, output_dtype, arch, late_release=False, release=True):
     """Code-only cache; weights, descriptors and activation pointers stay private.
-    ``late_release``: ``SplitKGemm``'s fenced, later release of the dependents."""
+    ``late_release``: ``SplitKGemm``'s fenced, later release of the dependents;
+    ``release=False``: no release (dependents launch at this grid's completion)."""
 
     def fake(leading, dtype=cutlass.BFloat16):
         shape = tuple(cute.sym_int() for _ in range(3))
@@ -159,7 +160,7 @@ def compile_projection(tactic, output_dtype, arch, late_release=False):
 
     y = fake(0, cutlass.Float32 if output_dtype == torch.float32 else cutlass.BFloat16)
     split = SplitKTactic(*tactic)
-    kernel = SplitKGemm(tactic=split, late_release=late_release)
+    kernel = SplitKGemm(tactic=split, late_release=late_release, release=release)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
     return cached_experimental_compile(kernel, *args, options=f"--gpu-arch={arch}")
 
@@ -206,7 +207,13 @@ class PreparedProjection:
     """Split-K projection with a per-batch tactic table and caller-owned outputs."""
 
     def __init__(
-        self, weight, policies, *, output_dtype=torch.bfloat16, late_release=False
+        self,
+        weight,
+        policies,
+        *,
+        output_dtype=torch.bfloat16,
+        late_release=False,
+        release=True,
     ):
         if weight.dim() != 2 or weight.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
@@ -222,9 +229,10 @@ class PreparedProjection:
             raise ValueError(f"unsupported projection output dtype {output_dtype}")
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
-        self.late_release = bool(
-            late_release
-        )  # SplitKGemm late_release (the KDA in-projection)
+        # SplitKGemm late_release (the KDA in-projection), release (False: the
+        # corrector's hidden products)
+        self.late_release = bool(late_release)
+        self.release = bool(release)
         self.weight_view = matrix_view(weight)
         self.kernels, self.extra, self.maps = {}, {}, {}
 
@@ -232,7 +240,9 @@ class PreparedProjection:
         arch, dtype = architecture(self.device), self.output_dtype
         with torch.accelerator.device_index(self.device.index):
             for batch, tactic in self.policies.items():
-                code = compile_projection(tactic, dtype, arch, self.late_release)
+                code = compile_projection(
+                    tactic, dtype, arch, self.late_release, self.release
+                )
                 self.kernels[batch] = code
                 self.extra[batch] = self.weight_map(tactic[0])
         return self

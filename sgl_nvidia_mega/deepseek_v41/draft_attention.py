@@ -33,7 +33,6 @@ SGLANG_READS = {
         "_PAD_NUM_HEADS",
         "_compute_q",
         "kv_proj_only",
-        "freqs_cis",
         "alt_streams",
         "_multi_stream_bs_limit",
         # SGLang after 858073e4 runs the fast kernels unconditionally on CUDA
@@ -41,6 +40,8 @@ SGLANG_READS = {
         "attn",
     ),
     "srt/models/deepseek_v4.py": (
+        # Inherited from MqaAttentionBase, which owns the RoPE buffer.
+        "freqs_cis",
         "_apply_wo_a_bf16_matmul",
         "_fused_wo_a_arch_supported",
         "is_dsv41",
@@ -330,7 +331,9 @@ def stage0_takes(attn, kernels: Optional[Kernels], rows: int, fb, view) -> bool:
     )
 
 
-def forward(attn, x, positions, fb, *, kernels: Kernels, view, stage0=None):
+def forward(
+    attn, x, positions, fb, *, kernels: Kernels, view, stage0=None, before_kv=None
+):
     """``DSparkAttention.forward(..., defer_all_reduce=True)`` with ``kernels``; ``view``:
     the draft forward's ``ForwardView`` (its KV pool, metadata and attention).
     ``stage0`` (slot draft_stage0_table, where ``stage0_takes``): ``(q, kv)`` gathered
@@ -371,6 +374,8 @@ def forward(attn, x, positions, fb, *, kernels: Kernels, view, stage0=None):
             kv = stage0[1]
         else:
             kv = attn.kv_proj_only(x) if qkv_a is None else kernels.qkv_a.kv(qkv_a)
+        if before_kv is not None:
+            before_kv()
         # DSparkAttention._store_block_kv (the SWA window; unified-KV declines at build)
         pool.set_swa_key_buffer_radix_fused_norm_rope(
             layer_id=attn.layer_id,

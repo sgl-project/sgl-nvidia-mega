@@ -100,12 +100,17 @@ class SplitKGemm:
     """BF16 GEMM with a cluster-local split-K reduction; ``a_map`` is the device
     address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
 
-    def __init__(self, *, tactic: SplitKTactic, late_release: bool = False):
+    def __init__(
+        self, *, tactic: SplitKTactic, late_release: bool = False, release: bool = True
+    ):
         """``late_release``: the weight warp, after issuing its weight stages, waits for this grid's
         own predecessors and releases the dependents behind ``fence.acq_rel.gpu`` instead of at
         once, so a dependent whose CTAs would otherwise launch early and park beside this GEMM's
-        (the KDA core after the KDA in-projection) starts later and runs shorter. Rows unchanged."""
+        (the KDA core after the KDA in-projection) starts later and runs shorter. Rows unchanged.
+        ``release=False``: no trigger at all, so a dependent launches only when this grid has
+        completed (a later kernel in the chain reads the output before its own PDL wait)."""
         self.late_release = bool(late_release)
+        self.release = bool(release)
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
@@ -252,11 +257,12 @@ class SplitKGemm:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(self.late_release):
-            cute.arch.griddepcontrol_wait()
-            _fenced_launch_dependents()
-        else:
-            cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.release):
+            if cutlass.const_expr(self.late_release):
+                cute.arch.griddepcontrol_wait()
+                _fenced_launch_dependents()
+            else:
+                cute.arch.griddepcontrol_launch_dependents()
         self.drain(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit

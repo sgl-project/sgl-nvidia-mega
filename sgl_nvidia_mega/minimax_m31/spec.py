@@ -124,9 +124,11 @@ REQUIREMENTS = make_requirements(
     device_targets=frozenset({"sm_103", "sm_107"}),
     # TP4 with every slot; TP8 with the MoE slots (runtime.SLOT_TP_SIZES)
     tp_sizes=frozenset(TP_SIZES),
-    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes
-    # 144). SGLang reads one value for every TP size, so a TP8 server, where the slot
-    # is off, is asked for whole GPUs too
+    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144);
+    # slot mega16's sixteen-row grids take every SM, which its build checks
+    # (runtime.mega.sixteen_row_reason), leaving the slot off where they do not fit.
+    # SGLang reads one value for every TP size, so a TP8 server, where the slot is off,
+    # is asked for whole GPUs too
     resident_blocks=148 if "mega" in SLOTS else 0,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=frozenset({"full", "disabled"} if parity() else {"full"}),

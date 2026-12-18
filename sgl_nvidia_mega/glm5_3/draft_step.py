@@ -139,6 +139,7 @@ SGLANG_READS = {
         "do_tensor_parallel_all_gather",
         "use_attn_tp_group",
         "use_tp_lm_head_all_to_all",
+        "valid_vocab_size",
         "_compute_lm_head",
         "_logits_gatherer",
         "_copy_logits_to_buffer",
@@ -181,9 +182,8 @@ SGLANG_MIRRORS = {
         "f1604e7bcf4cd8fa",
         # sgl-project/sglang#56465: LM-head scratch reserved for input logprobs only
         "e1252fa344af3720",
-        # sgl-project/sglang#55025: no DP-attention chunking for a vocab-parallel LM
-        # head (--lm-head-vp-size, DeepSeek-V4 only)
-        "237f911077e67d70",
+        # Sharded logits layouts apply to target verify, not to this full-vocab draft.
+        "0e5c746c153dc91b",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",
@@ -195,9 +195,8 @@ SGLANG_MIRRORS = {
         "4eaae8f154f3849c",
         # sgl-project/sglang#54346: logits kept in the LM head dtype (beam search only)
         "0c5265fb971185ee",
-        # sgl-project/sglang#55025: the vocab-parallel LM head branch (DeepSeek-V4
-        # only) and the FP32 crop and softcap moved into _finish_logits (same code)
-        "a1080138d7abec26",
+        # The draft falls back to the full logits processor when it needs a padding mask.
+        "f2d00fa40e032f26",
     ),
 }
 
@@ -829,6 +828,7 @@ def _plain_tp_logits(fd: FusedDraft, lp, forward_batch, metadata=None):
     if (
         not fd.engaged()
         or not (mode.is_decode() or mode.is_draft_extend_v2())
+        or (lp.valid_vocab_size is not None and lp.valid_vocab_size < lp.vocab_size)
         or lp.logit_scale is not None
         or lp.final_logit_softcapping
         or lp.do_tensor_parallel_all_gather_dp_attn
