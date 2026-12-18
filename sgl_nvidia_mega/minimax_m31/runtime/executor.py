@@ -118,14 +118,8 @@ SGLANG_MIRRORS = {
         "5153f223c5b8d000"
     ),
     # sgl-project/sglang#55423 (next-norm fusion on MegaMoE only, which the spec excludes)
-    "srt/models/minimax_m3.py:MiniMaxM3Model.forward": (
-        "ff1fd0740ed78a69",
-        "22e91ecb5f542373",
-    ),
-    "srt/models/minimax_m3.py:MiniMaxM3DecoderLayer.forward": (
-        "2207705a8a666de4",
-        "9d7d3df78faa42b4",
-    ),
+    "srt/models/minimax_m3.py:MiniMaxM3Model.forward": "22e91ecb5f542373",
+    "srt/models/minimax_m3.py:MiniMaxM3DecoderLayer.forward": "9d7d3df78faa42b4",
     "srt/models/minimax_m3.py:_input_rows": "1f2f8be2c5e9ec1c",
 }
 
