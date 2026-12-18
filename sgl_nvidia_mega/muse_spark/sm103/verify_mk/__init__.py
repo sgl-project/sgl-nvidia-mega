@@ -88,7 +88,9 @@ SGLANG_MIRRORS = {
         "f875ef4966498a40",  # with the HND pages' branch (SGLANG_USE_HND_KVCACHE, refused)
     ),
     # MoE: the FP32 router, routing, pooler, the NVFP4 experts and their finalize, unpooler
-    "srt/models/muse_spark.py:MuseSpark1xRouter.forward": "a662bcde1176fec9",
+    # Stock can select TF32 for multi-row logits. The kernel keeps its declared
+    # TRT-LLM router arithmetic and the same FP32 weight layout.
+    "srt/models/muse_spark.py:MuseSpark1xRouter.forward": "4de551d5e117eb43",
     "srt/models/muse_spark.py:MuseSpark1xMoE.forward": "72a174aadac5ceae",
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",

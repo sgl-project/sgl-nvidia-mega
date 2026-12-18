@@ -248,8 +248,9 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
     # path too; the routed-top-k path already passed it. The slot uses per-token
     # scales, so it cannot take the per-tensor Nvfp4RoutedInputPreQuant branch.
+    # The top-k > 8 workaround is gated on non-deferred finalize; this path defers it.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": "014b6007acbdd223",
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "f88a95db2b8e06d5",
 }
 
 logger = logging.getLogger(__name__)
