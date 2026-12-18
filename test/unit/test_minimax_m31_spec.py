@@ -116,11 +116,16 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
     ):
         found, why = registry.find_spec(architectures=[architecture], isa="sm_103")
         assert found is want, why
-        # the draft shares the target's GPUs and contract version
+        # the draft shares the target's contract version and a subset of its GPUs
+        # (SM103/SM107 only; the target also serves SM100 with the MoE slots)
         assert found.api_version == spec.API_VERSION
-        assert get_device_targets(found.requires) == get_device_targets(
+        assert get_device_targets(found.requires) <= get_device_targets(
             spec.SPEC.requires
         )
+        if architecture == "DSparkMiniMaxDraftModel":
+            assert "sm_100" not in get_device_targets(found.requires)
+        else:
+            assert "sm_100" in get_device_targets(found.requires)
         for field in ("dtypes", "decode_graph_backends"):
             assert getattr(found.requires, field) == getattr(spec.SPEC.requires, field)
         # the draft backbone is TP4's; the target also serves TP8, without it
@@ -174,7 +179,7 @@ def test_the_documented_setup_is_accepted():
             dict(env={"SGLANG_FORCE_COARSE_WAR_BARRIER": False}),
             "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
         ),
-        (dict(isa="sm_100"), "not sm_100"),
+        (dict(isa="sm_90"), "not sm_90"),
     ],
 )
 def test_each_refusal_names_its_reason(kw, want):
@@ -198,6 +203,50 @@ def test_tp8_is_accepted_on_one_node_or_two_without_slot_megas_checks(nnodes):
     assert "no MoE layer" in _refusal(text=dict(moe_layer_freq=[0] * 6), **tp8)
     assert "moe_runner_backend" in _refusal(moe_runner_backend="auto", **tp8)
     assert "multi-node" not in _refusal(moe_runner_backend="auto", **tp8)
+
+
+@needs_host
+@pytest.mark.parametrize("tp_size, nnodes", [(4, 1), (8, 1), (8, 2)])
+def test_sm100_is_accepted_without_slot_megas_checks(tp_size, nnodes):
+    """SM100 (GB200/B200) runs the stock executor with the MoE slots at TP4 and TP8:
+    the checks of the SM103/SM107-only slots (mega, mega16, markov) do not apply."""
+    sm100 = dict(isa="sm_100", tp_size=tp_size, nnodes=nnodes)
+    with patch.object(kernels, "capability", return_value=kernels.SM100):
+        assert _refusal(**sm100) == ""
+        off = {
+            "SGLANG_FORCE_COARSE_WAR_BARRIER": False,
+            "SGLANG_DSPARK_FOLDED_PROPOSAL": False,
+        }
+        assert _refusal(env=off, text=dict(hidden_size=4096), **sm100) == ""
+        assert _refusal(context_length=1 << 21, **sm100) == ""
+        assert "no MoE layer" in _refusal(text=dict(moe_layer_freq=[0] * 6), **sm100)
+
+
+@needs_host
+@pytest.mark.parametrize(
+    "slots, want",
+    [
+        ({"mega", "moe_nofill", "moe_swap"}, "slot 'mega' runs on sm_103/sm_107 only"),
+        ({"moe_nofill", "markov"}, "slot 'markov' runs on sm_103/sm_107 only"),
+        ({"moe_nofill", "moe_swap"}, ""),
+        (set(), ""),
+    ],
+)
+def test_a_slot_listed_for_sm100_that_runs_on_sm103_only_is_refused(slots, want):
+    from sgl_nvidia_mega.minimax_m31 import runtime
+
+    with (
+        patch.object(kernels, "capability", return_value=kernels.SM100),
+        patch.object(spec, "SLOTS", frozenset(slots)),
+        patch.object(runtime, "SLOTS", frozenset(slots)),
+        patch.object(runtime, "LISTED", True),
+    ):
+        refusal = _refusal(isa="sm_100", tp_size=4, nnodes=1)
+    if want:
+        assert want in refusal
+        assert "the slots that run there: moe_nofill, moe_swap" in refusal
+    else:
+        assert refusal == ""
 
 
 @needs_host

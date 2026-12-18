@@ -5,6 +5,7 @@
 | GB300 (SM103) | 4 | DSpark target verify steps of 1 to 16 requests (8 to 128 rows, 8 a request) in one server: one request on the plugin's kernels, 2 to 16 on SGLang's step code with two bitwise MoE slots; one request's 7-row draft block; and the draft proposal's Markov chain at 1 to 16 requests |
 | Rubin (SM107) | 4 | The same steps and slots, on the kernels of `minimax_m31/sm107/`; two requests' verify step (16 rows) on the plugin's kernels too (slot `mega16`) |
 | GB300 (SM103), Rubin (SM107) | 8, on one node or two | The same target verify steps on SGLang's step code with the two bitwise MoE slots at every width, one request's 8 rows included. The plugin's own kernels (slots `mega` and `mega16`, the draft backbone, slot `markov`) are built for four ranks and are off: SGLang's draft forward and proposal run |
+| GB200 / B200 (SM100) | 4 (one node) or 8 (one node or two) | The same target verify steps on SGLang's step code with the MoE slots at every width, one request's 8 rows included. Slots `mega`, `mega16`, the draft backbone and slot `markov` are SM103/SM107 only and are off: SGLang's draft forward and proposal run |
 
 Prefill, plain decode and verify steps of more than 16 requests run SGLang's standard path.
 

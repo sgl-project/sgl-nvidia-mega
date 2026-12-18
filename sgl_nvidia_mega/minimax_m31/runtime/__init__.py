@@ -27,7 +27,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from sgl_nvidia_mega.minimax_m31 import TP
+from sgl_nvidia_mega.minimax_m31 import TP, kernels
+from sgl_nvidia_mega.minimax_m31.kernels import SM103, SM107
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -125,6 +126,15 @@ SLOT_TP_SIZES: dict[str, frozenset[int]] = {
     "markov": frozenset({TP}),
 }
 
+# slot -> the compute capabilities its kernels are built for; a slot not named here runs
+# on every device target the spec admits (including SM100 / GB200). Slots mega, mega16
+# and markov are built for SM103 (GB300) and SM107 (Rubin) only
+SLOT_SMS: dict[str, frozenset[tuple[int, int]]] = {
+    "mega": frozenset({SM103, SM107}),
+    "mega16": frozenset({SM103, SM107}),
+    "markov": frozenset({SM103, SM107}),
+}
+
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 
 
@@ -144,16 +154,36 @@ SLOTS = requested_slots()
 LISTED = SLOTS_ENV in os.environ
 
 
-def slots_at(tp_size: int, slots: frozenset[str] | None = None) -> frozenset[str]:
-    """The requested slots whose kernels run at this TP size (``SLOT_TP_SIZES``)."""
+def _sm(sm: tuple[int, int] | None) -> tuple[int, int]:
+    return kernels.capability() if sm is None else (int(sm[0]), int(sm[1]))
+
+
+def _sm_tag(sm: tuple[int, int]) -> str:
+    return f"sm_{sm[0]}{sm[1]}"
+
+
+def slots_at(
+    tp_size: int,
+    slots: frozenset[str] | None = None,
+    sm: tuple[int, int] | None = None,
+) -> frozenset[str]:
+    """The requested slots whose kernels run at this TP size and compute capability
+    (``SLOT_TP_SIZES``, ``SLOT_SMS``)."""
     slots = SLOTS if slots is None else slots
+    cap = _sm(sm)
     return frozenset(
-        name for name in slots if tp_size in SLOT_TP_SIZES.get(name, (tp_size,))
+        name
+        for name in slots
+        if tp_size in SLOT_TP_SIZES.get(name, (tp_size,))
+        and cap in SLOT_SMS.get(name, (cap,))
     )
 
 
 def tp_reasons(
-    tp_size: int, slots: frozenset[str] | None = None, listed: bool | None = None
+    tp_size: int,
+    slots: frozenset[str] | None = None,
+    listed: bool | None = None,
+    sm: tuple[int, int] | None = None,
 ) -> list[str]:
     """Why ``SLOTS_ENV``'s list cannot be served at this TP size ([] when it can, and
     with the shipped list, of which ``slots_at`` keeps the slots that run here)."""
@@ -164,26 +194,61 @@ def tp_reasons(
         f"{SLOTS_ENV}: slot {name!r} runs at TP"
         f"{'/'.join(map(str, sorted(SLOT_TP_SIZES[name])))} only, and tp_size is "
         f"{tp_size} (the slots that run there: "
-        f"{', '.join(_shipped_at(tp_size)) or 'none'})"
-        for name in sorted(slots - slots_at(tp_size, slots))
-        if name in SLOT_TP_SIZES
+        f"{', '.join(_shipped_at(tp_size, sm)) or 'none'})"
+        for name in sorted(slots)
+        if name in SLOT_TP_SIZES and tp_size not in SLOT_TP_SIZES[name]
     ]
 
 
-def _shipped_at(tp_size: int) -> tuple[str, ...]:
-    """The shipped slots that run at this TP size, in ``SHIPPED_SLOTS``' order."""
-    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS))
+def sm_reasons(
+    sm: tuple[int, int] | None = None,
+    tp_size: int = TP,
+    slots: frozenset[str] | None = None,
+    listed: bool | None = None,
+) -> list[str]:
+    """Why ``SLOTS_ENV``'s list cannot be served on this compute capability ([] when it
+    can, and with the shipped list, of which ``slots_at`` keeps the slots that run here)."""
+    slots = SLOTS if slots is None else slots
+    if not (LISTED if listed is None else listed):
+        return []
+    cap = _sm(sm)
+    return [
+        f"{SLOTS_ENV}: slot {name!r} runs on "
+        f"{'/'.join(_sm_tag(s) for s in sorted(SLOT_SMS[name]))} only, and the GPU is "
+        f"{_sm_tag(cap)} (the slots that run there: "
+        f"{', '.join(_shipped_at(tp_size, cap)) or 'none'})"
+        for name in sorted(slots)
+        if name in SLOT_SMS and cap not in SLOT_SMS[name]
+    ]
+
+
+def _shipped_at(
+    tp_size: int, sm: tuple[int, int] | None = None
+) -> tuple[str, ...]:
+    """The shipped slots that run at this TP size and compute capability, in
+    ``SHIPPED_SLOTS``' order."""
+    at = slots_at(tp_size, frozenset(SHIPPED_SLOTS), sm)
     return tuple(name for name in SHIPPED_SLOTS if name in at)
 
 
-def off_at(tp_size: int, slots: frozenset[str] | None = None) -> str:
-    """For the startup line: the requested slots that do not run at this TP size, or
-    ""."""
+def off_at(
+    tp_size: int,
+    slots: frozenset[str] | None = None,
+    sm: tuple[int, int] | None = None,
+) -> str:
+    """For the startup line: the requested slots that do not run at this TP size or
+    compute capability, or ""."""
     slots = SLOTS if slots is None else slots
-    off = sorted(slots - slots_at(tp_size, slots))
+    cap = _sm(sm)
+    off = sorted(slots - slots_at(tp_size, slots, cap))
     if not off:
         return ""
-    return f"slots {off} off at TP{tp_size} (built for TP{TP})"
+    reasons = []
+    if any(name in SLOT_TP_SIZES and tp_size not in SLOT_TP_SIZES[name] for name in off):
+        reasons.append(f"TP{tp_size} (built for TP{TP})")
+    if any(name in SLOT_SMS and cap not in SLOT_SMS[name] for name in off):
+        reasons.append(f"{_sm_tag(cap)} (built for sm_103/sm_107)")
+    return f"slots {off} off at {' / '.join(reasons)}"
 
 
 def _tp_size() -> int:
