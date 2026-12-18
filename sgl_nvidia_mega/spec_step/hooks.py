@@ -55,6 +55,7 @@ SGLANG_READS = {
     "srt/managers/overlap_utils.py": (
         "FutureMap",
         "_resolve_spec_extras",
+        "takes_deferred_relay",
         "stash",
         "_maybe_init_forward_bufs",
         "_maybe_init_dsa_topk_indices_buf",
@@ -195,7 +196,9 @@ def _resolve_single_request_views(self, batch, indices) -> bool:
     """A single request whose future indices are the batch's own
     req_pool_indices resolves its draft inputs as row views of the relay
     buffers instead of gathering copies. The rows are written back only by this
-    request's next stash, which follows its forward on the same stream."""
+    request's next stash, which follows its forward on the same stream.
+    A deferred round keeps its current values on the draft input, so the
+    buffer row can still hold the previous round's values."""
     import sglang.srt.managers.overlap_utils as overlap_utils
 
     if (
@@ -204,6 +207,7 @@ def _resolve_single_request_views(self, batch, indices) -> bool:
         or indices is not batch.req_pool_indices
         or len(batch.reqs) != 1
         or overlap_utils._DEBUG_ASSERT
+        or self.takes_deferred_relay(batch)
     ):
         return False
     draft_input = batch.spec_info
