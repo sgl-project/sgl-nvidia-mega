@@ -1010,6 +1010,10 @@ class TgvGemmCuteExtKernel:
         # (post fence_view_async_tmem_load). 2-CTA dealloc is per-CTA (no
         # cross-CTA handshake) because each CTA owns its own physical TMEM
         # half; the cluster-shared accumulator is just a logical view.
+        # The release arrive must land in phase 1. Made while phase 0 is still
+        # open (an EPILOG warp has not arrived yet), it counts toward phase 0 and
+        # the parity-1 wait passes before the EPILOG's tcgen05.ld.
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)  # phase 1: 32 of 160
         cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=self.use_2cta)
