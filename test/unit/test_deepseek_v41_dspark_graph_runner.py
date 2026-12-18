@@ -109,6 +109,11 @@ def _replay_prep(runner, fb, *, raw_bs=2, variant="candidate_filtered"):
     )
 
 
+def test_target_opts_in_to_private_verify_ids_without_staged_slots():
+    runner = object.__new__(TargetGraphRunner)
+    assert runner._keeps_verify_input_ids_private(private_slots=frozenset())
+
+
 # ---- the round gate
 
 

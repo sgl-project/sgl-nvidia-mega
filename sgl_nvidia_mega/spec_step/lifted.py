@@ -27,6 +27,8 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
     "srt/speculative/eagle_utils.py": (
         "_PACKED_VERIFY_BCAST",
+        "_is_npu",
+        "SpecInputType",
         "_verify_outputs",
         "_verify_uses_greedy",
         "_can_use_sparse_uno_tree_target_sampling",
@@ -55,7 +57,6 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
     "srt/speculative/eagle_utils.py:_tree_accept": "08a9e8d02aeefa9b",
 }
 
@@ -194,6 +195,8 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                is_ngram=_is_npu
+                and verify_input.spec_input_type == SpecInputType.NGRAM_VERIFY,
             )
 
         if _is_hip:

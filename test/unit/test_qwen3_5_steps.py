@@ -2829,18 +2829,26 @@ def test_target_cp_multi_request_honors_fused_batch_cap(
         (dict(tp_k_head_num=2), "4 query / 2 KV heads a rank"),
         (dict(head_dim=128), "head_dim 128"),
         (dict(sliding_window_size=4096), "a sliding window of 4096"),
+        (dict(bidirectional=True), "SKV2 requires causal decoder attention"),
     ],
 )
 def test_the_skv2_slot_names_what_a_layer_lacks(kw, want):
+    from sglang.srt.layers.radix_attention import AttentionType
+
     from sgl_nvidia_mega.qwen3_5.attention import split_kv
 
+    kw = dict(kw)
     rows = kw.pop("rows", 7)
+    bidirectional = kw.pop("bidirectional", False)
     attn = SimpleNamespace(
         **{
             "tp_q_head_num": 4,
             "tp_k_head_num": 1,
             "head_dim": 256,
             "sliding_window_size": -1,
+            "attn_type": (
+                AttentionType.ENCODER_ONLY if bidirectional else AttentionType.DECODER
+            ),
             **kw,
         }
     )
@@ -2855,6 +2863,7 @@ def test_the_skv2_slot_names_what_a_layer_lacks(kw, want):
                     tp_k_head_num=1,
                     head_dim=256,
                     sliding_window_size=-1,
+                    attn_type=AttentionType.DECODER,
                 ),
                 7,
             )

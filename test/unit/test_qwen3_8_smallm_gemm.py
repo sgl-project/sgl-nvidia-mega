@@ -373,6 +373,14 @@ class TestSharedExpert(_Case):
             self.assertIsNone(sg.shared_expert(ex, mlp, x, _St()))
         self.assertEqual((self.act_calls, self.tgv_calls), ([], []))
 
+    def test_split_gate_up_declines_fused_act_and_down_projection(self):
+        self.mlp.gate_up_proj = None
+        self.assertIn("separate gate and up", self.install(mlps=[self.mlp]))
+        out, ran = self.run_step(8)
+        self.assertIsNone(out)
+        self.assertEqual(ran, [])
+        self.assertEqual((self.act_calls, self.tgv_calls), ([], []))
+
     def test_a_new_weight_is_permuted_again_outside_capture_only(self):
         gate_up = self.mlp.gate_up_proj
         gate_up.weight = gate_up.weight.clone() * 2

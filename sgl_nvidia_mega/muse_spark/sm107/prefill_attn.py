@@ -65,6 +65,7 @@ SGLANG_READS = {
         "TRTLLMHAAttnBackend",
         "data_type",
         "forward_extend",
+        "_forward_extend_uses_native_fp4",
         "is_cp_active",
         "use_fmha_v2",
     ),
@@ -80,9 +81,8 @@ SGLANG_READS = {
 # the path ``_around_extend`` predicts. The hooks take none of its sliding-window, fmha_v2, CP or FP8 mixed-batch paths and
 # pass the context call SGLang's own arguments (a call over part of the batch fails the row check).
 SGLANG_MIRRORS = {
-    # This hook admits only EXTEND/MIXED, not the new Prims-TS verify path.
-    # The persistent counter is scratch owned by FlashInfer: own-kernel calls
-    # do not use it, and stock/subset calls forward it unchanged in kwargs.
+    # Prims-TS is target-verify only. The split kernel has its own counters;
+    # stock subsets reuse the workspace SGLang sized for the full batch.
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5e9b98143fc5a04e",
 }
 
@@ -196,6 +196,7 @@ def _around_extend(original, *args, **kwargs):
             and getattr(layer, "sliding_window_size", -1) in (-1, None)
             and getattr(self, "data_type", None) == torch.float8_e4m3fn
             and not getattr(self, "use_fmha_v2", False)
+            and not self._forward_extend_uses_native_fp4(forward_batch)
             and not torch.cuda.is_current_stream_capturing()
         )
         if ok:

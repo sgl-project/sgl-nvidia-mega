@@ -1,6 +1,6 @@
 # Muse Spark on SM103 (GB300): verify_mk
 
-`verify_mk` runs TensorRT-LLM's Muse Spark decode megakernel on SGLang's one-request DFlash verify step: target layers 1-60 at TP8 = EP8, with FP8 KV pages of 128 slots and 8 draft tokens. It is opt-in (`MUSE_VR_VERIFY_MK=1`, default off). The component loader registers it on compute capability 10.3 only (`components.SM103`; the GPU is read through NVML) and reports it as not engaged on any other device. On GB300, an opted-in server that the kernel cannot serve fails its boot with every reason (`verify_mk.refusals`: GPU, parallelism, KV cache, draft width, conflicting components, the model); any other step (prefill, other batch shapes) runs SGLang's own layers.
+`verify_mk` runs TensorRT-LLM's Muse Spark decode megakernel on SGLang's one-request DFlash verify step: target layers 1-60 at TP8 = EP8, with FP8 KV pages of 128 slots and 8 draft tokens. It is opt-in (`MUSE_VR_VERIFY_MK=1`, default off). Pass `--no-enable-tf32-matmul` to keep SGLang's router products in FP32, which matches the fused router's precision. The component loader registers it on compute capability 10.3 only (`components.SM103`; the GPU is read through NVML) and reports it as not engaged on any other device. On GB300, an opted-in server that the kernel cannot serve fails its boot with every reason (`verify_mk.refusals`: GPU, parallelism, KV cache, draft width, conflicting components, the model); any other step (prefill, other batch shapes) runs SGLang's own layers.
 
 | Directory | What |
 |---|---|

@@ -235,6 +235,19 @@ class TestErnie55Spec(unittest.TestCase):
             _config_disable_reasons(_valid_cfg(), _valid_hf_config(q_lora_rank=1600))
         )
 
+    def test_shared_launch_admits_supported_speculative_algorithms(self):
+        from sglang.srt.kernel_plugins.nvidia.binding import (
+            _DEFAULT_LAUNCH_REJECTIONS,
+            megakernel_launch_disable_reasons,
+        )
+
+        for algorithm in (None, "DSPARK", "EAGLE", "NEXTN"):
+            with self.subTest(algorithm=algorithm):
+                cfg = SimpleNamespace(**dict.fromkeys(_DEFAULT_LAUNCH_REJECTIONS))
+                cfg.pp_size = cfg.nnodes = 1
+                cfg.speculative_algorithm = algorithm
+                self.assertEqual(megakernel_launch_disable_reasons(cfg, SPEC), [])
+
 
 if __name__ == "__main__":
     unittest.main()

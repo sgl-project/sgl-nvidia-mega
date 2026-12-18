@@ -238,8 +238,8 @@ SGLANG_MIRRORS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "bd9d5d1388ad3003",
     # sgl-project/sglang#56491's in-place paged prefill for a saved KV has the same output;
     # this prefill keeps its own packed path. sglang#55684's branches read an FP4 KV pool,
-    # which config_reasons refuses.
-    # The fresh-prefill additions require SM120; this slot serves SM10x.
+    # which config_reasons refuses. SGLang's SM120 sparse prefill is outside the
+    # Qwen3.8 spec's device targets.
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "89a836faa265a955",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",

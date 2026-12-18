@@ -234,6 +234,7 @@ def server(mods, monkeypatch):
         torch.cuda, "get_device_capability", lambda *a: state.device.capability
     )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: "highest")
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -254,6 +255,13 @@ def lm(mods, n=None):
 
 def test_refusals_none(mods, server):
     assert mods.plugin.refusals(lm(mods)) == []
+
+
+@pytest.mark.parametrize("precision", ["high", "medium"])
+def test_refusals_tf32_router(mods, server, monkeypatch, precision):
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: precision)
+    (reason,) = mods.plugin.refusals(lm(mods))
+    assert "--no-enable-tf32-matmul" in reason
 
 
 @pytest.mark.parametrize("name", ["full_attn_wide", "mid_rs", "moe_ld", "moe_tail"])

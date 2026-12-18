@@ -592,6 +592,7 @@ class AttentionStep:
             skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
             sparse_mla_top_k_lens=None,
             multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            out=None,
         )
         return out.view(-1, attn.num_local_heads, attn.kv_lora_rank)
 

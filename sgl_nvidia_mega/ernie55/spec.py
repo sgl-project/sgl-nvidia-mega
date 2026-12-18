@@ -63,6 +63,8 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", '"attn_tp_size"', '"moe_tp_size"'),
 }
 
+_SPECULATIVE_ALGORITHMS = frozenset({None, "DSPARK", "EAGLE", "NEXTN"})
+
 REQUIREMENTS = Requirements(
     device_targets=frozenset({"sm_100", "sm_103"}),
     tp_sizes=frozenset({4}),
@@ -73,6 +75,7 @@ REQUIREMENTS = Requirements(
         "attention_backend": frozenset({"ernie55"}),
         "kv_cache_dtype": frozenset({"fp8_e4m3"}),
         "page_size": frozenset({256}),
+        "speculative_algorithm": _SPECULATIVE_ALGORITHMS,
     },
     hf_config={
         "hidden_size": 4096,
@@ -146,7 +149,7 @@ def _config_disable_reasons(cfg: Any, hf_config: Any) -> list[str]:
         reasons.append(
             f"ERNIE 5.5 low-latency decode requires --moe-a2a-backend none, got {cfg.moe_a2a_backend!r}"
         )
-    if cfg.speculative_algorithm not in (None, "DSPARK", "EAGLE", "NEXTN"):
+    if cfg.speculative_algorithm not in _SPECULATIVE_ALGORITHMS:
         reasons.append(
             "ERNIE 5.5 low-latency decode supports DSPARK, EAGLE, NEXTN or no speculation"
         )
