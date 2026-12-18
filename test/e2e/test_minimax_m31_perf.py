@@ -17,8 +17,8 @@ The workload is the static decode table, benchmark/static_table.py run as a subp
 new tokens, streamed, greedy, closed loop; per point 2 x C warm-up requests, then 5 x C
 timed ones, and the point's number is the median tokens per second per user. The points:
 concurrency 1, the fused path (slot mega, the draft's Markov chain), and the fallback
-widths 2 and 16, the two ends of what the bitwise executor serves (slots moe_nofill and
-moe_swap) and the boundary of one server. Each arm, once it is up (launch, weight copies
+widths 2 and 16, the two ends of what the stock executor serves (slot moe_lowbatch at
+2, slots moe_nofill and moe_swap at 16) and the boundary of one server. Each arm, once it is up (launch, weight copies
 and kernel builds are over), runs one untimed pass over the points and then R timed
 passes, each on fresh prompt seeds (--salt, the same seeds on both arms), alternate
 passes in reverse point order.

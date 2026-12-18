@@ -22,12 +22,13 @@ switch). ``MegakernelDecode.forward`` takes and returns what
      ``x = boundary.attn_input(layer, x, st, captured)``,
      ``x = attention.step(layer, x, st)``, ``x = boundary.ffn_input(layer, x, st)``,
      then inside ``layer.ffn_boundary.exit`` ``x = moe.step(layer, x, st)`` (slots
-     moe_nofill and moe_swap) and ``x = ffn_exit.finish(x)``;
+     moe_lowbatch, moe_nofill and moe_swap) and ``x = ffn_exit.finish(x)``;
   3. ``boundary.final`` (the final norm and the last DSpark capture),
      ``logits.logits``.
 
   With every slot off this is SGLang's forward call for call, so bit for bit;
-  moe_nofill and moe_swap keep it so (their kernels and arguments are SGLang's).
+  moe_nofill and moe_swap keep it so (their kernels and arguments are SGLang's);
+  moe_lowbatch does not (``spec.LOWBATCH_TOLERANCES``).
   ``SGLANG_MIRRORS`` pins the SGLang code the executor follows.
 
 ``SGLANG_NVIDIA_MEGAKERNEL_PARITY`` (test only, eager covered steps) runs SGLang's own
@@ -219,7 +220,7 @@ class MegakernelDecode:
         return self._stock(step, slots, input_ids, positions, forward_batch)
 
     def _stock(self, step: Step, slots, input_ids, positions, forward_batch):
-        """The stock executor with the width's bitwise slots."""
+        """The stock executor with the width's MoE slots."""
         from sglang.srt.eplb.expert_distribution import (
             get_global_expert_distribution_recorder,
         )
@@ -240,6 +241,9 @@ class MegakernelDecode:
             input_ids=input_ids,
             slots=slots,
             bound=self.bound,
+            compare=(
+                parity.mode() != "0" and not torch.cuda.is_current_stream_capturing()
+            ),
         )
         m = st.model
         x = boundary.start(st)
@@ -287,22 +291,26 @@ class MegakernelDecode:
             got = original(input_ids, positions, forward_batch)
             parity.log_bitwise(step, want, got, control=True)
             return got
-        if self.slot_plan[step.rows].mega or self.slot_plan[step.rows].mega16:
+        slots = self.slot_plan[step.rows]
+        if slots.mega or slots.mega16 or slots.moe_lowbatch:
             # SGLang's output holds no logits on an occasional step (a warm-up's dummy
             # run): nothing to compare there
             want = parity.clone(want.next_token_logits)
             got = self._forward(step, input_ids, positions, forward_batch)
             if want is not None and got.next_token_logits is not None:
-                # one line a request: the per-step maxima compare with one-request steps'
-                requests = step.rows // ROWS
-                for r in range(requests):
-                    rows = slice(r * ROWS, (r + 1) * ROWS)
-                    parity.log_parity(
-                        "target logits",
-                        want[rows],
-                        got.next_token_logits[rows],
-                        of=step.rows if requests > 1 else 0,
-                    )
+                if slots.moe_lowbatch:
+                    parity.log_parity("lowbatch logits", want, got.next_token_logits)
+                else:
+                    # one line a request: the per-step maxima compare with one-request steps'
+                    requests = step.rows // ROWS
+                    for r in range(requests):
+                        rows = slice(r * ROWS, (r + 1) * ROWS)
+                        parity.log_parity(
+                            "target logits",
+                            want[rows],
+                            got.next_token_logits[rows],
+                            of=step.rows if requests > 1 else 0,
+                        )
             return got
         want = (parity.clone(want.next_token_logits), parity.clone(want.hidden_states))
         got = self._forward(step, input_ids, positions, forward_batch)
