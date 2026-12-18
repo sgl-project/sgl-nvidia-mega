@@ -34,6 +34,7 @@ import torch
 
 from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.deepseek_v41 import attention, boundary, engram, logits, moe
+from sgl_nvidia_mega.deepseek_v41.attention import attnE
 from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, bench, embedding, prologue
 from sgl_nvidia_mega.deepseek_v41.runtime.state import StepState
 
@@ -51,6 +52,12 @@ SGLANG_READS = {
         "summary",
         "plan",
         "forward",
+        # slot attn_e's side rows and prefix conversion
+        "SupportsKvSideRows",
+        "kv_side_row_bytes",
+        "kv_side_bytes_allocated",
+        "SupportsPrefixReady",
+        "prefix_ready",
     ),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/layers/layer_boundary/adapters/attention.py": (
@@ -82,6 +89,15 @@ SGLANG_READS = {
         "get_global_expert_distribution_recorder",
         "with_current_layer",
     ),
+}
+# SGLang's KV side-row binding (slot attn_e): until SGLang main has it, the contract
+# test skips these reads, naming it.
+SGLANG_REQUIRES = {
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsKvSideRows": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:kv_side_row_bytes": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:kv_side_bytes_allocated": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsPrefixReady": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:prefix_ready": "sglang#58130",
 }
 
 # Composition parity (test only), see the module docstring
@@ -281,6 +297,79 @@ class MegakernelDecode:
             *diffs,
         )
         return got
+
+
+class MegakernelDecodeAttnE(MegakernelDecode):
+    """The build where slot attn_e builds: it keeps attnE's shadow beside SGLang's KV
+    pool (SGLang's SupportsKvSideRows: ``kv_side_row_bytes`` before the pools are
+    sized, ``kv_side_bytes_allocated`` after the spec's prepare) and converts the rows
+    written outside it (SupportsPrefixReady: ``prefix_ready``).
+
+    A decode or verify step it does not run still writes V4 rows the shadow copies. An
+    eager one (a fallback) it plans as well, runs SGLang's own forward and then converts
+    the step's rows (``attnE.after_sglang_step``). A graph SGLang captures with its own
+    forward (a width it does not cover) stays SGLang's, so SGLang counts it as its own,
+    and turns attnE off for the server (``attnE.stop``). The steps it covers plan and run
+    as ``MegakernelDecode``'s."""
+
+    def plan(
+        self, input_ids, forward_batch, input_embeds=None, pp_proxy_tensors=None
+    ) -> Step | None:
+        from sgl_nvidia_mega.deepseek_v41.spec import capturing_decode_graphs
+
+        step = super().plan(input_ids, forward_batch, input_embeds, pp_proxy_tensors)
+        mode = forward_batch.forward_mode
+        if step is not None or pp_proxy_tensors is not None or not attnE.watches(mode):
+            return step
+        rows = int(input_ids.shape[0])
+        if capturing_decode_graphs():
+            attnE.stop(int(forward_batch.batch_size), rows)
+            return None
+        kind = "target_verify" if mode.is_target_verify() else "decode"
+        return Step(mode=kind, rows=rows)
+
+    def forward(
+        self,
+        step: Step,
+        original,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors=None,
+    ):
+        if (
+            MegakernelDecode.plan(
+                self, input_ids, forward_batch, input_embeds, pp_proxy_tensors
+            )
+            is not None
+        ):
+            return super().forward(
+                step,
+                original,
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds,
+                pp_proxy_tensors,
+            )
+        out = original(input_ids, positions, forward_batch, input_embeds)
+        attnE.after_sglang_step(step.rows, forward_batch, step.view)
+        return out
+
+    def kv_side_row_bytes(self, query) -> tuple[int, int]:
+        return attnE.side_row_bytes(query)
+
+    @property
+    def kv_side_bytes_allocated(self) -> int:
+        return attnE.allocated_bytes()
+
+    def prepare_side_rows(self, view) -> None:
+        """The spec's prepare (spec._prepare)."""
+        attnE.prepare(self.lm, view)
+
+    def prefix_ready(self, request_rows, kv_lens, req_to_token) -> None:
+        attnE.prefix_ready(request_rows, kv_lens, req_to_token)
 
 
 def _clone(t):

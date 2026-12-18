@@ -13,6 +13,7 @@ import logging
 import msgspec
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.runtime import bench
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,8 @@ SGLANG_READS = {
         "routed_hidden_size",
         "quantize_routed_input",
         "_gemm1_clamp_limit_tensor",
+        # localize: the w13 parameters the bind writes (``.data``)
+        "w13_weight",
         "w13_weight_scale_inv",
         '"w2_weight_scale_inv"',
     ),
@@ -57,9 +60,23 @@ SGLANG_READS = {
         "quant_method",
         "uses_expert_location",
     ),
-    # router_experts: the layer's slots less SGLang's redundant experts
-    "srt/runtime_context.py": ("get_exec",),
-    "srt/arg_groups/fields/*.py": ("ep_num_redundant_experts",),
+    # router_experts: the layer's slots less SGLang's redundant experts;
+    # localize: the features that hold or publish the weights' addresses before the bind
+    "srt/runtime_context.py": (
+        "get_exec",
+        "get_model",
+        "get_parallel",
+        "remote_instance_transfer_engine_enabled",
+    ),
+    "srt/arg_groups/fields/*.py": (
+        "ep_num_redundant_experts",
+        '"exec.features"',
+        "weight_cache_mode",
+        "enable_memory_saver",
+        "enable_weights_cpu_backup",
+        "dwdp_size",
+        "enable_elastic_expert_backup",
+    ),
     "srt/models/deepseek_v2.py": (
         "e_score_correction_bias_vl",
         "is_hash",
@@ -83,12 +100,29 @@ class _GateTopK(msgspec.Struct):
     eps: float
 
 
+class _FrontTopK(msgspec.Struct):
+    """Slots draft_moe_front / moe_front: the routed input and the routing inputs,
+    for the one launch of the router, the top-k, the record and the quant inside the
+    routed call."""
+
+    x: torch.Tensor
+    bias: torch.Tensor
+    scale: float
+    num_valid: object
+    alt: object
+    eps: float
+
+
 class MoeSlot:
     """One MoE layer's routed-expert pair: the router's top-k (fast gate) and the
     routed experts, returning SGLang's deferred-finalize output; with slot shared_ll,
     its shared expert on the low-latency GEMM (``shared``, else None); with slot
     gate_route_early, the router GEMM that releases the top-k once its weight loads are issued (``router``,
     an ``EarlyRouter``, else None)."""
+
+    # the slot whose MoE front this layer's pair bound (_bind_front:
+    # draft_moe_front on the DSpark draft's stages, moe_front on the target's layers)
+    front_slot = "draft_moe_front"
 
     def __init__(
         self, mlp: torch.nn.Module, gemm, *, gate: bool, shared=None, router=None
@@ -183,6 +217,45 @@ class MoeSlot:
             return None
         return self.router
 
+    def _alt(self, input_ids_global, use_vision_topk: bool):
+        """(alt, eps): vision routing's alternate bias and renormalize epsilon, as
+        ``select`` passes them."""
+        if not use_vision_topk:
+            return None, 0.0
+        return (
+            self.mlp.gate.e_score_correction_bias_vl,
+            input_ids_global,
+            int(self.mlp.config.image_token_id),
+        ), self.eps
+
+    def front_serves(
+        self, x: torch.Tensor, input_ids_global, use_vision_topk: bool
+    ) -> bool:
+        """Slot draft_moe_front / moe_front (``front_slot``) serves this call
+        (where the early router and the top-k's routed-input quant would): one launch for
+        the router, the top-k, the record and the quant."""
+        serves_front = getattr(self.gemm, "serves_front", None)
+        return (
+            self.router is not None
+            and self.gate
+            and serves_front is not None
+            and serves_front(
+                x.shape[0], input_ids_global if use_vision_topk else None, x
+            )
+        )
+
+    def select_front(
+        self,
+        x: torch.Tensor,
+        input_ids_global,
+        num_token_non_padded,
+        use_vision_topk: bool,
+    ) -> _FrontTopK:
+        """Slots draft_moe_front / moe_front: the routed call's inputs; ``run``
+        launches the front and the GEMMs."""
+        alt, eps = self._alt(input_ids_global, use_vision_topk)
+        return _FrontTopK(x, self.bias, self.scale, num_token_non_padded, alt, eps)
+
     def quant_in_gate(
         self, x: torch.Tensor, input_ids_global, use_vision_topk: bool
     ) -> bool:
@@ -223,7 +296,9 @@ class MoeSlot:
         experts = self.mlp.experts
         ready = None
         if quant_in_gate:
-            if pre_quant_input is not None or not isinstance(topk_output, _GateTopK):
+            if pre_quant_input is not None or not isinstance(
+                topk_output, (_GateTopK, _FrontTopK)
+            ):
                 raise RuntimeError(
                     "NVIDIA megakernel: slot gate_route_quant takes the fast top-k "
                     "without a pre-quantized input"
@@ -239,7 +314,20 @@ class MoeSlot:
             # before the top-k, as SGLang joins it: between the route kernel and GEMM1
             # the join would cost GEMM1 its PDL early launch
             torch.cuda.current_stream().wait_event(ready)
-        if isinstance(topk_output, _GateTopK):
+        if isinstance(topk_output, _FrontTopK):
+            # slots draft_moe_front / moe_front: the router, top-k, record and
+            # quant at once
+            rows, weights, permuted, ids = self.gemm.front_and_gemms(
+                topk_output.x,
+                topk_output.bias,
+                topk_output.scale,
+                topk_output.num_valid,
+                alt=topk_output.alt,
+                renormalize_epsilon=topk_output.eps,
+                **({"ids_out": self.ids_out} if self.ids_out is not None else {}),
+            )
+            persistent = self.ids_out is not None
+        elif isinstance(topk_output, _GateTopK):
             if router_2stage:
                 rows, weights, permuted, ids = self.gemm.router_2stage_quant_and_gemms(
                     x,
@@ -284,16 +372,24 @@ class MoeSlot:
             top_k=self.gemm.top_k,
         )
 
+    def join_seam(self, routed) -> bool:
+        """Slot moe_seam: end the shared expert's stream with the seam join when
+        ``routed``'s GEMM2 wrote into the seam buffer (sm107/moe/persistent_pair.py)."""
+        join = getattr(self.gemm, "join_seam", None)
+        return join is not None and join(routed.gemm2_out)
+
 
 class Bound(msgspec.Struct):
     """``moe.build``'s result: the slot of each layer whose pair built, by layer id,
     and why none was built ("" when built); why no shared expert took slot shared_ll;
-    why a layer's router did not take slot gate_route_early ("" when every one did)."""
+    why a layer's router did not take slot gate_route_early ("" when every one did);
+    likewise slots draft_moe_front / moe_front (``front_reason``)."""
 
     slots: dict = msgspec.field(default_factory=dict)
     reason: str = ""
     shared_reason: str = ""
     router_reason: str = ""
+    front_reason: str = "not requested"
 
 
 def shared_topk_slots(config) -> int:
@@ -306,9 +402,9 @@ def shared_topk_slots(config) -> int:
 
 def gate_applies(mlp: torch.nn.Module) -> bool:
     """The DSV4.1 router gate_topk.cu reproduces bit for bit."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
-        warp_bias_layout_ok,
-    )
+    warp_bias_layout_ok = arch.kernel_module(
+        "moe.routed_expert_gemm"
+    ).warp_bias_layout_ok
 
     config = mlp.topk.topk_config
     bias_vl = getattr(mlp.gate, "e_score_correction_bias_vl", None)
@@ -394,10 +490,13 @@ def build(
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
+    front: str = "",
 ) -> Bound:
-    """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built."""
+    """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built.
+    ``front``: "moe_front" (slot moe_front) or "" (none), as ``build_layers`` takes it."""
     m = model.model
     layers = [m.layers[i] for i in range(m.start_layer, m.end_layer)]
+    localize(layers, group)
     return build_layers(
         layers,
         group,
@@ -407,6 +506,98 @@ def build(
         gemm2_pipe=gemm2_pipe,
         gemm2_registers=gemm2_registers,
         gemm2_k128=gemm2_k128,
+        front=front,
+    )
+
+
+def _held_elsewhere() -> str:
+    """The SGLang feature that holds, backs up or publishes the
+    weights' addresses before the megakernel binds ("" for none): a copy at a new
+    address would leave it on the old one."""
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_model,
+        get_parallel,
+        remote_instance_transfer_engine_enabled,
+    )
+
+    features = get_exec().features
+    if get_model().weight_cache_mode != "off":
+        return f"the weight cache ({get_model().weight_cache_mode})"
+    if features.enable_memory_saver:
+        return "the memory saver"
+    if features.enable_weights_cpu_backup:
+        return "the weights' CPU backup"
+    if remote_instance_transfer_engine_enabled():
+        return "remote-instance weight transfer"
+    if get_parallel().dwdp_size > 1:
+        return "DWDP"
+    if get_exec().moe.enable_elastic_expert_backup:
+        return "the elastic expert backup"
+    return ""
+
+
+def localize(layers, group) -> None:
+    """Where the wide pair serves (slots moe_persistent and moe_seam
+    at the decode shape: the TP4 decode on Rubin), place the target MoE layers' w13 and
+    scales by locality domain on GPUs with two, before anything binds their address:
+    the wide GEMM1 then takes its localized build (sm107 persistent_pair.py). Same
+    bytes, new addresses, the old copies back to the driver. Every rank agrees, or none
+    places; one log line either way. Not on the draft: its MoE is not on the wide pair."""
+    from sgl_nvidia_mega.deepseek_v41.runtime import decode_heads, default_takes
+
+    gemms = arch.kernel_module("moe.routed_expert_gemm")
+    place = getattr(gemms, "localize_w13", None)
+    if place is None:
+        return  # no localized GEMM1 on this architecture
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+        Mxfp4FlashinferTrtllmMoEMethod,
+    )
+
+    experts = [
+        layer.mlp.experts
+        for layer in layers
+        if isinstance(
+            getattr(getattr(layer.mlp, "experts", None), "quant_method", None),
+            Mxfp4FlashinferTrtllmMoEMethod,
+        )
+        and layer.mlp.alt_stream is not None
+        and not layer.mlp.num_fused_shared_experts
+    ]
+    heads = decode_heads(layers)
+    try:
+        if not (
+            default_takes("moe_persistent", heads) and default_takes("moe_seam", heads)
+        ):
+            reason = "no wide pair at this shape (moe_persistent, moe_seam)"
+        else:
+            reason = _held_elsewhere() or gemms.localize_reason(experts)
+    except Exception as e:  # gathered, then no rank places
+        reason = f"{type(e).__name__}: {e}"
+    gathered = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, reason, group=group.cpu_group)
+    reasons = sorted({r for r in gathered if r})
+    if reasons:
+        logger.info(
+            "NVIDIA megakernel: DeepSeek-V4.1 MoE: w13 not placed by locality domain "
+            "(the wide GEMM1 stays unlocalized): %s",
+            "; ".join(reasons),
+        )
+        return
+    placed = place(experts)
+    gib = 1 << 30
+    free, reserved = placed["free"], placed["reserved"]
+    logger.info(
+        "NVIDIA megakernel: DeepSeek-V4.1 MoE: w13 of %d layers (%.2f GiB) placed by "
+        "locality domain for the localized wide GEMM1; free %.2f -> "
+        "lowest %.2f -> %.2f GiB, allocator reserved %.2f -> %.2f GiB",
+        placed["layers"],
+        placed["bytes"] / gib,
+        free[0] / gib,
+        free[1] / gib,
+        free[2] / gib,
+        reserved[0] / gib,
+        reserved[1] / gib,
     )
 
 
@@ -420,6 +611,7 @@ def build_layers(
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
+    front=False,
 ) -> Bound:
     """``build`` over a list of decoder layers (the target's, or the draft's stages),
     keyed by ``layer_id``. With ``shared_ll``, each built layer's shared expert on the
@@ -427,24 +619,32 @@ def build_layers(
     those layers too, or none takes it. Slot gate_route: the fast top-k and the route
     record in one launch at 1-8 rows; slot gate_route_quant: that launch also quantizes
     the routed input; slot gate_route_early: the router GEMM ahead of that launch
-    releases it once its weight loads are issued."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    releases it once its weight loads are issued. ``front``: with those three, the router
+    and that launch in one grid where the router has a front build (router_mma.py
+    FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
+    draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
+    False or "" for none."""
+    from sgl_nvidia_mega.deepseek_v41.runtime import (
+        SLOTS,
+        decode_heads,
+        default_takes,
+        takes,
+    )
 
     gate_route = "gate_route" in SLOTS
     gate_route_quant = "gate_route_quant" in SLOTS
     gate_route_early = "gate_route_early" in SLOTS
-    router_2stage_quant = "router_2stage_quant" in SLOTS
+    # sm103's (SLOT_ARCHES): its router and route kernels have no sm107 build
+    router_2stage_quant = takes("router_2stage_quant")
     deal = "moe_balanced" in SLOTS
+    persistent = default_takes("moe_persistent", decode_heads(layers))
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,
     )
 
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
-        SERVED_MAX_ROWS,
-        RoutedExpertGemm,
-        gemm2_k128_applies,
-        max_ctas,
-    )
+    kernels = arch.kernel_module("moe.routed_expert_gemm")
+    SERVED_MAX_ROWS = kernels.SERVED_MAX_ROWS
+    RoutedExpertGemm = kernels.RoutedExpertGemm
 
     reason, slots = "", {}
     try:
@@ -458,10 +658,14 @@ def build_layers(
             if mlp.alt_stream is None or mlp.num_fused_shared_experts:
                 continue  # SGLang's dual-stream order does not apply
             weights, clamp, offset, deal_group = layer_weights(experts, method, deal)
+            # gemm2_k128 is a build option of sm103's routed GEMM only (slot
+            # gemm2_k128_3cta, SM103_ONLY_SLOTS: moe.gemm2_options asks for it there only)
             use_k128 = gemm2_k128 and (
                 not widths
                 or any(
-                    gemm2_k128_applies(max_ctas(w, experts.top_k, weights[0].size(0)))
+                    kernels.gemm2_k128_applies(
+                        kernels.max_ctas(w, experts.top_k, weights[0].size(0))
+                    )
                     for w in widths
                 )
             )
@@ -478,8 +682,10 @@ def build_layers(
                 gate_route_quant=gate_route_quant,
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
-                gemm2_k128=use_k128,
+                **({"gemm2_k128": True} if use_k128 else {}),
             )
+            if persistent and hasattr(gemm, "bind_persistent"):
+                gemm.bind_persistent()  # slot moe_persistent (sm107, MoE TP8 / TP4)
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
     except Exception as e:  # gathered, then the slot is off on every rank
@@ -487,6 +693,11 @@ def build_layers(
     router_reason = (
         _bind_router(slots, router_2stage=router_2stage_quant and gate_route_quant)
         if gate_route_early and gate_route
+        else "not requested"
+    )
+    front_reason = (
+        _bind_front(slots, "draft_moe_front" if front is True else front)
+        if front and gate_route and gate_route_early and gate_route_quant
         else "not requested"
     )
     shared_reason = _bind_shared(slots, widths) if shared_ll else "not requested"
@@ -510,20 +721,56 @@ def build_layers(
         reason=reason,
         shared_reason=shared_reason,
         router_reason=router_reason,
+        front_reason=front_reason,
     )
+
+
+def _bind_front(slots: dict, name: str = "draft_moe_front") -> str:
+    """Slot ``name`` (draft_moe_front on the DSpark draft's stages, moe_front on
+    the target's layers) on each layer whose early router and pair take it, each checked
+    bit for bit against the chain it replaces; why some did not ("" when all did).
+    Bitwise, so the ranks need not agree."""
+    skipped = {}
+    for i, slot in slots.items():
+        bind = getattr(slot.gemm, "bind_front", None)
+        if bind is None:
+            skipped[i] = f"no {name} on this architecture"
+            continue
+        if slot.router is None or not slot.gate:
+            skipped[i] = "no early router"
+            continue
+        if slot.fixed is not None:
+            skipped[i] = "benchmark fixed routing"
+            continue
+        try:
+            why = bind(slot.router)
+            if not why:
+                why = slot.gemm.check_front(slot.bias, slot.scale)
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+        if why:
+            slot.gemm.front_router = None
+            skipped[i] = why
+        else:
+            slot.front_slot = name
+    return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))
+
+
+# the router bind's failures already warned about (each once)
+_ROUTER_BIND_WARNED: set = set()
 
 
 def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
     """Slot gate_route_early on each built layer whose router takes it (one early router
     per gate weight); why some did not ("" when all did). With ``router_2stage``
-    (slot router_2stage_quant), also binds the fused 2-stage PDL router+quant+route.
-    Bitwise either way, so the ranks need not agree."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import HIDDEN
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.router_mma import (
-        TILE_N,
-        EarlyRouter,
-        gate_route_release,
-    )
+    (slot router_2stage_quant, sm103), also binds the fused 2-stage PDL
+    router+quant+route. Bitwise either way, so the ranks need not agree; a build that
+    raises leaves that layer on SGLang's router, with a warning (once per error)."""
+    router_mma = arch.kernel_module("moe.router_mma")
+    EarlyRouter = router_mma.EarlyRouter
+    gate_route_release = router_mma.gate_route_release
+    TILE_N = router_mma.TILE_N
+    HIDDEN = arch.kernel_module("moe.routed_expert_gemm").HIDDEN
 
     skipped = {}
     release = gate_route_release()
@@ -533,7 +780,9 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
             continue
         try:
             slot.router, why = EarlyRouter.build(
-                slot.mlp.gate, weight_evict_first=router_2stage
+                slot.mlp.gate,
+                # an option of sm103's router only (router_2stage_quant: SLOT_ARCHES)
+                **({"weight_evict_first": True} if router_2stage else {}),
             )
             if slot.router is not None:
                 slot.gemm.bind_early_release(release)
@@ -549,6 +798,15 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
                     slot.gemm.bind_router_2stage(slot.router, release=release)
         except Exception as e:
             slot.router, why = None, f"{type(e).__name__}: {e}"
+            if why not in _ROUTER_BIND_WARNED:
+                _ROUTER_BIND_WARNED.add(why)
+                logger.warning(
+                    "NVIDIA megakernel: slot gate_route_early not bound on layer %d "
+                    "(SGLang's router serves it): %s",
+                    i,
+                    why,
+                    exc_info=True,
+                )
         if why:
             skipped[i] = why
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))

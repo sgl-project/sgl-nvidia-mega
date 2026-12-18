@@ -158,9 +158,11 @@ def launch(
     arguments: list,
     stream: int,
     cluster: Optional[tuple[int, int, int]] = None,
+    pdl: bool = True,
 ) -> None:
-    """Launch with programmatic stream serialization (PDL), in thread-block clusters
-    of ``cluster`` blocks when given; graph-capturable."""
+    """Launch with programmatic stream serialization (PDL; without it with ``pdl``
+    False, so the launch waits for its predecessors to complete), in thread-block
+    clusters of ``cluster`` blocks when given; graph-capturable."""
     cu = driver()
     addresses = [
         argument.getPtr()
@@ -178,7 +180,7 @@ def launch(
     attribute.id = (
         cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     )
-    attribute.value.programmaticStreamSerializationAllowed = 1
+    attribute.value.programmaticStreamSerializationAllowed = int(pdl)
     attributes = [attribute]
     if cluster is not None:
         dims = cu.CUlaunchAttribute()

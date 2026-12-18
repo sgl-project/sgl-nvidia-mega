@@ -36,6 +36,7 @@ SGLANG_READS = {
         "Requirements",
         "decode_graph_backends",
         "config_disable_reasons",
+        "prepare",
     ),
     # the decode CUDA graph backend _config_disable_reasons reads
     "srt/model_executor/cuda_graph_config.py": ("decode", "backend", '"disabled"'),
@@ -98,6 +99,13 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or eager_steps_allowed()
 
 
+def capturing_decode_graphs() -> bool:
+    """Whether SGLang is capturing its decode CUDA graphs (their warm-up runs included)."""
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+
+    return get_is_capture_mode()
+
+
 def decode_graph_backends() -> frozenset:
     """FULL decode CUDA graphs; eager steps too under a test-only switch."""
     return frozenset({"full", "disabled"} if eager_steps_allowed() else {"full"})
@@ -105,24 +113,40 @@ def decode_graph_backends() -> frozenset:
 
 def resident_blocks() -> int:
     """GB300's 152 SMs, within which the GEMM pair's persistent schedule and the
-    Lamport consumer stay; with "sm148" listed, a B300's 148: no DeepSeek-V4.1 kernel
-    pins a 152-CTA grid."""
+    Lamport consumer stay (Rubin has more); with "sm148" listed, a B300's 148: no
+    DeepSeek-V4.1 kernel pins a 152-CTA grid."""
     return 148 if "sm148" in SLOTS else 152
 
 
-# (tp_size, ep_size) served: TP4 on one GB300 tray; attention TP8 + MoE TP4 x EP2 on
-# two trays of one NVLink domain (MoE-TP groups ranks 0-3 and 4-7, EP pairs i, i + 4)
-TOPOLOGIES = frozenset({(4, 1), (8, 2)})
+# (tp_size, ep_size) served: TP4 on one tray; attention TP8 + MoE TP4 x EP2 on two
+# trays of one NVLink domain (MoE-TP groups ranks 0-3 and 4-7, EP pairs i, i + 4); on
+# Rubin also attention TP8 + MoE TP8 (no expert parallelism), whose routed pair runs
+# the 288-wide TP8 expert slice (sm107/moe/routed_expert_gemm.py EXPERT_SHAPES)
+TOPOLOGIES_BY_DIRECTORY = {
+    "sm103": frozenset({(4, 1), (8, 2)}),
+    "sm107": frozenset({(4, 1), (8, 1), (8, 2)}),
+}
+TOPOLOGIES = frozenset().union(*TOPOLOGIES_BY_DIRECTORY.values())
+_SERVED = {
+    (4, 1): "TP4 without expert parallelism",
+    (8, 1): "TP8 with ep_size 1 (MoE TP8)",
+    (8, 2): "TP8 with ep_size 2 (MoE TP4 x EP2)",
+}
 
 
 def topology_reasons(cfg) -> list[str]:
-    """Why the server's parallel layout is not one of ``TOPOLOGIES`` ([] when it is)."""
+    """Why the server's parallel layout is not one the kernel directory serves
+    (``TOPOLOGIES_BY_DIRECTORY``; [] when it is)."""
+    from sgl_nvidia_mega.deepseek_v41 import arch
+
     tp, ep = cfg.tp_size, cfg.ep_size or 1
+    directory = arch.directory()
+    served = TOPOLOGIES_BY_DIRECTORY[directory]
     reasons = []
-    if (tp, ep) not in TOPOLOGIES:
+    if (tp, ep) not in served:
         reasons.append(
-            f"tp_size {tp} with ep_size {ep}: DeepSeek-V4.1 serves TP4 without expert "
-            "parallelism, or TP8 with ep_size 2 (MoE TP4 x EP2)"
+            f"tp_size {tp} with ep_size {ep}: DeepSeek-V4.1 on {directory} serves "
+            + ", or ".join(_SERVED[t] for t in sorted(served))
         )
     if tp == 4 and cfg.nnodes > 1:
         reasons.append(f"TP4 serves one tray; nnodes is {cfg.nnodes}")
@@ -156,7 +180,8 @@ def engram_reasons(cfg) -> list[str]:
 
 
 REQUIREMENTS = make_requirements(
-    device_targets=frozenset({"sm_103"}),
+    # B300 / GB300 (sm103/) and Rubin (sm107/): arch.directory() picks the kernels
+    device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset(tp for tp, _ in TOPOLOGIES),
     resident_blocks=resident_blocks(),
     dtypes=frozenset({"bfloat16"}),
@@ -274,6 +299,9 @@ NUMERICS = Numerics(
         # slot target_lm_head_mxfp8: the same check on the MXFP8 stream, whose weight is
         # the shard quantized (test_deepseek_v41_lm_head_mxfp8.py)
         "target_lm_head_mxfp8.logits.rel": 4e-2,
+        # slot target_lm_head_ll: the same check on the W8A8 low-latency GEMM (the rows
+        # quantized to MXFP8 as well; test_deepseek_v41_target_lm_head_ll.py)
+        "target_lm_head_ll.logits.rel": 6e-2,
         # slot attn_q_cluster (a numerics change): the query against attn_q_norm_gemm's
         # pair on the same input, in BF16 ulps (test_deepseek_v41_q_cluster.py bounds it
         # at 64; one of four runs reached 128 at 7 rows), and its error against fp64
@@ -342,6 +370,14 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
     return runtime.model_disable_reasons(model)
 
 
+def _prepare(built, view) -> None:
+    """SGLang's prepare, before capture: slot attn_e's shadow beside the KV pool."""
+    from sgl_nvidia_mega.deepseek_v41.runtime.executor import MegakernelDecodeAttnE
+
+    if isinstance(built, MegakernelDecodeAttnE):
+        built.prepare_side_rows(view)
+
+
 def _build(model, hf_config, ctx):
     from sgl_nvidia_mega.deepseek_v41 import runtime
     from sgl_nvidia_mega.deepseek_v41.dspark.protocol import RUNTIME
@@ -353,6 +389,9 @@ def _build(model, hf_config, ctx):
 
 SPEC = MegakernelSpec(
     name="DeepSeek-V4.1",
+    # TP8 spans two trays (nnodes); its MoE runs TP4 x EP2, or on Rubin TP8
+    # (topology_reasons); disaggregation_mode: the decode role of a PD-disaggregated
+    # deployment
     **launch_options(
         REQUIREMENTS,
         "speculative_algorithm",
@@ -360,11 +399,11 @@ SPEC = MegakernelSpec(
         "ep_size",
         "disaggregation_mode",
     ),
-    # TP8 spans two trays; its MoE runs TP4 x EP2 (topology_reasons admits only that)
     numerics=NUMERICS,
     # the two-shot slot alone covers the widths past the routed-expert pair
     max_rows=max_rows("two_shot" in SLOTS),
     build=_build,
+    prepare=_prepare,
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,

@@ -6,8 +6,8 @@
 norm); ``post`` reduces a sublayer's output into the streams (all-reduce + mHC
 post) and, after attention, returns the MoE input (it folds the FFN's pre, as
 SGLang does). ``start`` / ``final`` open and close the streams around the layers;
-``materialize`` / ``set_residual`` serve the readers between layers (Engram, the
-draft's capture).
+``materialize`` / ``set_residual`` / ``set_input`` serve the readers between layers
+(Engram, the draft's capture).
 
 Today every function runs SGLang's stock decode boundary (``stock.py``): SGLang's
 own mHC functions in its stage boundary's order, without its stage objects. The
@@ -20,6 +20,7 @@ from __future__ import annotations
 import msgspec
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.boundary.boundaries import Boundaries, BoundaryState
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -58,7 +59,7 @@ def _wo_b_split_default_takes(m, runtime) -> bool:
     shape the kernel takes."""
     import logging
 
-    from sgl_nvidia_mega.deepseek_v41.sm103.attention import wo_b_split
+    wo_b_split = arch.kernels("attention.wo_b_split")
 
     if not runtime.default_start():
         return True
@@ -81,6 +82,10 @@ def build(model, ctx, group) -> Boundaries:
     from sgl_nvidia_mega.deepseek_v41.boundary import hop_a, prenorm
 
     m = model.model
+    heads = m.layers[m.start_layer].self_attn.n_local_heads
+    # slot moe_seam (runtime.build binds the GEMM2 side alike)
+    seam = runtime.default_takes("moe_seam", heads)
+    final_collapse = runtime.default_takes("hop_final_collapse", heads)
     hop, reason = None, "stock (slot off)"
     if "hop_a" in runtime.SLOTS:
         hop, reason = hop_a.build(
@@ -90,12 +95,17 @@ def build(model, ctx, group) -> Boundaries:
             hop_b="hop_b" in runtime.SLOTS,
             early_trigger="early_trigger" in runtime.SLOTS,
             hop_b_start_trigger="hop_b_start_trigger" in runtime.SLOTS,
+            # a default start takes it at attention TP8 only (RUBIN_ATTN_TP8_SLOTS); never
+            # off Rubin (SM107_ONLY_SLOTS)
+            hop_a_start_trigger=runtime.default_takes("hop_a_start_trigger", heads),
+            seam=seam,
             batch2="hop_a_batch2" in runtime.SLOTS,
             hop_b_wide="hop_b_wide" in runtime.SLOTS,
             hop_b_cap16="hop_b_cap16" in runtime.SLOTS,
-            hop_b_quad_trigger="hop_b_quad_trigger" in runtime.SLOTS,
+            # a default start leaves both off on Rubin (SM107_DEFAULT_OFF_SLOTS)
+            hop_b_quad_trigger=runtime.default_takes("hop_b_quad_trigger", heads),
             mbarrier_exchange="hop_mbar" in runtime.SLOTS,
-            final_collapse="hop_final_collapse" in runtime.SLOTS,
+            final_collapse=final_collapse,
             wo_b_split="wo_b_publish_split" in runtime.SLOTS
             and _wo_b_split_default_takes(m, runtime),
         )
@@ -114,14 +124,16 @@ def build(model, ctx, group) -> Boundaries:
         two_shot_reason=two_shot_reason,
         hop_b="hop_b" in runtime.SLOTS,
         prenorm=use_prenorm,
-        final_collapse="hop_final_collapse" in runtime.SLOTS,
+        final_collapse=final_collapse,
+        seam=seam,
         head_norm=m.norm,
     )
 
 
 def _build_hc_coeff(model, group) -> None:
-    """Slot hc_coeff_fused: the one-launch coefficients, checked bit for bit against
-    the prenorm pair on every sublayer's weights; raises on every rank alike."""
+    """Slot hc_coeff_fused: the coefficients in one launch (on sm107, two past 8 rows),
+    checked bit for bit against the prenorm pair on every sublayer's weights at every
+    width served; raises on every rank alike."""
     from sgl_nvidia_mega.deepseek_v41.boundary import prenorm
 
     m = model.model
@@ -135,7 +147,8 @@ def _build_hc_coeff(model, group) -> None:
 def _build_two_shot(model, ctx, group):
     """(the two-shot hops, "") or (None, why not); a failure on any rank raises
     on every rank."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.two_shot_mhc import MAX_ROWS, TwoShotMHC
+    MAX_ROWS = arch.kernel_module("two_shot_mhc").MAX_ROWS
+    TwoShotMHC = arch.kernel_module("two_shot_mhc").TwoShotMHC
 
     cfg, m = model.config, model.model
     error, hop = "", None
@@ -182,6 +195,15 @@ def set_residual(st, residual) -> None:
     """Replace the materialized streams' residual (Engram's output)."""
     bs = _state(st)
     st.bound["boundary"].with_residual(bs, residual)
+    st.state = bs.hc
+
+
+def set_input(st, residual, rows, values, scales) -> None:
+    """``set_residual``, with the next attention's input already built from it (slot
+    engram_tail): the normed ``rows`` [rows, hidden] BF16 and their MXFP8 ``values`` and
+    swizzled 128x4 ``scales``, as SGLang's combine builds them."""
+    bs = _state(st)
+    st.bound["boundary"].with_input(bs, residual, rows, values, scales)
     st.state = bs.hc
 
 

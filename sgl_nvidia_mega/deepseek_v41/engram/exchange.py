@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import logging
 from pathlib import Path
 
 import torch
@@ -33,6 +34,8 @@ from sgl_nvidia_mega.common.jit import check as _check
 from sgl_nvidia_mega.common.jit import compile_source as _compile_source
 from sgl_nvidia_mega.common.jit import driver as _driver
 from sgl_nvidia_mega.common.jit import launch as _launch_ex
+
+logger = logging.getLogger(__name__)
 
 SOURCE = Path(__file__).resolve().parent / "exchange.cu"
 PUBLISH_SYMBOL = "dsv41_engram_publish"
@@ -75,7 +78,14 @@ def _kernels(device_index: int) -> dict:
         }
         for sym, threads in FUSED_SPECS.values():
             funcs[sym] = _Kernel(funcs[sym], (threads, 1, 1), 0, cubin)
-        return funcs
+    # once per device: every symbol of the cubin (the fused ones too) loaded
+    logger.info(
+        "NVIDIA megakernel: Engram exchange built for sm_%d%da (%s)",
+        major,
+        minor,
+        ", ".join(funcs),
+    )
+    return funcs
 
 
 def _launch(function, grid: int, arguments: list, stream: int) -> None:

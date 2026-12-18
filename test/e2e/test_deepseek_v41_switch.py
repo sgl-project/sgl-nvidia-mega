@@ -44,6 +44,8 @@ EQUAL = ("0", "n/a")
 
 @unittest.skipIf(URL, "launches its own server with the parity switch")
 class TestStockStepIsSGLangs(CustomTestCase):
+    args = ARGS  # the launch; test_deepseek_v41_vr200_switch.py runs Rubin's
+
     @classmethod
     def setUpClass(cls):
         cls.logs = tuple(
@@ -54,7 +56,7 @@ class TestStockStepIsSGLangs(CustomTestCase):
             DEFAULT_URL_FOR_TEST,
             timeout=LAUNCH_TIMEOUT,
             # eager verify steps: the parity check runs outside CUDA graphs only
-            other_args=ARGS + [FLAG_CLI, "--disable-decode-cuda-graph"],
+            other_args=cls.args + [FLAG_CLI, "--disable-decode-cuda-graph"],
             env={**os.environ, **ENV, **PARITY_ENV},
             return_stdout_stderr=cls.logs,
         )

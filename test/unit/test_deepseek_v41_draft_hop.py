@@ -36,7 +36,7 @@ def _stage(layer_id, top_k=3):
 
 @pytest.mark.parametrize(
     "tp, ep, served",
-    [(4, 1, False), (2, 1, False), (8, 2, True), (8, 1, False), (16, 2, False)],
+    [(4, 1, False), (2, 1, False), (8, 2, True), (8, 1, True), (16, 2, False)],
 )
 def test_the_hop_serves_only_where_sglang_has_no_fused_post(tp, ep, served):
     with mock.patch(PARALLEL, return_value=_parallel(tp, ep)):
@@ -203,6 +203,7 @@ def _boundaries(calls, hop):
     b.hop_b, b.cross_layer, b.prenorm = False, True, False
     b.final_collapse = False
     b.draft_hop = hop
+    b._seam = None  # slot moe_seam off
     b._mhc_fusions = True
     b._served = set()
     b._ffn_next = {
@@ -298,6 +299,89 @@ def test_the_last_stage_moe_post_writes_the_collapse_with_the_slot(fused_gate, r
         else:
             assert calls[-1] == ("finalize", rows, (None, None, 0.0))
             assert st.final_collapse is None
+
+
+class _Quantized:
+    pass
+
+
+def _reading_stage(calls, *, reads):
+    """Stage 7 before stage 8, whose ported wq_a + wkv GEMM reads the draft hop's MXFP8
+    rows when ``reads`` (slot draft_seam with draft_qkv_a_ll)."""
+    b = _boundaries(calls, _Hop(calls))
+    b._attn_next = {
+        7: SimpleNamespace(
+            accepts_mxfp8=False,
+            norm_fusable=True,
+            norm=SimpleNamespace(weight="w8", variance_epsilon=1e-6),
+        )
+    }
+    b._next_layer = {7: 8}
+    b._attn_mxfp8 = {7: False, 8: False}
+    b.draft_mxfp8 = frozenset({8}) if reads else frozenset()
+    return b
+
+
+@pytest.mark.parametrize("reads", [True, False])
+@pytest.mark.parametrize("rows", [5, 8, 10])
+def test_the_draft_hop_writes_mxfp8_rows_for_a_reading_stage_at_1_8_rows(
+    fused_gate, rows, reads
+):
+    """Slot draft_seam: at 1-8 rows the stage's MoE post norms and quantizes the next
+    stage's input where that stage's low-latency GEMM reads it (SGLang's
+    DSparkAttention takes no MXFP8, so its boundary says no); past 8 rows, or for a
+    stage that does not read them, the residual-only finalize as before."""
+    calls = []
+    b = _reading_stage(calls, reads=reads)
+    st = _open(b, rows)
+    with (
+        mock.patch.object(boundaries, "_mxfp8_buffers", return_value=("q", "sf")),
+        mock.patch.object(
+            boundaries, "_quantized", lambda normed, q, sf, tiles=False: (q, sf, tiles)
+        ),
+    ):
+        b.post(_layer(), "ffn", _moe_out(rows), st)
+    if reads and rows <= 8:
+        assert calls == [("finalize", rows, ("pre", "w8", 1e-6))]
+        assert st.hc == ("state", "streams", "pre", ("q", "sf", False))
+    else:
+        assert calls == [("finalize", rows, (None, None, 0.0))]
+        assert st.hc == ("state", "streams", "pre")
+
+
+def test_a_reading_stage_takes_the_mxfp8_rows_only_where_the_hop_wrote_them():
+    b = _reading_stage([], reads=True)
+    b._mhc.HcQuantized = _Quantized
+    stage = SimpleNamespace(layer_id=8)
+    assert b._takes_mxfp8(stage, SimpleNamespace(input=_Quantized()))
+    assert not b._takes_mxfp8(stage, SimpleNamespace(input=None))
+    assert not b._takes_mxfp8(SimpleNamespace(layer_id=7), SimpleNamespace(input=None))
+    b.draft_mxfp8 = frozenset()
+    assert not b._takes_mxfp8(stage, SimpleNamespace(input=_Quantized()))
+
+
+def test_the_fused_qkv_a_reads_the_hops_rows_without_quantizing_again():
+    from sgl_nvidia_mega.deepseek_v41 import draft_attention
+
+    qkv = draft_attention.FusedQkvA.__new__(draft_attention.FusedQkvA)
+    qkv.ll = True
+    qkv.fused = SimpleNamespace(weight="w", weight_scale_inv_swizzled="w_sf")
+    scales = torch.zeros(2, 4)
+    x = torch.zeros(5, 8)
+    ll = draft_attention.mxfp8_ll
+    with (
+        mock.patch.object(ll, "linear", return_value="out") as linear,
+        mock.patch.object(ll, "quantize", return_value=("q2", scales)) as quantize,
+    ):
+        assert qkv(x, SimpleNamespace(data="q", scales=scales)) == "out"
+        quantize.assert_not_called()
+        assert linear.call_args.args[0] == "q" and linear.call_args.args[2:] == (
+            "w",
+            "w_sf",
+        )
+        assert qkv(x) == "out"
+        quantize.assert_called_once()
+        assert linear.call_args.args[0] == "q2"
 
 
 def test_past_the_mailbox_or_off_the_finalize_the_post_stays_sglangs(fused_gate):

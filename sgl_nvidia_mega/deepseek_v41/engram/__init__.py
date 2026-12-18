@@ -16,16 +16,19 @@ stream from the step start (they read only the step's inputs); the prefetch's tw
 all-reduces stay on the main stream at their layers. With slot ``engram_publish`` the
 second all-reduce is gone: each Engram layer's WKV columns are published into every
 rank's mailbox from the Engram stream and collected on the main stream at the layer
-(prefetch.py, exchange.py).
+(prefetch.py, exchange.py). With slot ``engram_tail`` a text-only step's collect, gate
+and attention-input combine are one launch behind hop B (tail.py): ``apply`` hands the
+boundary the gated streams with the attention's input already built.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import NamedTuple
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41 import boundary
+from sgl_nvidia_mega.deepseek_v41 import arch, boundary
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -66,18 +69,26 @@ def build(model, ctx, group):
         bound = Bound(None, "stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     else:
         publish = "engram_publish" in runtime.SLOTS
-        wkv_ll = "engram_wkv_ll" in runtime.SLOTS
-        fused_gate = publish and "engram_gate_fuse" in runtime.SLOTS
-        bound = Bound(
-            *prefetch.build(
-                model,
-                ctx,
-                group,
-                publish=publish,
-                wkv_ll=wkv_ll,
-                fused_gate=fused_gate,
-            )
+        heads = model.model.layers[model.model.start_layer].self_attn.n_local_heads
+        # a default start takes engram_split_wkv at attention TP8 only
+        # (RUBIN_ATTN_TP8_SLOTS), and engram_tail with it
+        split_wkv = runtime.default_takes("engram_split_wkv", heads)
+        # engram_wkv_ll / engram_gate_fuse: sm103's (SLOT_ARCHES)
+        wkv_ll = runtime.takes("engram_wkv_ll")
+        fused_gate = publish and runtime.takes("engram_gate_fuse")
+        built, why = prefetch.build(
+            model,
+            ctx,
+            group,
+            publish=publish,
+            split_wkv=split_wkv,
+            tail=runtime.default_takes("engram_tail", heads),
+            wkv_ll=wkv_ll,
+            fused_gate=fused_gate,
         )
+        if built is not None:
+            built.split_wkv = split_wkv
+        bound = Bound(built, why)
     if "prologue_fork" in runtime.SLOTS and model.model.engram_hasher is not None:
         stream = bound.prefetch.stream if bound.prefetch else torch.cuda.Stream()
         bound = bound._replace(stream=stream)
@@ -215,6 +226,7 @@ def before_moe(i: int, st, layer=None) -> None:
                 return
             on_side = (
                 layer is not None
+                and _reduces_on_side()
                 and getattr(prefetch, "exchange", None) is not None
                 and _layer_moe_private_hop(layer, st, prefetch.rows)
             )
@@ -224,13 +236,52 @@ def before_moe(i: int, st, layer=None) -> None:
                 prefetch.reduce()
 
 
+def _multimodal(st) -> bool:
+    """A DeepSeek-V4.1 step with image tokens (their rows keep the residual)."""
+    config = st.model.config
+    return (
+        config.model_type == "deepseek_v41"
+        and config.vision_n_layers > 0
+        and st.fb.contains_mm_inputs()
+    )
+
+
+def _tail(i: int, st):
+    """Slot engram_tail: the tail that serves Engram layer ``i`` this step, or None. A
+    text-only step of the prefetch's widths; decided before the layer's publish join,
+    since the tail then reads the mailbox itself."""
+    if not st.slots.engram_prefetch:
+        return None
+    tail = getattr(st.bound["engram"].prefetch, "tail", None)
+    if tail is None or i not in tail.layers or st.hash_ids is None:
+        return None
+    if st.hash_ids.size(0) > tail.max_rows:
+        return None
+    return None if _multimodal(st) else tail
+
+
+_served: set = set()
+
+
+def _reduces_on_side() -> bool:
+    """The Engram lookup reduce on the side stream where the layer's posts run on
+    private hops (``before_layer`` / ``before_moe``): sm103's schedule. sm107 keeps the
+    reduce on the main stream at ``reduce_at``, the schedule it was measured with."""
+    return arch.directory() == "sm103"
+
+
 def before_layer(i: int, st, layer=None) -> None:
-    """Layer ``i`` before its Engram: early side-stream lookup reduce at ``reduce_at``
-    when the layer runs on private hops, and the prefetch's WKV gather / schedule."""
+    """Layer ``i`` before its Engram: the prefetch's WKV gather (with slot
+    engram_publish: a later layer's WKV columns, and an Engram layer's collect, which
+    slot engram_tail leaves to the tail and slot engram_gate_fuse to its fused kernel,
+    after the late projection it starts here); on sm103 (``_reduces_on_side``), the
+    lookup reduce on the side stream at ``reduce_at`` when the layer runs on private
+    hops."""
     if st.slots.engram_prefetch and st.hash_ids is not None:
         prefetch = st.bound["engram"].prefetch
         if (
             layer is not None
+            and _reduces_on_side()
             and i == getattr(prefetch, "reduce_at", None)
             and getattr(prefetch, "exchange", None) is not None
             and _layer_attn_private_hop(layer, st, prefetch.rows)
@@ -240,14 +291,16 @@ def before_layer(i: int, st, layer=None) -> None:
             scratch = getattr(st, "scratch", None)
             if scratch is not None:
                 scratch[_REDUCED] = i
-        if prefetch.exchange is not None:
-            if layer is not None and _can_fuse_gate(layer, st):
-                prefetch.start_late_project(i)
-                st.scratch[_FUSED_LAYER] = i
-            else:
-                prefetch.at_layer(i)
-        elif i == prefetch.gather_at:
-            prefetch.gather()
+        if prefetch.exchange is None:
+            if i == prefetch.gather_at:
+                prefetch.gather()
+        elif layer is not None and _can_fuse_gate(layer, st):
+            prefetch.start_late_project(i)
+            st.scratch[_FUSED_LAYER] = i
+        elif _tail(i, st) is None:
+            prefetch.at_layer(i)
+        else:
+            prefetch.at_layer(i, collect=False)
 
 
 def finish(st) -> None:
@@ -288,6 +341,21 @@ def apply(layer, st) -> None:
 
     engram, config = layer.engram, st.model.config
     x = st.state.residual
+    tail = _tail(st.layer_id, st)
+    if tail is not None:
+        if tail.takes(st.layer_id, x, st.state.pre):
+            if (st.layer_id, x.size(0)) not in _served:
+                _served.add((st.layer_id, x.size(0)))
+                logging.getLogger(__name__).info(
+                    "NVIDIA megakernel: Engram tail serves layer %d at %d rows",
+                    st.layer_id,
+                    x.size(0),
+                )
+            gated, rows, q, sf = tail(st.layer_id, x, st.state.pre)
+            boundary.set_input(st, gated, rows, q, sf)
+            return
+        # the tail declined this call after its publish join: collect as without it
+        st.bound["engram"].prefetch.collect(st.layer_id)
     if st.slots.engram_prefetch:
         out = st.bound["engram"].prefetch.gate(st.layer_id, x)
     else:
@@ -309,12 +377,7 @@ def apply(layer, st) -> None:
         )
     # The stock gate handles image rows itself. The prefetch still gates without
     # token IDs, so only its multimodal batches need this separate select.
-    if (
-        st.slots.engram_prefetch
-        and config.model_type == "deepseek_v41"
-        and config.vision_n_layers > 0
-        and st.fb.contains_mm_inputs()
-    ):
+    if st.slots.engram_prefetch and _multimodal(st):
         image = st.input_ids == config.image_token_id
         out = torch.where(image[:, None, None], x, out)
     boundary.set_residual(st, out)

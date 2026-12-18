@@ -11,13 +11,16 @@ from typing import Any
 
 import msgspec
 
+from sgl_nvidia_mega.deepseek_v41 import arch
+
 # Slots described with the opt-in slots below that run by default: each measured faster
 # served at batch 1 (a 95 % interval below zero; the TP8_DEFAULT_SLOTS and attn_core_lean
 # as a group, in the full stack at attention TP8) and passed the accuracy checks, and each
 # is bitwise with the path it replaces except those in NUMERICS_CHANGE_SLOTS. On a default
 # start (no SLOTS_ENV) one that has nothing to serve stays off instead of refusing the
-# start (see default_takes for where a default start takes the TP8_DEFAULT_SLOTS and
-# attn_core_lean); listed in SLOTS_ENV it must build like any other slot.
+# start (see default_takes for where a default start takes the TP8_DEFAULT_SLOTS, the
+# RUBIN_ATTN_TP8_SLOTS and attn_core_lean); listed in SLOTS_ENV it must build like any
+# other slot.
 # markov_shard_logits and moe_balanced act only when SGLang asks for them
 # (step_logits_shard_only; balanced or redundant expert storage), and otherwise leave the
 # step as it was.
@@ -42,6 +45,7 @@ DEFAULT_ON_SLOTS = (
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
+    "engram_tail",
     "engram_wkv_ll",
     "attn_indexer_logits_q6",
     "gemm2_k128_3cta",
@@ -57,7 +61,40 @@ DEFAULT_ON_SLOTS = (
     "draft_stage0_first",
     "draft_embed",
     "draft_final_collapse",
+    # hop_a_start_trigger: hop A's Lamport consumer releases its dependents (the router,
+    # the shared expert's quant, the next mix's coefficients) at its start, not after its
+    # poll, so their prologues and weight loads overlap the poll (bitwise; attention TP8,
+    # RUBIN_ATTN_TP8_SLOTS)
+    "hop_a_start_trigger",
+    # draft_moe_front (dsv41_moe_front): the DSpark draft stages' router GEMM,
+    # top-k, route record and routed-input quant in one launch (bitwise; Rubin)
+    "draft_moe_front",
+    # moe_front (dsv41_moe_front): the target MoE layers' router GEMM, top-k,
+    # route record and routed-input quant in one launch (bitwise; Rubin)
+    "moe_front",
+    # moe_persistent: the routed pair's GEMM1 + GEMM2 of 1-48-row calls on vLLM's
+    # persistent CuTe DSL GEMMs (sm107/moe/persistent_pair.py), target and draft, bitwise
+    # with the NVRTC pair
+    "moe_persistent",
+    # moe_seam: with moe_persistent and hop_b, a
+    # target layer's GEMM2 of hop B's widths writes into a sentinel-armed buffer and
+    # triggers at its start, so hop B's finalize polls the rows as they land and publishes
+    # before GEMM2's grid completes; at the MoE TP4 shape past 8 rows with GEMM1
+    # on the ready handoff and an SM reserve (sm107/moe/persistent_pair.py; bitwise)
+    "moe_seam",
     # numerics changes (NUMERICS_CHANGE_SLOTS)
+    # engram_split_wkv: with the Engram prefetch, each rank multiplies only its WKV column
+    # quarter even where FlashInfer's low-M GEMM sums that N's K in another order than
+    # SGLang's whole GEMM (split-K at TP8, where the prefetch otherwise runs every column
+    # on every rank and the Engram publish and tail do not build); not
+    # bitwise there (the quarters checked by value); attention TP8
+    "engram_split_wkv",
+    # target_lm_head_ll (target LM head): with target_lm_head_mxfp8, the 1-8 rows
+    # on FlashInfer's low-latency MXFP8 GEMM (W8A8: the head's input as MXFP8 too), its
+    # input from one combine + RMSNorm + MXFP8 launch (SGLang's hc_combine_norm_mxfp8) in
+    # place of the combine, the norm and the weight stream (attention TP8: its tactics
+    # are tuned for the TP8 vocabulary shard)
+    "target_lm_head_ll",
     "swapab_h8",
     "wo_a_g1",
     "target_lm_head",
@@ -69,6 +106,16 @@ DEFAULT_ON_SLOTS = (
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
+    "attn_qnorm_defer",
+    # attn_wo_b_wide: with attn, wo_b's TP-partial past 8 rows on the low-latency GEMM's
+    # wide tile where the shape has a wide tactic, in place of SGLang's MXFP8 GEMM (the
+    # low-latency kernel's K order: a numerics change)
+    "attn_wo_b_wide",
+    # attn_e (attnE): with attn, on swap-AB's layers at attention TP4 (16 local heads)
+    # with a ratio-1/2 compressed cache, 13-48 rows: vLLM's SparseMlaDecodeCute on a
+    # uniform-E4M3 copy of the V4 KV rows the build keeps beside SGLang's pool
+    # (attention/attnE.py; FP8 query and P: a numerics change)
+    "attn_e",
     "attn_compressor_fast",
     "engram_gate_fuse",
     "draft_lm_head_bf16",
@@ -89,6 +136,189 @@ TP8_DEFAULT_SLOTS = frozenset(
     }
 )
 TP8_LOCAL_HEADS = 8
+# Default-on slots a default start takes on Rubin at attention TP8 (8 local heads) only:
+# Rubin attention-TP8 paths, slower at 16 local heads (cause not located); and
+# engram_split_wkv, a numerics change whose accuracy is checked at attention TP8 only.
+# Listed, they run at TP4 too
+RUBIN_ATTN_TP8_SLOTS = frozenset({"hop_a_start_trigger", "engram_split_wkv"})
+# Default-on slots a default start leaves off on Rubin (the sm107 kernel directory):
+# attn_wo_a_fp8's E4M3 wo_a is slower there served at attention TP8 than the BF16 wo_a
+# it recovers exactly (bitwise either way: the fused wo_a widens it in shared memory
+# before the same MMAs); hop_b_quad_trigger and
+# hop_final_collapse, not measured on Rubin (hop_final_collapse changes numerics);
+# listed, they run there too
+SM107_DEFAULT_OFF_SLOTS = frozenset(
+    {"attn_wo_a_fp8", "hop_b_quad_trigger", "hop_final_collapse"}
+)
+# Slots served on Rubin (the sm107 kernel directory) alone: their implementation is a
+# build argument, function or module sm103's lacks, or a Rubin path of the shared
+# modules that GB300's serving leaves as it was. Off Rubin a default start declines them
+# (default_takes / takes, one log each), and a listed one fails the start
+# (slot_reasons: a listed slot must build), so a GB300 start never reaches them. A new
+# slot that needs sm107-only code goes here.
+SM107_ONLY_SLOTS = frozenset(
+    {
+        # the Rubin attention TP8 paths of the shared modules: the target LM head on
+        # FlashInfer's low-latency MXFP8 GEMM, and the Engram prefetch's column quarters
+        # and one-launch tail
+        "target_lm_head_ll",
+        "engram_split_wkv",
+        "engram_tail",
+        # sm107 mxfp8_ll.linear_wide (chain.wide_tactic)
+        "attn_wo_b_wide",
+        # sm107 attention.vllm_sparse_mla and attention.attnE_shadow
+        "attn_e",
+        # sm107 runner.build_hop(hop_a_start_trigger=)
+        "hop_a_start_trigger",
+        # sm107 moe/router_mma front + routed_expert_gemm.bind_front
+        "moe_front",
+        "draft_moe_front",
+        # sm107 moe/persistent_pair (routed_expert_gemm.bind_persistent / enable_seam);
+        # moe_seam also sm107 build_hop(seam=) and
+        # all_reduce_mhc.compile_finalize_publish(seam=)
+        "moe_persistent",
+        "moe_seam",
+        # sm107 attention/qnorm_defer
+        "attn_qnorm_defer",
+    }
+)
+# Slots whose implementation is in the sm103 kernel directory alone, declined on Rubin
+# as SM107_ONLY_SLOTS are off it. A new slot that needs sm103-only code goes here.
+SM103_ONLY_SLOTS = frozenset(
+    {
+        # sm103 moe.routed_expert_gemm: RoutedExpertGemm(gemm2_k128=), gemm2_k128_applies
+        "gemm2_k128_3cta",
+        # sm103 mxfp8_ll.pad_weight_k_128, swiglu_mxfp8_buffers(q_stride=)
+        "shared_down_ll",
+        # sm103 attention.core_lean's window split
+        "attn_core_lean_window_split",
+        # sm103 moe.router_mma's 2-stage router + quant + route (load_router_2stage_quant,
+        # EarlyRouter(weight_evict_first=)), RoutedExpertGemm.bind_router_2stage
+        "router_2stage_quant",
+        # sm103 mxfp8_ll on the Engram WKV quarters (engram/prefetch.py)
+        "engram_wkv_ll",
+        # sm103 attention.fused_index_k / fused_compress_index_k (attention/compressor.py)
+        "attn_compressor_fast",
+        # the fused collect + gate + combine-norm-MXFP8 kernels in engram/exchange.cu,
+        # measured and checked on sm103 only
+        "engram_gate_fuse",
+        # sm103 lm_head_bf16 (DraftLmHead.bf16_fused)
+        "draft_lm_head_bf16",
+    }
+)
+# The slots of GB300's kernels that Rubin serves too: the sm107 kernel directory holds
+# their Rubin kernels, or their code is the same on both, and a default start on Rubin
+# takes them wherever they build. Each slot lists the kernel directories that serve it
+# (SLOT_ARCHES): these serve both, SM107_ONLY_SLOTS Rubin alone, and a slot listed in
+# neither serves GB300 (sm103) alone, as SM103_ONLY_SLOTS do. A new slot therefore
+# reaches Rubin only once it is listed here or in SM107_ONLY_SLOTS.
+SM107_TOO_SLOTS = frozenset(
+    {
+        "attn",
+        "attn_cluster_merge",
+        "attn_compressor_priority",
+        "attn_core_lean",
+        "attn_index_q_first",
+        "attn_index_weights_bf16",
+        "attn_indexer",
+        "attn_indexer_fused",
+        "attn_indexer_logits_q6",
+        "attn_indexer_narrow",
+        "attn_q_cluster",
+        "attn_q_norm_gemm",
+        "attn_qkv_a",
+        "attn_qkv_a_bf16",
+        "attn_wo_a_fp8",
+        "aux_mean_stats",
+        "draft",
+        "draft_attn",
+        "draft_embed",
+        "draft_final_collapse",
+        "draft_gate",
+        "draft_hop",
+        "draft_lm_head",
+        "draft_lm_head_mxfp8",
+        "draft_moe",
+        "draft_post",
+        "draft_prenorm",
+        "draft_qfront",
+        "draft_qkv_a",
+        "draft_qkv_a_ll",
+        "draft_seam",
+        "draft_shared_ll",
+        "draft_stage0_first",
+        "draft_stage0_table",
+        "draft_swapab",
+        "draft_tail",
+        "draft_wo_a",
+        "draft_wo_b_ll",
+        "early_trigger",
+        "embed",
+        "engram",
+        "engram_publish",
+        "gate",
+        "gate_route",
+        "gate_route_early",
+        "gate_route_quant",
+        "gate_wide",
+        "gemm2_pipe",
+        "gemm2_reg_pool",
+        "hc_coeff_fused",
+        "hc_prenorm",
+        "hop_a",
+        "hop_a_batch2",
+        "hop_b",
+        "hop_b_cap16",
+        "hop_b_quad_trigger",
+        "hop_b_start_trigger",
+        "hop_b_wide",
+        "hop_final_collapse",
+        "hop_mbar",
+        "index_q_mxfp8_in",
+        "kv_before_wait",
+        "lm_head_pinned_tactic",
+        "markov",
+        "markov_lowlat",
+        "markov_shard_logits",
+        "markov_tail",
+        "moe",
+        "moe_balanced",
+        "prologue_fork",
+        "req_pos_once",
+        "sched_ahead",
+        "shared_fold",
+        "shared_fold_early_release",
+        "shared_fold_quant",
+        "shared_ll",
+        "swapab_h8",
+        "target_lm_head",
+        "target_lm_head_mxfp8",
+        "target_lm_head_xload",
+        "two_shot",
+        "wo_a_g1",
+        "wo_b_publish_split",
+    }
+)
+GB300_ONLY = frozenset({"sm103"})
+# The kernel directories that serve each listed slot (an unlisted slot: GB300_ONLY)
+SLOT_ARCHES = {
+    **{slot: frozenset({"sm103", "sm107"}) for slot in SM107_TOO_SLOTS},
+    **{slot: frozenset({"sm107"}) for slot in SM107_ONLY_SLOTS},
+}
+
+
+def slot_arches(slot: str) -> frozenset:
+    """The kernel directories whose kernels serve slot ``slot`` (SLOT_ARCHES; a slot not
+    listed there serves GB300's sm103 alone)."""
+    return SLOT_ARCHES.get(slot, GB300_ONLY)
+
+
+def _arch_only(slot: str) -> str:
+    """``slot_arches`` as the refusals name it ("sm107", or "sm103/sm107")."""
+    return "/".join(sorted(slot_arches(slot)))
+
+
+_ARCH_DECLINED: set = set()
 # The SGLang KV layout slot attn_core_lean reads; a default start takes the slot only on it
 CORE_LEAN_KV_LAYOUT = "v41_new"
 # The slots that are not bitwise with the path they replace (a different summation order
@@ -102,6 +332,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "wo_a_g1",
         "target_lm_head",
         "target_lm_head_mxfp8",
+        "target_lm_head_ll",
         "draft_lm_head_bf16",
         "draft_lm_head_mxfp8",
         "attn_q_cluster",
@@ -111,6 +342,10 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "attn_core_lean_window_split",
         "hop_final_collapse",
         "moe_balanced",
+        "engram_split_wkv",
+        "attn_qnorm_defer",
+        "attn_wo_b_wide",
+        "attn_e",
         "attn_compressor_fast",
         "engram_gate_fuse",
     }
@@ -159,7 +394,7 @@ SHIPPED_SLOTS = (
     "draft_gate",
     "draft_tail",
     "draft_post",
-    # draft_hop: at attention TP8 with MoE TP4 x EP2, where SGLang has no fused post,
+    # draft_hop: at attention TP8 (MoE TP4 x EP2 or MoE TP8), where SGLang has no fused post,
     # draft_post's posts on the plugin's Lamport all-reduce + mHC (no effect at TP4)
     "draft_hop",
     "draft_seam",
@@ -210,6 +445,7 @@ DRAFT_SLOTS = frozenset(
         "draft_stage0_table",
         "draft_stage0_first",
         "draft_shared_ll",
+        "draft_moe_front",
     }
 )
 # Slots that run only when listed (OPT_IN_SLOTS), and what the others do (draft_embed: the
@@ -287,6 +523,23 @@ DRAFT_SLOTS = frozenset(
 # (the draft logits stay sharded per rank as in muLLM; the kept values bitwise);
 # draft_final_collapse: with draft_hop, the last draft stage's MoE post also writes the
 # head's mHC collapse, so the draft forward skips its hc_combine (bitwise);
+# draft_moe_front: with draft_gate, gate_route_early and
+# gate_route_quant, the draft stages' router GEMM (gate_route_early's rebuild of SGLang's
+# tiny_mma kernel), top-k, route record and routed-input MXFP8 in one launch
+# (sm107/moe/src/router_mma.cu ROUTER_FRONT: the router CTAs post each logit's routing
+# slot, a gate CTA of the same grid polls them, takes the top-k and builds the record) in
+# place of the router GEMM and gate_route_quant's launch; the DSpark draft router (128
+# experts, top-3) at the widths the early router serves, checked bit for bit against that
+# chain at build (bitwise);
+# moe_front (as draft_moe_front): with
+# gate_route_early and gate_route_quant, the target layers' router GEMM (top-6 over 384
+# experts), top-k, route record and routed-input MXFP8 in one launch at the widths the
+# early router serves (sm107/moe/src/router_mma.cu ROUTER_FRONT + FRONT_ROW_CTAS: the
+# router CTAs post each logit's routing slot, a cluster of gate CTAs of the same grid,
+# one per row, polls them, takes the top-k and builds the record), in place of the
+# router GEMM and gate_route_quant's launch, so GEMM1 launches once the gate has the
+# top-k (router_mma.front_release); checked bit for bit against that chain on
+# each layer at build (bitwise);
 # draft_stage0_table: the first draft stage's input norm, [wq_a; wkv] GEMM, q-LoRA norm
 # and wq_b are a function of each row's token id, so one launch gathers the query rows and
 # the window K/V rows from a per-token table (draft_stage0.py; design derived from
@@ -311,6 +564,11 @@ DRAFT_SLOTS = frozenset(
 # rows' all-reduce at the first Engram layer; a later Engram layer's columns start at
 # the layer 4 before it (muLLM's late-layer schedule), off layer 1's path (engram/exchange.py;
 # bitwise: SGLang's whole WKV GEMM bit for bit);
+# engram_tail: with engram_publish, at 1-8 rows of a text-only step an Engram layer's
+# mailbox collect, SGLang's Triton gate and the attention boundary's combine + RMSNorm +
+# MXFP8 quant in one launch, hop B's programmatic dependent that polls the mailbox before
+# its PDL wait (engram/tail.py; bitwise: the Triton kernels' reduction orders, which build
+# checks per width against SGLang's gate and combine);
 # engram_wkv_ll: with the Engram prefetch, each Engram layer's WKV quarter runs on
 # FlashInfer's low-latency MXFP8 GEMM (pinned split_k=1, cta_k=256 tactic) fed by the
 # 8-CTA PDL row-tile quantizer into a persistent per-layer buffer (engram/prefetch.py;
@@ -331,6 +589,12 @@ DRAFT_SLOTS = frozenset(
 # target_lm_head_xload: with target_lm_head_mxfp8, the stream's build that brings the rows
 # of x in as 16-byte loads all issued before their shared stores, so the first MMAs wait one
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
+# attn_qnorm_defer (QNORM_DEFER): with attn_qkv_a, at 1-8
+# rows in the target's layers without an indexer, where wqkv_a's tactic splits K 4 or 8
+# (sm107/attention/qnorm_defer.py, ahead of attn_q_cluster / attn_q_norm_gemm), wqkv_a's
+# epilogue writes MXFP8(q gamma) and the rows' sums of squares and wq_b's scales its rows
+# by the inverse RMS: no norm launch; a numerics change (the RMS scale moves past the
+# quantization; wqkv_a's output stays bitwise)
 OPT_IN_SLOTS = (
     "hop_b_cap16",
     "lm_head_pinned_tactic",
@@ -367,25 +631,101 @@ def kv_layout() -> str:
     return envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
 
 
-def default_takes(slot: str, local_heads: int) -> bool:
+def arch_takes(slot: str) -> bool:
+    """Whether this GPU's kernel directory serves slot ``slot`` (``slot_arches``):
+    declined elsewhere, logged once (a listed one has already failed the start in
+    slot_reasons)."""
+    if arch.directory() in slot_arches(slot):
+        return True
+    if slot not in _ARCH_DECLINED:
+        import logging
+
+        _ARCH_DECLINED.add(slot)
+        logging.getLogger(__name__).info(
+            "NVIDIA megakernel: slot %s declined: the %s kernel directory alone serves "
+            "it, this GPU's kernel directory is %s",
+            slot,
+            _arch_only(slot),
+            arch.directory(),
+        )
+    return False
+
+
+def takes(slot: str) -> bool:
+    """Whether requested slot ``slot`` runs on this GPU (``SLOTS`` and ``arch_takes``),
+    for the slots no head count gates."""
+    return slot in SLOTS and arch_takes(slot)
+
+
+def requested_unbuilt_error(missing: list, reasons: str) -> str:
+    """The start's refusal for requested slots that built at no width: one whose code is
+    in the sm107 directory alone says so off Rubin (not a failed build); the rest keep
+    the builds' ``reasons``."""
+    off = [s for s in missing if not arch_takes(s)]
+    failed = [s for s in missing if s not in off]
+    why = [
+        f"slot {s} is {_arch_only(s)}-only; this GPU is {arch.directory()} (a "
+        f"listed slot must build: leave it out of {SLOTS_ENV} here)"
+        for s in off
+    ]
+    if failed:
+        why.append(f"requested slots {failed} built at no width ({reasons})")
+    return "NVIDIA megakernel: " + "; ".join(why)
+
+
+def default_takes(slot: str, local_heads: int | None) -> bool:
     """Whether slot ``slot`` of ``SLOTS`` runs on a layer with ``local_heads`` attention
-    heads: listed, always; on a default start a TP8_DEFAULT_SLOTS slot only at attention
-    TP8, and attn_core_lean only on SGLang's CORE_LEAN_KV_LAYOUT (it builds nothing a
-    step could take on another layout)."""
+    heads: never on a GPU it does not serve (slot_arches); listed, always; on a default
+    start a TP8_DEFAULT_SLOTS or RUBIN_ATTN_TP8_SLOTS slot at attention TP8 only,
+    engram_tail only with engram_split_wkv (the publish it reads builds on Rubin only on
+    the split WKV quarters, which are not SGLang's GEMM bit for bit there), a
+    SM107_DEFAULT_OFF_SLOTS slot not on Rubin, and attn_core_lean only on SGLang's
+    CORE_LEAN_KV_LAYOUT (it builds nothing a step could take on another layout)."""
     if slot not in SLOTS:
         return False
-    if not default_start():
-        return True
-    if slot in TP8_DEFAULT_SLOTS and local_heads != TP8_LOCAL_HEADS:
+    if default_start() and not _default_start_takes(slot, local_heads):
+        return False
+    # last, so the decline is logged only where the start would otherwise take it
+    return arch_takes(slot)
+
+
+def _default_start_takes(slot: str, local_heads: int | None) -> bool:
+    if (
+        slot in TP8_DEFAULT_SLOTS | RUBIN_ATTN_TP8_SLOTS
+        and local_heads != TP8_LOCAL_HEADS
+    ):
+        return False
+    if slot == "engram_tail" and not (
+        "engram_split_wkv" in SLOTS
+        and _default_start_takes("engram_split_wkv", local_heads)
+    ):
+        return False
+    if slot in SM107_DEFAULT_OFF_SLOTS and arch.directory() == "sm107":
         return False
     if slot == "attn_core_lean" and kv_layout() != CORE_LEAN_KV_LAYOUT:
         return False
     return True
 
 
-def slots_here(local_heads: int) -> frozenset:
-    """``SLOTS`` less those a default start leaves off at ``local_heads`` heads."""
+def slots_here(local_heads: int | None) -> frozenset:
+    """``SLOTS`` less those a default start leaves off at ``local_heads`` heads
+    (``default_takes``)."""
     return frozenset(s for s in SLOTS if default_takes(s, local_heads))
+
+
+def decode_heads(layers) -> int | None:
+    """The local attention heads a default start keys slots on for ``layers`` (the
+    target's decoder layers, or the draft's stages): the first layer's; None without
+    one."""
+    layers = list(layers)
+    attn = getattr(layers[0], "self_attn", None) if layers else None
+    return getattr(attn, "n_local_heads", None)
+
+
+def target_layers(model) -> list:
+    """The target's decoder layers this rank holds."""
+    m = model.model
+    return [m.layers[i] for i in range(m.start_layer, m.end_layer)]
 
 
 def row_tile_layers(attention: dict, slots: frozenset) -> frozenset:
@@ -400,12 +740,47 @@ def row_tile_layers(attention: dict, slots: frozenset) -> frozenset:
     )
 
 
+def _engram_built(prefetch) -> str:
+    """The summary's note on a built Engram prefetch."""
+    whole = getattr(prefetch, "whole_reason", "")
+    note = (
+        f"built on all WKV columns ({whole}), checked bit for bit"
+        if whole
+        else ("built, checked bit for bit")
+    )
+    tail = getattr(prefetch, "tail", None)
+    if tail is not None:
+        return f"{note}; tail at layers {sorted(tail.layers)}"
+    why = getattr(prefetch, "tail_reason", "")
+    if why and "engram_tail" in SLOTS:
+        return f"{note}; tail off ({why})"
+    return note
+
+
+def _engram_tail_note(prefetch) -> str:
+    """The build failure's note on a requested Engram tail that is off."""
+    if "engram_tail" not in SLOTS or getattr(prefetch, "tail", None) is not None:
+        return ""
+    why = getattr(prefetch, "tail_reason", "") or "no Engram prefetch"
+    return f"; Engram tail: {why}"
+
+
 def slot_reasons() -> list[str]:
     """Why the requested slots cannot be served ([] when they can)."""
     known = (*SHIPPED_SLOTS, *OPT_IN_SLOTS, *OPT_IN_COVERAGE)
     reasons = [
         f"{SLOTS_ENV}: unknown slot {name!r} (known: {', '.join(known)})"
         for name in sorted(SLOTS - set(known))
+    ]
+    # a listed slot must build: one whose code is in another kernel
+    # directory alone fails the start (a default start declines it instead, in
+    # arch_takes)
+    here = arch.directory()
+    reasons += [
+        f"{SLOTS_ENV}: slot {slot} is {_arch_only(slot)}-only; this GPU is {here}"
+        for slot in sorted(SLOTS & {*SHIPPED_SLOTS, *OPT_IN_SLOTS})
+        if not default_start()
+        if here not in slot_arches(slot)
     ]
     for slot, needs in (
         ("gate", "moe"),
@@ -422,6 +797,8 @@ def slot_reasons() -> list[str]:
         ("router_2stage_quant", "gate_route_quant"),
         ("hop_a_batch2", "hop_a"),
         ("attn_qkv_a", "attn"),
+        ("attn_wo_b_wide", "attn"),
+        ("attn_e", "attn"),
         ("attn_indexer", "attn"),
         ("attn_indexer_narrow", "attn_indexer"),
         ("attn_indexer_fused", "attn_indexer"),
@@ -430,6 +807,7 @@ def slot_reasons() -> list[str]:
         ("hop_b", "hop_a"),
         ("early_trigger", "hop_a"),
         ("hop_b_start_trigger", "hop_b"),
+        ("hop_a_start_trigger", "hop_a"),
         ("hop_b_wide", "hop_b"),
         ("hop_b_wide", "attn_qkv_a"),
         ("hop_b_cap16", "hop_b_wide"),
@@ -448,6 +826,9 @@ def slot_reasons() -> list[str]:
         ("draft_stage0_first", "draft_stage0_table"),
         ("draft_shared_ll", "draft_moe"),
         ("draft_shared_ll", "shared_ll"),
+        ("draft_moe_front", "draft_gate"),
+        ("draft_moe_front", "gate_route_early"),
+        ("draft_moe_front", "gate_route_quant"),
         ("kv_before_wait", "attn"),
         ("draft_moe", "draft"),
         ("draft_gate", "draft_moe"),
@@ -473,6 +854,7 @@ def slot_reasons() -> list[str]:
         ("attn_index_weights_bf16", "attn_indexer"),
         ("attn_cluster_merge", "attn"),
         ("attn_q_cluster", "attn"),
+        ("attn_qnorm_defer", "attn_qkv_a"),
         ("attn_wo_a_fp8", "attn"),
         ("attn_compressor_priority", "attn"),
         ("attn_compressor_fast", "attn"),
@@ -482,13 +864,22 @@ def slot_reasons() -> list[str]:
         ("attn_core_lean_window_split", "attn_core_lean"),
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
+        ("engram_tail", "engram"),
+        ("engram_tail", "engram_publish"),
+        ("engram_split_wkv", "engram"),
         ("engram_wkv_ll", "engram"),
         ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
+        ("moe_persistent", "moe"),
+        ("moe_seam", "moe_persistent"),
+        ("moe_seam", "hop_b"),
+        ("moe_front", "gate_route_early"),
+        ("moe_front", "gate_route_quant"),
         ("attn_indexer_logits_q6", "attn_indexer"),
         ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
+        ("target_lm_head_ll", "target_lm_head_mxfp8"),
     ):
         if slot in SLOTS and needs not in SLOTS:
             reasons.append(f"{SLOTS_ENV}: slot {slot!r} needs slot {needs!r}")
@@ -524,6 +915,9 @@ SGLANG_READS = {
         "start_layer",
         "end_layer",
         "layers",
+        # decode_heads: the local heads
+        "self_attn",
+        "n_local_heads",
     ),
 }
 
@@ -590,9 +984,13 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         "engram": bound["engram"].prefetch is not None,
+        # slot engram_split_wkv: the prefetch took the column quarters within tolerance
+        "engram_split_wkv": getattr(bound["engram"].prefetch, "split_wkv", False),
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
         is not None,
+        # slot engram_tail: the one-launch tail built and checked on that exchange
+        "engram_tail": getattr(bound["engram"].prefetch, "tail", None) is not None,
         # slot engram_wkv_ll: the prefetch's WKV quarters on the low-latency MXFP8 GEMM
         "engram_wkv_ll": bool(getattr(bound["engram"].prefetch, "wkv_ll", False)),
         # slot engram_gate_fuse: fused mailbox collect + Engram gate + mHC combine-norm-MXFP8
@@ -629,6 +1027,22 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             getattr(slot.gemm, "gemm2_k128", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
+        # slot moe_persistent: a layer's pair on the persistent GEMMs
+        "moe_persistent": any(
+            getattr(slot.gemm, "persistent", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot moe_seam: a target layer's GEMM2 into the seam buffer
+        "moe_seam": any(
+            getattr(getattr(slot.gemm, "persistent", None), "gemm2_seam", None)
+            is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot moe_front: a target layer's front built and checked bit for bit
+        "moe_front": any(
+            getattr(slot.gemm, "front_router", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build
         "gemm2_pipe": any(
             getattr(slot.gemm, "gemm2_pipe", None) is not None
@@ -648,16 +1062,63 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         "target_lm_head_xload": getattr(
             getattr(bound.get("logits"), "quant_method", None), "xload", False
         ),
+        # slot target_lm_head_ll: the head built on the low-latency W8A8 GEMM
+        "target_lm_head_ll": getattr(
+            getattr(bound.get("logits"), "quant_method", None), "ll", False
+        ),
     }
 
 
 def attn_qkv_a_built(attention: dict, widths) -> bool:
     """Slot attn_qkv_a serves a width: a layer's chain runs wqkv_a on the low-latency
     GEMM, which takes 1-8 rows."""
-    from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+    mxfp8_ll = arch.kernels("mxfp8_ll")
 
     return any(w <= mxfp8_ll.MAX_ROWS for w in widths) and any(
         step.chain is not None and step.chain[0].qkv_a_ll for step in attention.values()
+    )
+
+
+def _bind_seam(bound: dict, group) -> None:
+    """Slot moe_seam: each target MoE layer's pair writes GEMM2 of the widths hop B
+    serves into the armed seam buffer (sm107/moe/persistent_pair.py); the ranks must agree
+    on the layers, else it raises on every rank."""
+    boundary = bound["boundary"]
+    hop = getattr(boundary, "hop_a", None)
+    taken, error = [], ""
+    if hop is not None and boundary.hop_b and boundary._seam is not None:
+        try:
+            for i, slot in getattr(bound["moe"], "slots", {}).items():
+                enable = getattr(slot.gemm, "enable_seam", None)
+                if enable is not None and enable(hop.hop_b_rows):
+                    taken.append(i)
+        except Exception as e:  # gathered, then raised on every rank
+            error = f"{type(e).__name__}: {e}"
+    import logging
+
+    import torch
+
+    gathered = [None] * group.world_size
+    torch.distributed.all_gather_object(
+        gathered, (error, sorted(taken)), group=group.cpu_group
+    )
+    failed = [f"rank {r}: {e}" for r, (e, _) in enumerate(gathered) if e]
+    if failed or any(t != sorted(taken) for _, t in gathered):
+        raise RuntimeError(
+            "NVIDIA megakernel: slot moe_seam: "
+            + ("; ".join(failed) or f"the ranks disagree on the layers: {gathered}")
+        )
+    slots = getattr(bound["moe"], "slots", {})
+    localized = sum(
+        bool(getattr(getattr(slots[i].gemm, "persistent", None), "localized", False))
+        for i in taken
+    )
+    logging.getLogger(__name__).info(
+        "NVIDIA megakernel: slot moe_seam: %d target MoE layers write GEMM2 of %s rows "
+        "into the seam; the wide GEMM1 localized in %d",
+        len(taken),
+        sorted(hop.hop_b_rows) if hop is not None else [],
+        localized,
     )
 
 
@@ -673,8 +1134,10 @@ def build(model, ctx):
     from sgl_nvidia_mega.deepseek_v41.runtime.executor import (
         PACKAGES,
         MegakernelDecode,
+        MegakernelDecodeAttnE,
     )
-    from sgl_nvidia_mega.deepseek_v41.sm103.attention.swapab import CLUSTER_HEADS
+
+    CLUSTER_HEADS = arch.kernel_module("attention.swapab").CLUSTER_HEADS
 
     # benchmark-only switches: refused without simulated acceptance, before any build
     bench.setup()
@@ -702,6 +1165,8 @@ def build(model, ctx):
     engram = bound["engram"]
     # the boundary's hop A (its compiled widths) and the MoE step's GEMM pair, as built
     hop = getattr(bound["boundary"], "hop_a", None)
+    if default_takes("moe_seam", decode_heads(target_layers(model))):
+        _bind_seam(bound, group)
     facts = slot_plan.Facts(
         hop_a=hop is not None,
         hop_a_reason=getattr(bound["boundary"], "hop_a_reason", ""),
@@ -716,6 +1181,7 @@ def build(model, ctx):
         w: msgspec.structs.replace(s, hop_a=s.hop_a and w in hop.rows)
         for w, s in slot_plan.plan(pctx.widths, facts).items()
     }
+    heads = model.model.layers[model.model.start_layer].self_attn.n_local_heads
     built = {
         **built_slots(slots, bound, facts),
         "two_shot": any(s.two_shot for s in slots.values()),
@@ -729,6 +1195,8 @@ def build(model, ctx):
         "hc_prenorm": bound["boundary"].prenorm,
         "hc_coeff_fused": bound["boundary"].prenorm and bool(prenorm.fused()),
         "early_trigger": "early_trigger" in SLOTS and facts.hop_a,
+        "hop_a_start_trigger": facts.hop_a
+        and default_takes("hop_a_start_trigger", heads),
         "hop_a_batch2": any(
             s.hop_a and w > slot_plan.HOP_A_BATCH1_ROWS for w, s in slots.items()
         ),
@@ -741,7 +1209,8 @@ def build(model, ctx):
         # hop B on hop A's widths only
         "hop_b_cap16": bound["boundary"].hop_b
         and all(w in hop.rows for w in hop.hop_b_rows),
-        "hop_b_quad_trigger": bound["boundary"].hop_b,
+        "hop_b_quad_trigger": bound["boundary"].hop_b
+        and default_takes("hop_b_quad_trigger", heads),
         "hop_mbar": facts.hop_a,
         "hop_final_collapse": bound["boundary"].final_collapse,
         # step-head work that needs no build: on when requested
@@ -771,6 +1240,8 @@ def build(model, ctx):
             and a.chain[0].indexer.fused
             for a in bound["attention"].values()
         ),
+        # attnE on swap-AB's ratio-1/2 layers at 16 local heads (attention TP4)
+        "attn_e": any(a.attnE for a in bound["attention"].values()),
         # the in-cluster merge takes swap-AB on 8 local heads only (attention TP8)
         "attn_cluster_merge": any(
             getattr(a, "cluster_merge", False) and a.attn.n_local_heads in CLUSTER_HEADS
@@ -797,13 +1268,19 @@ def build(model, ctx):
             for a in bound["attention"].values()
         ),
         "attn_core_lean_window_split": (
-            "attn_core_lean_window_split" in SLOTS
+            takes("attn_core_lean_window_split")
             and any(a.core_lean for a in bound["attention"].values())
         ),
         "attn_index_q_first": any(
             a.chain is not None
             and a.chain[0].indexer is not None
             and a.chain[0].index_q_first
+            for a in bound["attention"].values()
+        ),
+        # QNORM_DEFER: a chain whose wqkv_a epilogue takes the q norm, 1-8 rows
+        "attn_qnorm_defer": any(w <= 8 for w in pctx.widths)
+        and any(
+            a.chain is not None and a.chain[1].qnorm_defer
             for a in bound["attention"].values()
         ),
         # a compressor layer's chain runs its compressor on the high-priority stream
@@ -851,22 +1328,24 @@ def build(model, ctx):
         moot.add("attn_cluster_merge")
     # a default start leaves off the default-on slots with nothing to serve here (for
     # example hc_coeff_fused where the prenorm cannot run, as in batch-invariant mode)
-    declined = (
-        sorted(s for s in DEFAULT_ON_SLOTS if s in built and not built[s])
-        if default_start()
-        else []
+    declined = sorted(
+        s for s in DEFAULT_ON_SLOTS if s in built and not built[s] and default_start()
     )
     moot.update(declined)
     # every package's build agrees across ranks, so this raises on every rank alike
     missing = sorted(name for name in (SLOTS & built.keys()) - moot if not built[name])
     if missing:
         raise RuntimeError(
-            f"NVIDIA megakernel: requested slots {missing} built at no width "
-            f"(hop A: {facts.hop_a_reason or 'built'}; MoE: "
-            f"{getattr(bound['moe'], 'reason', '') or 'built'}; shared_ll: "
-            f"{getattr(bound['moe'], 'shared_reason', '') or 'built'}; early router: "
-            f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; embedding: "
-            f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'})"
+            requested_unbuilt_error(
+                missing,
+                f"hop A: {facts.hop_a_reason or 'built'}; MoE: "
+                f"{getattr(bound['moe'], 'reason', '') or 'built'}; shared_ll: "
+                f"{getattr(bound['moe'], 'shared_reason', '') or 'built'}; early router: "
+                f"{getattr(bound['moe'], 'router_reason', '') or 'built'}; moe_front: "
+                f"{getattr(bound['moe'], 'front_reason', '') or 'built'}; embedding: "
+                f"{embed_reason or 'built'}; Engram prefetch: {engram.reason or 'built'}"
+                f"{_engram_tail_note(engram.prefetch)}",
+            )
         )
     # the requested slots that serve: a slot built but not requested (hop_mbar,
     # hop_b_quad_trigger follow from hop A / hop B) does not run, so it is not listed
@@ -877,7 +1356,7 @@ def build(model, ctx):
         + f"hop A at {[w for w, x in slots.items() if x.hop_a]} rows, fast gate at "
         f"{[w for w, x in slots.items() if x.fast_gate]} rows, Engram prefetch at "
         f"{[w for w, x in slots.items() if x.engram_prefetch]} rows "
-        f"({engram.reason or 'built, checked bit for bit'}); boundary: "
+        f"({engram.reason or _engram_built(engram.prefetch)}); boundary: "
         f"{bound['boundary'].summary()}; weight copies "
         + str(
             {
@@ -887,6 +1366,8 @@ def build(model, ctx):
         )
         + bench.fixed_summary()
     )
-    return MegakernelDecode(
+    # slot attn_e keeps its shadow beside SGLang's KV pool (MegakernelDecodeAttnE)
+    cls = MegakernelDecodeAttnE if built["attn_e"] else MegakernelDecode
+    return cls(
         model, slots, bound, widths=pctx.widths, summary=summary, binding=ctx.binding
     )

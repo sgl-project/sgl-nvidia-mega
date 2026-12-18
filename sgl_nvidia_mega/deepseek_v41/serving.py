@@ -3,19 +3,20 @@
 """The KV layout the DeepSeek-V4.1 megakernel picks for one-request serving.
 
 Slot attn_core_lean reads SGLang's ``v41_new`` KV layout, which suits one request at
-attention TP8 + MoE TP4 x EP2 and nothing else: under it swap-AB declines, so verify steps
-past 8 rows (more than one request) and TP4 run SGLang's slower attention.
+attention TP8 (MoE TP4 x EP2 or MoE TP8) and nothing else: under it swap-AB declines, so
+verify steps past 8 rows (more than one request) and TP4 run SGLang's slower attention.
 
-So, on a server with ``--enable-nvidia-megakernel`` serving DeepSeek-V4.1 at ``--tp 8
---ep-size 2`` with ``--max-running-requests 1`` and no PD disaggregation, this module's
+So, on a server with ``--enable-nvidia-megakernel`` serving DeepSeek-V4.1 at ``--tp 8``
+(``--ep-size`` 1 or 2) with ``--max-running-requests 1`` and no PD disaggregation, this module's
 resolution step sets ``SGLANG_DSV4_KV_LAYOUT=v41_new`` when the user left it unset and
 slot attn_core_lean is requested, ahead of SGLang's megakernel admission
 (``handle_nvidia_megakernel``), and logs it.
 
 Slot moe_balanced needs every expert-parallel rank to hold all routed experts
 (``--ep-num-redundant-experts`` equal to the routed count). That costs weight memory and
-KV pool, so the user chooses it; on the same configuration without the flag this step
-only logs that moe_balanced is idle and the flag that turns it on.
+KV pool, so the user chooses it; at EP2 without the flag this step only logs that
+moe_balanced is idle and the flag that turns it on (at EP1 every rank already holds every
+routed expert's slice: nothing to balance).
 """
 
 from __future__ import annotations
@@ -47,8 +48,9 @@ SGLANG_READS = {
 
 # SGLang's resolution step this one runs ahead of
 STEP = "handle_nvidia_megakernel"
-# the (tp_size, ep_size) and request count the settings suit
-TOPOLOGY = (8, 2)
+# the (tp_size, ep_size) layouts and request count the settings suit (attention TP8;
+# MoE TP4 x EP2 or MoE TP8)
+TOPOLOGIES = frozenset({(8, 1), (8, 2)})
 REQUESTS = 1
 # the weights every GPU gains holding all routed experts (DeepSeek-V4.1-Flash, measured)
 REDUNDANT_GB = 47
@@ -76,9 +78,10 @@ def _step(server_args, previous) -> None:
 
 
 def one_request_tp8(cfg) -> bool:
-    """The server serves one request at a time at attention TP8 + MoE TP4 x EP2."""
+    """The server serves one request at a time at attention TP8 (MoE TP4 x EP2 or MoE
+    TP8)."""
     return (
-        (cfg.tp_size, cfg.ep_size or 1) == TOPOLOGY
+        (cfg.tp_size, cfg.ep_size or 1) in TOPOLOGIES
         and cfg.max_running_requests == REQUESTS
         and (cfg.disaggregation_mode or "null") == "null"
     )
@@ -106,9 +109,7 @@ def choose(server_args) -> list[str]:
         return []
     chosen = _layout()
     for what in chosen:
-        logger.info(
-            "NVIDIA megakernel: one request at attention TP8 + MoE TP4 x EP2: %s", what
-        )
+        logger.info("NVIDIA megakernel: one request at attention TP8: %s", what)
     _redundant_note(cfg, hf_config)
     return chosen
 
@@ -132,6 +133,7 @@ def _redundant_note(cfg, hf_config) -> None:
 
     if (
         "moe_balanced" not in runtime.SLOTS
+        or (cfg.ep_size or 1) != 2
         or cfg.ep_num_redundant_experts
         or cfg.enable_eplb
         or cfg.init_expert_location != "trivial"

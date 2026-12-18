@@ -29,10 +29,11 @@ from typing import Optional
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
-    fused_compress_index_k,
-    fused_index_k,
-)
+from sgl_nvidia_mega.deepseek_v41 import arch
+
+# sm103's kernels (the slot's SLOT_ARCHES; no sm107 build)
+fused_compress_index_k = arch.kernels("attention.fused_compress_index_k")
+fused_index_k = arch.kernels("attention.fused_index_k")
 
 logger = logging.getLogger(__name__)
 

@@ -11,13 +11,18 @@ Sinkhorn kernel sums the 16 partials. Both kernels stay on the stats stream SGLa
 forks for them; the coefficients differ from SGLang's by the TF32 rounding of the
 weight, within ``spec.NUMERICS`` (``hc_prenorm``).
 
-With slot ``hc_coeff_fused`` one kernel (``sm103/hc_coeff.py``) does both, bit for bit
-the pair: its build checks that on the model's own weights.
+With slot ``hc_coeff_fused`` the architecture's kernel (``hc_coeff.py``) does both, bit
+for bit the pair: its build checks that on the model's own weights at every width it
+serves. ``sm103`` serves 1-8 rows in one launch; ``sm107`` also has a split form (the
+slices' launch, then a one-warp CTA per row for the reduce + Sinkhorn) and serves every
+width the prenorm takes.
 """
 
 from __future__ import annotations
 
 import torch
+
+from sgl_nvidia_mega.deepseek_v41 import arch
 
 # The SGLang names this module reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
@@ -51,9 +56,10 @@ SGLANG_READS = {
 SLICES = 16
 # The widest step it takes; past it SGLang's path
 MAX_ROWS = 48
-# Slot hc_coeff_fused: (K, hc, Sinkhorn iterations, eps, rms_eps) -> its one-launch
-# kernel, which serves up to FUSED_ROWS rows (past them its Sinkhorn tail, a row per
-# warp of one CTA, is slower than the pair's CTA per row)
+# Slot hc_coeff_fused: (K, hc, Sinkhorn iterations, eps, rms_eps) -> its kernel, which
+# serves up to the architecture module's SERVED_ROWS rows, else FUSED_ROWS (past them
+# the one-launch form's Sinkhorn tail, a row per warp of one CTA, is slower than the
+# pair's CTA per row)
 _FUSED: dict = {}
 FUSED_ROWS = 8
 
@@ -105,11 +111,12 @@ def mix_stats(hc, x: torch.Tensor, stats_stream=None):
 
 
 def build_fused(subs, device, group) -> str:
-    """Slot hc_coeff_fused: compile the one-launch kernel for every mHC config among
-    ``subs`` (HcSubLayers) and check it against the pair, bit for bit, at every row
-    count on each sublayer's weights. "" when served, else why not (alike on every
+    """Slot hc_coeff_fused: compile the architecture's kernel for every mHC config
+    among ``subs`` (HcSubLayers) and check it against the pair, bit for bit, at every
+    row count it serves on each sublayer's weights. "" when served, else why not (alike on every
     rank: each rank's verdict is gathered)."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.hc_coeff import HcCoeff
+    module = arch.kernel_module("hc_coeff")
+    served = min(getattr(module, "SERVED_ROWS", FUSED_ROWS), MAX_ROWS)
 
     kernels, error = {}, ""
     try:
@@ -118,17 +125,17 @@ def build_fused(subs, device, group) -> str:
             cfg, k = hc.cfg, hc.fn.shape[1]
             key = _key(cfg, k)
             if key not in kernels:
-                kernels[key] = HcCoeff(
+                kernels[key] = module.HcCoeff(
                     hc=cfg.mult,
                     k=k,
                     slices=SLICES,
                     iters=cfg.sinkhorn_iters,
                     eps=cfg.eps,
                     rms_eps=cfg.rms_eps,
-                    max_rows=FUSED_ROWS,
+                    max_rows=served,
                     device=device,
                 )
-            for rows in range(1, FUSED_ROWS + 1):
+            for rows in range(1, served + 1):
                 x = torch.randn((rows, k), device=device, generator=gen).bfloat16()
                 want = _pair(hc, x)
                 got = kernels[key](x, hc.fn, *_scale_base(hc))
@@ -150,7 +157,7 @@ def build_fused(subs, device, group) -> str:
 
 
 def fused() -> dict:
-    """The one-launch kernels built (slot hc_coeff_fused), by mHC config."""
+    """The kernels built (slot hc_coeff_fused), by mHC config."""
     return dict(_FUSED)
 
 
@@ -164,7 +171,7 @@ def _scale_base(hc):
 
 def _coefficients(hc, x_flat: torch.Tensor):
     fused = _FUSED.get(_key(hc.cfg, x_flat.shape[1]))
-    if fused is not None and x_flat.shape[0] <= FUSED_ROWS:
+    if fused is not None and x_flat.shape[0] <= fused.max_rows:
         return fused(x_flat, hc.fn, *_scale_base(hc))
     return _pair(hc, x_flat)
 

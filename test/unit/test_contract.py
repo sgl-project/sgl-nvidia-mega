@@ -210,6 +210,7 @@ PINNED_TOLERATED = {
         "KdaStepView.track_decode_state",
         "KvPoolView.set_swa_key_buffer_radix_fused_norm_rope",
         "KvPoolView.pool",
+        "Dsv4PoolView.translate_full_to_swa",
         "sglang.kernels.ops",
         "the replaced model's modules, weights and quant methods",
     ),
@@ -232,6 +233,10 @@ PINNED_TOLERATED = {
         "KvPoolView.get_index_k_with_scale_buffer",
     ),
 }
+# What SGLang's KV side-row view (sglang#58130: the DeepSeek-V4 pool view slot
+# attn_e allocates its rows beside) adds to the tolerated lists; an SGLang without it
+# pins the rest
+KV_SIDE_TOLERATED = ("Dsv4PoolView.translate_full_to_swa",)
 # What SGLang's megakernel DSA binding view adds to binding.py (the DSA view and the
 # MLA pool members): an SGLang without it skips these reads and pins
 DSA_VIEW_PINS = ("TOLERATED_DSA_CALLABLES", "TOLERATED_DSA_WRITES")
@@ -327,11 +332,19 @@ def _binding_tuple(name: str) -> tuple:
     raise AssertionError(f"{BINDING} defines no {name}")
 
 
+def _has_kv_side_view() -> bool:
+    return "Dsv4PoolView" in _provided(_files(BINDING)[0])
+
+
 @pytest.mark.parametrize("name", sorted(PINNED_TOLERATED))
 def test_the_binding_tolerates_exactly_the_pinned_sglang_code(name):
     if name in DSA_VIEW_PINS and not _has_dsa_view():
         pytest.skip(NO_DSA_VIEW)
-    assert _binding_tuple(name) == PINNED_TOLERATED[name]
+    pinned = PINNED_TOLERATED[name]
+    if not _has_kv_side_view():
+        # an SGLang before the KV side-row view tolerates the rest exactly
+        pinned = tuple(n for n in pinned if n not in KV_SIDE_TOLERATED)
+    assert _binding_tuple(name) == pinned
 
 
 def _binding_functions() -> frozenset:
@@ -353,7 +366,9 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         name.split(".", 1)[1]
         for key in ("TOLERATED_CALLABLES", "TOLERATED_DSA_CALLABLES")
         for name in PINNED_TOLERATED[key]
-        if name.startswith(("ForwardView.", "KdaStepView.", "KvPoolView.", "DsaView."))
+        if name.startswith(
+            ("ForwardView.", "KdaStepView.", "KvPoolView.", "DsaView.", "Dsv4PoolView.")
+        )
     }
     data = {
         "ForwardView",
@@ -416,6 +431,19 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "hybrid",
         "indexer",
         "caches",
+        # the DeepSeek-V4 pool view a build keeping KV side rows allocates from
+        "dsv4",
+        "Dsv4PoolView",
+        "kv_layout",
+        "paged_swa",
+        "sliding_window",
+        "swa_page_size",
+        "swa_buffers",
+        "compressed_page_size",
+        "compressed_buffers",
+        "layer_source",
+        "compress_ratios",
+        "side_bytes_charged",
     }
     # Startup agreement is a host preparation API, not a borrowed runtime-view
     # callable to replace with data. Keep its exact signature covered separately.

@@ -13,7 +13,10 @@ scale and the output fields stay SGLang's. With slot target_lm_head_mxfp8 the 1-
 stream an MXFP8 copy of the shard instead (sm103/lm_head_mxfp8.py; the verifier's logits
 at lower precision, a numerics change), shared with the draft's head; more rows keep
 SGLang's matmul on the BF16 weight. Slot target_lm_head_xload builds that stream with x
-brought in as 16-byte loads issued together (bitwise)."""
+brought in as 16-byte loads issued together (bitwise). Slot target_lm_head_ll runs the
+1-8 rows on FlashInfer's low-latency MXFP8 GEMM instead (W8A8, the
+rows quantized too) and ``head`` writes its input in one launch, SGLang's combine +
+RMSNorm + MXFP8 quant (hc_combine_norm_mxfp8), a numerics change."""
 
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ import logging
 
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.sampler import (
     LM_HEAD_BACKEND,
     low_m_lm_head_supported,
@@ -48,6 +52,12 @@ SGLANG_READS = {
         "_UNQUANTIZED_LM_HEAD_METHODS",
     ),
     "srt/distributed/parallel_state.py": ("world_size", "cpu_group"),
+    "kernels/ops/layernorm/hc_combine_norm.py": ("hc_combine_norm_mxfp8",),
+    "srt/layers/layernorm.py": (
+        "variance_epsilon",
+        "cast_x_before_out_mul",
+        "variance_size_override",
+    ),
 }
 # GB300 TP4 shard, SGLang's matmul vs the low-M kernel: 55.4 vs 47.5 us at 6 rows, but
 # 51.4 vs 50.8 us at 12 (cuBLAS is fast there), so batch 2 up keeps SGLang's bitwise
@@ -55,6 +65,9 @@ TARGET_MAX_ROWS = 8
 # MXFP8 halves LM-head weight bytes (331 -> 165 MB at TP4), beating BF16 cuBLAS by
 # 40-65% across bs 2-8 (12-48 rows) on GB300 while reusing the same Mxfp8Weight copy.
 TARGET_MXFP8_WIDE_MAX_ROWS = 48
+# The kernel directories whose lm_head_mxfp8 streams the 9-TARGET_MXFP8_WIDE_MAX_ROWS
+# rows (matmul_wide); elsewhere those rows keep SGLang's matmul
+WIDE_DIRECTORIES = frozenset({"sm103"})
 # FlashInfer's token buckets: tuned at these, the low-M kernel is at least as fast at
 # the verify rows as tuned at them
 TUNING_ROWS = (1, 2, 4, 8)
@@ -74,6 +87,7 @@ class LowMLmHeadMethod:
         pinned: bool = False,
         mxfp8=None,
         xload: bool = False,
+        ll: bool = False,
     ):
         self.weight = weight
         # the CuTe DSL kernels take operands over DLPack, which refuses grad tensors
@@ -85,11 +99,16 @@ class LowMLmHeadMethod:
         self.mxfp8 = mxfp8
         # slot target_lm_head_xload: the stream's build that loads x 16 bytes at a time
         self.xload = xload
+        # slot target_lm_head_ll: the low-latency W8A8 GEMM on the MXFP8 copy
+        self.ll = ll and mxfp8 is not None
+        # the MXFP8 copy past TARGET_MAX_ROWS rows: on WIDE_DIRECTORIES only
+        self.wide = mxfp8 is not None and arch.directory() in WIDE_DIRECTORIES
+        # (hidden, codes, scales) ``head`` wrote for the next apply, or None
+        self.stash = None
+        self._logged: set[str] = set()
 
     def low_m(self, x: torch.Tensor, bias) -> bool:
-        max_rows = (
-            TARGET_MXFP8_WIDE_MAX_ROWS if self.mxfp8 is not None else TARGET_MAX_ROWS
-        )
+        max_rows = TARGET_MXFP8_WIDE_MAX_ROWS if self.wide else TARGET_MAX_ROWS
         return (
             bias is None
             and x.dim() == 2
@@ -107,8 +126,10 @@ class LowMLmHeadMethod:
             # a replay runs no Python: the captured row counts are where it serves
             self.captured_rows.add(rows)
             logger.info("NVIDIA megakernel: target_lm_head captured at %d rows", rows)
+        if self.ll and rows <= TARGET_MAX_ROWS:
+            return self._linear_ll(x)
         if self.mxfp8 is not None:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+            lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
             if rows <= TARGET_MAX_ROWS:
                 return lm_head_mxfp8.matmul(x, self.mxfp8, xload=self.xload)
@@ -121,16 +142,42 @@ class LowMLmHeadMethod:
 
         return mm_bf16(x, self.weight_t, pdl=True, backend=LM_HEAD_BACKEND)
 
+    def _linear_ll(self, x: torch.Tensor) -> torch.Tensor:
+        """Slot target_lm_head_ll: the rows on the low-latency W8A8 GEMM, from the MXFP8
+        ``head`` wrote for these very rows, else quantized here."""
+        mxfp8_ll = arch.kernels("mxfp8_ll")
+
+        stash, self.stash = self.stash, None
+        if stash is not None and stash[0] is x:
+            q, sf = stash[1], stash[2]
+            how = "the head's fused quant"
+        else:
+            q, sf = mxfp8_ll.quantize(x)
+            how = "its own quant"
+        if how not in self._logged:
+            self._logged.add(how)
+            logger.info(
+                "NVIDIA megakernel: slot target_lm_head_ll serves %d rows from %s",
+                x.shape[0],
+                how,
+            )
+        return mxfp8_ll.linear(q, sf, self.mxfp8.codes, self.mxfp8.scales)
+
     def tune(self) -> None:
         """The same calls on every rank, before any graph is captured; the draft's head
         shares the weight, so this and the draft's tuning share FlashInfer's cache."""
+        if self.ll:
+            arch.kernels("mxfp8_ll").precompile(
+                self.mxfp8.codes, list(range(1, TARGET_MAX_ROWS + 1))
+            )
         if self.mxfp8 is not None:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+            lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
             lm_head_mxfp8.precompile(
                 *self.mxfp8.shape, self.weight.device, xload=self.xload
             )
-            lm_head_mxfp8.precompile_wide(self.mxfp8)
+            if self.wide:
+                lm_head_mxfp8.precompile_wide(self.mxfp8)
             return
         if self.pinned:
             return
@@ -147,10 +194,12 @@ class TargetLmHead:
     """What the logits processor gets for the LM head: SGLang's module, with the
     low-M quant method."""
 
-    def __init__(self, lm_head, *, pinned: bool = False, mxfp8=None, xload=False):
+    def __init__(
+        self, lm_head, *, pinned: bool = False, mxfp8=None, xload=False, ll=False
+    ):
         self.lm_head, self.weight = lm_head, lm_head.weight
         self.quant_method = LowMLmHeadMethod(
-            lm_head.weight, pinned=pinned, mxfp8=mxfp8, xload=xload
+            lm_head.weight, pinned=pinned, mxfp8=mxfp8, xload=xload, ll=ll
         )
 
     def __getattr__(self, name):
@@ -163,7 +212,7 @@ def _capturing() -> bool:
 
 def mxfp8_copy(weight):
     """The shard's MXFP8 copy, one per weight (the draft's head shares it)."""
-    from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+    lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
     copy = lm_head_mxfp8.shared(weight)
     logger.info(
@@ -192,7 +241,7 @@ def target_lm_head_reason(lm, *, mxfp8: bool = False) -> str:
     if proc.rl_on_policy_target is not None:
         return "SGLang's on-policy target branch"
     if mxfp8:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+        lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
         return lm_head_mxfp8.unsupported_reason(weight)
     if not low_m_lm_head_supported():
@@ -202,7 +251,7 @@ def target_lm_head_reason(lm, *, mxfp8: bool = False) -> str:
 
 def build(model, ctx, group):
     """Slot target_lm_head's stand-in (tuned), or None; ``st.bound["logits"]``."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, default_takes
 
     if "target_lm_head" not in SLOTS:
         return None
@@ -213,7 +262,7 @@ def build(model, ctx, group):
         return None
     copy = mxfp8_copy(model.lm_head.weight) if mxfp8 else None
     if copy is not None:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+        lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
         reason = lm_head_mxfp8.scale_reason(copy)
         if not _all_ranks_true(group, not reason):
@@ -227,6 +276,11 @@ def build(model, ctx, group):
         pinned="lm_head_pinned_tactic" in SLOTS,
         mxfp8=copy,
         xload="target_lm_head_xload" in SLOTS,
+        # on Rubin, for an LM-head shard whose low-latency tactics are pinned
+        ll=copy is not None
+        and default_takes("target_lm_head_ll", _local_heads(model))
+        and arch.kernels("mxfp8_ll").supported()
+        and arch.kernels("mxfp8_ll").lm_head_tuned(*copy.shape),
     )
     head.quant_method.tune()
     error = check_against_sglang(model, head)
@@ -239,14 +293,21 @@ def build(model, ctx, group):
     return head
 
 
+def _local_heads(model) -> int:
+    m = model.model
+    return m.layers[m.start_layer].self_attn.n_local_heads
+
+
 def check_against_sglang(model, head) -> str:
     """The stand-in's logits against SGLang's head through SGLang's own
     ``_compute_lm_head`` on seeded random rows at every served row count ("" when
     within spec.NUMERICS); the logit scale, TP gather and buffers follow either."""
     from sgl_nvidia_mega.deepseek_v41.spec import NUMERICS
 
-    mxfp8 = head.quant_method.mxfp8 is not None
+    method = head.quant_method
+    mxfp8 = method.mxfp8 is not None
     key = "target_lm_head_mxfp8" if mxfp8 else "target_lm_head"
+    key = "target_lm_head_ll" if method.ll else key
     tol = NUMERICS.tolerances[f"{key}.logits.rel"]
     proc, w = model.logits_processor, head.weight
     gen = torch.Generator(device=w.device).manual_seed(0)
@@ -282,12 +343,42 @@ def _all_ranks_true(group, value: bool) -> bool:
     return bool(flag.item())
 
 
+def fused_head_takes(method, residual, pre, norm) -> bool:
+    """Slot target_lm_head_ll: ``head`` writes the LM head's MXFP8 input in its combine +
+    norm launch (SGLang's own conditions for that kernel, at the head's 1-8 rows)."""
+    return (
+        getattr(method, "ll", False)
+        and residual.dim() == 3
+        and 1 <= residual.shape[0] <= TARGET_MAX_ROWS
+        and residual.shape[1:] == (4, 5120)
+        and residual.dtype == torch.bfloat16
+        and residual.flatten(1).stride(1) == 1
+        and pre is not None
+        and pre.shape == (residual.shape[0], 4)
+        and pre.stride(1) == 1
+        and norm.weight.dtype == torch.bfloat16
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+    )
+
+
 def head(st, residual, pre):
     """(hidden [rows, dim], pre_hc_head [rows, hc * dim]) from the final streams."""
     from sgl_nvidia_mega.deepseek_v41 import sglang_ops
 
     m = st.model
     pre_hc_head = residual.flatten(1)
+    method = getattr(
+        (getattr(st, "bound", None) or {}).get("logits"), "quant_method", None
+    )
+    if residual.is_cuda and fused_head_takes(method, residual, pre, m.norm):
+        from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm_mxfp8
+
+        hidden, q, sf = hc_combine_norm_mxfp8(
+            pre_hc_head, pre, m.norm.weight, m.norm.variance_epsilon
+        )
+        method.stash = (hidden, q, sf)
+        return hidden, pre_hc_head
     hidden = m.norm(
         sglang_ops.hc_combine(pre_hc_head.float(), pre, m.hc_mult, residual.dtype)
     )

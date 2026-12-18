@@ -15,7 +15,10 @@ from typing import Any
 
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.attention import chain, ops, prepare
+
+core_lean_kernel = arch.kernels("attention.core_lean")
 
 # The SGLang names this package reads, by file under the sglang package (``f(p)``: a
 # parameter); test/unit/test_contract.py pins them.
@@ -54,7 +57,8 @@ SGLANG_READS = {
         "attn_mqa",
         "attn_tp_size",
         "_multi_stream_bs_limit",
-        "_kernel_num_heads",
+        # sglang#53221: the running attention backend decides an unpadded query
+        "_kernel_num_heads(attn_backend)",
         "_local_attn_sink",
         "maybe_use_decode_attn_tp",
         "_FP8_WO_A_UE8M0",
@@ -103,6 +107,7 @@ SGLANG_READS = {
         "uniform_fp8",
         "set_swa_key_buffer_radix_fused_norm_rope",
     ),
+    "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/context.py": (
         "is_in_breakable_cuda_graph",
@@ -163,6 +168,7 @@ class AttentionStep:
         index_weights_bf16: bool = False,
         cluster_merge: bool = False,
         q_cluster: bool = False,
+        qnorm_defer: bool = False,
         wo_a_fp8: bool = False,
         core_lean: bool = False,
     ):
@@ -191,6 +197,15 @@ class AttentionStep:
                     index_q_first=index_q_first,
                     index_weights_bf16=index_weights_bf16,
                     q_cluster=q_cluster,
+                    # slot attn_qnorm_defer: on the chain's own wqkv_a (slot
+                    # attn_qkv_a), ahead of attn_q_cluster / attn_q_norm_gemm's
+                    # deferred norms where it engages
+                    qnorm_defer=qkv_a_ll and qnorm_defer,
+                    # QKV_NORM_STORE (bitwise) on the layers with an indexer
+                    qkv_norm_store=True,
+                    # KV_STORE_EARLY_TRIGGER (bitwise) at 6-8 rows where the q norm runs
+                    # apart
+                    kv_store=True,
                 )
                 for rope in (False, True)
             )
@@ -198,6 +213,10 @@ class AttentionStep:
         self.swapab = chain_ops and chain.swapab_applies(attn, heads8=swapab_h8)
         # slot attn_cluster_merge: swap-AB merges its tiles in the kernel where it applies
         self.cluster_merge = self.swapab and cluster_merge
+        # slot attn_e: vLLM's kernel on the build's uniform-E4M3 shadow, on the swap-AB
+        # query, at attnE's rows (attention TP4's ratio-1/2 layers, sm107)
+        self.attnE = self.swapab and chain.attnE_applies(attn)
+        self.swapab_max_rows = chain.swapab_max_rows(attn)
         # slot wo_a_g1: the fused wo_a on attention TP8's 1 local group
         self.fused_wo_a = chain_ops and chain.fused_wo_a_applies(attn, wo_a_g1)
         # slot attn_wo_a_fp8: the fused wo_a streams wo_a as E4M3 (bitwise where exact)
@@ -256,8 +275,10 @@ class AttentionStep:
     def _query_buffer(self, x, view):
         """The query buffer as ``MQALayer.forward`` lays it out: the local heads, or
         the zeroed 64-head FlashMLA pad shared through the step's metadata."""
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
         attn = self.attn
-        heads = attn._kernel_num_heads(x.shape[0])
+        heads = attn._kernel_num_heads(x.shape[0], get_attn_backend())
         if heads == attn.n_local_heads:
             return heads, None, None, slice(None)
         want = (x.shape[0], heads, attn.head_dim)
@@ -283,7 +304,17 @@ class AttentionStep:
             self.chain is not None
             and rows <= chain.NORM_QUANT_MAX_ROWS
             and self.swapab
-            and chain.swapab_takes(rows, fb, view)
+            and chain.swapab_takes(rows, fb, view, self.swapab_max_rows)
+        )
+
+    def takes_attnE(self, rows: int, fb, view) -> bool:
+        """Whether this step's attention runs attnE at ``rows`` rows (else swap-AB or
+        SGLang's attention, as without it)."""
+        return (
+            self.attnE
+            and self.chain is not None
+            and rows <= chain.NORM_QUANT_MAX_ROWS
+            and chain.attnE_takes(rows, fb, view)
         )
 
     def lean_caches(self, rows: int, fb, view):
@@ -305,7 +336,9 @@ class AttentionStep:
         rows = x.shape[0]
         use_chain = self.chain is not None and rows <= chain.NORM_QUANT_MAX_ROWS
         lean = self.lean_caches(rows, fb, view)
-        swapab = lean is None and self.takes_swapab(rows, fb, view)
+        attnE = lean is None and self.takes_attnE(rows, fb, view)
+        # attnE runs on the swap-AB query (and falls back to swap-AB on it)
+        swapab = lean is None and (attnE or self.takes_swapab(rows, fb, view))
         with attn.maybe_use_decode_attn_tp(fb):
             path = self._prepare_path(rows, fb)
             if lean is not None:
@@ -315,7 +348,7 @@ class AttentionStep:
                 early = self.kv_before_wait and path is prepare.low_ratio
                 o = chain.lean_decode(attn, lean, q, positions, self.freqs, early=early)
                 tiles = _publish_row_tiles(rows, publish)
-                return ops.wo_b(
+                return chain.wo_b(
                     attn,
                     chain.wo_a(
                         attn,
@@ -325,7 +358,7 @@ class AttentionStep:
                         tiles,
                         fused=fused,
                         fp8_weight=self.wo_a_fp8_weight,
-                        skip_rope=True,
+                        **chain.core_lean_wo_a_rope(rows, o.device),
                     ),
                     publish,
                 )
@@ -339,18 +372,26 @@ class AttentionStep:
                 # attention reads the layer's own sparse range after its wait
                 early = self.kv_before_wait and path is prepare.low_ratio
                 after_wait = early and self.index_after_wait
-                o = chain.sparse_decode(
-                    attn,
-                    view,
-                    q,
-                    positions,
-                    self.freqs,
-                    kv_before_wait=early,
-                    extra_after_wait=after_wait,
-                    cluster_merge=self.cluster_merge,
-                )
+                # QKV_NORM_STORE and the KV store launch release their dependents before
+                # they store this step's window rows: the window's newest tile is
+                # gathered after the wait
+                head_after = early and chain.stores_window_early(self.chain[1], rows)
+                o = chain.attnE_decode(attn, view, q, positions, fb) if attnE else None
+                if o is None:
+                    o = chain.sparse_decode(
+                        attn,
+                        view,
+                        q,
+                        positions,
+                        self.freqs,
+                        kv_before_wait=early,
+                        extra_after_wait=after_wait,
+                        cluster_merge=self.cluster_merge,
+                        max_rows=max(rows, chain.SWAPAB_MAX_ROWS),
+                        swa_head_after_wait=head_after,
+                    )
                 tiles = _publish_row_tiles(rows, publish)
-                return ops.wo_b(
+                return chain.wo_b(
                     attn,
                     chain.wo_a(
                         attn,
@@ -380,7 +421,7 @@ class AttentionStep:
             o = o[:, tp_slice, :]
             if use_chain:
                 tiles = _publish_row_tiles(rows, publish)
-                return ops.wo_b(
+                return chain.wo_b(
                     attn,
                     chain.wo_a(
                         attn,
@@ -399,6 +440,6 @@ class AttentionStep:
 def _publish_row_tiles(rows: int, publish) -> bool:
     """Whether wo_a writes row-tile scales: hop A's publishing wo_b reads them past 8
     rows (SGLang's wo_b, its fallback, cannot: ``ops.wo_b`` refuses them)."""
-    from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+    mxfp8_ll = arch.kernels("mxfp8_ll")
 
     return publish is not None and rows > mxfp8_ll.MAX_ROWS

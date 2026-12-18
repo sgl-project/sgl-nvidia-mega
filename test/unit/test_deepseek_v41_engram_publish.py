@@ -70,6 +70,10 @@ def test_built_only_with_the_exchange():
         and built["engram_gate_fuse"] is True
         and built["engram"] is True
     )
+    # whole: the prefetch multiplies every WKV column (no engram_split_wkv)
+    assert _built(SimpleNamespace(exchange=None, whole=True))["engram_publish"] is False
+    built = _built(SimpleNamespace(exchange=object(), whole=True))
+    assert built["engram_publish"] is True and built["engram"] is True
 
 
 def test_the_later_layers_start_their_columns_late():

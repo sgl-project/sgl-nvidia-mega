@@ -19,6 +19,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import BuildOutTokens
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
+    simulated_bonus_partials_width,
 )
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.overlap_utils import (
@@ -33,7 +34,12 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
+from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
+    RejectionNoise,
+    blockwise_rejection_before_insert,
+)
 from sgl_nvidia_mega.deepseek_v41.dspark.kernels.static_accept_tail import (
+    TailFold,
     static_accept_tail,
 )
 
@@ -75,6 +81,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         simulate_fold=False,
         fused_accept_tail=True,
         deferred_draft_kv=None,
+        vocab_size=None,
     ):
         super().__init__(
             max_bs=max_bs,
@@ -88,7 +95,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         self._fused_accept_tail = bool(fused_accept_tail) and not tp_sync.enabled(
             SpecTpSyncSite.DSPARK_ACCEPT_GRAPH
         )
-        self._accept_tail_logged = set()
+        self._accept_tail_logged: set[tuple[int, bool]] = set()
         self.deferred_draft_kv = deferred_draft_kv
         # Built at the first warmup and offered to the FutureMap, which adopts it.
         self.future_relay: Optional[FutureRelayBuffers] = None
@@ -101,6 +108,40 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         # One batch size can have several verify graphs with distinct hidden outputs.
         self.static_io: dict[tuple[int, int], StaticVerifyIO] = {}
         self.folds_engram_commit = False
+        # run_static -> the fused accept tail: the bookkeeping the tail may write
+        # (_tail_plan) and what it did write (_tail_done), for the current epilogue.
+        self._tail_plan: Optional[TailFold] = None
+        self._tail_done: Optional[TailFold] = None
+        # The host temperatures the simulated bonus temperatures were staged for
+        # (begin_sim_bonus's key), or None.
+        self._sim_temperatures_key: Optional[tuple] = None
+        # Simulated acceptance: the fused sampled accept's simulated-row bonus
+        # partials run on this stream, into these buffers, beside the rejection's
+        # kernels; built here, with the epilogue (``vocab_size``: the logits' width).
+        self._sim_parts_stream: Optional[torch.cuda.Stream] = None
+        self._sim_parts_ready: Optional[torch.cuda.Event] = None
+        self._sim_parts: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        if simulated_num_correct_drafts is not None and vocab_size is not None:
+            width = simulated_bonus_partials_width(vocab_size)
+            self._sim_parts_stream = torch.cuda.Stream(device=device)
+            self._sim_parts_ready = torch.cuda.Event()
+            self._sim_parts = (
+                torch.empty((max_bs, width), dtype=torch.float32, device=device),
+                torch.empty((max_bs, width), dtype=torch.int32, device=device),
+            )
+
+    def begin_sim_bonus(
+        self, bs: int, temperatures: Optional[torch.Tensor], key=None
+    ) -> None:
+        """SGLang's staging of the step's bonus temperatures, skipped while ``key``
+        (the requests' host temperatures, in row order) repeats: the device copy is a
+        launch between the draft and the verify, or between the verify graph and the
+        sampling-accept region's."""
+        if temperatures is not None and key is not None:
+            if key == self._sim_temperatures_key:
+                return
+        super().begin_sim_bonus(bs, temperatures)
+        self._sim_temperatures_key = None if temperatures is None else key
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
@@ -132,16 +173,38 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         bs = io.candidates.shape[0]
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
-        gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated commit lengths in accept_lens_buf.
-        committed_engram = self._commit_engram_history(
-            io.candidates,
-            io.req_pool_indices,
-            self.accept_lens_buf[:bs],
-            verify_lens,
-            gate,
+        # The relay exists before the tail is planned: the tail may scatter into it.
+        self._ensure_future_relay(io.req_pool_indices)
+        # The fused accept tail (if it serves this accept) also writes what the plan
+        # names; the separate ops below run for whatever it did not write.
+        self._tail_plan = (
+            self._plan_tail_fold(io, bs, folds, kv_projected)
+            if accept == self._accept_static_greedy
+            or getattr(accept, "func", None) == self._accept_static_sampled
+            else None
         )
-        self._scatter_future_relay(io.req_pool_indices, bs)
+        self._tail_done = None
+        try:
+            gated_commit_lens = accept(
+                io, verify_lens=verify_lens, gate=gate, gated=folds
+            )
+            done = self._tail_done
+        finally:
+            self._tail_plan = self._tail_done = None
+        # Both accept branches leave the ungated commit lengths in accept_lens_buf.
+        if done is not None and done.history is not None:
+            committed_engram = True
+        else:
+            committed_engram = self._commit_engram_history(
+                io.candidates,
+                io.req_pool_indices,
+                self.accept_lens_buf[:bs],
+                verify_lens,
+                gate,
+            )
+        # the tail scattered into the relay itself where it served the accept
+        if not (done is not None and done.relay):
+            self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
             return committed_engram
         if self._draft_folds_static_commit:
@@ -154,18 +217,28 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
                     valid=gated_commit_lens > 0,
                 )
         cache_loc = io.out_cache_loc
+        deferred_draft_kv = self.deferred_draft_kv
+        staged_in_tail = done is not None and done.stage
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if self.commit_ctx.kv_injector.swa_ring_size is not None and not (
+            staged_in_tail and deferred_draft_kv is not None
+        ):
             state_slot = (
                 io.req_pool_indices.view(-1, 1)
                 .expand(bs, self.stride)
                 .reshape(-1)
                 .contiguous()
             )
-        deferred_draft_kv = self.deferred_draft_kv
         if deferred_draft_kv is not None and (
             kv_projected or deferred_draft_kv.join_projection()
         ):
+            if staged_in_tail:
+                # The tail wrote the staging; the projection join above still orders
+                # the graph's end after the forked projection.
+                deferred_draft_kv.note_staged_in_tail(
+                    with_state_slot=done.stage_slot is not None
+                )
+                return committed_engram
             deferred_draft_kv.stage(
                 cache_loc=cache_loc,
                 positions=io.positions,
@@ -173,6 +246,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
                 state_slot=state_slot,
             )
             return committed_engram
+        assert not staged_in_tail, "the tail staged a deferred store no join took"
         self.commit_ctx.kv_injector.inject_target_hidden(
             target_hidden=io.hidden,
             cache_loc=cache_loc,
@@ -195,8 +269,11 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
                 verify_lens=verify_lens,
                 gated=gated,
             )
+            done = self._tail_done
             block = self.read_block_accept_lens(bs)
-            if block is not None:
+            if block is not None and not (
+                done is not None and done.block_accept_lens_out is not None
+            ):
                 # The static tail never cap-trims (it writes cap_trim_lens 0).
                 block.copy_(self.accept_lens_buf[:bs])
             return gated_commit_lens
@@ -212,6 +289,126 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             if gated
             else None
         )
+
+    def serves_sampled_tail(self, bs: int) -> bool:
+        """Whether _accept_static_sampled serves a ``bs``-row sampled static step."""
+        return self._fused_accept_tail
+
+    def _accept_static_sampled(
+        self,
+        io: StaticVerifyIO,
+        *,
+        verify_lens,
+        gate,
+        gated: bool,
+        draft_sampler,
+        rejection_noise: RejectionNoise,
+    ) -> Optional[torch.Tensor]:
+        """A sampled static step's accept (block-wise rejection) in the fused accept tail:
+        the rejection's stats / rejection / resample kernels, then one launch for its
+        insert, the simulated length and bonus (drawn at the simulated row, as the
+        region's separate accept does), the accept buffers and the folded bookkeeping;
+        bit for bit the sampling accept region's separate ops (no DSPARK_ACCEPT_SAMPLE
+        sync). ``draft_sampler``: the draft's static sampler buffers, as the region
+        reads them. The simulated row's bonus partials read only the verify's logits
+        and the staged temperatures, seed and length, so they run on a side stream
+        beside the rejection's kernels, joined before the tail. They depend only on
+        what came before the stats kernel, but they wait for it: their fork point is
+        recorded right after the stats kernel's launch. Forked from before it, they
+        are an independent branch of the sampling-accept graph that starts ahead of
+        it and takes the SMs while it runs."""
+        bs = io.candidates.shape[0]
+        params = draft_sampler.params
+        # params.temperatures is the batch's, clamped at 1e-5 (resolve_draft_params).
+        temperatures = params.temperatures[:bs]
+        forked = []
+        side = (
+            self.simulated_num_correct_drafts is not None
+            and self._sim_parts is not None
+        )
+
+        def fork_sim_bonus_partials() -> None:
+            # Right after the stats kernel's launch: the fork point follows it on this
+            # stream, so the partials cannot start before it, in a graph replay too.
+            self._sim_parts_ready.record()
+            forked.extend(self._fork_sim_bonus_partials(io.logits, bs))
+
+        state = blockwise_rejection_before_insert(
+            candidates=io.candidates,
+            target_logits=io.logits,
+            draft_logits=(
+                None if draft_sampler.greedy_draft else draft_sampler.step_logits[:bs]
+            ),
+            target_temperatures=temperatures,
+            draft_temperatures=temperatures,
+            noise=rejection_noise,
+            after_stats=fork_sim_bonus_partials if side else None,
+        )
+        bonus_parts = None
+        if forked:
+            bonus_parts = (*forked, io.logits.shape[1])
+            torch.cuda.current_stream().wait_stream(self._sim_parts_stream)
+        elif self.simulated_num_correct_drafts is not None:
+            # no side stream (no CUDA device at build): in line, as SGLang's region
+            bonus_parts = (
+                *simulated_bonus_partials_graph(**self._sim_bonus_args(io.logits, bs)),
+                io.logits.shape[1],
+            )
+        self._log_accept_tail(bs, sampled=True)
+        fold = self._tail_plan
+        if fold is not None and fold.stage and not gated:
+            fold = msgspec.structs.replace(
+                fold,
+                cache_loc=None,
+                positions=None,
+                stage_loc=None,
+                stage_pos=None,
+                stage_slot=None,
+                stage_lens=None,
+            )
+        self._tail_done = fold
+        static_accept_tail(
+            candidates=io.candidates,
+            target_predict=io.candidates,  # unread with ``sampled``
+            seq_lens=io.seq_lens,
+            verify_lens=verify_lens,
+            gate=gate,
+            num_correct_drafts_out=self.num_correct_drafts_buf,
+            bonus_out=self.bonus_buf,
+            cap_trim_lens_out=self.cap_trim_lens_buf,
+            accept_lens_out=self.accept_lens_buf,
+            new_seq_lens_out=self.new_seq_lens_buf,
+            out_tokens_out=self.out_tokens_buf,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
+            bonus_parts=bonus_parts,
+            gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
+            fold=fold,
+            sampled=state,
+        )
+        block = self.read_block_accept_lens(bs)
+        if block is not None and not (
+            fold is not None and fold.block_accept_lens_out is not None
+        ):
+            block.copy_(self.accept_lens_buf[:bs] + self.cap_trim_lens_buf[:bs])
+        return self.gated_commit_lens_buf[:bs] if gated else None
+
+    def _fork_sim_bonus_partials(
+        self, logits: torch.Tensor, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The simulated-row bonus partials on the side stream, after the fork point
+        (``_sim_parts_ready``, recorded after the stats kernel), into the buffers built
+        with the epilogue; the caller joins it. The buffers are reused only after the
+        next fork point, which follows the tail that read them."""
+        width = simulated_bonus_partials_width(logits.shape[1])
+        assert width == self._sim_parts[0].shape[1], (
+            "the logits' width is not the vocab size the partials were built for"
+        )
+        side = self._sim_parts_stream
+        side.wait_event(self._sim_parts_ready)
+        with torch.cuda.stream(side):
+            return simulated_bonus_partials_graph(
+                **self._sim_bonus_args(logits, bs), out=self._sim_parts
+            )
 
     def engram_history(self) -> Optional[torch.Tensor]:
         """The engram history the static epilogue commits into, or None."""
@@ -235,6 +432,18 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
                 logits.shape[1],
             )
         self._log_accept_tail(bs)
+        fold = self._tail_plan
+        if fold is not None and fold.stage and not gated:
+            fold = msgspec.structs.replace(
+                fold,
+                cache_loc=None,
+                positions=None,
+                stage_loc=None,
+                stage_pos=None,
+                stage_slot=None,
+                stage_lens=None,
+            )
+        self._tail_done = fold
         static_accept_tail(
             candidates=candidates,
             target_predict=target_predict,
@@ -250,22 +459,34 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
+            fold=fold,
         )
         return self.gated_commit_lens_buf[:bs] if gated else None
 
-    def _log_accept_tail(self, bs: int) -> None:
-        """Once per captured batch size, from the branch that launches the kernel."""
+    def _log_accept_tail(self, bs: int, sampled: bool = False) -> None:
+        """Once per captured batch size and accept, from the branch that launches the
+        kernel."""
+        key = (bs, sampled)
         if (
-            bs in self._accept_tail_logged
+            key in self._accept_tail_logged
             or not torch.cuda.is_available()
             or not torch.cuda.is_current_stream_capturing()
         ):
             return
-        self._accept_tail_logged.add(bs)
+        self._accept_tail_logged.add(key)
+        if sampled:
+            bonus = (
+                "sim-parts"
+                if self.simulated_num_correct_drafts is not None
+                else "rejection"
+            )
+        else:
+            bonus = "sim-fold" if self.simulate_fold else "argmax"
         logger.info(
-            "DSpark verify graph bs=%d: fused accept tail (bonus=%s)",
+            "DSpark %s graph bs=%d: fused accept tail (bonus=%s)",
+            "sampling accept" if sampled else "verify",
             bs,
-            "sim-fold" if self.simulate_fold else "argmax",
+            bonus,
         )
 
     def _commit_engram_history(
@@ -286,20 +507,62 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         )
         return True
 
+    def _plan_tail_fold(
+        self, io: StaticVerifyIO, bs: int, folds: bool, kv_projected: bool
+    ) -> Optional[TailFold]:
+        """The epilogue bookkeeping the fused accept tail can write for this batch
+        (each part bit for bit the separate op run_static would launch), or None."""
+        if not self._fused_accept_tail:
+            return None
+        # The FutureMap relay (None: no relay to scatter into).
+        relay = self.future_relay
+        stage = {}
+        deferred = self.deferred_draft_kv
+        if (
+            folds
+            and not self._draft_folds_static_commit
+            and deferred is not None
+            and (kv_projected or deferred.projection_pending)
+            and io.out_cache_loc is not None
+            and io.positions is not None
+        ):
+            ring = self.commit_ctx.kv_injector.swa_ring_size is not None
+            stage = dict(
+                cache_loc=io.out_cache_loc,
+                positions=io.positions,
+                stage_loc=deferred.cache_loc,
+                stage_pos=deferred.positions,
+                stage_slot=deferred.state_slot if ring else None,
+                stage_lens=deferred.commit_lens,
+            )
+        return TailFold(
+            req_pool_indices=io.req_pool_indices,
+            relay_new_seq_lens=relay.new_seq_lens if relay is not None else None,
+            relay_output_tokens=relay.output_tokens if relay is not None else None,
+            block_accept_lens_out=self.read_block_accept_lens(bs),
+            history=self.engram_history(),
+            **stage,
+        )
+
+    def _ensure_future_relay(self, req_pool_indices: torch.Tensor) -> None:
+        """Build the FutureMap relay at the first warmup and offer it (no-op after)."""
+        if self.commit_ctx is None or self.future_relay is not None:
+            return
+        assert not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ), "the future relay is built at a warmup, before capture"
+        self.future_relay = FutureRelayBuffers(
+            req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+            device=req_pool_indices.device,
+        )
+        offer_future_relay_buffers(self.future_relay)
+
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
         """Unconditional: a step that takes another accept publishes and stashes on
         the host afterwards. Padded rows index slot 0, every pool's dummy row."""
         if self.commit_ctx is None:
             return
-        if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-            ), "the future relay is built at a warmup, before capture"
-            self.future_relay = FutureRelayBuffers(
-                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
-                device=req_pool_indices.device,
-            )
-            offer_future_relay_buffers(self.future_relay)
+        self._ensure_future_relay(req_pool_indices)
         rows = req_pool_indices[:bs].to(torch.int64)
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
@@ -441,6 +704,9 @@ SGLANG_READS = {
     ),
     "kernels/ops/speculative/dspark/simulated_bonus.py": (
         "simulated_bonus_partials_graph",
+        # the side-stream launch writes the partials into the buffers built here
+        "simulated_bonus_partials_graph(out)",
+        "simulated_bonus_partials_width",
     ),
     "srt/managers/overlap_utils.py": (
         "FutureRelayBuffers",
@@ -512,4 +778,9 @@ SGLANG_READS = {
         "batch_size",
     ),
     "srt/models/inkling2_mtp.py": ("store_verify_commit",),
+}
+
+SGLANG_REQUIRES = {
+    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_graph(out)": "sglang#58130",
+    "kernels/ops/speculative/dspark/simulated_bonus.py:simulated_bonus_partials_width": "sglang#58130",
 }

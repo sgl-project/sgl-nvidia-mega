@@ -19,9 +19,11 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Callable, Optional
+from typing import Optional
 
 import torch
+
+from sgl_nvidia_mega.deepseek_v41 import arch
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,7 @@ LM_HEAD_BACKEND = "cute-dsl"
 
 def disable_reason(lm, *, gamma: int, world: int, rank: int) -> str:
     """Why the chain cannot serve this draft, or ""; the same on every rank."""
-    from sgl_nvidia_mega.deepseek_v41.sm103 import markov
+    markov = arch.kernels("markov")
 
     head, lm_head = lm.markov_head, lm.lm_head
     if lm_head is None:
@@ -159,7 +161,8 @@ class DraftLmHead:
         self.norm_weight = None
         self.norm_eps = 1e-6
         if bf16_fused and self.low_m and self.mxfp8 is None and norm is not None:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+            # sm103's kernel (the slot's SLOT_ARCHES)
+            lm_head_bf16 = arch.kernels("lm_head_bf16")
 
             norm_w = norm.weight
             eps = norm.variance_epsilon
@@ -177,16 +180,16 @@ class DraftLmHead:
         return self.low_m and rows <= LM_HEAD_MAX_ROWS
 
     def streams(self, rows: int) -> bool:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+        lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
         return self.mxfp8 is not None and rows <= lm_head_mxfp8.MAX_ROWS
 
     def fuses_norm(self, rows: int) -> bool:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+        if not self.bf16_fused:
+            return False
+        lm_head_bf16 = arch.kernels("lm_head_bf16")
 
-        return (
-            self.bf16_fused and rows <= lm_head_bf16.MAX_ROWS and not self.streams(rows)
-        )
+        return rows <= lm_head_bf16.MAX_ROWS and not self.streams(rows)
 
     def kind(self, rows: int) -> str:
         if self.streams(rows):
@@ -200,11 +203,11 @@ class DraftLmHead:
         stream's or pure-BF16 fused kernel's); the same calls on every rank, before any
         graph is captured."""
         if self.mxfp8 is not None:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+            lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
             lm_head_mxfp8.precompile(*self.mxfp8.shape, self.lm_head.weight.device)
         if self.bf16_fused:
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+            lm_head_bf16 = arch.kernels("lm_head_bf16")
 
             lm_head_bf16.precompile(
                 *self.lm_head.weight.shape, self.lm_head.weight.device, fuse_norm=True
@@ -224,7 +227,7 @@ class DraftLmHead:
                     )
 
     def forward_with_norm(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+        lm_head_bf16 = arch.kernels("lm_head_bf16")
 
         return lm_head_bf16.rmsnorm_matmul(
             hidden_states.contiguous(),
@@ -235,7 +238,7 @@ class DraftLmHead:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if self.streams(x.shape[0]):
-            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+            lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
             return lm_head_mxfp8.matmul(x.contiguous(), self.mxfp8)
         if not self.takes(x.shape[0]):
@@ -275,7 +278,7 @@ def build_steps(
     when the ranks would serve different sizes (their graphs would wait on each other)."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.deepseek_v41.sm103 import markov
+    markov = arch.kernels("markov")
 
     group = get_parallel().tp_group
     world, rank = group.world_size, group.rank_in_group
@@ -297,7 +300,7 @@ def build_steps(
     if refusal:
         raise ValueError(refusal)
     cache_dtype = head.step_logits_dtype(torch.bfloat16)
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, takes
 
     # symmetric memory is invisible to memory_allocated
     free_before, _ = torch.cuda.mem_get_info()
@@ -325,7 +328,8 @@ def build_steps(
         low_m=low_m and low_m_lm_head_supported(),
         pinned="lm_head_pinned_tactic" in SLOTS,
         mxfp8=draft_mxfp8_copy(lm.lm_head.weight, SLOTS),
-        bf16_fused="draft_lm_head_bf16" in SLOTS,
+        # sm103's (SLOT_ARCHES)
+        bf16_fused=takes("draft_lm_head_bf16"),
         norm=lm.stages[-1].norm,
     )
     mismatch = mismatch_message(
@@ -386,7 +390,8 @@ def draft_mxfp8_copy(weight: torch.Tensor, slots):
     if "draft_lm_head_mxfp8" not in slots:
         return None
     from sgl_nvidia_mega.deepseek_v41.logits import mxfp8_copy
-    from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
+
+    lm_head_mxfp8 = arch.kernels("lm_head_mxfp8")
 
     reason = lm_head_mxfp8.unsupported_reason(weight)
     copy = None if reason else mxfp8_copy(weight)

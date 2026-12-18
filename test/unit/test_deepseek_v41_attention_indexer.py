@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.attention import chain, indexer, prepare
 
 
@@ -482,8 +483,10 @@ def _consumer_call(p, rows, log):
             return_value=False,
         ),
         mock.patch.object(torch.cuda, "current_stream"),
-        mock.patch(
-            "sgl_nvidia_mega.deepseek_v41.sm103.attention.reindex_select.reindex_select",
+        # this GPU's kernel directory, as the indexer plugin reads it
+        mock.patch.object(
+            arch.kernel_module("attention.reindex_select"),
+            "reindex_select",
             side_effect=lambda *a, **kw: log.append(
                 ("fused", kw["inputs_before_wait"])
             ),
@@ -540,8 +543,9 @@ def test_sources_and_full_layers_keep_the_stock_kernels_with_the_slot():
             "sglang.srt.model_executor.runner_utils.capture_mode.skip_candidate_filtering",
             return_value=False,
         ),
-        mock.patch(
-            "sgl_nvidia_mega.deepseek_v41.sm103.attention.reindex_select.reindex_select",
+        mock.patch.object(
+            arch.kernel_module("attention.reindex_select"),
+            "reindex_select",
             side_effect=AssertionError("a full layer took the consumer kernel"),
         ),
     ):
@@ -594,6 +598,7 @@ def test_swapab_reads_the_layers_own_sparse_range_after_its_wait(
         compressor=object() if has_compressor else None,
         alt_streams=None,
         use_fused_wo_a=False,
+        n_local_heads=16,  # attention TP4 (chain.swapab_max_rows reads it)
     )
     with (
         mock.patch.object(chain, "ChainOps", lambda *a, **k: SimpleNamespace()),

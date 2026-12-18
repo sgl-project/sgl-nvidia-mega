@@ -4,7 +4,7 @@
 for the pipelined GEMM2 at the 96-register cap. The kernels are checked bit for bit in
 test/kernels/test_deepseek_v41_moe_gemm2_pipe.py (build "pool")."""
 
-from sgl_nvidia_mega.deepseek_v41 import moe, runtime
+from sgl_nvidia_mega.deepseek_v41 import arch, moe, runtime
 from sgl_nvidia_mega.deepseek_v41.sm103.moe import routed_expert_gemm as reg
 
 
@@ -18,6 +18,9 @@ def test_the_slot_needs_gemm2_pipe(monkeypatch):
 
 
 def test_gemm2_options():
+    # slot gemm2_k128_3cta is a build option of sm103's routed GEMM only
+    # (SM103_ONLY_SLOTS): elsewhere it declines and the build is the plain pipe
+    k128 = arch.directory() == "sm103"
     assert moe.gemm2_options(set()) == dict(
         gemm2_pipe=False, gemm2_registers=0, gemm2_k128=False
     )
@@ -31,11 +34,11 @@ def test_gemm2_options():
         gemm2_pipe=True, gemm2_registers=96, gemm2_k128=False
     )
     assert moe.gemm2_options({"gemm2_pipe", "gemm2_k128_3cta"}) == dict(
-        gemm2_pipe=True, gemm2_registers=0, gemm2_k128=True
+        gemm2_pipe=True, gemm2_registers=0, gemm2_k128=k128
     )
     assert moe.gemm2_options(
         {"gemm2_pipe", "gemm2_reg_pool", "gemm2_k128_3cta"}
-    ) == dict(gemm2_pipe=True, gemm2_registers=96, gemm2_k128=True)
+    ) == dict(gemm2_pipe=True, gemm2_registers=96, gemm2_k128=k128)
 
 
 def test_the_cap_replaces_the_launch_bound():

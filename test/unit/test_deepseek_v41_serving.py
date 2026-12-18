@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The one-request serving step on CPU: at attention TP8 + MoE TP4 x EP2 with one request,
-resolution sets the v41_new KV layout the user left unset, and without
+"""The one-request serving step on CPU: at attention TP8 (MoE TP4 x EP2 or MoE TP8) with one
+request, resolution sets the v41_new KV layout the user left unset, and at EP2 without
 --ep-num-redundant-experts logs that slot moe_balanced is idle; any other shape, a layout
 the user set, or a slot list without attn_core_lean leaves the layout alone."""
 
@@ -68,6 +68,12 @@ def test_one_request_at_tp8_takes_the_layout(resolve):
     chosen, layout, idle = resolve(_server())
     assert layout == "v41_new" and len(chosen) == 1
     assert idle  # the redundant experts stay the user's choice
+
+
+def test_moe_tp8_takes_the_layout_without_the_idle_note(resolve):
+    # TP8 EP1: every rank holds every routed expert's slice, nothing for moe_balanced
+    chosen, layout, idle = resolve(_server(ep_size=1))
+    assert layout == "v41_new" and len(chosen) == 1 and not idle
 
 
 def test_with_the_redundant_experts_no_idle_note(resolve):

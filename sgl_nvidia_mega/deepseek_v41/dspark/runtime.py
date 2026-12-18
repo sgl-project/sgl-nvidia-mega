@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
+from typing import Optional
 
 import torch
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
@@ -37,6 +38,7 @@ from sgl_nvidia_mega.deepseek_v41.dspark.early_verify_metadata import (
 from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
     DraftGraphRunner,
     RoundGate,
+    StepInputSlots,
     TargetGraphRunner,
     bind,
 )
@@ -50,6 +52,14 @@ from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpilogue
 
 logger = logging.getLogger(__name__)
+
+
+def _host_temperatures(reqs, bs: int) -> Optional[tuple]:
+    """The requests' host temperatures in row order (what the sampler params pool
+    gathers for them), or None when the rows are not exactly these requests."""
+    if reqs is None or len(reqs) != bs:
+        return None
+    return tuple(r.sampling_params.temperature for r in reqs)
 
 
 class DSparkRuntime:
@@ -78,6 +88,10 @@ class DSparkRuntime:
             "commit_target_mamba_states"
         )
         self._proposer = pull("proposer")
+        self._take_step_input_relay = pull("take_step_input_relay")
+        self._note_relay_step_inputs = pull("note_relay_step_inputs")
+        self._fused_input_slots = pull("fused_input_slots")
+        self._wait_result_readback = pull("wait_result_readback")
         self._resolve_draft_sampler = lambda: pull("draft_sampler")
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.verify_num_draft_tokens, device=self.device
@@ -101,9 +115,12 @@ class DSparkRuntime:
         self.num_folded_verify_ids_steps = 0
         self.num_sim_draws_ahead = 0
         self.num_relayed_in_graph_steps = 0
+        self.num_draft_slot_steps = 0
+        self.num_readback_waits_before_verify = 0
         self._declines = set()
         # Open while this runtime's round runs; its graphs replay only then.
         self._gate = RoundGate()
+        self._step_inputs = StepInputSlots()
         self._capture_bs = tuple(sorted(get_exec().graph.cuda_graph_config.decode.bs))
         parallel = get_parallel()
         self._build_refusal = (
@@ -181,6 +198,7 @@ class DSparkRuntime:
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
             deferred_draft_kv=self._deferred_draft_kv,
+            vocab_size=self.model_runner.model_config.vocab_size,
             commit_ctx=CommitContext(
                 draft_model=self.draft_model,
                 block_pos_offsets=self._block_pos_offsets,
@@ -215,6 +233,7 @@ class DSparkRuntime:
             gate=self._gate,
             built=draft_built,
             deferred=self._deferred_draft_kv,
+            step_inputs=self._step_inputs,
         )
 
     def _unserved(self, batch) -> str:
@@ -258,6 +277,15 @@ class DSparkRuntime:
             self._early.discard()
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
+
+    def flush_before_slot_reuse(self) -> bool:
+        """The optional runtime phase SGLang reads from this class: on a PD decode
+        server, on the forward stream, before the prealloc queue hands KV slots to an
+        incoming transfer or a retracted request's restore, write the deferred draft KV
+        store's pending staging. Returns whether it wrote (SGLang ignores it)."""
+        if self._deferred_draft_kv is None:
+            return False
+        return self._deferred_draft_kv.flush_before_slot_reuse()
 
     def _sampling_graph_eligible(
         self,
@@ -328,10 +356,23 @@ class DSparkRuntime:
         anchor_ids = self._proposer.draft_block_ids_view(
             bs=bs, device=prefix_lens.device
         )
+        # The FutureMap left this step's bonus (and seq_lens) for the step-input launch
+        # below to read from the verify relay; SGLang gathers them here instead for a
+        # step that does not run the launch, or whose seq_lens are not the relay's.
+        step_relay = self._take_step_input_relay(batch, launches=anchor_ids is not None)
         window_seq_lens_cpu = (
             batch.seq_lens_cpu
             if batch.seq_lens_cpu is not None
             else draft_input.nxt_kv_lens_cpu
+        )
+        # The step-input launch also writes the draft graph's input slots; the draft
+        # batch is built on them, so the replay's load copies none of its inputs.
+        draft_slots = (
+            self._fused_input_slots(
+                bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
+            )
+            if anchor_ids is not None
+            else None
         )
         verify_window = alloc_verify_window(
             batch=batch,
@@ -343,7 +384,20 @@ class DSparkRuntime:
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
+            relay=step_relay,
+            draft_slots=draft_slots,
         )
+        # the draft replay's load takes it (DraftGraphRunner._take_staged_inputs)
+        self._step_inputs.written = draft_slots is not None
+        if draft_slots is not None:
+            self.num_draft_slot_steps += 1
+            if self.num_draft_slot_steps == 1:
+                logger.info(
+                    "The step-input launch writes the draft graph's input slots "
+                    "(first step)."
+                )
+        if step_relay is not None:
+            self._note_relay_step_inputs(step_relay)
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
@@ -369,7 +423,9 @@ class DSparkRuntime:
                 )
         if self._sim_draw_ahead:
             self._begin_simulated_step_ahead(
-                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
+                bs=bs,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                reqs=batch.reqs,
             )
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
@@ -459,6 +515,16 @@ class DSparkRuntime:
                         if simulate_bonus_sampling_info is None
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
+                    key=_host_temperatures(batch.reqs, bs),
+                )
+        # The previous step's result readback reads the accept buffers this verify
+        # rewrites; nothing above writes them, so its copies run beside the step-input
+        # launch and the draft (the promise declaring wait_result_readback makes).
+        if self._wait_result_readback():
+            self.num_readback_waits_before_verify += 1
+            if self.num_readback_waits_before_verify == 1:
+                logger.info(
+                    "Result readback waited for just before the verify (first step)."
                 )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
@@ -516,8 +582,13 @@ class DSparkRuntime:
             )
         ):
             if simulate_bonus_sampling_info is not None:
+                # Keyed like the fold's staging: the copy (a launch between the
+                # verify graph and the region's) is skipped while the requests'
+                # temperatures repeat.
                 epilogue.begin_sim_bonus(
-                    bs, simulate_bonus_sampling_info.temperatures[:bs]
+                    bs,
+                    simulate_bonus_sampling_info.temperatures[:bs],
+                    key=_host_temperatures(batch.reqs, bs),
                 )
             region_accept = self._sampling_accept_graph.run(
                 bs=bs,
@@ -666,7 +737,9 @@ class DSparkRuntime:
             new_seq_lens=accept.new_seq_lens,
         )
 
-    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
+    def _begin_simulated_step_ahead(
+        self, *, bs: int, simulate_bonus_sampling_info, reqs=None
+    ):
         """Issued before the draft launch (neither write depends on it); a step that
         turns out not fold-eligible ignores the sim bonus buffers."""
         executor = self._verify_executor
@@ -680,6 +753,7 @@ class DSparkRuntime:
                     if simulate_bonus_sampling_info is None
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
+                key=_host_temperatures(reqs, bs),
             )
         self.num_sim_draws_ahead += 1
         if self.num_sim_draws_ahead == 1:
@@ -713,7 +787,11 @@ SGLANG_READS = {
         "pp_size",
         "speculative_use_block_verification",
     ),
-    "srt/configs/model_config.py": ("uses_compressed_kv_attention", "hf_config"),
+    "srt/configs/model_config.py": (
+        "uses_compressed_kv_attention",
+        "hf_config",
+        "vocab_size",
+    ),
     "srt/environ.py": (
         "SGLANG_DSPARK_SIMULATE_FOLD",
         "SGLANG_SIMULATE_ACC_GREEDY",
@@ -748,6 +826,7 @@ SGLANG_READS = {
         "spec_info",
         "spec_verify_tier_num_tokens",
     ),
+    "srt/managers/req.py": ("sampling_params",),
     "srt/managers/tp_worker.py": ("model_runner", "random_seed", "sampling_barrier"),
     "srt/managers/utils.py": ("GenerationBatchResult",),
     "srt/model_executor/forward_mode.py": ("ForwardMode", "DECODE", "TARGET_VERIFY"),
@@ -772,6 +851,7 @@ SGLANG_READS = {
         "temperatures",
         "vocab_size",
     ),
+    "srt/sampling/sampling_params.py": ("temperature",),
     "srt/sampling/sampling_pipeline.py": (
         "adjust",
         "commit",
@@ -819,6 +899,8 @@ SGLANG_READS = {
     ),
     "srt/speculative/dspark_components/dspark_planner.py": (
         "alloc_verify_window",
+        "alloc_verify_window(relay)",
+        "alloc_verify_window(draft_slots)",
         "mode_value",
         "resolve_verify_token_budget",
         "schedule_layout",
@@ -854,4 +936,11 @@ SGLANG_READS = {
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
     "srt/speculative/ragged_verify.py": ("verify_lens",),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": ("pull",),
+}
+# SGLang's step inputs relayed into the step-input launch: until SGLang main has
+# them, the contract test skips these reads, naming the change.
+SGLANG_REQUIRES = {
+    # the FutureMap's step inputs relayed into the step-input launch (G4)
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(relay)": "sglang#58130",
+    "srt/speculative/dspark_components/dspark_planner.py:alloc_verify_window(draft_slots)": "sglang#58130",
 }
