@@ -399,7 +399,7 @@ def test_the_verify_tail_slots_provide_the_tail_only_where_sglang_builds_none(
     # the binding module imports SGLang's sampling stack; the tail only needs the binding object
     monkeypatch.setitem(
         sys.modules,
-        "sglang.srt.speculative.dflash_binding",
+        "sglang.srt.kernel_plugins.nvidia.dflash_binding",
         types.SimpleNamespace(DFlashBinding=lambda worker, names: names),
     )
     m3 = importlib.import_module(f"{msfp.__name__}.vtails.mintail3_plugin")

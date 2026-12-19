@@ -78,7 +78,7 @@ SGLANG_READS = {
         "project_context",
         "draft_model",
     ),
-    "srt/speculative/dflash_binding.py": (
+    "srt/kernel_plugins/nvidia/dflash_binding.py": (
         "DFlashBinding",
         "round_view",
         "phase",
@@ -223,7 +223,7 @@ def _extend_round():
     worker = None if ref is None else ref()
     if worker is None:
         return None
-    from sglang.srt.speculative.dflash_binding import DFlashBinding
+    from sglang.srt.kernel_plugins.nvidia.dflash_binding import DFlashBinding
 
     view = DFlashBinding(worker, frozenset()).round_view()
     if view is None or view.phase != "extend" or view is _state["view"]:

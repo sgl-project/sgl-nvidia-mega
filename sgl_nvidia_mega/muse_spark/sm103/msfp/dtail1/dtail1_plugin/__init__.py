@@ -47,7 +47,7 @@ SGLANG_READS = {
         "HookRegistry",
         "HookType",
     ),
-    "srt/speculative/dflash_binding.py": (
+    "srt/kernel_plugins/nvidia/dflash_binding.py": (
         "DFlashBinding",
         '"aux_overlap"',
         '"draft_model"',
@@ -60,6 +60,7 @@ SGLANG_READS = {
         "on_verify_hidden(can_run_cuda_graph)",
         "project_context(target_hidden)",
         "replay_aux(hidden_ready)",
+        "replay_aux(target_hidden)",
         "embed_draft_block",
         "forward_batch_generation",
     ),
@@ -130,7 +131,7 @@ def _make_verify_tail_around(original, self):
     tail = original(self)
     if tail is not None or not _on():
         return tail
-    from sglang.srt.speculative.dflash_binding import DFlashBinding
+    from sglang.srt.kernel_plugins.nvidia.dflash_binding import DFlashBinding
 
     from ...vtails.tail import BINDING_NAMES, VerifyTail
 
@@ -283,15 +284,17 @@ def _aux_consumes(binding) -> bool:
     )
 
 
-def _replay_aux_around(original, self, key, inputs, hidden_ready=None):
+def _replay_aux_around(original, self, *, target_hidden, hidden_ready=None, **inputs):
     pend = _st.pop("pre_pend", None)
     if pend is None:
-        return original(self, key, inputs, hidden_ready=hidden_ready)
+        return original(
+            self, target_hidden=target_hidden, hidden_ready=hidden_ready, **inputs
+        )
     import torch
 
     pre, ev = pend
-    if hidden_ready is None and inputs[0] is pre:
-        if original(self, key, inputs, hidden_ready=ev):
+    if hidden_ready is None and target_hidden is pre:
+        if original(self, target_hidden=target_hidden, hidden_ready=ev, **inputs):
             _st["ao_ev"] = (
                 ev  # the main stream waits on the projection before its next custom AR
             )
@@ -299,7 +302,9 @@ def _replay_aux_around(original, self, key, inputs, hidden_ready=None):
             return True
         _d7c("ap3_fb_replay")
     torch.cuda.current_stream(pre.device).wait_event(ev)
-    return original(self, key, inputs, hidden_ready=hidden_ready)
+    return original(
+        self, target_hidden=target_hidden, hidden_ready=hidden_ready, **inputs
+    )
 
 
 def _ao_wait():

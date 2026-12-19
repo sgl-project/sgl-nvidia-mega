@@ -85,7 +85,7 @@ SGLANG_READS = {
         "request_symm_workspace",
     ),
     "srt/speculative/spec_utils.py": ("draft_tp_context",),
-    "srt/speculative/dflash_binding.py": (
+    "srt/kernel_plugins/nvidia/dflash_binding.py": (
         "DFlashBinding",
         "pull",
         '"fused_kv_helper"',
@@ -674,7 +674,7 @@ def _around_on_verify_hidden(original, worker, *, hidden_states, can_run_cuda_gr
     ):
         bed.count(NAME, "stock:verify output not eligible")
         return out
-    from sglang.srt.speculative.dflash_binding import DFlashBinding
+    from sglang.srt.kernel_plugins.nvidia.dflash_binding import DFlashBinding
 
     binding = DFlashBinding(worker, frozenset({"fused_kv_helper", "use_aux_graph"}))
     dm = worker.draft_model

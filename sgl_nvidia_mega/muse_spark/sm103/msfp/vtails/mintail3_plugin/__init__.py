@@ -21,7 +21,7 @@ SGLANG_READS = {
         "HookRegistry",
         "HookType",
     ),
-    "srt/speculative/dflash_binding.py": ("DFlashBinding",),
+    "srt/kernel_plugins/nvidia/dflash_binding.py": ("DFlashBinding",),
     "srt/speculative/dflash_worker_v2.py": ("make_verify_tail",),
 }
 
@@ -42,7 +42,7 @@ def _make_verify_tail_around(original, self):
     tail = original(self)
     if tail is not None or not _on():
         return tail
-    from sglang.srt.speculative.dflash_binding import DFlashBinding
+    from sglang.srt.kernel_plugins.nvidia.dflash_binding import DFlashBinding
 
     from ..tail import BINDING_NAMES, VerifyTail
 

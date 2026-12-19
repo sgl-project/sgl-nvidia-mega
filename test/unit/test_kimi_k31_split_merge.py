@@ -187,8 +187,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             )
         except ImportError:
             self.skipTest("this SGLang has no DFlash runtime binding")
+        from sglang.srt.kernel_plugins.nvidia import dflash_binding
         from sglang.srt.sampling.verify_accept import BlockAccept
-        from sglang.srt.speculative import dflash_binding
 
         from sgl_nvidia_mega.kimi_k31.dflash import protocol
         from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt

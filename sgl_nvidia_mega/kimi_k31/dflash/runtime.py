@@ -50,6 +50,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     built_megakernel,
     megakernel_agree,
 )
+from sglang.srt.kernel_plugins.nvidia.dflash_binding import BINDINGS
 from sglang.srt.layers.dp_attention import require_mlp_sync
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -60,7 +61,6 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
-from sglang.srt.speculative.dflash_binding import BINDINGS
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_worker_v2 import _resolve_dflash_embedding_module
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -81,7 +81,7 @@ SGLANG_READS = {
     "kernels/ops/speculative/dflash.py": ("_prepare_dflash_draft_block_unchecked",),
     "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel", "megakernel_agree"),
     # A round's sampling, verify adjustment and accept: the binding's round methods.
-    "srt/speculative/dflash_binding.py": (
+    "srt/kernel_plugins/nvidia/dflash_binding.py": (
         "BINDINGS",
         "round_sampling",
         "sampled",
@@ -95,8 +95,8 @@ SGLANG_READS = {
         "adjust",
         "greedy_accept",
         "commit_block",
-        "draft_graph_tail_hook",
     ),
+    "srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py": ("draft_graph_tail_hook",),
     "srt/layers/dp_attention.py": ("require_mlp_sync",),
     "srt/lora/layers.py": ("unwrap_lora_layer",),
     "srt/managers/utils.py": ("GenerationBatchResult",),

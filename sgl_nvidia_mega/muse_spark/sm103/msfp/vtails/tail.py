@@ -35,7 +35,7 @@ SGLANG_READS = {
     "kernels/ops/sampling/topk.py": ("radix_topk",),
     "srt/distributed/parallel_state.py": ("uses_push_all_gather",),
     "srt/runtime_context.py": ("get_parallel",),
-    "srt/speculative/dflash_binding.py": (
+    "srt/kernel_plugins/nvidia/dflash_binding.py": (
         "pull",
         "finish_deferred_gather",
         '"block_size"',
