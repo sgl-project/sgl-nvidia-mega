@@ -33,7 +33,6 @@ SGLANG_READS = {
         "_PAD_NUM_HEADS",
         "_compute_q",
         "kv_proj_only",
-        "freqs_cis",
         "alt_streams",
         "_multi_stream_bs_limit",
         # SGLang after 858073e4 runs the fast kernels unconditionally on CUDA
@@ -41,6 +40,8 @@ SGLANG_READS = {
         "attn",
     ),
     "srt/models/deepseek_v4.py": (
+        # Inherited from MqaAttentionBase, which owns the RoPE buffer.
+        "freqs_cis",
         "_apply_wo_a_bf16_matmul",
         "_fused_wo_a_arch_supported",
         "is_dsv41",
