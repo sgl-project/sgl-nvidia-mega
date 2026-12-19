@@ -16,7 +16,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding as guards
@@ -29,8 +28,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega._sglang_spec import load_spec
 from sgl_nvidia_mega.muse_spark import ARCHITECTURE, HF_CONFIG, plan, runtime, spec
 
+registry = load_spec()
 SLOTS_ENV = runtime.SLOTS_ENV
 
 
@@ -154,7 +155,7 @@ def _refusal(isa="sm_103", dtype="bfloat16", hf=None, **args) -> str:
     )
     with (
         patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(guards, "device_isa", return_value=isa),
+        patch.object(guards, "get_device_target", return_value=isa),
         patch.object(guards, "model_config_of") as model_config,
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.override(False),
     ):
@@ -187,14 +188,17 @@ def test_a_default_start_with_no_slot_is_refused(point, monkeypatch):
     assert "no Muse Spark slot serves this setup" in _refusal(**POINTS[point])
 
 
-def test_the_spec_accepts_the_features_the_points_use():
+def test_the_spec_accepts_the_server_args_the_points_use():
     assert {
-        registry.Feature.SPECULATIVE_DECODING,
-        registry.Feature.EXPERT_PARALLEL,
-        registry.Feature.MULTI_NODE_TP,
-        registry.Feature.PD_DISAGGREGATION,
-        registry.Feature.KV_OFFLOAD,
-    } <= spec.SPEC.features
+        "speculative_algorithm",
+        "ep_size",
+        "nnodes",
+        "disaggregation_mode",
+        "enable_hierarchical_cache",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_lmcache",
+        "enable_flexkv",
+    } <= spec.SPEC.requires.server_args.keys()
     # no benchmarked subset in the requirements: each slot checks its own
     assert not spec.REQUIREMENTS.tp_sizes
     assert set(spec.REQUIREMENTS.server_args) == {
@@ -215,7 +219,7 @@ def test_the_spec_accepts_the_features_the_points_use():
         (dict(moe_runner_backend="triton"), "moe_runner_backend 'triton'"),
         (dict(speculative_algorithm="EAGLE"), "speculative_algorithm 'EAGLE'"),
         (dict(startup_weight_load_mode="overlap"), "startup_weight_load_mode"),
-        (dict(enable_lora=True), "LoRA is in use"),
+        (dict(enable_lora=True), "enable_lora=True is in use"),
         (
             dict(cuda_graph_config=_graphs(34, disabled=True)),
             "decode CUDA graphs are disabled",

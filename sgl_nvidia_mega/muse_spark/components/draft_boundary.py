@@ -78,6 +78,9 @@ SGLANG_READS = {
         "is_plain_rmsnorm",
         "draft_config",
         "embed_tokens",
+        "use_hc",
+        "input_adapter",
+        "output_adapter",
         "post_self_attn_layernorm",
         "post_feedforward_layernorm",
         "attention_conv",
@@ -201,6 +204,14 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "norm schedule", None
     if model.draft_config.is_mla:
         return "mla draft", None
+    if model.use_hc:
+        return "hc draft", None
+    # A draft narrower than its target runs its layers at its own width, not the width of the hidden checked here
+    if (
+        type(model.input_adapter) is not torch.nn.Identity
+        or type(model.output_adapter) is not torch.nn.Identity
+    ):
+        return "narrow draft", None
     layers = list(model.layers)
     for ly in layers:
         if (

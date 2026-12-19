@@ -97,6 +97,23 @@ def test_boundary_hands_back_an_mla_draft(boundary):
     )
 
 
+def test_boundary_hands_back_an_hc_draft(boundary):
+    # An HC draft's layers have no post sublayer norms and its forward ends in the HC mixer: it is handed back before
+    # the layers are read.
+    model = _draft_model([SimpleNamespace()], use_hc=True)
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "hc draft"
+    )
+
+
+def test_boundary_hands_back_a_narrow_draft(boundary):
+    # A draft narrower than its target runs width adapters around its layers, which the fused forward does not.
+    model = _draft_model([_draft_layer(boundary.BLOCK)], target_width=16)
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "narrow draft"
+    )
+
+
 def test_boundary_hands_back_a_post_sublayer_norm(boundary):
     model = _draft_model([_draft_layer(boundary.BLOCK, post_norm=object())])
     assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
