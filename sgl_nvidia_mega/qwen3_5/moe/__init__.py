@@ -77,13 +77,15 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#55052 reads the a2a backend resolved for the model, the same one on the target.
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward": (
         "80c4b54b62df6e29",
-        "c5771a8dc2275b07",
+        # The fused finalize gate requires hidden width 2560; this spec serves 4096.
+        "7d8177bbe0d4a226",
     ),
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": (
         "afae959064cc8cd7",
         # sgl-project/sglang#52989: no shared-input clone for non-inplace experts; this
-        # mirror keeps the clone
-        "560f51e4dc981b23",
+        # mirror keeps the clone. It also leaves fused_finalize_gate off, as the
+        # upstream gate requires hidden width 2560 and Qwen3.5 serves 4096.
+        "83eca97dc31c3801",
     ),
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
 }

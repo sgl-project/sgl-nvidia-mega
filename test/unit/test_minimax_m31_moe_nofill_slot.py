@@ -388,8 +388,7 @@ class Dispatcher:
 
     def combine(self, combine_input):
         self.trace.add("combine", self.streams.current.name)
-        (hidden_states,) = combine_input
-        return hidden_states
+        return combine_input.hidden_states
 
 
 class Scheme(MiniMaxM3Nvfp4MoE):
@@ -397,6 +396,7 @@ class Scheme(MiniMaxM3Nvfp4MoE):
 
     def __init__(self, runner):
         self.use_marlin, self.use_flashinfer_trtllm = False, True
+        self.use_flashinfer_cutedsl = False
         self.use_mega_moe_prefill = False
         self.requantizes_experts = False
         self.runner = runner
@@ -918,6 +918,7 @@ class TestBuild(CustomTestCase):
             "expert parallelism": experts("moe_ep_size", 2),
             "not CompressedTensorsFusedMoEMethod": experts("quant_method", object()),
             "TRT-LLM routed runner alone": scheme("use_flashinfer_trtllm", False),
+            "CuteDSL True": scheme("use_flashinfer_cutedsl", True),
             "does not run fused_experts": runner("lora_enabled", True),
             "padded past hidden size": on_layer(
                 lambda layer: setattr(

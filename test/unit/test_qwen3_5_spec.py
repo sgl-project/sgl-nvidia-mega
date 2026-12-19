@@ -49,6 +49,7 @@ DOCUMENTED = dict(
     speculative_num_steps=6,
     speculative_eagle_topk=1,
     speculative_num_draft_tokens=7,
+    moe_a2a_backend="none",
     moe_runner_backend="flashinfer_trtllm",
     flashinfer_allreduce_fusion_backend="cutedsl",
     attention_backend="trtllm_mha",
