@@ -277,6 +277,22 @@ constexpr int kMaxRoles = 16;    // units per CTA
 constexpr int kBf16Block = 2048; // one (tile, chunk) of a pack_bf16 weight: 16 rows x 64 columns
 constexpr int kChunkCols = 64;
 constexpr uint32_t kEmpty = 0x80000000u;
+// ---- verify_mk tp16: MSO_MK_RANKS, the TEP group (8 by default; 16: 8 query heads and 1 KV head a rank, 16 experts a
+// ring block). Every rank-derived shape below follows it; the default build is unchanged. ----
+#ifndef MSO_MK_RANKS
+#define MSO_MK_RANKS 8
+#endif
+#if MSO_MK_RANKS != 8 && MSO_MK_RANKS != 16
+#error "MSO_MK_RANKS: 8 or 16"
+#endif
+#if MSO_MK_RANKS != 8 && !MSO_MK_SG_KV
+#error "MSO_MK_RANKS 16: SGLang's KV pool only (MSO_MK_SG_KV=1; the TRT-LLM pool's two-head blocks are TEP8)"
+#endif
+constexpr int kRanks = MSO_MK_RANKS;
+constexpr int kRankQHeads = 128 / kRanks; // query heads of a rank (16 / 8)
+constexpr int kRankKvHeads = 16 / kRanks; // KV heads of a rank (2 / 1)
+constexpr int kRankOCols = kRankQHeads * 64; // the o_proj input width of a rank (1024 / 512)
+// ---- end MSO_MK_RANKS ----
 
 // ---- verify_mk: MSO_MK_QKV_RUNS. The run count kQkvRuns (= kCtas by default) in place of kCtas in the run geometry
 // below: run r is chunks [floor(18432 r / kQkvRuns), floor(18432 (r + 1) / kQkvRuns)). ----
@@ -284,7 +300,7 @@ constexpr int kQkvRuns = MSO_MK_QKV_RUNS;
 // ---- end MSO_MK_QKV_RUNS ----
 // QKV projection of one rank: [8, 8192] x [2304, 8192]^T. 144 tiles of 16 rows x 128 chunks of 64 columns = 18,432
 // chunks; CTA c's run is chunks [floor(18432 c / kCtas), floor(18432 (c + 1) / kCtas)) of the [tile][chunk] order.
-constexpr int kQkvRows = 2304;
+constexpr int kQkvRows = (2 * kRankQHeads + 2 * kRankKvHeads) * 64; // verify_mk tp16: 2304 / 1152
 constexpr int kQkvTiles = kQkvRows / 16;
 constexpr int kChunksPerRow = kHidden / kChunkCols;
 constexpr int kQkvChunks = kQkvTiles * kChunksPerRow;
@@ -337,7 +353,7 @@ static_assert(kArAhO + 4 * 8 * 1024 * 2 <= kArenaBytes, "attention-half arena la
 // QkvSum to FaAttn / FaMerge of the same launch (kIFlagQkvArena); after kArAhO's first two replicas (a full layer's
 // launch uses at most two) ----
 constexpr int kArFaQkv = kArAhO + 2 * 8 * 1024 * 2;
-static_assert(kArFaQkv + 8 * 2304 * 2 <= kArenaBytes, "one-launch full layer arena layout");
+static_assert(kArFaQkv + 8 * kQkvRows * 2 <= kArenaBytes, "one-launch full layer arena layout");
 // ---- end one-launch full layer ----
 constexpr int kClearUnitBytes = 16384;
 constexpr int kClearUnits = kArenaBytes / kClearUnitBytes;
@@ -959,7 +975,7 @@ struct Io
 // ---- verify_mk: MSO_MK_SG_KV constants (also read by the host's msoMkSgKvTensorMap) ----
 constexpr int kSgPage = MSO_MK_SG_PAGE; // slots of a page of SGLang's pool
 constexpr int kSgSub = kSgPage / 32;    // 32-token pages per pool page
-constexpr int kSgSlotBytes = 2 * 64;    // a slot: both KV heads' 64 FP8 values
+constexpr int kSgSlotBytes = kRankKvHeads * 64; // a slot: the rank's KV heads' 64 FP8 values (verify_mk tp16)
 static_assert(kSgPage % 32 == 0 && (kSgSub & (kSgSub - 1)) == 0, "a pool page: a power-of-two count of 32-token pages");
 // ---- end MSO_MK_SG_KV constants ----
 
@@ -1945,8 +1961,11 @@ __device__ __forceinline__ void unitWeights(
     case kStAhOproj:
     {
         int const t0 = unit & 1023;
-        src0 = ptr<uint8_t const>(ctx, kPAhWOproj) + static_cast<size_t>(t0) * (16 * kBf16Block);
-        n0 = static_cast<uint32_t>(unit >> 10) * (16 * kBf16Block);
+        // MEGA-7 12-03: a tile is 16 rows x the rank's o_proj input (kRankOCols / 64 chunks: 16 at TEP8, 8 at TEP16;
+        // the planner's schedule_attn.O_TILE_BYTES). It was 16 chunks at every rank count, so at r16 the entry copy
+        // of an AhOproj unit ran 2x past its region (CTA 4: 0x28c00 + 64 KiB > smem) from a 2x source offset.
+        src0 = ptr<uint8_t const>(ctx, kPAhWOproj) + static_cast<size_t>(t0) * ((kRankOCols / kChunkCols) * kBf16Block);
+        n0 = static_cast<uint32_t>(unit >> 10) * ((kRankOCols / kChunkCols) * kBf16Block);
         break;
     }
     // ---- end attention half ----
@@ -2437,7 +2456,10 @@ __device__ __noinline__ void stageQkvSum(Ctx const& ctx, int unit, Io const& io)
             if (MSO_MK_FL_QKVSUM(ctx.p[kPIFlags]) & kIFlagQkvHeadsFirst) // MSO_MK_LD_FL
             {
                 int const b = col / kQkvBlockRows;
-                int const cb = b < 16 ? 2 * b : (b < 20 ? 16 + b : 2 * (b - 20) + 1);
+                // verify_mk tp16: q_h -> 2 h, k / v -> 2 Hq + j, g_h -> 2 h + 1 (Hq query, Hkv KV heads a rank)
+                constexpr int kQ = kRankQHeads;
+                constexpr int kKvEnd = kRankQHeads + 2 * kRankKvHeads;
+                int const cb = b < kQ ? 2 * b : (b < kKvEnd ? kQ + b : 2 * (b - kKvEnd) + 1);
                 ccol = cb * kQkvBlockRows + col % kQkvBlockRows;
             }
             st64(ctx.arena + kArFaQkv + (static_cast<size_t>(tok) * kQkvRows + ccol) * 2,
@@ -2445,13 +2467,13 @@ __device__ __noinline__ void stageQkvSum(Ctx const& ctx, int unit, Io const& io)
             // ---- kIFlagFaQRep: the q columns (checkpoint blocks 2 h) once more at kArAhQ [tok][head][64] ----
             int const cbk = ccol / kQkvBlockRows;
             // kIFlagFaQPrep: a q block's FaAttn Q prep (block-uniform: the unit is one block; threads 0-127 together)
-            if ((MSO_MK_FL_QKVSUM(ctx.p[kPIFlags]) & kIFlagFaQPrep) && cbk < 32 && (cbk & 1) == 0) // MSO_MK_LD_FL
+            if ((MSO_MK_FL_QKVSUM(ctx.p[kPIFlags]) & kIFlagFaQPrep) && cbk < 2 * kRankQHeads && (cbk & 1) == 0) // MSO_MK_LD_FL
             {
                 faQPrepStore(ctx, tok, ccol % kQkvBlockRows, cbk / 2, o);
             }
-            else if ((MSO_MK_FL_QKVSUM(ctx.p[kPIFlags]) & kIFlagFaQRep) && cbk < 32 && (cbk & 1) == 0) // MSO_MK_LD_FL
+            else if ((MSO_MK_FL_QKVSUM(ctx.p[kPIFlags]) & kIFlagFaQRep) && cbk < 2 * kRankQHeads && (cbk & 1) == 0) // MSO_MK_LD_FL
             {
-                st64(ctx.arena + kArAhQ + ((static_cast<size_t>(tok) * 16 + cbk / 2) * 64 + ccol % kQkvBlockRows) * 2,
+                st64(ctx.arena + kArAhQ + ((static_cast<size_t>(tok) * kRankQHeads + cbk / 2) * 64 + ccol % kQkvBlockRows) * 2,
                     make_uint2(lamport(o.x), lamport(o.y)));
             }
             // ---- end kIFlagFaQRep ----
@@ -2626,6 +2648,9 @@ __device__ __forceinline__ int sgPageSlotOf(int page, int c)
 #endif
 // ---- the BF16 experts stage (MSO_MK_LANES bit 4; needs the MoE experts stage, bit 2) ----
 #if (MSO_MK_LANES & 16) && (MSO_MK_LANES & 4)
+#if MSO_MK_RANKS != 8
+#error "verify_mk tp16: the BF16 experts stage (z1 builds) is 8-rank only"
+#endif
 #include "stages/bf16Experts.cuh"
 #endif
 // ---- end BF16 experts stage ----
@@ -3441,6 +3466,12 @@ extern "C"
     int msoMkCtas()
     {
         return mso_mk::kCtas;
+    }
+
+    // verify_mk tp16: the build's TEP group (MSO_MK_RANKS; library.Library checks it against geometry.RANKS)
+    int msoMkRanks()
+    {
+        return mso_mk::kRanks;
     }
 
     // ---- verify_mk: MSO_MK_QKV_RUNS, the build's QKV run count (library.Library.qkv_runs) ----

@@ -13,10 +13,10 @@
   ``_replicated_experts.stacks`` filled by ``fill_expert_stacks`` (collective).
 
 ``fill_expert_stacks`` makes each replaced layer's three-window stack ``[own | rank r-1 | rank r-2]`` of 96 experts.
-SGLang's own 32 experts (already in the kernel's layout: the same w3/w1 reorder, shuffle and scale interleave) are
-copied in and SGLang's parameters rebound onto the stack's first window, so one copy serves both paths; when SGLang's
-MegaMoE prefill shares the experts (its views bound at load), SGLang binds its views again onto the parameters' new home
-(``_rebind_megamoe``), so the old tensors are freed. The two predecessor windows come over NCCL from the ranks that own
+SGLang moves its own 32 experts (already in the kernel's layout: the same w3/w1 reorder, shuffle and scale interleave)
+onto the stack's first window (``rwp.relocate_experts``: SGLang's ``relocate_local_experts``), so one copy serves both
+paths; when SGLang's MegaMoE prefill shares the experts (its views bound at load), SGLang binds its views again onto the
+parameters' new home, so the old tensors are freed. The two predecessor windows come over NCCL from the ranks that own
 them. The FP32 expert scalars and the activations' global scale come from the input scales' maxima over all 256 experts
 (SGLang's own use the local maxima and per-token activation scales).
 
@@ -34,23 +34,27 @@ import torch
 import torch.distributed as dist
 
 from ..trtllm_ab93b78.megakernel import experts as mk_experts
-from ..trtllm_ab93b78.megakernel import layer_mk, moe_hops, qkv
+from ..trtllm_ab93b78.megakernel import (  # verify_mk tp16: geometry
+    geometry,
+    layer_mk,
+    moe_hops,
+    qkv,
+)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/layers/muse_spark/muse_spark_megamoe.py": (
-        "bind_megamoe_shared_weights",
-        "bind_megamoe_shared_weights(layer)",
-        "bind_megamoe_shared_weights(mma_type)",
-        "_megamoe_weights_built",
-        "_megamoe_mma_type",
+    "srt/layers/muse_spark/muse_spark_layers.py": (
+        "effective_weight",
+        "_alpha",
+        "_beta",
+        "gain_center",
     ),
 }
 
 LAYERS = 62
-RANKS = 8
-LOCAL = mk_experts.EXPERTS // RANKS  # experts per rank (EP8)
-QKV_ROWS = 2304
+RANKS = geometry.RANKS  # verify_mk tp16: the TP = EP group (the TP size, 8 / 16)
+LOCAL = mk_experts.EXPERTS // geometry.EP  # experts per rank (EP8: 32, EP16: 16)
+QKV_ROWS = geometry.QKV_ROWS  # 2304 / 1152
 #: stack key -> SGLang's parameter on ``MuseSpark1xFp4Experts``
 STACK_PARAMS = (
     ("w3_w1_weight", "gate_up_proj"),
@@ -110,7 +114,7 @@ class _Gain:
         self._norm = norm
 
     def gain(self) -> torch.Tensor:
-        return self._norm._get_effective_weight()
+        return self._norm.effective_weight()
 
 
 def _eps(module) -> float:
@@ -297,49 +301,30 @@ def text_layers(lm) -> List[SimpleNamespace]:
     return out
 
 
-def _rebind_megamoe(ex) -> None:
-    """SGLang's MegaMoE prefill (Muse Spark's layernorm-SP default) reads the experts through views bound at load
-    (``megamoe_l1_weights`` / ``megamoe_l2_weights``, with the scales). Once the parameters moved into the stack, SGLang
-    binds the views again from them (and checks that they alias them), so both paths read the same bytes and the
-    tensors the old views held are freed."""
-    if not getattr(ex, "_megamoe_weights_built", False):
-        return
-    from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
-        bind_megamoe_shared_weights,
-    )
-
-    ex._megamoe_weights_built = (
-        False  # a built layer keeps its views; unbuilt, the bind takes the parameters'
-    )
-    bind_megamoe_shared_weights(ex, ex._megamoe_mma_type)
-
-
 def fill_expert_stacks(
     layers: List[SimpleNamespace], group: dist.ProcessGroup, rank: int
 ) -> Dict[str, float]:
     """The three-window stacks and scalars of layers 1-60 (collective over ``group``, SGLang's TP device group, where
-    rank r holds experts ``[32 r, 32 r + 32)``). Returns the memory record (GiB)."""
+    rank r holds experts ``[LOCAL r, LOCAL r + LOCAL)``). Returns the memory record (GiB)."""
     world = dist.get_world_size(group)
     assert world == RANKS and dist.get_rank(group) == rank
     peers = {d: dist.get_global_rank(group, (rank + d) % RANKS) for d in (-2, -1, 1, 2)}
     blocks = [rank, (rank - 1) % RANKS, (rank - 2) % RANKS]  # the windows' owners
     torch.cuda.synchronize()
     before = torch.cuda.memory_allocated()
+    from . import rwp
+
     for f in layers[1:-1]:
         ff, ex = f.feed_forward, f.feed_forward.sgl_experts
         stacks: Dict[str, torch.Tensor] = {}
         for key, name in STACK_PARAMS:
             p = getattr(ex, name)
             assert p.shape[0] == LOCAL and p.is_contiguous(), (name, tuple(p.shape))
-            stack = torch.empty(
+            stacks[key] = torch.empty(
                 (3 * LOCAL,) + tuple(p.shape[1:]), dtype=p.dtype, device=p.device
             )
-            stack[:LOCAL].copy_(p.data)
-            p.data = stack[
-                :LOCAL
-            ]  # SGLang's experts now live in the stack's own window
-            stacks[key] = stack
-        _rebind_megamoe(ex)
+        # SGLang's experts now live in the stack's own window
+        rwp.relocate_experts(ex, {name: stacks[key] for key, name in STACK_PARAMS})
         ops = []
         for key, _ in STACK_PARAMS:
             s = stacks[key].view(
@@ -353,8 +338,9 @@ def fill_expert_stacks(
             ]
         for req in dist.batch_isend_irecv(ops):
             req.wait()
+        rwp.rebind_megamoe(ex)
         # the scalars: every rank's weight scales, and the input scales' maxima over all 256 experts
-        ws13 = ex.gate_up_proj_weight_scale_2.float()  # [32, 2]: gate (w1), up (w3)
+        ws13 = ex.gate_up_proj_weight_scale_2.float()  # [LOCAL, 2]: gate (w1), up (w3)
         ws2 = ex.down_proj_weight_scale_2.float().reshape(LOCAL)
         gathered = torch.empty(RANKS, LOCAL, 3, dtype=torch.float32, device=ws13.device)
         dist.all_gather_into_tensor(
@@ -387,5 +373,6 @@ def fill_expert_stacks(
         ).check()
     torch.cuda.synchronize()
     grown = (torch.cuda.memory_allocated() - before) / 2**30
-    # the replicas only (two windows of 864 MiB per layer) when SGLang's old expert tensors were freed
-    return dict(grown_gib=grown, expected_gib=2 * 0.84375 * (LAYERS - 2))
+    # the replicas only (two windows of LOCAL x 27 MiB per layer: 864 MiB at EP8) when SGLang's old expert tensors were
+    # freed
+    return dict(grown_gib=grown, expected_gib=2 * 0.84375 * (LOCAL / 32) * (LAYERS - 2))

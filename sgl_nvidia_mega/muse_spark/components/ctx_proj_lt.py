@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Pinned cuBLASLt column slices for the per-rank GEMM of ``ctx_proj_prefill`` (used only by that component).
+"""Pinned cuBLASLt column slices for ``ctx_proj_overlap`` shard mode and the local GEMM of ``ctx_proj_prefill``.
 
 A column slice ``x @ W[r * n:(r + 1) * n]^T`` equals the same columns of the full ``x @ W^T`` bit for bit when both run
 the same summation: the same split of the reduction dimension and the same reduction of the split parts.
@@ -14,11 +14,13 @@ reduction scheme for the slice. ``slice_candidates`` lists the configurations to
 heuristic's first picks for the slice shape with the full configuration's split count and reduction scheme put in (a
 tile and schedule chosen for the slice shape, the full GEMM's split of the reduction and reduction of the parts), then
 the full configuration itself. ``run_slice`` runs one (``cublasLtMatmul``, alpha 1, beta 0) on the caller's stream,
-with a workspace owned by that stream's caller. The equality is not assumed anywhere: ``ctx_proj_prefill`` checks a class of
-passes against the stock projection, bit for bit on every rank, before it shards that class.
+with a workspace owned by that stream's caller. The equality is not assumed anywhere: ``ctx_proj_overlap`` checks each
+candidate at engage time, per row count, against PyTorch's own full GEMM, on every rank, keeps one that is
+bit-identical on every rank (the fastest by its slowest rank), and shards only the row counts that have one;
+``ctx_proj_prefill`` checks its sharded form bit for bit on the first pass of each class.
 
-Workspace size: ``MUSE_VR_CTX_PROJ_PIN_WS_BYTES`` if set, else the size PyTorch gives its cuBLAS handles
-(``CUBLAS_WORKSPACE_CONFIG`` parsed the same way, else its default for the device).
+Workspace size: the size PyTorch gives its cuBLAS handles (``CUBLAS_WORKSPACE_CONFIG`` parsed the same way, else its
+default for the device).
 """
 
 from __future__ import annotations
@@ -93,10 +95,7 @@ def _check(rc: int, what: str) -> None:
 
 def torch_workspace_bytes(device: torch.device) -> int:
     """The workspace size PyTorch gives its cuBLAS handles (``CUBLAS_WORKSPACE_CONFIG`` = ``:SIZE_KiB:COUNT`` pairs, else
-    its per-device default), unless ``MUSE_VR_CTX_PROJ_PIN_WS_BYTES`` overrides it."""
-    override = os.environ.get("MUSE_VR_CTX_PROJ_PIN_WS_BYTES")
-    if override:
-        return int(override)
+    its per-device default)."""
     cfg = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
     if cfg:
         vals = [v for v in cfg.split(":") if v]

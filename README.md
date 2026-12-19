@@ -25,7 +25,7 @@ with it; every other step runs SGLang's own code, and every rank logs
 | Kimi K3 (MXFP4) | GB300; B300, B200, GB200 | 8 | Decode and fixed-width verify | [kimi_k3](docs/models/kimi_k3.md) |
 | Kimi K3.1 (MXFP4) | GB300; B300, B200, GB200 | 8; 16 | DFlash target verify and DFlash2 draft | [kimi_k31](docs/models/kimi_k31.md) |
 | Qwen3.8-Flash-Next (NVFP4) | Rubin | 1; 4 with every op on SGLang's module | Target verify, decode and MTP draft-extend; prefill and extend | [qwen3_8](docs/models/qwen3_8.md) |
-| Muse Spark | GB300 | 4; 8 (one request, `verify_mk`) | DFlash target verify | [muse_spark](sgl_nvidia_mega/muse_spark/PORT-NOTES-sm103.md) |
+| Muse Spark (NVFP4) | GB300 | 4; 8; 16; 8 as the PD decode role | DFlash target verify and DFlash2 draft; the PD prefill role's QK norm and context projection | [muse_spark](docs/models/muse_spark.md) |
 | MiniMax-M3.1-Flash (NVFP4) | GB300, Rubin | 4 | DSpark target verify at 1 to 16 requests and the draft's Markov proposal | [minimax_m31](docs/models/minimax_m31.md) |
 | ERNIE 5.5 Flash (MXFP4) | SM103; SM100 | 4 | Captured decode and DSpark/MTP verify up to 16 rows | [ernie55](docs/models/ernie55.md) |
 
