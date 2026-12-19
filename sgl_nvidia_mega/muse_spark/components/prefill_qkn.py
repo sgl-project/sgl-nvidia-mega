@@ -39,6 +39,7 @@ SGLANG_READS = {
     "srt/layers/attention/trtllm_mha_backend.py": (
         "TRTLLMHAAttnBackend",
         "is_cp_active",
+        "_model_dtype_kv_layer_ids",
     ),
     "kernels/spec.py": ("KernelBackend",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
@@ -53,7 +54,7 @@ TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 PINS = {
     "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
-    "sglang/srt/layers/radix_attention.py": "ebb5a505ff3ac10433a360511c64bfaba2b8efb0dfdfa381bec4b71c96515ce5",
+    "sglang/srt/layers/radix_attention.py": "dd48deb6ef37df07a828198c4b3e40df5a42ed822d076ca0e9d7eff927b8fab2",
 }
 # The arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
 # (ops/swa_verify_attn.py, QK_ARITH / qk_arith); other releases keep the stock call.
@@ -72,7 +73,7 @@ TARGET_EXTEND = (
 )
 STORE_KW = "muse_vr_pqk_store"
 STORE_PINS = {
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": "f1ea9eba8cffb62124801a1c1d67ef1f53a075d2c8d82052a639aaf8152eb45b",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "ee05da0ff7dc4d38d12347a70e69eb37790db1e7f631fa59f37c199dfd4602ad",
     "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": "3da1324272d82dd6cf5dcf14f6d150ecbee1292ccc21a52109006e532b9a4b62",
     "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": "89ef28410eca6e57267862382ff5a59cf1b5b69591ab1038ee1c731360a95b5f",
     "sglang/srt/layers/attention/graph_utils.py": "eb723eaf2e69a1548afcbed6bd2cdb6d588703a5e3a95970b6328a4583b50582",
@@ -179,6 +180,9 @@ def _store_reason(backend, layer, forward_batch, save_kv_cache) -> str | None:
         return "no kv save"
     if backend.data_type != torch.float8_e4m3fn or backend.is_xqa_impl:
         return "kv dtype / kernel"
+    # --kv-cache-dtype-skip-layers: the stock KV dtype is per layer
+    if backend._model_dtype_kv_layer_ids:
+        return "kv-cache-dtype skip layers"
     if layer.k_scale is not None or layer.v_scale is not None:
         return "kv scales"
     if is_cp_active(forward_batch):
@@ -200,6 +204,8 @@ def _q8_reason(backend, layer, forward_batch) -> str | None:
 
     if backend is None or type(backend) is not TRTLLMHAAttnBackend:
         return "backend"
+    if backend._model_dtype_kv_layer_ids:
+        return "kv-cache-dtype skip layers"
     if getattr(forward_batch.forward_mode, "name", "") != "EXTEND":
         return "not plain extend"
     if is_cp_active(forward_batch):

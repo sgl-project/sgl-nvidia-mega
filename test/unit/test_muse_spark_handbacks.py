@@ -324,6 +324,7 @@ def _draft_attention(d, *, save_kv_cache=True, head_dim=128):
     a.v_scale = None
     a.attention_sink_bias = None
     a.save_kv_cache = save_kv_cache
+    a._can_fuse_fp8_kv = False
     a.head_dim = head_dim
     a.qkv_proj = SimpleNamespace(
         quant_method=UnquantizedLinearMethod.__new__(UnquantizedLinearMethod),
@@ -346,6 +347,20 @@ def test_draft_qk_hands_back_attention_without_kv_writes(
         self_attn=_draft_attention(dflash, save_kv_cache=save_kv_cache)
     )
     model = SimpleNamespace(layers=[layer])
+    assert draft_boundary._qk_eligible(model) is eligible
+
+
+@pytest.mark.parametrize("can_fuse_fp8_kv, eligible", [(False, True), (True, False)])
+def test_draft_qk_hands_back_the_fused_fp8_kv_store(
+    dflash, monkeypatch, can_fuse_fp8_kv, eligible
+):
+    from sgl_nvidia_mega.muse_spark.components import bed, draft_boundary
+
+    monkeypatch.setattr(bed, "flag", lambda name: True)
+    monkeypatch.setattr(dflash, "_is_npu", False)
+    attn = _draft_attention(dflash)
+    attn._can_fuse_fp8_kv = can_fuse_fp8_kv
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
     assert draft_boundary._qk_eligible(model) is eligible
 
 
@@ -436,6 +451,61 @@ def test_verify_attn_reads_only_fp8_slot_rows(shape, dtype, slot_rows):
     k = torch.empty(shape, dtype=dtype)
     assert verify_attn._fp8_slot_rows((k, k)) is slot_rows
     assert verify_attn._fp8_slot_rows(None) is False
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# prefill_qkn / verify_attn: --kv-cache-dtype-skip-layers
+
+
+def _trtllm_backend(skip_layers):
+    from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+
+    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+    backend.data_type = torch.float8_e4m3fn
+    backend.is_xqa_impl = False
+    backend.forward_metadata = None
+    backend._model_dtype_kv_layer_ids = frozenset(skip_layers)
+    return backend
+
+
+@pytest.mark.parametrize(
+    "skip_layers, reason", [((), None), ((3,), "kv-cache-dtype skip layers")]
+)
+def test_prefill_qkn_store_hands_back_kv_cache_dtype_skip_layers(
+    monkeypatch, skip_layers, reason
+):
+    import sglang.srt.layers.attention.trtllm_mha_backend as trtllm_mha
+
+    from sgl_nvidia_mega.muse_spark.components import prefill_qkn
+
+    monkeypatch.setattr(trtllm_mha, "is_cp_active", lambda batch: False)
+    layer = SimpleNamespace(k_scale=None, v_scale=None)
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"))
+    backend = _trtllm_backend(skip_layers)
+    assert prefill_qkn._store_reason(backend, layer, batch, True) == reason
+
+
+@pytest.mark.parametrize(
+    "skip_layers, reason",
+    [((), "verify layout"), ((3,), "kv-cache-dtype skip layers")],
+)
+def test_verify_attn_hands_back_kv_cache_dtype_skip_layers(
+    monkeypatch, skip_layers, reason
+):
+    import sglang.srt.layers.radix_attention as ra
+    import sglang.srt.model_executor.forward_context as forward_context
+
+    from sgl_nvidia_mega.muse_spark.components import verify_attn
+
+    backend = _trtllm_backend(skip_layers)
+    monkeypatch.setattr(forward_context, "get_attn_backend", lambda: backend)
+    layer = SimpleNamespace(
+        attn_type=ra.AttentionType.DECODER, use_prefill_attention_wrapper=False
+    )
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
+    qkv = torch.empty(verify_attn.TOKENS, 1)
+    out = verify_attn._common_reason(SimpleNamespace(attn=layer), qkv, batch)
+    assert out == (reason, None)
 
 
 # ----------------------------------------------------------------------------------------------------------------------

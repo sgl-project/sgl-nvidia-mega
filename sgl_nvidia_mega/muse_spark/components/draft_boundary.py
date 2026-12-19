@@ -73,6 +73,7 @@ SGLANG_READS = {
         "use_hc",
         "input_adapter",
         "output_adapter",
+        "_can_fuse_fp8_kv",
     ),
     "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
     "srt/layers/linear.py": ("ReplicatedLinear",),
@@ -101,7 +102,7 @@ BLOCK = 8
 # dispatch, the RMSNorm module, the custom all-reduce (plane, protocol, kernel), the convolution's compiled source and
 # the draft QK-norm + RoPE kernel.
 PINS = {
-    "sglang/srt/models/dflash.py": "9c61df9c602204eb07d6e4056d96ff50020df39f792d8ca22de9b46514785b51",
+    "sglang/srt/models/dflash.py": "620ba2eda10d551490c09fa522c888b35b1dfae357628bc611b88c49115940b4",
     "sglang/srt/layers/linear.py": "bc71bc65935862871ca9458648dac8ca6e63ad4035ccbe3947a1df889dc7e66d",
     "sglang/srt/distributed/parallel_state.py": "44f14621d5fa681f2aff6303dbae4cf1ac53a977a3d2030dc858b6ce8160b4fe",
     "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",
@@ -114,11 +115,11 @@ PINS = {
     "sglang/kernels/ops/layernorm/norm.py": "69f1aa9fa8cf9cd085f68953ce39949e40dd213963fc25210a1a778b507b50fa",
     "sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh": "7258cf021d9a9cfb2384bdeba20e01f254fd9d0b111a24c3d5828aaec8d2e9ac",
     "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
-    "sglang/kernels/ops/attention/table_qk_norm_rope.py": "4ddfcb4fedf04af4c15d700b68fcc1b56964df866411e553e288ad8c805551d9",
-    "sglang/srt/layers/moe/utils.py": "11aefa5fefc61851e3a5518476862b110ff13ab6b33c4f8038a61a5b8703bf73",
-    "sglang/srt/speculative/dflash_utils.py": "f8ee6c14b1d2bbb213e3798e8991c8485dd9689e12ee0594ab548ca51ea557db",
+    "sglang/kernels/ops/attention/table_qk_norm_rope.py": "28a8cbcf32c9a4d7a10e7149df9fc8f48bbe552de97f8c45a8efdfe78abd7527",
+    "sglang/srt/layers/moe/utils.py": "b3e3e316b1e5084bedfb4c3d5e2171dfb6529f5fac21934d0679dc73fb663e6c",
+    "sglang/srt/speculative/dflash_utils.py": "58c7ae19c327fe1a215e6bddaffc6e3a6283e0001015083e5c484e41653d5e8a",
     "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
-    "sglang/srt/layers/quantization/unquant.py": "f1b5ca2c9860638aa340e92bc21f59187b3e133e017867564be1b5347d689108",
+    "sglang/srt/layers/quantization/unquant.py": "bd2246db0bebfb7ebe193cc678da114ef18e7dc3eed09d267808b664e119318b",
 }
 
 _state: dict = {"loaded": set()}
@@ -430,6 +431,8 @@ def _qk_eligible(model, flag_name: str = "draft_qk") -> bool:
             or (a.attention_sink_bias is not None)
             # without KV-cache writes the stock call passes save_kv_cache=False, which this path does not
             or not a.save_kv_cache
+            # the stock call stores FP8 K / V and an FP8 query in one kernel (table_qk_norm_rope_fp8_kv)
+            or a._can_fuse_fp8_kv
         ):
             return False
         qp = a.qkv_proj

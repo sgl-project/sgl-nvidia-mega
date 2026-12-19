@@ -80,7 +80,7 @@ _CUH = Path(__file__).resolve().parent / "csrc" / "draft_candidates.cuh"
 # draft model (candidate_topk, its projection and shard top-k, the unary transform), the push plane and its
 # communicator header, and the gather kernel whose protocol the exchange follows.
 PINS = {
-    "sglang/srt/models/dflash.py": "9c61df9c602204eb07d6e4056d96ff50020df39f792d8ca22de9b46514785b51",
+    "sglang/srt/models/dflash.py": "620ba2eda10d551490c09fa522c888b35b1dfae357628bc611b88c49115940b4",
     "sglang/srt/speculative/dflash_candidate_topk.py": "e5210e3b39e1c3f9a16489f145633016246488ccd97c2137d428a2080348d16d",
     "sglang/kernels/ops/sampling/topk.py": "db7f592541574d211e4fa94622ddc6c653ffb24235aa8c2d4ea63260f4d63d3a",
     "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",

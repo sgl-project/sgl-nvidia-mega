@@ -105,13 +105,13 @@ TARGET_PROJ = "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
 # Muse Spark wrapper (pack, then sp_exit_gather of the taps on an SP pass, then the logits processor), the SP exit
 # gather, the logits processor's full-capture store, the taps packer and the draft's projection.
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": "12a1f915775c62c626d2c4beb2d96817ff816171b1c355a6969df0e98ae48cca",
-    "sglang/srt/managers/tp_worker.py": "248d1e07513a6ad21271077c2d1dd1aa7b145af035d8cf642b9fcfae824e3f4f",
+    "sglang/srt/speculative/dflash_worker_v2.py": "91dce2688fd063b95260230b1f369906b2d619bdbbb65060a64bd6c94efcf0ed",
+    "sglang/srt/managers/tp_worker.py": "3debcf5ae9cfe259b0b2f99fbe1f8c72598e3778bbe6223462036d7a0c090c3c",
     "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
     "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
     "sglang/srt/layers/logits_processor.py": "c9e9c452fdd39030ad62fe59f27006a57304bc1fb4630923c495414521c95efe",
     "sglang/srt/layers/aux_hidden_states.py": "78ad1a3d0db35d0d60af36831bd9cbb284e96664e573f530716f5d58fec75933",
-    "sglang/srt/models/dflash.py": "9c61df9c602204eb07d6e4056d96ff50020df39f792d8ca22de9b46514785b51",
+    "sglang/srt/models/dflash.py": "620ba2eda10d551490c09fa522c888b35b1dfae357628bc611b88c49115940b4",
 }
 
 ENV_MIN_ROWS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS"
