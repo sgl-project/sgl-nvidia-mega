@@ -5,7 +5,7 @@
 The vendored stages are built with a small TRT-LLM-shaped placeholder pool and block table (their asserts check that
 geometry); ``LayerKv.fields`` then overwrites the KV fields of the layer's parameter blocks with SGLang's buffers:
 
-* K and V buffers of the layer, ``[slots][2 heads][64]`` FP8 (``get_key_buffer`` / ``get_value_buffer``);
+* K and V buffers of the layer, ``[slots][KV_HEADS][64]`` FP8 (2 heads at TEP8, 1 at TEP16) (``get_key_buffer`` / ``get_value_buffer``);
 * the layer's pool's page table, int32 ``[1, max_pages]`` of 128-slot pages (``swa_page_table`` on sliding-window
   layers, ``page_table`` on full layers), one row for K and V;
 * two TMA maps per layer over those buffers (``msoMkSgKvTensorMap``): no swizzle for the sliding-window entry copies,
@@ -19,9 +19,13 @@ from typing import Dict, Tuple
 
 import torch
 
+from ..trtllm_ab93b78.megakernel import geometry  # verify_mk tp16
+
 #: Slots of a page of SGLang's pool (``--page-size``), the builds' ``MSO_MK_SG_PAGE``.
 PAGE = 128
-KV_HEADS = 2
+KV_HEADS = (
+    geometry.KV_HEADS
+)  # verify_mk tp16: the rank's KV heads (2 / 1): a slot is KV_HEADS x 64 B
 HEAD_DIM = 64
 
 
@@ -66,7 +70,7 @@ def tensor_maps(
 
 
 def placeholder(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-    """A one-block TRT-LLM pool view ``[1, 2, 32, 64]`` FP8 and block table ``[2, 1]`` for the stages' asserts; their
+    """A one-block TRT-LLM pool view ``[1, KV_HEADS, 32, 64]`` FP8 and block table ``[2, 1]`` for the stages' asserts; their
     fields are replaced by ``LayerKv.fields`` before any launch."""
     pool = torch.zeros(
         1, KV_HEADS, 32, HEAD_DIM, dtype=torch.float8_e4m3fn, device=device

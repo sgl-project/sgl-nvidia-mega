@@ -28,11 +28,11 @@ from typing import Dict, Optional, Sequence
 
 import torch
 
-from . import fold, library, qkv, schedule, schedule_attn  # verify_mk: fold
+from . import fold, geometry, library, qkv, schedule, schedule_attn  # verify_mk: fold; tp16: geometry
 
 HEAD_DIM = 64
-Q_HEADS = 16
-KV_HEADS = 2
+Q_HEADS = geometry.Q_HEADS  # verify_mk tp16: 16 / 8 per rank (MSO_MK_RANKS)
+KV_HEADS = geometry.KV_HEADS  # 2 / 1
 ROWS = 8
 O_COLS = Q_HEADS * HEAD_DIM
 
@@ -230,7 +230,7 @@ class AttnHalf:
 
     def arena_q(self, copy: int) -> torch.Tensor:
         """BF16 ``[8 tokens, 16 heads, 64]`` attention Q."""
-        a = self.arena_bytes(copy)[16384 : 16384 + 16384].view(torch.bfloat16)
+        a = self.arena_bytes(copy)[16384 : 16384 + ROWS * O_COLS * 2].view(torch.bfloat16)
         return (
             a.view(KV_HEADS, ROWS, Q_HEADS // KV_HEADS, HEAD_DIM)
             .permute(1, 0, 2, 3)
@@ -240,16 +240,18 @@ class AttnHalf:
     def arena_kv_new(self, copy: int) -> torch.Tensor:
         """uint8 ``[2 (K, V), 2 heads, 8 tokens, 64]`` the step's FP8 rows."""
         a = self.arena_bytes(copy)
-        return torch.stack([a[32768:33792], a[33792:34816]]).view(2, KV_HEADS, ROWS, HEAD_DIM)
+        n = KV_HEADS * ROWS * HEAD_DIM  # verify_mk tp16: the TEP8 offsets, KV_HEADS rows each
+        return torch.stack([a[32768 : 32768 + n], a[33792 : 33792 + n]]).view(2, KV_HEADS, ROWS, HEAD_DIM)
 
     def arena_sigmoid(self, copy: int) -> torch.Tensor:
         """BF16 ``[8, 1024]`` bf16(sigmoid(gate))."""
-        return self.arena_bytes(copy)[34816 : 34816 + 16384].view(torch.bfloat16).view(ROWS, O_COLS)
+        return self.arena_bytes(copy)[34816 : 34816 + ROWS * O_COLS * 2].view(torch.bfloat16).view(ROWS, O_COLS)
 
     def arena_gated(self, copy: int, replica: int = 0) -> torch.Tensor:
         """BF16 ``[8, 1024]`` the gated o_proj input."""
-        off = 51200 + replica * 16384
-        return self.arena_bytes(copy)[off : off + 16384].view(torch.bfloat16).view(ROWS, O_COLS)
+        n = ROWS * O_COLS * 2  # verify_mk tp16: replica stride kTok * kAhOCols * 2
+        off = 51200 + replica * n
+        return self.arena_bytes(copy)[off : off + n].view(torch.bfloat16).view(ROWS, O_COLS)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -101,7 +101,8 @@ from SGLang's Python and Triton sources (Apache License 2.0, Copyright 2023-2024
 Team; the license text is kept in components/include/LICENSE.sglang). The directory components/vendor/ holds copies of two SGLang pull requests that are not in the
 SGLang revision this package pins (#47174, fused all-reduce + norm; #46724, fused finalize + two-shot
 push), unchanged or with a "Modified by NVIDIA" header; components/vendor/README.md lists the files
-and commits. SGLang ships no NOTICE
+and commits. The directory components/rubin_shared/ holds the Rubin line's copies of
+components/ modules (the copied files' origins are those of the files they copy). SGLang ships no NOTICE
 file. Each adapted file names its origin, revision and the NVIDIA modification in its header.
 
 Portions are adapted from FlashInfer (https://github.com/flashinfer-ai/flashinfer) 0.7.1: the

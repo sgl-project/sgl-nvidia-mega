@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``input_norm`` (env ``MUSE_VR_INPUT_NORM=1``, default off).
+"""Slot ``input_norm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hook registers at plugin
+load and passes through unless ``gate.on`` says the slot runs.
 
 Before the first Muse Spark decoder layer, SGLang applies the embedding RMSNorm (no weight), casts the result to the
 fp32 residual stream, and applies the first layer's input RMSNorm to the stream (PyTorch's composite form, because the
@@ -14,10 +15,10 @@ SGLang casts them to the fp32 stream and applies the first layer's input RMSNorm
 runs one kernel for the stream and the squares (``stream_sq``), PyTorch's row mean and the same finishing kernel, and
 hands the model the fp32 stream as ``input_embeds`` (so its cast is a no-op). Bit-identical as well.
 
-Mechanism (as ``final_norm``): an AROUND hook on ``MuseSpark1xModel._forward`` that, for decode and target-verify
-batches without sequence parallelism, temporarily replaces the model's embedding norm and the first layer's input norm by
-stand-ins: the first returns the fp32 stream (so the model's cast is a no-op) and keeps the squares, the second
-finishes the input norm. Everything else is SGLang's forward.
+Mechanism: an AROUND hook on ``MuseSpark1xModel.embed_and_first_norm`` (the model's step from the embeddings to the
+first attention input) that, for decode and target-verify batches without sequence parallelism, runs the kernels and
+returns ``(stream, attn_input)`` as the stock step does. Everything else is SGLang's forward. The kernels are built at
+load (``build``); a call whose kernel was not built runs the stock step.
 """
 
 from __future__ import annotations
@@ -32,14 +33,25 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/layers/layernorm_sp.py": ("runs_sp",),
+    "srt/models/muse_spark.py": (
+        "MuseSpark1xModel",
+        "embed_and_first_norm",
+        "embed_norm",
+        "layers",
+        "input_layernorm",
+        "hopper_kernels",
+        "residual_dtype",
+        "operator_dtype",
+    ),
     "kernels/jit/utils/__init__.py": (
         "is_arch_support_pdl",
         "load_jit",
         "make_cpp_args",
     ),
-    "srt/layers/muse_spark/muse_spark_layers.py|srt/layers/muse_spark_layers.py": (
+    "srt/layers/muse_spark/muse_spark_layers.py": (
         "MuseSpark1xRMSNorm",
+        "effective_weight",
+        "eps",
     ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
@@ -47,43 +59,22 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "input_norm"  # env MUSE_VR_INPUT_NORM
-TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
+NAME = "input_norm"
+TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel.embed_and_first_norm"
 _CUH = Path(__file__).resolve().parent / "csrc" / "input_norm.cuh"
 
-PINS = {
-    "sglang/srt/models/muse_spark.py": (
-        "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
-        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-        "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
-    ),
-    "sglang/srt/layers/muse_spark_layers.py": "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",
-    "sglang/srt/layers/layernorm_sp.py": (
-        "ffdde97e6282103614d7cec20cc29fb3cf0157d051778e315b03a99bb8e81090",
-        "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
-    ),
-}
-VALIDATED_TORCH = (
-    "e0474491d782a73b73cf132f732a8513b3c9f49d",
-    "7bf52b3a9782d3440a17eb3f00983795f3b12af0",
-)
+# (hidden size, PDL) of the modules built at load
 _loaded: set = set()
 
 
-def enabled() -> bool:
-    return bed.enabled(NAME)
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 
 
-def pins_match() -> tuple[bool, str]:
-    for rel, want in PINS.items():
-        if not bed.pinned(rel, want):
-            return False, f"{rel} differs from the pinned revision"
-    if torch.version.git_version not in VALIDATED_TORCH:
-        return (
-            False,
-            f"PyTorch build {torch.version.git_version[:12]} not in the validated set",
-        )
-    return True, "ok"
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME)
 
 
 @functools.lru_cache(maxsize=None)
@@ -139,60 +130,28 @@ def finish(stream, sq, weight, eps, pdl=None):
     return out
 
 
-class _Embed(torch.nn.Module):
-    def __init__(self, ctx, norm):
-        super().__init__()
-        self._ctx, self._norm = ctx, norm
-
-    def forward(self, x):
-        stream, sq = embed_stream(x, self._norm.eps)
-        self._ctx["stream"], self._ctx["sq"] = stream, sq
-        return stream  # fp32: the model's cast to the residual dtype is then a no-op
-
-
-class _Input(torch.nn.Module):
-    def __init__(self, ctx, norm):
-        super().__init__()
-        self._ctx, self._norm = ctx, norm
-
-    def forward(self, stream):
-        if (
-            stream.data_ptr() != self._ctx.get("stream", stream).data_ptr()
-            or "sq" not in self._ctx
-        ):
-            raise RuntimeError("input_norm: unexpected call order")
-        out = finish(
-            stream,
-            self._ctx.pop("sq"),
-            self._norm._get_effective_weight(),
-            self._norm.eps,
-        )
-        self._ctx["fused"] = True
-        return out  # bf16: the layer's cast to the operator dtype is then a no-op
-
-
-def _eligible(model, input_embeds, forward_batch) -> str | None:
-    import sglang.srt.layers.layernorm_sp as layernorm_sp
-    from sglang.srt.layers.muse_spark_layers import MuseSpark1xRMSNorm
+def _eligible(model, hidden_states, forward_batch, apply_embed_norm) -> str | None:
+    from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
 
     mode = forward_batch.forward_mode
     if not (mode.is_decode() or mode.is_target_verify()):
         return "not decode/verify"
-    if input_embeds is not None and (
-        input_embeds.dtype != torch.bfloat16 or input_embeds.dim() != 2
+    if model.hopper_kernels:
+        # the Hopper path norms the first input in its own form (_pre_expert_rms_norm)
+        return "hopper kernels"
+    if not apply_embed_norm and (
+        hidden_states.dtype != torch.bfloat16 or hidden_states.dim() != 2
     ):
         return "input embeddings layout"
-    if input_embeds is None and model.embed_norm is None:
+    if apply_embed_norm and model.embed_norm is None:
         return "no embedding norm"
-    if layernorm_sp.runs_sp(mode):
-        return "sequence parallel"
     en, ln = model.embed_norm, model.layers[0].input_layernorm
     if type(ln) is not MuseSpark1xRMSNorm or (
-        input_embeds is None
+        apply_embed_norm
         and (type(en) is not MuseSpark1xRMSNorm or en.weight is not None)
     ):
         return "module types"
-    w = ln._get_effective_weight()
+    w = ln.effective_weight()
     if (
         w is None
         or w.dtype != torch.bfloat16
@@ -201,69 +160,75 @@ def _eligible(model, input_embeds, forward_batch) -> str | None:
         or (model.operator_dtype != torch.bfloat16)
     ):
         return "dtypes"
-    if torch.cuda.is_current_stream_capturing():
-        if (w.numel(), _use_pdl()) not in _loaded:
-            return "kernel not loaded before graph capture"
-    else:
-        module(w.numel(), _use_pdl())
-        _loaded.add((w.numel(), _use_pdl()))
+    if (w.numel(), _use_pdl()) not in _loaded:
+        return "kernel not built at load"
     return None
 
 
-def model_forward(
-    original, model, input_ids, positions, forward_batch, input_embeds=None
+def embed_and_first_norm(
+    original, model, hidden_states, forward_batch, apply_embed_norm, sp_active
 ):
-    reason = _eligible(model, input_embeds, forward_batch)
+    """``MuseSpark1xModel.embed_and_first_norm`` on the kernels, or the stock step when they do not serve the call."""
+    reason = (
+        "sequence parallel"
+        if sp_active
+        else _eligible(model, hidden_states, forward_batch, apply_embed_norm)
+    )
     if reason is not None:
         bed.count(NAME, "stock:" + reason)
-        return original(model, input_ids, positions, forward_batch, input_embeds)
-    first = model.layers[0]
-    ctx: dict = {}
-    saved = (model.embed_norm, first.input_layernorm)
-    if input_embeds is None:
-        model.embed_norm = _Embed(ctx, saved[0])
+        return original(
+            model,
+            hidden_states,
+            forward_batch,
+            apply_embed_norm=apply_embed_norm,
+            sp_active=sp_active,
+        )
+    if apply_embed_norm:
+        stream, sq = embed_stream(hidden_states, model.embed_norm.eps)
         tag = "fused"
     else:
-        # the model casts input_embeds to the fp32 stream: hand it the stream (the cast is then a no-op)
-        input_embeds, ctx["sq"] = stream_sq(input_embeds)
-        ctx["stream"] = input_embeds
+        # already normalized embeddings (the multimodal wrapper's input_embeds): the stream and the squares
+        stream, sq = stream_sq(hidden_states)
         tag = "fused:input_embeds"
-    first.input_layernorm = _Input(ctx, saved[1])
-    try:
-        out = original(model, input_ids, positions, forward_batch, input_embeds)
-    finally:
-        model.embed_norm, first.input_layernorm = saved
-    if not ctx.get("fused"):
-        raise RuntimeError("input_norm: the input boundary was not reached")
+    ln = model.layers[0].input_layernorm
+    attn_input = finish(stream, sq, ln.effective_weight(), ln.eps)
     bed.count(NAME, tag)
-    return out
+    return stream, attn_input
+
+
+def build(model) -> None:
+    """Build the kernels for the model's hidden size, at load (before the KV cache is sized and before any capture)."""
+    from .attn_bindings import text_model
+
+    w = text_model(model).layers[0].input_layernorm.effective_weight()
+    if w is None or w.numel() % 512:
+        return  # _eligible keeps every call on the stock step
+    hidden = w.numel()
+    module(hidden, _use_pdl())
+    _loaded.add((hidden, _use_pdl()))
 
 
 def register() -> bool:
-    if not enabled():
-        return False
-    ok, why = pins_match()
-    if not ok:
-        bed.report(NAME, False, reason=why)
-        return False
+    """The hook registers with ``--enable-nvidia-megakernel`` (``register_hooks``); returns False: nothing runs before
+    the flag's build decides."""
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    def hook(original, *args, **kwargs):
-        names = ("input_ids", "positions", "forward_batch", "input_embeds")
-        if len(args) < 4 or len(args) > 5 or set(kwargs) - set(names[len(args) - 1 :]):
-            return original(*args, **kwargs)
-        model, rest = args[0], list(args[1:])
-        kw = dict(zip(names, rest))
-        kw.update(kwargs)
-        return model_forward(
-            original,
-            model,
-            kw["input_ids"],
-            kw["positions"],
-            kw["forward_batch"],
-            kw.get("input_embeds"),
+    def hook(
+        original, model, hidden_states, forward_batch, *, apply_embed_norm, sp_active
+    ):
+        if not _on():
+            return original(
+                model,
+                hidden_states,
+                forward_batch,
+                apply_embed_norm=apply_embed_norm,
+                sp_active=sp_active,
+            )
+        return embed_and_first_norm(
+            original, model, hidden_states, forward_batch, apply_embed_norm, sp_active
         )
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
-    bed.report(NAME, True)
-    return True
+    HOOK_REFUSAL = ""
+    return False

@@ -54,8 +54,8 @@
 // ---------------------------------------------------------------------------------------------------------------------
 // Geometry
 // ---------------------------------------------------------------------------------------------------------------------
-constexpr int kAhQHeads = 16;
-constexpr int kAhKvHeads = 2;
+constexpr int kAhQHeads = kRankQHeads;  // verify_mk tp16: 16 / 8 (MSO_MK_RANKS)
+constexpr int kAhKvHeads = kRankKvHeads; // verify_mk tp16: 2 / 1
 constexpr int kAhGroup = kAhQHeads / kAhKvHeads; // query heads per KV head
 constexpr int kAhD = 64;
 constexpr int kAhPageTok = 32;
@@ -69,7 +69,9 @@ constexpr int kAhOChunks = (kAhQHeads * kAhD) / kChunkCols;  // 16
 constexpr int kAhOTileBytes = kAhOChunks * kBf16Block;       // 32 KiB
 constexpr int kAhOCols = kAhQHeads * kAhD;                   // 1024
 constexpr int kAhOMaxTiles = 4;                              // o_proj tiles of one unit (4 only without SwaAttn)
-static_assert(kAhOChunks == 2 * kWarps, "two o_proj chunks per warp");
+// verify_mk tp16: two o_proj chunks per warp at TEP8 (K = 1024), one at TEP16 (K = 512)
+constexpr int kAhOPerWarp = kAhOChunks / kWarps;
+static_assert(kAhOChunks == kAhOPerWarp * kWarps && (kAhOPerWarp == 1 || kAhOPerWarp == 2), "o_proj chunks per warp");
 
 // Shared memory: the entry copies (pages or RoPE rows) after the largest QKV run region, the attention unit's BF16
 // tiles after the o_proj weights.
@@ -86,7 +88,7 @@ static_assert(kAhScratchOff >= 3 * kAhOTileBytes && kAhScratchOff + kAhScratchBy
 // The single-reader attention partials (kPAhPart): O FP32 [2][33][64 rows][64], then (m, l) FP32 [2][33][64][2].
 constexpr int kAhPartOBytes = kAhAttnUnits * kAhRows * kAhD * 4;
 constexpr int kAhPartBytes = kAhPartOBytes + kAhAttnUnits * kAhRows * 2 * 4;
-static_assert(kAhPartBytes == 2 * 33 * 64 * 64 * 4 + 2 * 33 * 64 * 2 * 4, "msoMkAhPartBytes");
+static_assert(kAhPartBytes == kAhKvHeads * 33 * 64 * 64 * 4 + kAhKvHeads * 33 * 64 * 2 * 4, "msoMkAhPartBytes"); // verify_mk tp16
 
 // Per-CTA metadata the entry hook leaves in the small area (a CTA holds at most one QkvFin or SwaAttn unit).
 constexpr int kAhMetaOff = kSmallScalars + 64;
@@ -1933,12 +1935,13 @@ __device__ __noinline__ void stageAhOproj(Ctx const& ctx, int unit, uint32_t wOf
             }
             __syncthreads();
         }
-        uint4 v[4];
-        uint8_t const* a[4];
+        uint4 v[2 * kAhOPerWarp];
+        uint8_t const* a[2 * kAhOPerWarp];
 #pragma unroll
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < kAhOPerWarp; ++i) // verify_mk tp16: kAhOPerWarp chunks
         {
-            uint8_t const* src = in + ((lane >> 2) * kAhOCols + (2 * warp + i) * kChunkCols + 16 * (lane & 3)) * 2;
+            uint8_t const* src
+                = in + ((lane >> 2) * kAhOCols + (kAhOPerWarp * warp + i) * kChunkCols + 16 * (lane & 3)) * 2;
             a[2 * i] = dry ? nullptr : src; // the warm pass loads nothing
             a[2 * i + 1] = dry ? nullptr : src + 16;
         }
@@ -1951,9 +1954,9 @@ __device__ __noinline__ void stageAhOproj(Ctx const& ctx, int unit, uint32_t wOf
 #if MSO_MK_PB & 8 // MSO_MK_PB bit 8: one 256-bit load per fragment
         static_assert(kArAhO % 32 == 0 && kArenaBytes % 32 == 0 && (kTok * kAhOCols * 2) % 32 == 0,
             "MSO_MK_PB bit 8: 32-byte pairs");
-        pollVecs256<2>(ctx, v, a, kCodeAhOIn);
+        pollVecs256<kAhOPerWarp>(ctx, v, a, kCodeAhOIn);
 #else
-        pollVecs<4>(ctx, v, a, kCodeAhOIn);
+        pollVecs<2 * kAhOPerWarp>(ctx, v, a, kCodeAhOIn);
 #endif
         if (!dry) // not in the warm pass
         {
@@ -1972,11 +1975,12 @@ __device__ __noinline__ void stageAhOproj(Ctx const& ctx, int unit, uint32_t wOf
             if (i < nt)
             {
 #pragma unroll
-                for (int k = 0; k < 2; ++k)
+                for (int k = 0; k < kAhOPerWarp; ++k)
                 {
                     uint4 const bfr[2] = {v[2 * k], v[2 * k + 1]};
                     mmaChunkBf16(acc[i][k],
-                        ctx.smemBase + wOff + static_cast<uint32_t>(i * kAhOChunks + 2 * warp + k) * kBf16Block, bfr);
+                        ctx.smemBase + wOff + static_cast<uint32_t>(i * kAhOChunks + kAhOPerWarp * warp + k) * kBf16Block,
+                        bfr);
                 }
             }
         }

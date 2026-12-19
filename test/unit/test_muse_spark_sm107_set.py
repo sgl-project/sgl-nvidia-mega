@@ -53,14 +53,14 @@ def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
 
 
 def test_rubin_set_lives_in_sm107():
-    assert components.SM107 <= set(components.COMPONENTS)
+    assert components.SM107 <= set(components.SM107_COMPONENTS)
     for name in components.SM107:
         assert (MUSE_SPARK / "sm107" / f"{name}.py").is_file(), name
         assert not (MUSE_SPARK / "components" / f"{name}.py").exists(), name
 
 
 def test_gb300_set_stays_in_components():
-    for name in set(components.COMPONENTS) - components.SM107 - components.SM103:
+    for name in set(components.SM107_COMPONENTS) - components.SM107 - components.SM103:
         assert (MUSE_SPARK / "components" / f"{name}.py").is_file(), name
         assert not (MUSE_SPARK / "sm107" / f"{name}.py").exists(), name
 

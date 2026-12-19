@@ -11,7 +11,12 @@ from collections import Counter
 
 import pytest
 
-from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import (
+from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import geometry
+
+# the TEP8 build's host code: in serving the TP size lays it out (verify_mk.install)
+geometry.configure(8)
+
+from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import (  # noqa: E402
     fold,
     layer_mk,
     library,
@@ -296,3 +301,21 @@ def test_fit_always_spreads(served, folded):
     assert folded["swa"].plan == fold.spread_oproj(
         fold.fold_plan(t.plan, 152), t.unit_bytes, t.dynamic
     )
+
+
+def test_fit_takes_the_default_host_choice(monkeypatch):
+    """``fit`` folds with ``choose_hosts``'s default rule (``fold_plan`` without hosts): there is no other rule."""
+    seen = []
+    monkeypatch.setattr(
+        fold,
+        "fold_plan",
+        lambda plan, ctas, hosts=None: seen.append((ctas, hosts)) or plan,
+    )
+    monkeypatch.setattr(fold, "spread_oproj", lambda plan, unit_bytes, dynamic: plan)
+    monkeypatch.setattr(fold, "check_plan", lambda plan, rl, runs: None)
+    monkeypatch.setattr(schedule, "build_tables", lambda plan, *a: "tables")
+    tables = types.SimpleNamespace(
+        ctas=V, unit_bytes={}, plan=[[]] * V, smem_main=0, dynamic=None
+    )
+    assert fold.fit(tables, GB300) == "tables"
+    assert seen == [(152, None)]

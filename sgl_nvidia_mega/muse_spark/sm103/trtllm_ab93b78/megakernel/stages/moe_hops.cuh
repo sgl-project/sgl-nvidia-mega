@@ -14,10 +14,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
+// Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
 // ../../LICENSE.tensorrt_llm):
 // tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/stages/moe_hops.cuh
-// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 
 // The MoE side of a decoder layer around the experts, as megakernel stages over 8 ranks (one-shot hops in the kernel,
 // data as its own flag; layout in moe_hops_layout.cuh):
@@ -1357,9 +1357,9 @@ __device__ __noinline__ void rlRecordH1(Ctx const& ctx, int row, int q, float co
     {
         st8f(reinterpret_cast<float*>(rec + kRlRecResOff) + row * 8192 + q * kMhRowW + mhLocalCol(j), res[j]);
     }
-    if (threadIdx.x < 32)
+    if (threadIdx.x < kRlOCols / 32) // verify_mk tp16: the row's kRlOCols / 4 columns of part q
     {
-        size_t const o = (static_cast<size_t>(row) * kRlOCols + 256 * q + 8 * threadIdx.x) * 2;
+        size_t const o = (static_cast<size_t>(row) * kRlOCols + (kRlOCols / 4) * q + 8 * threadIdx.x) * 2;
         st128(rec + kRlRecOOff + o, ldcg128(ctx.arena + kArAhO + o));
     }
 }
@@ -1390,7 +1390,7 @@ __device__ __noinline__ void stageRlLogit(Ctx const& ctx, int unit, uint32_t wOf
     int const warp = tid >> 5;
     int const lane = tid & 31;
     int const i = rlUnitOf(unit);
-    int const ks = tid >> 2;
+    int const ks = tid >> kRlEShift; // verify_mk tp16: thread t = E ks + e (E = 4 / 8 experts a unit)
     int const rank = mhRank(ctx);
     float acc[2][8];
 #pragma unroll
@@ -1469,7 +1469,7 @@ __device__ __noinline__ void stageRlLogit(Ctx const& ctx, int unit, uint32_t wOf
         }
     }
     float* red = reinterpret_cast<float*>(ctx.smem + kSmemRed + 12288);
-    static_assert(12288 + kWarps * 2 * 8 * 4 * 4 <= kSmemRedBytes, "rl staging");
+    static_assert(12288 + kWarps * 2 * 8 * kRlExpertsPerUnit * 4 <= kSmemRedBytes, "rl staging");
 #pragma unroll
     for (int p = 0; p < 2; ++p)
     {
@@ -1477,34 +1477,36 @@ __device__ __noinline__ void stageRlLogit(Ctx const& ctx, int unit, uint32_t wOf
         for (int t = 0; t < 8; ++t)
         {
             float v = acc[p][t];
-            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
-            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
-            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
-            if (lane < 4)
+#pragma unroll
+            for (int m = kRlExpertsPerUnit; m < 32; m <<= 1) // verify_mk tp16: the warp's column slices (4 / 8 lanes)
             {
-                red[((warp * 2 + p) * 8 + t) * 4 + lane] = v;
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, m));
+            }
+            if (lane < kRlExpertsPerUnit)
+            {
+                red[((warp * 2 + p) * 8 + t) * kRlExpertsPerUnit + lane] = v;
             }
         }
     }
     __syncthreads();
-    if (tid < 64)
+    if (tid < 2 * 8 * kRlExpertsPerUnit) // verify_mk tp16: (term, row, expert) = 64 / 128 threads
     {
-        int const p = tid >> 5;
-        int const t = (tid >> 2) & 7;
-        int const e = tid & 3;
+        int const p = tid >> (3 + kRlEShift);
+        int const t = (tid >> kRlEShift) & 7;
+        int const e = tid & (kRlExpertsPerUnit - 1);
         float s = 0.f;
 #pragma unroll
         for (int ww = 0; ww < kWarps; ++ww)
         {
-            s = __fadd_rn(s, red[((ww * 2 + p) * 8 + t) * 4 + e]);
+            s = __fadd_rn(s, red[((ww * 2 + p) * 8 + t) * kRlExpertsPerUnit + e]);
         }
         float const s1 = __shfl_down_sync(0xffffffffu, s, 1);
         float const s2 = __shfl_down_sync(0xffffffffu, s, 2);
         float const s3 = __shfl_down_sync(0xffffffffu, s, 3);
-        if (e == 0)
+        if ((e & 3) == 0)
         {
             size_t const off = static_cast<size_t>(p) * kRlTermBytes
-                + ((static_cast<size_t>(rank) * 8 + t) * kMhExperts + kRlExpertsPerUnit * i) * 4;
+                + ((static_cast<size_t>(rank) * 8 + t) * kMhExperts + kRlExpertsPerUnit * i + (kRlEShift == 2 ? 0 : e)) * 4;
             st128(rlMc(ctx) + off, lamport4(f4u(s, s1, s2, s3)));
         }
     }
@@ -1518,10 +1520,99 @@ __device__ __forceinline__ uint8_t* rlPartAddr(Ctx const& ctx, int row, int q)
     return rlUc(ctx) + static_cast<size_t>(t >> 7) * kRlTermBytes
         + ((static_cast<size_t>((t >> 4) & 7) * 8 + row) * kMhExperts + 64 * q + 4 * (t & 15)) * 4;
 }
+// verify_mk tp16: kRlPv = kMhRanks / 8 vectors a thread, vector j from source rank (t / 16) % 8 + 8 j.
+constexpr int kRlPv = kMhRanks / 8;
+#if MSO_MK_RANKS == 16
+__device__ __forceinline__ uint8_t* rlPartAddr(Ctx const& ctx, int row, int q, int j)
+{
+    int const t = threadIdx.x;
+    return rlUc(ctx) + static_cast<size_t>(t >> 7) * kRlTermBytes
+        + ((static_cast<size_t>(((t >> 4) & 7) + 8 * j) * 8 + row) * kMhExperts + 64 * q + 4 * (t & 15)) * 4;
+}
+#endif
 
 // After the boundary: the partials (complete the poll), then for expert 64 q + t (t < 64) the 8 sources' A and B
 // partials summed in rank order from +0, l = (mu s2) (A + s1 B), into this rank's F2' logit area (plain stores; the
 // routing polls them there); then every word read is emptied (single reader per rank).
+// verify_mk tp16: at TEP16 the 16 sources in two rounds of 8 through the same staging (ranks 0-7, then 8-15; the
+// sums stay in rank order from +0).
+#if MSO_MK_RANKS == 16
+// (The vectors by value: a noinline callee's array reference would put them in local memory.)
+__device__ __noinline__ void rlFinalize(Ctx const& ctx, int row, int q, float s1, float s2, uint4 v0, uint4 v1)
+{
+    uint8_t* pa[kRlPv];
+    uint4 v[kRlPv];
+#pragma unroll
+    for (int j = 0; j < kRlPv; ++j)
+    {
+        pa[j] = rlPartAddr(ctx, row, q, j);
+    }
+    v[0] = v0;
+    v[1] = v1;
+    {
+        uint64_t t0 = 0;
+        bool done = false;
+        while (!done)
+        {
+            bool ok = true;
+#pragma unroll
+            for (int j = 0; j < kRlPv; ++j)
+            {
+                ok = ok && full4(v[j]);
+            }
+            done = warpAll(ok);
+            if (!done)
+            {
+                spinCheck(ctx, t0, kCodeMhF2, 1, 0);
+#pragma unroll
+                for (int j = 0; j < kRlPv; ++j)
+                {
+                    if (!full4(v[j]))
+                    {
+                        v[j] = ldPoll128(pa[j]);
+                    }
+                }
+            }
+        }
+    }
+    int const t = threadIdx.x;
+    float* red = reinterpret_cast<float*>(ctx.smem + kSmemRed + 12288);
+    float sa = 0.f;
+    float sb = 0.f;
+#pragma unroll
+    for (int j = 0; j < kRlPv; ++j)
+    {
+        if (j > 0)
+        {
+            __syncthreads(); // the previous round's reads are done
+        }
+        // [term][source % 8][64 experts]
+        *reinterpret_cast<uint4*>(red + ((t >> 7) * 8 + ((t >> 4) & 7)) * 64 + 4 * (t & 15)) = v[j];
+        __syncthreads();
+        if (t < 64)
+        {
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+            {
+                sa = __fadd_rn(sa, red[r * 64 + t]);
+                sb = __fadd_rn(sb, red[(8 + r) * 64 + t]);
+            }
+        }
+    }
+    if (t < 64)
+    {
+        float const mu = __int_as_float(static_cast<int>(ctx.p[kPMhScale]));
+        float const l = __fmul_rn(__fmul_rn(mu, s2), __fadd_rn(sa, __fmul_rn(s1, sb)));
+        st32(mhUc(ctx, ctx.copy) + kMhLogitOff + ((static_cast<size_t>(64 * q + t)) * 8 + row) * 4,
+            lamport(__float_as_uint(l)));
+    }
+#pragma unroll
+    for (int j = 0; j < kRlPv; ++j)
+    {
+        st128(pa[j], emptyVec());
+    }
+}
+#else
 __device__ __noinline__ void rlFinalize(Ctx const& ctx, int row, int q, float s1, float s2, uint4 v)
 {
     uint8_t* const pa = rlPartAddr(ctx, row, q);
@@ -1561,6 +1652,7 @@ __device__ __noinline__ void rlFinalize(Ctx const& ctx, int row, int q, float s1
     }
     st128(pa, emptyVec());
 }
+#endif
 
 #if MSO_MK_RL & 8
 #if !(MSO_MK_NB & 1)
@@ -1764,11 +1856,24 @@ __device__ __noinline__ void stageMhH1(Ctx const& ctx, int unit, uint32_t wOff, 
     }
 #if (MSO_MK_RL & 1) && !(MSO_MK_RL & 8)
     // ---- the logit partials, requested now (they land under the boundary arithmetic; rlFinalize completes) ----
+#if MSO_MK_RANKS == 16
+    uint4 rlPv[kRlPv];
+#pragma unroll
+    for (int j = 0; j < kRlPv; ++j) // verify_mk tp16: kRlPv vectors
+    {
+        rlPv[j] = make_uint4(0u, 0u, 0u, 0u);
+        if (rlOn)
+        {
+            rlPv[j] = ldPoll128(rlPartAddr(ctx, row, q, j));
+        }
+    }
+#else
     uint4 rlPv = make_uint4(0u, 0u, 0u, 0u);
     if (rlOn)
     {
         rlPv = ldPoll128(rlPartAddr(ctx, row, q));
     }
+#endif
     // ---- end logit partials ----
 #endif
 #if MSO_MK_RL & 2
@@ -1870,7 +1975,11 @@ __device__ __noinline__ void stageMhH1(Ctx const& ctx, int unit, uint32_t wOff, 
 #if (MSO_MK_RL & 1) && !(MSO_MK_RL & 8)
     if (rlOn) // MSO_MK_RL: the unit's logits into this rank's F2' logit area
     {
+#if MSO_MK_RANKS == 16
+        rlFinalize(ctx, row, q, rlInv[0], rlInv[1], rlPv[0], rlPv[1]);
+#else
         rlFinalize(ctx, row, q, rlInv[0], rlInv[1], rlPv);
+#endif
     }
 #endif
     subStamp(ctx, 3);
