@@ -116,12 +116,13 @@ SGLANG_READS = {
     "srt/layers/radix_attention.py": ("AttentionType",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
     "kernels/spec.py": ("KernelBackend",),
-    "srt/layers/attention/trtllm_mha_backend.py": ("TRTLLMHAAttnBackend",),
+    "srt/layers/attention/trtllm_mha_backend.py": (
+        "TRTLLMHAAttnBackend",
+        "_model_dtype_kv_layer_ids",
+    ),
     "srt/layers/cp/utils.py": ("is_cp_active",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "kernels/ops/layernorm/muse_spark_norm_gate.py|kernels/ops/muse_spark_v12/fused_norm_gate.py": (
-        "FusedRMSNormGate",
-    ),
+    "kernels/ops/layernorm/muse_spark_norm_gate.py": ("FusedRMSNormGate",),
     "srt/environ.py": ("envs",),
 }
 
@@ -138,43 +139,18 @@ SWAT6 = "swa_t6"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": (
-        "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
-        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-        "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
-    ),
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": (
-        "566d1031d644f71a8adb84d1e2a1581d3a6d1c3cac1e507451ac4cf034c39da4",
-        "07223cbf82ab5ac14fcbaa9a47a8351132991016bae66c122bf09762ed8ed646",
-    ),
-    "sglang/srt/layers/radix_attention.py": (
-        "df6e94b67b61feb4f8e3a7b1fdb0c0444cc56e4bf9d90a622e028bddff31619e",
-        "56a6acb0aaeb78c7c9bb8d1d78e5a23ac51fa35436b993aeb5a630cc9f285ff0",
-    ),
-    "sglang/srt/layers/attention/base_attn_backend.py": (
-        "66803e0026f90cdeced7471ca3e28ca1949229f06e6e627450f5a2598f4b1de8",
-        "3ed449219c73b146bc3e6472390c933cdd1da18c88edcd6bfbb7d530cf4dafe0",
-    ),
-    "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": (
-        "99ed08f1f35bbd4174c4a40becfc7978b7a5ba0a055818e79470254e5c8a2b67",
-        "af4a5bb8de205a99761e6959447748e2e00af0831e58e37fa0f862ce9e964a25",
-    ),
+    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "ee05da0ff7dc4d38d12347a70e69eb37790db1e7f631fa59f37c199dfd4602ad",
+    "sglang/srt/layers/radix_attention.py": "dd48deb6ef37df07a828198c4b3e40df5a42ed822d076ca0e9d7eff927b8fab2",
+    "sglang/srt/layers/attention/base_attn_backend.py": "804643cb1acf02da96c9332e0b15c5c7de691f0822c9f49287b52ce6ab974745",
+    "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
 }
 # Additionally for the fused output norm + gate.
 PINS_NORM_GATE = {
-    "sglang/kernels/ops/muse_spark_v12/fused_norm_gate.py": (
-        "f127386eafe01455722466c9abf58c8f265c680e90a5e8b8b30175a6b27b44a6",
-        "9463859fa6df630123239833d6486c8b8069942ebf127246c49217b44683c662",
-    ),
-    "sglang/kernels/ops/muse_spark_v12/norm_gate.py": (
-        "376f33a77014dd3f6ed160d3b6a46eb7ef50f3f4bde783bafdbcbaa4fe39aed9",
-        "fb66534284d3980d9add7f2417d2b5f7c6e94c5f230c05eba93bf31db72d4815",
-    ),
-    "sglang/kernels/jit/csrc/muse_spark_v12/norm_gate.cuh": "c2a99a7b37fb810310539010cebea30352b25c1e841b41f8a0fb44aae657bf80",
-    "sglang/kernels/fused_op.py": (
-        "652ceeea3bbbdc2b864c3fa3cf914148d486392a90384506043d5c2ccf60eb3e",
-        "749bc702db4102bb6e2620626a906ada67856daa1459bb5141bd1d652168cbd7",
-    ),
+    "sglang/kernels/ops/muse_spark_v12/fused_norm_gate.py": "1eb3adc381d043c471418545bb4e08df6ee5c9cd6f19d58b8f05ea08d1b18ec7",
+    "sglang/kernels/ops/muse_spark_v12/norm_gate.py": "b2d61d17ba015b72a35a04e44fdb45da1a39e970e959aecc93ec461d3ae19317",
+    "sglang/kernels/jit/csrc/muse_spark_v12/norm_gate.cuh": "21ce450fd635867ced22c7808192d2c30b869f5e7019eb3110e5ee3b8cbfc9bd",
+    "sglang/kernels/fused_op.py": "21db754ca4650596f65f25ca7283f23afe4aa036c35e80a4f5f0add6979310d1",
 }
 # The prologue arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
 # (ops/swa_verify_attn.py, QK_ARITH / qk_arith); other releases keep the stock call.
@@ -624,6 +600,16 @@ def _qk_full_prologue_eps(attn, qkv, kv_store):
     return float(qkn._eps)
 
 
+def _fp8_slot_rows(kv_store) -> bool:
+    """Whether the model's fused KV store writes FP8 slot rows ``[slots, heads * D]``, the layout these kernels read.
+    With HND page pools (SGLANG_USE_HND_KVCACHE) SGLang hands ``[pages, heads, page, D]`` buffers instead."""
+    return (
+        kv_store is not None
+        and kv_store[0].dtype == torch.float8_e4m3fn
+        and kv_store[0].dim() == 2
+    )
+
+
 def _stock_diverts_attention(ra, forward_batch) -> bool:
     """Whether stock RadixAttention.forward would leave the attention backend for this call (prefill-wrapper layers):
     the branch layout checks its tc-piecewise forward context; SGLang main (no such context) diverts to eager
@@ -659,6 +645,9 @@ def _common_reason(attn, qkv, forward_batch):
     backend = get_attn_backend()
     if type(backend) is not TRTLLMHAAttnBackend:
         return "attention backend", None
+    # --kv-cache-dtype-skip-layers: the stock KV dtype is per layer
+    if backend._model_dtype_kv_layer_ids:
+        return "kv-cache-dtype skip layers", None
     md = backend.forward_metadata
     if md is None or md.is_ragged_verify or md.max_seq_len_q != TOKENS:
         return "verify layout", None
@@ -919,7 +908,7 @@ def _swa_path(attn, positions, qkv, forward_batch, backend):
     )
     fuse_rope = attn.rotary_emb is not None
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None  # nothing done yet: caller runs stock
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
@@ -1052,7 +1041,7 @@ def _swat6_path(attn, positions, qkv, forward_batch, backend):
         [attn.q_size, attn.kv_size, attn.kv_size, attn.q_size], dim=-1
     )
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None  # nothing done yet: caller runs the next path
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
@@ -1274,7 +1263,7 @@ def _swat_path(attn, positions, qkv, forward_batch, backend):
 
 def _kv_store_ok(attn, forward_batch, backend, contiguous: bool):
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(attn.attn.layer_id)
     if (
@@ -1349,7 +1338,7 @@ def _fullv_path(attn, positions, qkv, forward_batch, backend):
     if attn.rotary_emb is not None:
         return None  # the full-attention layers of this model have no RoPE; anything else runs stock
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (
@@ -1508,7 +1497,7 @@ def _fullw_path(attn, positions, qkv, forward_batch, backend):
     if attn.rotary_emb is not None:
         return None
     kv_store = attn._fused_kv_store(forward_batch)
-    if kv_store is None or kv_store[0].dtype != torch.float8_e4m3fn:
+    if not _fp8_slot_rows(kv_store):
         return None
     k_read, v_read = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
     if (

@@ -25,7 +25,7 @@ Engaged on a GB300 TP4 server (`--tp-size 4 --ep-size 4 --quantization modelopt_
 --speculative-num-draft-tokens 8 --enable-layernorm-sp --moe-a2a-backend flashinfer --enable-hierarchical-cache`):
 `nvfp4_kv` (with `nvfp4_kv_verify`, `nvfp4_prefill_dq`, `kv4_dec`, `kv_draftwin`), `verify_attn` (`swa_verify_attn`,
 `full_verify_attn`, `full_attn_wide`, `attn_qk_prologue`), `prefill_qkn`, `xattn_b`, `ar_attn_boundary`,
-`ctx_proj_overlap`, `ctx_proj_prefill`, `draft_boundary`, `draft_candidates`, `draft_kv_append`, `final_norm`,
+`ctx_proj_prefill`, `draft_boundary`, `draft_candidates`, `draft_kv_append`, `final_norm`,
 `input_norm`, `spec_sample_split`, `verify_topk_sample`, `gemm_pick`, `gemm_lt`, `sp_gate`, `sp_combine_inplace`,
 `sp_fp4_dispatch`, `pfin`.
 
