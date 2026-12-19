@@ -80,11 +80,10 @@ SGLANG_READS = {
 # the path ``_around_extend`` predicts. The hooks take none of its sliding-window, fmha_v2, CP or FP8 mixed-batch paths and
 # pass the context call SGLang's own arguments (a call over part of the batch fails the row check).
 SGLANG_MIRRORS = {
-    # sgl-project/sglang#53489 folds ENCODER_ONLY verify; this hook admits only EXTEND/MIXED.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": (
-        "4e969397e09f4fed",
-        "aa94a9eec637b17c",
-    ),
+    # This hook admits only EXTEND/MIXED, not the new Prims-TS verify path.
+    # The persistent counter is scratch owned by FlashInfer: own-kernel calls
+    # do not use it, and stock/subset calls forward it unchanged in kwargs.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5e9b98143fc5a04e",
 }
 
 
