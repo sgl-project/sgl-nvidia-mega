@@ -53,7 +53,11 @@ PF_QK_UNFUSED = 1 << 18  # the prologue's unfused arithmetic form
 # against bit for bit (tests/test_swa_t.py): "fused" = with FP fusion (fma contractions, the mean as div.full), "unfused" =
 # without (every product and sum rounded separately, the mean as a product with div.approx(1, 64)). The Triton kernel is
 # launched without an explicit enable_fp_fusion, so the release's default decides; any other combination: no prologue.
-QK_ARITH = {("3.8.0", True): "fused", ("3.9.0", False): "unfused"}
+QK_ARITH = {
+    ("3.8.0", True): "fused",
+    ("3.9.0", False): "unfused",
+    ("3.9.0", True): "fused",
+}
 KC_MAX = 10
 
 
