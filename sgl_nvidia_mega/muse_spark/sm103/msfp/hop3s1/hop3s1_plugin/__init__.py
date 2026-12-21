@@ -6,8 +6,9 @@ At TP8, for M = rows in ``_SET`` where the served bf16 dispatch runs the TGV GEM
 ([1024, 4096] per rank), the deferred FFN boundary
   gemm_local (TGV GEMM, C store) -> all_gather_norm_residual (push the slice -> poll all -> norm)
 becomes
-  ``cutedsl_bf16_gemm_publish`` (the same TGV kernel and tactic; its epilogue multicast-stores the tile into the
-  all-gather's push plane at the stock bytes, addresses and phase; no C store)
+  FlashInfer ``run_tgv_cute_ext_peer_store(layout="gather")`` (the same TGV kernel and tactic as the served
+  ``mm_bf16(backend="tgv")``; its epilogue multicast-stores the tile into the all-gather's push plane at the stock
+  bytes, addresses and phase; no C store; it releases its dependents right after its grid-dependency wait)
   -> ``all_gather_norm_residual_published`` (the stock row kernel and launch config without its push pass).
 AROUND hooks through HookRegistry on ``gemm_local`` (the unpooler's deferred call: weight [H, KL], outside
 ``gemm_ag``, whose own ``gemm_local`` call stays stock; ``gemm_ag`` is hooked only to mark it) and on
@@ -37,11 +38,7 @@ SGLANG_READS = {
         "prepare_all_gather_norm_residual_published",
         "publish_plane",
     ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py": (
-        "TgvPublish",
-        "cutedsl_bf16_gemm_publish",
-        "prepare_cutedsl_bf16_gemm_publish",
-    ),
+    "kernels/ops/gemm/cutedsl_bf16_gemm.py": ("_pick_tactic",),
     "srt/layers/communication/muse_spark_gemm_ag.py": (
         "gemm_ag",
         "gemm_local",
@@ -57,15 +54,12 @@ SGLANG_READS = {
         "HookType",
     ),
 }
-# The names that land with sglang#58261, sglang#58328 (the GEMM route) and sglang#58333 (the publish kernels)
+# The names that land with sglang#58261, sglang#58328 (the GEMM route) and sglang#58333 (the published all-gather)
 SGLANG_REQUIRES = {
     "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual_launch_config": "sglang#58261",
     "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual_published": "sglang#58333",
     "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:prepare_all_gather_norm_residual_published": "sglang#58333",
     "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:publish_plane": "sglang#58333",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvPublish": "sglang#58333",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:cutedsl_bf16_gemm_publish": "sglang#58333",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:prepare_cutedsl_bf16_gemm_publish": "sglang#58333",
     "srt/layers/quantization/unquant.py:Bf16GemmRoute": "sglang#58328",
     "srt/layers/quantization/unquant.py:bf16_gemm_route": "sglang#58328",
 }
@@ -75,8 +69,8 @@ logger = logging.getLogger("hop3s1_plugin")
 H, NL, KL, WORLD = 8192, 1024, 4096, 8
 # M ranges (inclusive rows; M = 8 x B verify rows) that take S1, all precompiled at load
 _SET = ((96, 512),)
-# (lo, hi, early): the published consumer of these rows; early = the GEMM triggers PDL right after its own
-# wait and the consumer polls before its wait (``all_gather_norm_residual_published(early=True)``). Measured on TP8.
+# (lo, hi, early): the published consumer of these rows; early = the consumer polls before its wait
+# (``all_gather_norm_residual_published(early=True)``). Measured on TP8.
 _TAB = (
     (96, 191, True),
     (192, 512, False),
@@ -106,7 +100,9 @@ class _State:
     def __init__(self):
         self.ok = False
         self.lease = None
-        self.publish = {}  # early -> TgvPublish
+        # run_tgv_cute_ext_peer_store keyword arguments (the push plane)
+        self.peer = None
+        self.tactic = {}  # M -> the served TGV tactic
         self.boundary = None  # (post_norm_is_input_scale, has_post_weight, has_gate) of every FFN boundary
         self.rows = frozenset()  # the M that were precompiled
         # (data_ptr, M, early) of the last published slice not yet consumed
@@ -150,16 +146,23 @@ def _boundary_flags(model):
 
 def _setup(model):
     import torch
+    from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+        make_lamport_peer_store_config,
+        split_peer_store_config,
+    )
+    from flashinfer.gemm.kernels.tgv_gemm_cute_ext import (
+        _TGV_CUTE_EXT_CTA_K,
+        _get_compiled_cute_ext_kernel,
+        _resolve_tactic,
+        _to_cute_swap,
+    )
     from sglang.kernels.ops.communication.muse_spark_all_gather import MAX_TOKENS
     from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
         all_gather_norm_residual_launch_config,
         prepare_all_gather_norm_residual_published,
         publish_plane,
     )
-    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
-        TgvPublish,
-        prepare_cutedsl_bf16_gemm_publish,
-    )
+    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import _pick_tactic
     from sglang.srt.layers.communication.muse_spark_gemm_ag import muse_workspace
 
     lease = muse_workspace()
@@ -174,16 +177,18 @@ def _setup(model):
     if flags is None:
         logger.warning("hop3s1: the FFN boundaries do not share one flag set; disabled")
         return
-    publish = {
-        early: TgvPublish(
-            multicast_ptr=plane.multicast_ptr,
-            phase_word_ptr=plane.phase_word_ptr,
-            half_bytes=plane.half_bytes,
-            rank=plane.rank,
-            trigger_after_wait=early,
-        )
-        for early in (False, True)
-    }
+    peer = dict(
+        multicast_ptr=plane.multicast_ptr,
+        epoch_ptr=plane.phase_word_ptr,
+        slot_bytes=plane.slot_bytes,
+        rank=plane.rank,
+        world_size=plane.world_size,
+        layout="gather",
+    )
+    # FlashInfer has no compile-only entry; compile what run_tgv_cute_ext_peer_store launches (the compile key holds
+    # no address and no M), without launching it: a launch would store into the live push plane.
+    compiled = set()
+    tactic = {}
     dev = torch.device("cuda", torch.cuda.current_device())
     w = torch.zeros(NL, KL, dtype=torch.bfloat16, device=dev)
     last = min(MAX_TOKENS, plane.slot_bytes // (H * 2))
@@ -202,7 +207,31 @@ def _setup(model):
                 continue
             x = torch.zeros(m, KL, dtype=torch.bfloat16, device=dev)
             out = torch.empty(m, NL, dtype=torch.bfloat16, device=dev)
-            prepare_cutedsl_bf16_gemm_publish(x, w, out, publish=publish[early])
+            t = _pick_tactic(m, NL, KL)
+            tactic[m] = t
+            if t not in compiled:
+                cfg = make_lamport_peer_store_config(peer_ptrs=None, m=m, n=NL, **peer)
+                static, args = split_peer_store_config(cfg)
+                cta_m, cta_n, stages, use_2cta = _resolve_tactic(t)
+                *_, (a_lead, b_lead, c_lead) = _to_cute_swap(x, w.t(), out, None)
+                _get_compiled_cute_ext_kernel(
+                    dtype=torch.bfloat16,
+                    c_dtype=torch.bfloat16,
+                    cta_m=cta_m,
+                    cta_n=cta_n,
+                    cta_k=_TGV_CUTE_EXT_CTA_K,
+                    num_ab_stage=stages,
+                    use_2cta=use_2cta,
+                    use_pdl=True,
+                    has_bias=False,
+                    a_leading=a_lead,
+                    b_leading=b_lead,
+                    c_leading=c_lead,
+                    arch="sm_100",
+                    peer_store=static,
+                    peer_args=args,
+                )
+                compiled.add(t)
             prepare_all_gather_norm_residual_published(
                 lease,
                 m,
@@ -214,11 +243,12 @@ def _setup(model):
             )
             rows.append(m)
     torch.cuda.synchronize()
-    _S.lease, _S.publish, _S.boundary = lease, publish, flags
+    _S.lease, _S.peer, _S.tactic, _S.boundary = lease, peer, tactic, flags
     _S.rows = frozenset(rows)
     _S.ok = True
     logger.warning(
-        "hop3s1: ready: rank %d/%d, slot %d B, S1 M %d-%d (%d), tab %s, flags %s",
+        "hop3s1: ready (FlashInfer peer store, tactics %s): rank %d/%d, slot %d B, S1 M %d-%d (%d), tab %s, flags %s",
+        sorted(compiled),
         plane.rank,
         plane.world_size,
         plane.slot_bytes,
@@ -242,7 +272,7 @@ def _gemm_local_around(orig, comm, output, weight):
     if not _S.ok or _S.in_gemm_ag:
         return orig(comm, output, weight)
     import torch
-    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import cutedsl_bf16_gemm_publish
+    from flashinfer.gemm.kernels.tgv_gemm_cute_ext import run_tgv_cute_ext_peer_store
     from sglang.srt.layers.quantization.unquant import Bf16GemmRoute, bf16_gemm_route
 
     if _S.pending is not None:
@@ -265,13 +295,17 @@ def _gemm_local_around(orig, comm, output, weight):
         return orig(comm, output, weight)
     early = _early(m)
     out = torch.empty(m, NL, dtype=torch.bfloat16, device=x.device)
-    cutedsl_bf16_gemm_publish(x, w_slice, out, publish=_S.publish[early])
+    run_tgv_cute_ext_peer_store(x, w_slice.t(), out, _S.tactic[m], **_S.peer)
     _S.pending = (out.data_ptr(), m, early)
     capturing = torch.cuda.is_current_stream_capturing()
     if (m, capturing) not in _S.seen:
         _S.seen.add((m, capturing))
         logger.warning(
-            "hop3s1: engaged M=%d (capture=%s) early %s", m, capturing, early
+            "hop3s1: engaged M=%d (capture=%s) early %s, FlashInfer peer store tactic %d",
+            m,
+            capturing,
+            early,
+            _S.tactic[m],
         )
     return out
 
