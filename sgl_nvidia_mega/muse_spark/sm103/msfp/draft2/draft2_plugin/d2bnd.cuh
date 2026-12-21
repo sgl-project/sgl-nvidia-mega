@@ -6,7 +6,7 @@
 // (DFlashGroupedConv.finish), the residual add and the RMSNorm of the next sublayer (JIT fused_add_rmsnorm).
 //
 // Exchange: the Lamport two-shot workspace and phase protocol of SGLang's CustomAllReduceV2
-//   (``lamport_two_shot_view()``): ws[r] (symmetric, per rank): phase p in {0,1}: RS region [W][CH] then AG region [W][CH]; -0 bf16 sentinel
+//   (``MegakernelBinding.lamport_two_shot_view()``): ws[r] (symmetric, per rank): phase p in {0,1}: RS region [W][CH] then AG region [W][CH]; -0 bf16 sentinel
 //   (0x8000 halves = empty); phase = bit 32 of the shared 64-bit epoch counter, read after the PDL wait; every
 //   block commits once at the end (block 0 adds 2^32 - (G - 1), the others 1). Every slot this kernel writes is read
 //   and reset to empty in the same epoch, so it composes with the all-reduce's own calls on the same workspace.

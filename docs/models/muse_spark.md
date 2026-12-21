@@ -58,7 +58,7 @@ Every kernel is a slot of `--enable-nvidia-megakernel`; no environment variable 
 
 ## What SGLang provides
 
-Some paths these kernels use are SGLang's own and run with or without the megakernel: the custom all-reduce's 16-rank two-shot push workspace, which `draft2` reads through `CustomAllReduceV2.lamport_two_shot_view()` and `uses_lamport_two_shot()`; the TP group's push all-gather, which `dtail1` checks through `GroupCoordinator.uses_push_all_gather()` before it gathers the verify tail; and SGLang's own optimizations of the decode round, PD and the MoE finalize. The package declares the names it reads in each module's `SGLANG_READS`, and `test/unit/test_contract.py` checks them.
+Some paths these kernels use are SGLang's own and run with or without the megakernel: the custom all-reduce's 16-rank two-shot push workspace, which `draft2` reads through SGLang's megakernel binding (`MegakernelBinding.lamport_two_shot_view()` and `uses_lamport_two_shot()`); the TP group's push all-gather, which `dtail1` checks through `GroupCoordinator.uses_push_all_gather()` before it gathers the verify tail; and SGLang's own optimizations of the decode round, PD and the MoE finalize. The package declares the names it reads in each module's `SGLANG_READS`, and `test/unit/test_contract.py` checks them.
 
 ## Tests
 

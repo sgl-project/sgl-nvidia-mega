@@ -425,6 +425,11 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "hybrid",
         "indexer",
         "caches",
+        # a group's custom all-reduce: the lamport_two_shot buffer, its routing and
+        # the push workspace lease
+        "lamport_two_shot_view",
+        "uses_lamport_two_shot",
+        "push_workspace_lease",
     }
     # Startup agreement is a host preparation API, not a borrowed runtime-view
     # callable to replace with data. Keep its exact signature covered separately.

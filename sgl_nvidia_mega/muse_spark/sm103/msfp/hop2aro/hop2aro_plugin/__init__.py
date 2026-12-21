@@ -49,10 +49,9 @@ SGLANG_READS = {
     "kernels/ops/layernorm/muse_spark_norm_residual_jit.py": (
         "norm_residual_launch_config",
     ),
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "CustomAllReduceV2",
-        "workspace_lease",
-        "disabled",
+    "srt/kernel_plugins/nvidia/binding.py": (
+        "MegakernelBinding",
+        "push_workspace_lease",
     ),
     "srt/layers/linear.py": (
         "forward(skip_all_reduce)",
@@ -85,9 +84,9 @@ SGLANG_READS = {
         '"sp_active"',
     ),
 }
-# CustomAllReduceV2.workspace_lease lands with sglang PR <K02>; until then the contract test reports it
+# MegakernelBinding.push_workspace_lease lands with sglang PR <K02b>; until then the contract test reports it
 SGLANG_REQUIRES = {
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py:workspace_lease": "sglang PR <K02>",
+    "srt/kernel_plugins/nvidia/binding.py:push_workspace_lease": "sglang PR <K02b>",
 }
 
 
@@ -127,7 +126,6 @@ class _State:
         self.A = None  # aro module
         self.W = None  # arow module (wide aro)
         self.ws = None  # AroWorkspace on the attn-TP CA v2 lease
-        self.ca = None
         self.nsm = 152
         self.layers = set()  # layer_idx of the target decoder layers
         self.kern = {}  # policy key -> compiled
@@ -221,17 +219,10 @@ def build(model) -> None:
         _S.ok = False
 
 
-def _lease(ca):
-    """The CustomAllReduceV2 push-plane lease (assumes sglang PR <K02>: ``CustomAllReduceV2.workspace_lease``)."""
-    return ca.workspace_lease
-
-
 def _setup(model):
     import torch
     from sglang.kernels.arch import current_arch
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-        CustomAllReduceV2,
-    )
+    from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
     from sglang.srt.models.muse_spark import MuseSpark1xDecoderLayer, MuseSpark1xModel
     from sglang.srt.runtime_context import get_parallel
 
@@ -239,16 +230,15 @@ def _setup(model):
     text = next(m for m in model.modules() if isinstance(m, MuseSpark1xModel))
     layers = text.layers
     g = get_parallel().attn_tp_group
-    ca = g.ca_comm
-    if g.world_size != A.WORLD or not isinstance(ca, CustomAllReduceV2) or ca.disabled:
+    # the push workspace of the group's CustomAllReduceV2; None without a running one
+    lease = MegakernelBinding.push_workspace_lease(group=g)
+    if g.world_size != A.WORLD or lease is None:
         logger.warning(
-            "hop2aro: attn TP %d / ca %s: needs TP8 + CustomAllReduceV2; disabled",
+            "hop2aro: attn TP %d: needs TP8 + CustomAllReduceV2; disabled",
             g.world_size,
-            type(ca).__name__,
         )
         return
-    _S.ca = ca
-    _S.ws = A.AroWorkspace(_lease(ca))
+    _S.ws = A.AroWorkspace(lease)
     _S.nsm = current_arch().num_sms
     _S.layers = {
         layer.layer_idx

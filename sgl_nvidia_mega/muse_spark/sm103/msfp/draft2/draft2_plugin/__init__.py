@@ -7,7 +7,7 @@ d2bnd: at TEP16 every draft layer has two boundaries: the row-parallel partial o
 (MLP) -> SGLang's CustomAllReduceV2 Lamport two-shot push all-reduce (128 KiB) -> Triton grouped-conv output side
 (DFlashGroupedConv.finish) -> JIT fused add + RMSNorm (the next sublayer's norm: post_attention_layernorm, the next
 layer's input_layernorm, or the model's final norm). d2bnd does all three in one launch on that all-reduce's own
-workspace and epoch counter (``CustomAllReduceV2.lamport_two_shot_view()``; no new collective state): RS push -> owner
+workspace and epoch counter (``MegakernelBinding.lamport_two_shot_view()``; no new collective state): RS push -> owner
 reduce (the two-shot kernel's exact fp32 rank-order sum + bf16 round) -> AG push of the reduced row (and of
 the row it is the conv's t - 1 operand for) -> per-row conv + residual add + RMSNorm with the stock kernels' float ops.
 GRID CTAs per site, PDL trigger at the end, conv FMA contraction CONV_MODE (matches the Triton kernel).
@@ -31,7 +31,7 @@ Eligible (identical on every rank): bf16 [M, 8192], M % 8 == 0, M <= 64; taps 2 
   ROCm fused conv); plain RMSNorm (``is_plain_rmsnorm``, contiguous 32-byte aligned weight); o_proj / down_proj reduce
   over the 16-rank TP group (``RowParallelLinear.reduce_group``: none under sequence parallelism, DP-attention reduce
   or quantized communication); the TP group's CustomAllReduceV2 (world 16) holds the Lamport two-shot workspace and
-  routes this all-reduce's bytes to it (``uses_lamport_two_shot``).
+  routes this all-reduce's bytes to it (``MegakernelBinding.uses_lamport_two_shot``).
 Logs: "draft2: hooks registered"; per rank "draft2: d2bnd ready" / "draft2: d2bnd DISABLED (...)"; per rank and
   width "draft2: topk16 on/off (width ..)"; once per reason "draft2: layer not fused (..)" / "boundary fallback (..)".
 """
@@ -46,17 +46,18 @@ import weakref
 SGLANG_READS = {
     "kernels/jit/utils/__init__.py": ("load_jit",),
     "kernels/ops/sampling/topk.py": ("radix_topk",),
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
+    "srt/kernel_plugins/nvidia/binding.py": (
+        "MegakernelBinding",
         "lamport_two_shot_view",
         "uses_lamport_two_shot",
     ),
-    "srt/distributed/device_communicators/lamport_two_shot_all_reduce.py": (
+    "srt/kernel_plugins/nvidia/collective_binding.py": (
         "LamportTwoShotView",
+        "rank",
         "peer_ptrs",
         "slot_bytes",
         "epoch_counter",
     ),
-    "srt/distributed/parallel_state.py": ("ca_comm",),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/layers/linear.py": ("reduce_group",),
     "srt/models/dflash.py": (
@@ -89,6 +90,17 @@ SGLANG_READS = {
         "HookRegistry",
         "HookType",
     ),
+}
+# The megakernel binding's custom all-reduce views land with sglang PR <K02b>; until then the contract test reports
+# them as pending
+SGLANG_REQUIRES = {
+    "srt/kernel_plugins/nvidia/binding.py:lamport_two_shot_view": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/binding.py:uses_lamport_two_shot": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/collective_binding.py:LamportTwoShotView": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/collective_binding.py:rank": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/collective_binding.py:peer_ptrs": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/collective_binding.py:slot_bytes": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/collective_binding.py:epoch_counter": "sglang PR <K02b>",
 }
 
 
@@ -247,12 +259,11 @@ def _prebuild():
 
 
 def _car():
-    """(the Lamport two-shot workspace of the TP group's CustomAllReduceV2, that communicator); (None, None) when the
-    group has no such workspace (no custom all-reduce, or one that does not serve the two-shot push)."""
-    ca = _tp().ca_comm
-    if ca is None:
-        return None, None
-    return ca.lamport_two_shot_view(), ca
+    """The Lamport two-shot workspace of the TP group's custom all-reduce, through SGLang's megakernel binding; None
+    when the group has no such workspace (no CustomAllReduceV2, or one that does not serve the two-shot push)."""
+    from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
+
+    return MegakernelBinding.lamport_two_shot_view()
 
 
 # ------------------------------------------------------------------------------------------------ eligibility
@@ -325,13 +336,15 @@ def _dyn_ok(m, dtype):
         return "disabled"
     if dtype != torch.bfloat16 or m == 0 or m % 8 or m > 64:
         return "m"
-    view, ca = _car()
+    from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
+
+    view = _car()
     if view is None:
         return "nocar"
     nb = m * _H * 2
     if (
-        ca.world_size != 16
-        or not ca.uses_lamport_two_shot(nb)
+        len(view.peer_ptrs) != 16
+        or not MegakernelBinding.uses_lamport_two_shot(nb)
         or 2 * m * 1024 > view.slot_bytes
     ):
         return "car_route"
@@ -400,11 +413,11 @@ def _boundary(partial, coef, conv, residual, norm):
         why = "norm"
     if why:
         return None, why
-    view, ca = _car()
+    view = _car()
     out = torch.empty_like(partial)
     _launch(
         view,
-        ca.rank,
+        view.rank,
         partial,
         coef,
         conv.base_kernel[1],
