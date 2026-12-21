@@ -49,18 +49,20 @@ from sgl_nvidia_mega.muse_spark.components import bed
 SGLANG_READS = {
     "kernels/ops/communication/all_reduce.py": (
         "AllReduceAlgo",
-        "ONE_SHOT_PUSH",
-        "TWO_SHOT_PULL",
         "TWO_SHOT_PUSH",
     ),
     "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py": (
+        "MC_2SHOT_PULL",
+        "ONE_SHOT_PUSH",
+        "Route",
+        "TWO_SHOT_PULL",
         "two_shot_push_slot_bytes",
     ),
     "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
         "CustomAllReduceV2",
         "_can_use_graph",
         "_max_push_size",
-        "choose_algo",
+        "choose_route",
         "config",
         "custom_all_reduce",
         "forced_algo",
@@ -75,8 +77,19 @@ SGLANG_MIRRORS = {
     # the stock dispatch the wrapper reproduces before it swaps the algorithm (its hier / ring choices are ROCm's)
     # sgl-project/sglang#54285 adds an inbox all-reduce that only AMD gfx1250 builds.
     "srt/distributed/device_communicators/custom_all_reduce_v2.py:CustomAllReduceV2.custom_all_reduce": (
-        "a10d0b9bb845cf6d",
-        "488967300fa9ddd3",
+        "ee402b1cfc4311b8",
+    ),
+}
+# choose_route and Route replace choose_algo and its algo / flag tuple in sglang#58238
+SGLANG_REQUIRES = {
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:MC_2SHOT_PULL": "sglang#58238",
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:ONE_SHOT_PUSH": "sglang#58238",
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:Route": "sglang#58238",
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:TWO_SHOT_PULL": "sglang#58238",
+    "srt/distributed/device_communicators/custom_all_reduce_v2.py:choose_route": "sglang#58238",
+    "srt/distributed/device_communicators/custom_all_reduce_v2.py:CustomAllReduceV2.custom_all_reduce": (
+        "sglang#58238",
+        ("a10d0b9bb845cf6d", "488967300fa9ddd3"),
     ),
 }
 
@@ -150,6 +163,7 @@ def install() -> None:
     import torch
     from sglang.kernels.ops.communication.all_reduce import AllReduceAlgo
     from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+        Route,
         two_shot_push_slot_bytes,
     )
 
@@ -173,15 +187,14 @@ def install() -> None:
         nbytes = input.numel() * input.element_size()
         if nbytes <= one_shot or nbytes % 16:
             return stock(self, input)
-        choice = car.choose_algo(
+        choice = car.choose_route(
             self.config, nbytes, can_use_graph=self._can_use_graph()
         )
-        if choice is None or choice.use_hier or choice.use_ring:
-            return stock(self, input)
-        if choice.algo == AllReduceAlgo.ONE_SHOT_PUSH:
+        route = None if choice is None else choice.route
+        if route is Route.ONE_SHOT_PUSH:
             src = "1shot"
-        elif choice.algo == AllReduceAlgo.TWO_SHOT_PULL and nbytes <= pull_max:
-            src = "2shot_pull_mc" if choice.use_multicast else "2shot_pull"
+        elif route in (Route.TWO_SHOT_PULL, Route.MC_2SHOT_PULL) and nbytes <= pull_max:
+            src = "2shot_pull_mc" if route is Route.MC_2SHOT_PULL else "2shot_pull"
         else:
             return stock(self, input)
         if two_shot_push_slot_bytes(nbytes, self.world_size) > self._max_push_size:
