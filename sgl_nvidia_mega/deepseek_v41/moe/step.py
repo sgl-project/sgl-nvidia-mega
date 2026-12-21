@@ -157,6 +157,21 @@ def _log_fast_gate(
         )
 
 
+# engagement of slots draft_moe_front and moe_front, as above
+_FRONT_SERVED: set = set()
+
+
+def _log_front(rows: int, slot: str = "draft_moe_front") -> None:
+    if (slot, rows) not in _FRONT_SERVED:
+        _FRONT_SERVED.add((slot, rows))
+        logger.info(
+            "NVIDIA megakernel: slot %s serves %d rows (the router, the top-k, the "
+            "route record and the routed input's MXFP8 in one launch)",
+            slot,
+            rows,
+        )
+
+
 # engagement of slot shared_ll, as above
 _SHARED_LL_SERVED: set = set()
 
@@ -304,7 +319,18 @@ def _dual_stream(
             early is not None,
             router_2stage,
         )
-        if router_2stage:
+        if (
+            early is not None
+            and quant_in_gate
+            and slot.front_serves(x, input_ids_global, use_vision_topk)
+        ):
+            # slot draft_moe_front / moe_front: one launch for the router, the
+            # top-k, the route record and the routed input's MXFP8 (run launches it)
+            _log_front(x.shape[0], slot.front_slot)
+            topk_output = slot.select_front(
+                x, input_ids_global, num_token_non_padded, use_vision_topk
+            )
+        elif router_2stage:
             topk_output = slot.select_2stage(
                 input_ids_global, num_token_non_padded, use_vision_topk
             )
@@ -376,6 +402,10 @@ def _dual_stream(
             shared = mlp._forward_shared_experts(
                 x, None, pre_quant_input=pre_quant_input
             )
+        if slot is not None:
+            # slot moe_seam: the seam finalize reads the shared row before its
+            # wait, so the side stream ends with the join (persistent_pair.py)
+            slot.join_seam(routed)
     current.wait_stream(mlp.alt_stream)
 
     if deferred and fwd.defer_moe_finalize:

@@ -41,6 +41,18 @@ kimi_k3:
   gpus: 8
   tests:
     - test_kimi_k3_b300.py
+
+# Rubin, at the layout its defaults were measured at: TP4 EP1, DSpark block 5, up to 8
+# requests (the PD decode's, served aggregated). A runner without four VR200 skips it;
+# TP8 and PD run by hand (deepseek_v41_vr200_server.py)
+deepseek_v41_vr200:
+  gpu: VR200
+  gpus: 4
+  tests:
+    - test_deepseek_v41_vr200_acc.py
+    - test_deepseek_v41_vr200_perf.py
+    - test_deepseek_v41_vr200_switch.py
+
 # TP1 on one VR200 (SM 10.7); a runner without VR200 skips it
 qwen3_8:
   gpu: VR200

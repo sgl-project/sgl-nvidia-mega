@@ -13,8 +13,18 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 
-from sgl_nvidia_mega.deepseek_v41 import logits, plan, runtime, sampler
-from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8 as lh
+from sgl_nvidia_mega.deepseek_v41 import arch, logits, plan, runtime, sampler
+
+# this GPU's kernel directory (sm107 on Rubin, sm103 without a GPU), as logits and the
+# sampler read it, so the stream fixture's stand-ins replace the kernels they call
+lh = arch.kernels("lm_head_mxfp8")
+
+
+def _wide():
+    """Whether this directory's lm_head_mxfp8 streams 9-48 rows (matmul_wide): sm103's
+    only (logits.WIDE_DIRECTORIES); on Rubin those rows keep SGLang's matmul."""
+    return arch.directory() in logits.WIDE_DIRECTORIES
+
 
 DIM, VOCAB = 256, 200
 
@@ -133,7 +143,8 @@ def stream(monkeypatch):
         return (x.float() @ lh.dequantize(q).float().T).to(torch.bfloat16)
 
     monkeypatch.setattr(lh, "matmul", matmul)
-    monkeypatch.setattr(lh, "matmul_wide", matmul_wide)
+    if _wide():
+        monkeypatch.setattr(lh, "matmul_wide", matmul_wide)
     monkeypatch.setattr(lh, "precompile", lambda *a, **k: None)
     monkeypatch.setattr(logits, "low_m_lm_head_supported", lambda: True)
     monkeypatch.setitem(
@@ -151,7 +162,11 @@ def _model():
     torch.nn.Module.__init__(proc)
     proc.use_fp32_lm_head, proc.rl_on_policy_target = False, None
     head = SimpleNamespace(weight=_weight(), quant_method=UnquantizedEmbeddingMethod())
-    return SimpleNamespace(lm_head=head, logits_processor=proc)
+    # the build reads the attention's local head count (TP8_DEFAULT_SLOTS); 16 heads keeps
+    # the head's slots to the listed ones
+    attn = SimpleNamespace(n_local_heads=16)
+    layers = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)], start_layer=0)
+    return SimpleNamespace(lm_head=head, logits_processor=proc, model=layers)
 
 
 def test_the_slots_need_their_low_m_heads(monkeypatch):
@@ -181,14 +196,40 @@ def test_the_target_streams_1_to_8_rows_and_sglangs_matmul_above(stream, rows):
     ours = model.logits_processor._compute_lm_head(x, head)
     theirs = model.logits_processor._compute_lm_head(x, model.lm_head)
     want = (x.float() @ lh.dequantize(lh.shared(w)).float().T).to(torch.bfloat16)
+    assert head.quant_method.wide is _wide()
     if rows <= 8:
         assert stream == [rows] and stream.wide == []
         assert torch.equal(ours, want)
-    elif rows <= logits.TARGET_MXFP8_WIDE_MAX_ROWS:
+    elif _wide() and rows <= logits.TARGET_MXFP8_WIDE_MAX_ROWS:
         assert stream == [] and stream.wide == [rows]
         assert torch.equal(ours, want)
     else:
         assert stream == [] and stream.wide == [] and torch.equal(ours, theirs)
+
+
+@pytest.mark.parametrize("rows", [8, 9, 48])
+def test_on_rubin_the_target_streams_1_to_8_rows_only(stream, monkeypatch, rows):
+    """sm107's lm_head_mxfp8 has no wide stream (logits.WIDE_DIRECTORIES): on Rubin the
+    9-48 rows keep SGLang's matmul, and tuning compiles no wide stream."""
+    model = _model()
+    w = model.lm_head.weight
+    with monkeypatch.context() as m:
+        m.setattr(arch, "directory", lambda: "sm107")
+        head = logits.TargetLmHead(model.lm_head, mxfp8=lh.shared(w))
+    assert not head.quant_method.wide
+    x = torch.randn(rows, DIM).to(torch.bfloat16)
+    ours = model.logits_processor._compute_lm_head(x, head)
+    theirs = model.logits_processor._compute_lm_head(x, model.lm_head)
+    assert stream.wide == []
+    if rows <= logits.TARGET_MAX_ROWS:
+        assert stream == [rows]
+    else:
+        assert stream == [] and torch.equal(ours, theirs)
+    wide = []
+    # sm107's module has no precompile_wide: the stand-in records a call that must not come
+    monkeypatch.setattr(lh, "precompile_wide", lambda q: wide.append(q), raising=False)
+    head.quant_method.tune()
+    assert wide == []
 
 
 def test_build_streams_with_the_slot_and_checks_against_sglang(stream, monkeypatch):

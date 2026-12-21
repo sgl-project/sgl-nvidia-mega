@@ -29,7 +29,23 @@ SGLANG_READS = {
         "Numerics",
         "NumericsKind",
         "Requirements",
+        # the verify ids handoff: SGLang hands the steps its verify ids buffer where
+        # the factory takes it (SupportsVerifyIds: takes_verify_ids below)
+        "SupportsVerifyIds",
+        "takes_verify_ids",
     ),
+    "srt/kernel_plugins/nvidia/dspark_binding.py": (
+        "bind_dspark_draft_strategy(verify_ids)",
+        "writes_verify_ids",
+    ),
+}
+# The verify ids handoff is SGLang's DSpark binding addition; until SGLang main has
+# it, the contract test skips these reads, naming the change.
+SGLANG_REQUIRES = {
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:SupportsVerifyIds": "sglang#58130",
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py:takes_verify_ids": "sglang#58130",
+    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy(verify_ids)": "sglang#58130",
+    "srt/kernel_plugins/nvidia/dspark_binding.py:writes_verify_ids": "sglang#58130",
 }
 
 NUMERICS = Numerics(
@@ -87,6 +103,11 @@ class DraftProposal:
             **buffers,
         )
         return steps.get
+
+    # The steps take SGLang's verify ids buffer (build_steps' verify_ids) and write it.
+    # SGLang reads this flag before it hands the buffer over, so an SGLang that pairs with
+    # an older megakernel keeps its own concat.
+    _draft_sampler.takes_verify_ids = True
 
     def summary(self) -> str:
         from sgl_nvidia_mega.deepseek_v41 import draft_slots

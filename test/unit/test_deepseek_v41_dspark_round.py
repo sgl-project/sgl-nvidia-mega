@@ -150,6 +150,10 @@ def test_the_gate_is_open_only_while_a_served_round_runs():
         # Neither a seed nor logprobs takes the accept out of its graph.
         ("region", False, False, dict(facts=SamplingFacts(seeded=True))),
         ("folded", False, False, dict(return_logprob=True)),
+        # The FutureMap deferred the step inputs: SGLang hands the step-input launch
+        # the relay rows, or gathers the inputs itself (seq_lens not the relay's).
+        ("folded", False, False, dict(relay="launch")),
+        ("folded", False, False, dict(relay="gather")),
     ],
 )
 def test_verify_step_commits_round_data(
@@ -207,6 +211,7 @@ def test_verify_step_commits_round_data(
     batch = _batch()
     batch.seq_lens, batch.seq_lens_cpu = lens, lens
     batch.spec_info = draft_input
+    relay = asks.get("relay")
     batch.req_pool_indices = torch.tensor([1, 2])
     batch.reqs = [object(), object()]
     batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
@@ -314,8 +319,11 @@ def test_verify_step_commits_round_data(
     obj._verify_epilogue = epilogue
 
     def target_verify(**kw):
+        # the result readback is waited for right before the verify
         assert events == (
-            ["watermark", "host_tree"] if first_row_only else ["watermark"]
+            ["watermark", "host_tree", "readback"]
+            if first_row_only
+            else ["watermark", "readback"]
         )
         events.append("target")
         assert obj._gate.open
@@ -346,6 +354,23 @@ def test_verify_step_commits_round_data(
         published.update(seq=new_seq_lens.clone())
 
     obj._verify_inputs_ready = obj._deferred_draft_kv = None
+    obj._step_inputs = runtime.StepInputSlots()
+    draft_slots = object()
+    # SGLang's take_step_input_relay: the relay for the launch, or None once it has
+    # gathered the inputs (or none were deferred)
+    step_relay = object() if relay == "launch" else None
+    order = []
+    obj._take_step_input_relay = Mock(
+        side_effect=lambda batch, *, launches: order.append("take") or step_relay
+    )
+    obj._fused_input_slots = Mock(
+        side_effect=lambda **kw: order.append("slots") or draft_slots
+    )
+    obj._note_relay_step_inputs = Mock()
+    obj._wait_result_readback = Mock(
+        side_effect=lambda: events.append("readback") or True
+    )
+    obj.num_draft_slot_steps = obj.num_readback_waits_before_verify = 0
     obj._simulated_num_correct_drafts = torch.tensor([1]) if simulated_greedy else None
     obj._simulate_acc_len = 2 if simulated_greedy else 0
     obj._simulate_acc_greedy = simulated_greedy
@@ -355,16 +380,33 @@ def test_verify_step_commits_round_data(
     monkeypatch.setattr(
         torch, "get_device_module", lambda *a: NS(current_stream=lambda: None)
     )
+    windows = []
     monkeypatch.setattr(
         runtime,
         "alloc_verify_window",
-        lambda **kw: NS(positions_2d=positions),
+        lambda **kw: windows.append(kw) or NS(positions_2d=positions),
     )
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
     )
     result = obj.decode_round(batch, on_publish=publish)
     assert not obj._gate.open
+    # the step-input launch writes the draft graph's input slots; nothing relayed
+    obj._fused_input_slots.assert_called_once_with(
+        bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
+    )
+    assert len(windows) == 1 and windows[0]["draft_slots"] is draft_slots
+    assert obj._step_inputs.written  # for the draft replay's load
+    # The round takes the deferred inputs once, before anything reads batch.seq_lens,
+    # hands the launch what SGLang returned, and notes a relay after the launch.
+    obj._take_step_input_relay.assert_called_once_with(batch, launches=True)
+    assert order == ["take", "slots"]
+    assert windows[0]["relay"] is step_relay
+    if step_relay is not None:
+        obj._note_relay_step_inputs.assert_called_once_with(step_relay)
+    else:
+        obj._note_relay_step_inputs.assert_not_called()
+    assert obj.num_readback_waits_before_verify == 1
     # Only an all-greedy step without a logits stage accepts in the verify graph.
     epilogue.begin_static_step.assert_called_once_with(bs, path == "folded")
     assert logprobs.call_count == int(batch.return_logprob)
@@ -447,8 +489,15 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _commit_target_mamba_states_after_verify=lambda **kw: None,
         _simulated_acc_len_rng=rng,
         _simulated_num_correct_drafts=scalar,
-        _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
+        _proposer=NS(
+            propose=lambda **kw: None,
+            draft_block_ids_view=lambda **kw: None,
+        ),
+        _fused_input_slots=lambda **kw: None,
         _draft_sampler=None,
+        _wait_result_readback=lambda: False,
+        _take_step_input_relay=lambda batch, *, launches: None,
+        _note_relay_step_inputs=lambda relay: None,
     )
     parallel = NS(
         attn_dp_enabled=setup.get("attn_dp_enabled", False),
@@ -546,10 +595,16 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
             enable_unified_memory=False,
             enable_hierarchical_cache=False,
             hicache_storage_backend=None,
+            enable_hisparse=False,
         ),
     )
     monkeypatch.setattr(
-        deferred_draft_kv, "get_disagg", lambda: NS(disaggregation_mode="null")
+        deferred_draft_kv,
+        "get_disagg",
+        lambda: NS(
+            disaggregation_mode="null",
+            disaggregation_decode_enable_offload_kvcache=False,
+        ),
     )
     draft_built = NS(can_join_before_kv_write=True)
     monkeypatch.setattr(runtime, "built_megakernel", lambda model: draft_built)
@@ -572,6 +627,7 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
             model_config=NS(
                 hf_text_config=text_config,
                 hf_config=NS(architectures=["DeepseekV4ForCausalLMDSpark"]),
+                vocab_size=10000,
             ),
             spec_algorithm=NS(is_dspark=lambda: True),
             is_draft_worker=is_draft,
@@ -599,8 +655,15 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         _commit_target_mamba_states_after_verify=lambda **kw: None,
         _simulated_acc_len_rng=torch.Generator().manual_seed(7),
         _simulated_num_correct_drafts=torch.zeros(1, dtype=torch.int64),
-        _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
+        _proposer=NS(
+            propose=lambda **kw: None,
+            draft_block_ids_view=lambda **kw: None,
+        ),
+        _fused_input_slots=lambda **kw: None,
         _draft_sampler=None,
+        _wait_result_readback=lambda: False,
+        _take_step_input_relay=lambda batch, *, launches: None,
+        _note_relay_step_inputs=lambda relay: None,
     )
     binding = host.DSparkBinding(worker, runtime.DSPARK_BINDINGS)
     with (
@@ -629,3 +692,65 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
     assert draft.built is draft_built
     assert draft.deferred is obj._deferred_draft_kv
     assert TargetGraphRunner.epilogue is None and DraftGraphRunner.built is None
+
+
+def test_the_sim_bonus_temperatures_are_staged_once_while_the_requests_repeat(
+    monkeypatch,
+):
+    """begin_sim_bonus with the requests' host temperatures as its key copies the
+    device temperatures only when they change (greedy clears the key)."""
+    from sgl_nvidia_mega.deepseek_v41.dspark import verify as dspark_verify
+
+    copies = []
+    monkeypatch.setattr(
+        dspark_verify.DsparkVerifyEpilogue,
+        "begin_sim_bonus",
+        lambda self, bs, temperatures: copies.append((bs, temperatures)),
+    )
+    epi = dspark_verify.VerifyEpilogue.__new__(dspark_verify.VerifyEpilogue)
+    epi._sim_temperatures_key = None
+    temps = torch.tensor([0.5, 0.25])
+    reqs = [NS(sampling_params=NS(temperature=t)) for t in (0.5, 0.25)]
+    key = runtime._host_temperatures(reqs, 2)
+    assert key == (0.5, 0.25)
+    assert runtime._host_temperatures(reqs, 3) is None
+    epi.begin_sim_bonus(2, temps, key=key)
+    epi.begin_sim_bonus(2, temps, key=key)
+    assert len(copies) == 1
+    epi.begin_sim_bonus(2, None, key=None)  # greedy
+    epi.begin_sim_bonus(2, temps, key=key)
+    epi.begin_sim_bonus(2, temps)  # unkeyed: always staged
+    assert [t is None for _, t in copies] == [False, True, False, False]
+
+
+@pytest.mark.parametrize(
+    "written, raw_bs, ragged, skipped",
+    [
+        (True, 2, False, True),
+        (False, 2, False, False),
+        (True, 1, False, False),
+        (True, 2, True, False),
+    ],
+)
+def test_the_draft_replay_skips_the_slots_the_step_input_launch_wrote(
+    monkeypatch, written, raw_bs, ragged, skipped
+):
+    """Only an unpadded, unragged replay right after a launch that wrote the slots
+    skips them (once: the flag is taken), and logs it once."""
+    from sglang.kernels.ops.speculative.cache_locs import DraftSlots
+
+    state = runtime.StepInputSlots()
+    cls = bind(DraftGraphRunner, gate=RoundGate(), step_inputs=state)
+    runner = object.__new__(cls)
+    monkeypatch.setattr(
+        DecodeCudaGraphRunner,
+        "_take_staged_inputs",
+        lambda self, fb, **kw: frozenset({"early"}),
+    )
+    state.written = written
+    got = runner._take_staged_inputs(
+        None, raw_bs=raw_bs, bs=2, is_ragged=ragged, glue_key=()
+    )
+    want = {"early"} | (set(DraftSlots._fields) if skipped else set())
+    assert got == want
+    assert not state.written and state.num_replays == int(skipped)

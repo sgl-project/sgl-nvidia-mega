@@ -33,7 +33,9 @@ from typing import Optional
 import msgspec
 import torch
 
-from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+from sgl_nvidia_mega.deepseek_v41 import arch
+
+mxfp8_ll = arch.kernels("mxfp8_ll")
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +142,8 @@ class Boundaries:
     """The boundaries of the target model's layers, built once from the loaded
     model: each layer's next-sublayer boundaries are load-time facts."""
 
+    draft_mxfp8: frozenset = frozenset()
+
     def __init__(
         self,
         layers,
@@ -155,6 +159,7 @@ class Boundaries:
         final_collapse: bool = False,
         head_norm=None,
         draft_hop=None,
+        seam: bool = False,
     ):
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
@@ -175,19 +180,36 @@ class Boundaries:
         self.hop_b = hop_b and hop_a is not None  # the MoE post on hop A's mailbox
         # slot draft_hop: both posts of the draft's stages on the draft's own mailbox
         self.draft_hop = draft_hop  # draft_hop.DraftHop, or None
+        # slot draft_seam with draft_qkv_a_ll: the stages whose ported wq_a + wkv GEMM
+        # reads the 128x4 MXFP8 rows the draft hop writes at 1-8 rows (set by the draft
+        # build once its attention is built; SGLang's DSparkAttention takes no MXFP8)
+        self.draft_mxfp8 = frozenset()
         # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
         # (and folds the model's final RMSNorm when head_norm is a BF16 RMSNorm)
         self.final_collapse = final_collapse and self.hop_b
-        self._head_norm = (
-            head_norm
-            if head_norm is not None and head_norm.weight.dtype == torch.bfloat16
-            else None
-        )
+        # slot moe_seam: a seam GEMM2 output a post other than hop B reads is
+        # re-armed after it (sm107/moe/persistent_pair.py); None without the slot
+        self._seam = None
+        if seam and arch.directory() == "sm107":
+            self._seam = arch.kernel_module("moe.persistent_pair")
+        elif seam:
+            logger.info("NVIDIA megakernel: slot moe_seam declines (sm107 only)")
+        self._head_norm = final_norm_fold(head_norm)
+        if (
+            self.final_collapse
+            and head_norm is not None
+            and arch.directory() != "sm103"
+        ):
+            logger.info(
+                "NVIDIA megakernel: slot hop_final_collapse writes the head's collapse "
+                "only (the final RMSNorm fold is sm103's)"
+            )
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
         self._attn_next = {}  # the next layer's attention boundary (None: closed)
         self._next_layer = {}  # layer id -> the next layer's id
+        self._attn = {layer.layer_id: layer.self_attn for layer in layers}
         # layers whose attention reads row-tile MXFP8 rows past 8 rows (wqkv_a on the
         # wide low-latency GEMM): set by the runtime from the built attention steps
         self.row_tile_layers: frozenset = frozenset()
@@ -263,13 +285,22 @@ class Boundaries:
         mhc.fork_stats_stream(stream)
         if aux is not None:
             aux.append(self._aux_mean(streams, stream, st))
-        quantized = [] if attention and self._attn_mxfp8[layer.layer_id] else None
+        quantized = [] if attention and self._takes_mxfp8(layer, state) else None
         hc = layer.attn_hc if attention else layer.ffn_hc
         x = mhc.combine(hc, state, quantized) if need_input else None
         stats = state.stats
         state.release()
         st.open = Open(streams, stats, stream)
         return x, (quantized[0] if quantized else None)
+
+    def _takes_mxfp8(self, layer, state) -> bool:
+        """Whether the attention's input comes with its MXFP8 rows: SGLang's answer, or a
+        draft stage's (slot draft_seam) where the draft hop wrote them."""
+        if self._attn_mxfp8[layer.layer_id]:
+            return True
+        return layer.layer_id in self.draft_mxfp8 and isinstance(
+            state.input, self._mhc.HcQuantized
+        )
 
     def stage_input(self, layer, streams: torch.Tensor):
         """The attention input ``pre`` builds for ``layer`` from fresh ``streams``
@@ -324,20 +355,26 @@ class Boundaries:
         from sglang.srt.models.deepseek_v2 import MoEOutput
 
         nxt = self._attn_next[layer.layer_id] if self.cross_layer else None
+        seam_out = None
         if isinstance(partial, MoEOutput) and mhc.is_deferred_finalize(partial.routed):
             rows = partial.routed.expert_weights.shape[0]
+            if self._seam is not None and self._seam.is_seam(partial.routed.gemm2_out):
+                seam_out = partial.routed.gemm2_out
             # the two-shot adds a TP-partial shared expert before the sum
             if (
                 self._two_shot_fits(rows, layer, kind)
                 and not partial.shared_is_replicated
             ):
                 st.hc = self._two_shot_moe(layer, partial, opened, nxt)
+                self._rearm_seam(seam_out, rows)
                 return
             if self._hop_b_takes(rows, partial):
+                # the seam finalize re-arms what it reads
                 st.hc = self._hop_b_moe(layer, partial, opened, nxt, st, self.hop_a)
                 return
             if self._draft_hop_fits(rows, layer, kind) and _finalize_takes(partial):
                 st.hc = self._hop_b_moe(layer, partial, opened, nxt, st, self.draft_hop)
+                self._rearm_seam(seam_out, rows)
                 return
         if not self._sglang_fuses_moe(partial, layer):
             self._log_unfused(layer, kind, opened.streams.shape[0])
@@ -350,6 +387,21 @@ class Boundaries:
             world_size=layer.mlp.tp_size,
             precomputed=self._precomputed(layer.ffn_hc, opened),
         )
+        self._rearm_seam(seam_out, opened.streams.shape[0])
+
+    def _rearm_seam(self, seam_out, rows: int) -> None:
+        """Slot moe_seam: re-arm a seam GEMM2 output a post other than the seam
+        finalize read (the routed slot's widths and this post's disagree)."""
+        if seam_out is None:
+            return
+        if ("seam re-arm", rows) not in self._served:
+            self._served.add(("seam re-arm", rows))
+            logger.warning(
+                "NVIDIA megakernel: slot moe_seam: a %d-row seam GEMM2 output went to a "
+                "post other than hop B; re-armed after it",
+                rows,
+            )
+        self._seam.rearm(seam_out)
 
     def _precomputed(self, hc, opened):
         """The triplet SGLang's post takes as precomputed: the one carried in, else
@@ -545,11 +597,11 @@ class Boundaries:
 
         # past SGLang's fused collective its FFN combine norms the streams itself;
         # the streams match, the in-kernel norm can differ from it by an ULP. At TP8
-        # with EP2 SGLang has no fused collective at all (its combine always norms),
-        # so the kernel's norm stands in for that launch, as hop A's does
+        # (EP2 or EP1) SGLang has no fused collective at all (its combine always
+        # norms), so the kernel's norm stands in for that launch, as hop A's does
         if not (
             can_fuse_all_reduce(partial.shape[0], layer.hc_cfg.hidden)
-            or _tp8_ep2_fusable(layer, "attn")
+            or _tp8_fusable(layer, "attn")
         ):
             return mhc.HcState(updated, pre)
         return mhc.HcState(updated, pre, mhc.HcNormed(normed))
@@ -587,7 +639,7 @@ class Boundaries:
         """Hop B: the Lamport MoE finalize on ``hop`` (hop A's mailbox, or the
         draft's); the next input as SGLang's post builds it at these widths: MXFP8 for
         an MXFP8 receiver whose norm folds, else the streams only."""
-        from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import mxfp8_scale_bytes
+        mxfp8_scale_bytes = arch.kernel_module("all_reduce_mhc").mxfp8_scale_bytes
 
         self._log_served(
             "hop B MoE post" if hop is self.hop_a else "draft hop MoE post",
@@ -630,7 +682,7 @@ class Boundaries:
                 )
                 st.final_normed = False
             return mhc.HcState(updated, pre)
-        if not (nxt is not None and _quantizes(nxt, rows)):
+        if not self._next_quantizes(layer, nxt, rows, hop):
             updated, _ = hop.finalize(*args, None, None, 0.0, rows=rows)
             return mhc.HcState(updated, pre)
         hidden = opened.streams.shape[-1]
@@ -650,12 +702,33 @@ class Boundaries:
         )
         return mhc.HcState(updated, pre, _quantized(normed, q, sf, row_tiles))
 
+    def _next_quantizes(self, layer, nxt, rows: int, hop) -> bool:
+        """Whether the MoE post writes the next attention input as MXFP8 rows: SGLang's
+        rule, or on the draft hop (slot draft_seam) at 1-8 rows for a stage whose ported
+        wq_a + wkv GEMM reads the 128x4 rows (draft_qkv_a_ll), in place of hc_combine's
+        norm and a quantize launch before it."""
+        if nxt is None:
+            return False
+        if _quantizes(nxt, rows):
+            return True
+        return (
+            hop is self.draft_hop
+            and nxt.norm_fusable
+            and rows <= mxfp8_ll.MAX_ROWS
+            and self._next_layer.get(layer.layer_id) in self.draft_mxfp8
+        )
+
     def _row_tiles(self, layer_id: int, rows: int) -> bool:
         """Whether hop B writes the next input's scales per 8-row tile: past 8 rows, when
-        the next layer's chain reads them (wqkv_a on the wide low-latency GEMM)."""
+        the next layer's chain reads them (wqkv_a on the wide low-latency GEMM), but
+        for the plain rows its wide tile reads past one wave (``chain.qkv_a_wide``)."""
+        from sgl_nvidia_mega.deepseek_v41.attention import chain
+
+        nxt = self._next_layer.get(layer_id)
         return (
             rows > mxfp8_ll.MAX_ROWS
-            and self._next_layer.get(layer_id) in self.row_tile_layers
+            and nxt in self.row_tile_layers
+            and not chain.qkv_a_wide(self._attn[nxt], rows)
         )
 
     @staticmethod
@@ -666,6 +739,14 @@ class Boundaries:
     def with_residual(self, st: BoundaryState, streams: torch.Tensor) -> None:
         """Replace the streams (an Engram injection); the pre-mix survives."""
         st.hc = st.hc.with_residual(streams)
+
+    def with_input(self, st: BoundaryState, streams, rows, values, scales) -> None:
+        """``with_residual``, and the next attention's input as SGLang's combine of the
+        new streams with the surviving pre-mix builds it (normed rows, MXFP8): its
+        ``pre`` then takes them as a fused post's (slot engram_tail)."""
+        state = st.hc.with_residual(streams)
+        state.input = _quantized(rows, values, scales)
+        st.hc = state
 
     def with_residual_quantized(
         self,
@@ -691,6 +772,16 @@ class Boundaries:
         return w, float(eps)
 
 
+def final_norm_fold(head_norm):
+    """The model's final RMSNorm that slot hop_final_collapse folds into the last hop
+    B's consumer: a BF16 RMSNorm on sm103, whose hop ``finalize`` takes the norm. None
+    on sm107, where the slot writes the collapse alone and the head runs its RMSNorm
+    (``final_normed`` stays False)."""
+    if head_norm is None or head_norm.weight.dtype != torch.bfloat16:
+        return None
+    return head_norm if arch.directory() == "sm103" else None
+
+
 # SGLang's fused MoE post quantizes the next input up to one 128-row scale tile
 SGLANG_QUANT_MAX_ROWS = 128
 MIN_TWO_SHOT_ROWS = 49
@@ -712,29 +803,36 @@ def _quantizes(nxt, rows: int) -> bool:
     return nxt.accepts_mxfp8 and nxt.norm_fusable and rows <= SGLANG_QUANT_MAX_ROWS
 
 
+# The TP8 layouts whose posts SGLang leaves unfused (its fused all-reduce + mHC kernels
+# are TP2 / TP4 only) and the plugin's hops serve: MoE TP4 x EP2, and MoE TP8 (EP1)
+TP8_LAYOUTS = frozenset({(8, 1), (8, 2)})
+
+
 def _fusable(layer, kind: str, fuses: bool) -> bool:
     """The static half of SGLang's fusion gate (load-time facts of the layer); at TP8
-    (MoE TP4 x EP2), where SGLang has no fused all-reduce + mHC kernels, the same
-    gate without its world-size check, so the plugin's own hops serve the posts."""
+    (MoE TP4 x EP2 or MoE TP8), where SGLang has no fused all-reduce + mHC kernels,
+    the same gate without its world-size check, so the plugin's own hops serve the
+    posts."""
     fusable = layer._can_fuse_attn_mhc if _attention(kind) else layer._can_fuse_ffn_mhc
     return (
         fuses
         and layer.boundary_pre_from_prev
-        and (fusable or _tp8_ep2_fusable(layer, kind))
+        and (fusable or _tp8_fusable(layer, kind))
     )
 
 
-def _tp8_ep2_fusable(layer, kind: str) -> bool:
-    """SGLang's ``_can_fuse_attn_mhc`` / ``_can_fuse_ffn_mhc`` at TP8 with EP2, less
-    ``fused_mhc_tp_ok`` (TP2 / TP4 only): the EP and MoE-TP sums merge into one TP
-    all-reduce (moe_dp_size 1), which the hops run over the 8 ranks."""
+def _tp8_fusable(layer, kind: str) -> bool:
+    """SGLang's ``_can_fuse_attn_mhc`` / ``_can_fuse_ffn_mhc`` at TP8 (``TP8_LAYOUTS``),
+    less ``fused_mhc_tp_ok`` (TP2 / TP4 only): with EP2 the EP and MoE-TP sums merge
+    into one TP all-reduce (moe_dp_size 1), with EP1 the MoE-TP sum is that all-reduce;
+    the hops run it over the 8 ranks."""
     from sglang.srt.layers.moe import get_moe_a2a_backend
     from sglang.srt.layers.moe.utils import should_skip_post_experts_all_reduce
     from sglang.srt.models import deepseek_v4_mhc as mhc
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
-    if (parallel.tp_size, parallel.moe_ep_size) != (8, 2):
+    if (parallel.tp_size, parallel.moe_ep_size) not in TP8_LAYOUTS:
         return False
     if _attention(kind):
         boundary = mhc.make_boundary(

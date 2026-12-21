@@ -11,6 +11,7 @@ from typing import Optional
 
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41 import plan as slot_plan
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,8 @@ def build(
     mbarrier_exchange: bool = False,
     final_collapse: bool = False,
     wo_b_split: bool = False,
+    hop_a_start_trigger: bool = False,
+    seam: bool = False,
 ) -> tuple[Optional[HopA], str]:
     """(the hop, "") or (None, why not). Collective over the TP group: a failure on
     any rank raises on every rank; an unsupported wo_b leaves the hop off. ``hop_b``
@@ -81,8 +84,17 @@ def build(
     ``mbarrier_exchange`` (slot hop_mbar) and ``final_collapse`` (slot
     hop_final_collapse, with ``hop_b``) are AllReduceMHC's, on every mailbox;
     ``wo_b_split`` (slot wo_b_publish_split) repacks every target layer's wo_b for muLLM's
-    split-K publishing projection at 1-8 rows."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.runner import Runner, SplitPublisher
+    split-K publishing projection at 1-8 rows; ``hop_a_start_trigger`` (slot
+    hop_a_start_trigger, sm107 only) launches hop A's consumer's dependents (the router
+    GEMM) at its start, so the router's weight loads overlap the poll."""
+    # hop_a_start_trigger and moe_seam's finalize are sm107's runner's: elsewhere they
+    # decline (Boundaries logs moe_seam's)
+    if hop_a_start_trigger and arch.directory() != "sm107":
+        logger.info("NVIDIA megakernel: slot hop_a_start_trigger declines (sm107 only)")
+        hop_a_start_trigger = False
+    seam = seam and arch.directory() == "sm107"
+    Runner = arch.kernel_module("runner").Runner
+    SplitPublisher = arch.kernel_module("runner").SplitPublisher
 
     m = model.model
     cfg = model.config
@@ -119,6 +131,9 @@ def build(
             ),
             mbarrier_exchange=mbarrier_exchange,
             final_collapse=hop_b and final_collapse,
+            **({"hop_a_start_trigger": True} if hop_a_start_trigger else {}),
+            # slot moe_seam (sm107 only): the seam finalize on each mailbox
+            **({"seam": True} if hop_b and seam else {}),
         )
         taken = tuple(runner.precompile_publish(wo_b, list(rows)))
         if wo_b_split and taken:

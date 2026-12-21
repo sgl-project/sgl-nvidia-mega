@@ -19,7 +19,7 @@ with it; every other step runs SGLang's own code, and every rank logs
 
 | Model | GPU | Tensor parallel | Covered steps | Details |
 | --- | --- | --- | --- | --- |
-| DeepSeek-V4.1-Flash | GB300; B300 | 4; 8 (MoE TP4 x EP2) | DSpark target verify and draft | [deepseek_v41](docs/models/deepseek_v41.md) |
+| DeepSeek-V4.1-Flash | GB300; B300; Rubin | 4; 8 (MoE TP4 x EP2; on Rubin also MoE TP8) | DSpark target verify and draft | [deepseek_v41](docs/models/deepseek_v41.md) |
 | Qwen3.5-397B-A17B (NVFP4) | GB300; GB200 | 8 | MTP target verify and EAGLE draft | [qwen3_5](docs/models/qwen3_5.md) |
 | GLM-5.3, GLM-5.2 (NVFP4) | B300, GB300, Rubin | 4; 8; 16 (GLM-5.2 on Rubin) | MTP target verify and NextN draft; at TP16 the whole one-request EAGLE step | [glm5_3](docs/models/glm5_3.md) |
 | Kimi K3 (MXFP4) | GB300; B300, B200, GB200 | 8 | Decode and fixed-width verify | [kimi_k3](docs/models/kimi_k3.md) |

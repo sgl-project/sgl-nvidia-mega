@@ -17,7 +17,13 @@ from types import SimpleNamespace
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41 import boundary, draft_attention, draft_slots, moe
+from sgl_nvidia_mega.deepseek_v41 import (
+    arch,
+    boundary,
+    draft_attention,
+    draft_slots,
+    moe,
+)
 from sgl_nvidia_mega.deepseek_v41 import plan as slot_plan
 from sgl_nvidia_mega.deepseek_v41.draft import DraftProposal
 from sgl_nvidia_mega.deepseek_v41.runtime import bench
@@ -104,11 +110,11 @@ class DraftDecode(DraftProposal):
 
         attn = getattr(stages[0], "self_attn", None) if len(stages) else None
         if attn is not None:
+            heads = runtime.decode_heads(stages)
             slots = frozenset(
                 s
                 for s in slots
-                if s not in runtime.SLOTS
-                or runtime.default_takes(s, attn.n_local_heads)
+                if s not in runtime.SLOTS or runtime.default_takes(s, heads)
             )
         moe_bound = moe.routed.Bound(reason="stock (slot draft_moe off)")
         if "draft_moe" in slots:
@@ -123,10 +129,13 @@ class DraftDecode(DraftProposal):
                 # SwiGLU and down_proj's quant)
                 shared_ll="draft_shared_ll" in slots,
                 widths=self.widths,
+                # slot draft_moe_front: the stages' router, top-k, route record and
+                # routed-input quant in one launch
+                front="draft_moe_front" in slots,
                 **moe.gemm2_options(slots),
             )
         # slot draft_hop: the posts on the plugin's Lamport hop where SGLang has no
-        # fused post (TP8 with EP2)
+        # fused post (TP8, with EP2 or EP1)
         hop, self._hop_reason = None, "not requested"
         if "draft_post" in slots and "draft_hop" in slots:
             from sgl_nvidia_mega.deepseek_v41.boundary import draft_hop
@@ -176,6 +185,12 @@ class DraftDecode(DraftProposal):
         self._attn = draft_attention.build(stages, slots) if binding is not None else {}
         if self._attn and torch.cuda.is_available():
             draft_attention.precompile(stages, self._attn, self.widths)
+        # slot draft_seam: the draft hop writes the MXFP8 rows of the stages whose
+        # wq_a + wkv GEMM is the low-latency one (draft_qkv_a_ll)
+        if hop is not None and "draft_seam" in slots:
+            self._bound["boundary"].draft_mxfp8 = frozenset(
+                i for i, k in self._attn.items() if k.qkv_a is not None and k.qkv_a.ll
+            )
         # slot draft_stage0_table: allocated, filled and checked at the first eager forward
         self._stage0 = None  # draft_stage0.Stage0Table once filled
         self._stage0_reason = "not requested"
@@ -501,7 +516,7 @@ def _wo_b_split(stages, kernels, hop):
     """Slot wo_b_publish_split on the draft: each stage whose wo_a is the fused kernel
     gets the split publisher on the draft hop's mailbox (its wo_b repacked here); raises
     when a stage's wo_b cannot be repacked (a load-time fact alike on every rank)."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.runner import SplitPublisher
+    SplitPublisher = arch.kernel_module("runner").SplitPublisher
 
     split = SplitPublisher(hop.mailbox, "draft hop")
     for stage in stages:
@@ -609,6 +624,7 @@ def attention_step(stage, x, st, ported, view=None, stage0=None, before_kv=None)
             kernels=kernels,
             view=view,
             before_kv=before_kv,
+            x_quant=st.x_quant,
         )
 
 

@@ -204,6 +204,7 @@ def test_prepare_low_ratio_index_q_first_stream_placement():
                 or indexer.Query(torch.zeros(1), torch.zeros(1), torch.zeros(1))
             ),
             topk=lambda *a: log.append(("topk", stream_of["cur"].name)),
+            query_early=lambda *a: False,
         )
         fast = object()
         q_ops = SimpleNamespace(
