@@ -139,7 +139,7 @@ def test_full_attn_wide_takes_attend_only_after_the_qk_norm_stored_the_rows(
 
 
 def test_the_attention_slots_read_the_backends_verify_view(monkeypatch):
-    """The shared checks read the backend's verify view and the eager diversion (sglang PR <S19a>), not the backend's
+    """The shared checks read the backend's verify view and the eager diversion (sglang#58328), not the backend's
     private state."""
     import sglang.srt.layers.cp.utils as cp_utils
     from sglang.srt.layers.radix_attention import AttentionType

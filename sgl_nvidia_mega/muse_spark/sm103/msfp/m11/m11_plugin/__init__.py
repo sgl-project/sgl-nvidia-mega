@@ -28,9 +28,9 @@ import logging
 SGLANG_READS = {
     "srt/layers/quantization/unquant.py": ("register_bf16_gemm_provider",),
 }
-# The names that land with sglang PR <S19a>
+# The names that land with sglang#58328
 SGLANG_REQUIRES = {
-    "srt/layers/quantization/unquant.py:register_bf16_gemm_provider": "sglang PR <S19a>",
+    "srt/layers/quantization/unquant.py:register_bf16_gemm_provider": "sglang#58328",
 }
 
 

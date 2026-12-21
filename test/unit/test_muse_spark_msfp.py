@@ -125,7 +125,7 @@ def test_a_published_slice_must_reach_the_next_all_gather(monkeypatch):
         "sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual"
     )
     if "all_gather_norm_residual_published" not in vars(agn):
-        pytest.skip("this SGLang has no published all-gather slice (sglang PR <S19b>)")
+        pytest.skip("this SGLang has no published all-gather slice (sglang#58333)")
     import torch
 
     from sgl_nvidia_mega.muse_spark.sm103.msfp.hop3s1 import hop3s1_plugin as hop

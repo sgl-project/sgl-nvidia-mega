@@ -26,11 +26,11 @@ SGLANG_READS = {
         "run_splitk_dense_tf32(ready_words)",
     ),
 }
-# These names land with sglang PR <S19b>; until then the contract test reports them as pending
+# These names land with sglang#58333; until then the contract test reports them as pending
 SGLANG_REQUIRES = {
-    "kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py:run_splitk_dense_tf32": "sglang PR <S19b>",
-    "kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py:run_splitk_dense_tf32(max_m)": "sglang PR <S19b>",
-    "kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py:run_splitk_dense_tf32(ready_words)": "sglang PR <S19b>",
+    "kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py:run_splitk_dense_tf32": "sglang#58333",
+    "kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py:run_splitk_dense_tf32(max_m)": "sglang#58333",
+    "kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py:run_splitk_dense_tf32(ready_words)": "sglang#58333",
 }
 
 E_ALL, K_ALL, MAX_T = (

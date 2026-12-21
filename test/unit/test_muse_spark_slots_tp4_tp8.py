@@ -442,7 +442,7 @@ def test_prefill_qkn_refuses_without_a_validated_triton(monkeypatch):
 
 
 def test_prefill_qkn_takes_a_call_only_where_the_qk_norm_runs_triton(monkeypatch):
-    """The prefill path runs only where SGLang's QK-norm module dispatches the call to its Triton kernel (sglang PR <S19a>)
+    """The prefill path runs only where SGLang's QK-norm module dispatches the call to its Triton kernel (sglang#58328)
     and the kernel was built at load; it returns what qk_norm_store returns, kv_stored False."""
     import torch
     from sglang.kernels.spec import KernelBackend

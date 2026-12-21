@@ -40,7 +40,7 @@ from torch.utils.cpp_extension import load_inline
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "kernels/jit/utils/compile/paths.py": ("KERNEL_PATH",),
-    # sglang PR <S19b>: the path, under KERNEL_PATH / "csrc", of the standalone header of the norm_fp4_quant device helpers
+    # sglang#58333: the path, under KERNEL_PATH / "csrc", of the standalone header of the norm_fp4_quant device helpers
     # (sglang::device::norm_fp4_quant: rcp_approx_ftz, cvt_f32_to_e4m3, cvt_e2m1x8, mul_f32, output_scale_static)
     "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py": (
         "NORM_FP4_QUANT_DEVICE_HEADER",
@@ -48,7 +48,7 @@ SGLANG_READS = {
 }
 SGLANG_REQUIRES = {
     "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:NORM_FP4_QUANT_DEVICE_HEADER": (
-        "sglang PR <S19b> (norm_fp4_quant device helpers as a standalone header)"
+        "sglang#58333 (norm_fp4_quant device helpers as a standalone header)"
     ),
 }
 

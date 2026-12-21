@@ -67,9 +67,9 @@ SGLANG_READS = {
     "srt/layers/cp/utils.py": ("is_cp_active",),
     "srt/environ.py": ("envs", "SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR"),
 }
-# gated_attention's rows argument lands with sglang PR <H>
+# gated_attention's rows argument lands with sglang#58224
 SGLANG_REQUIRES = {
-    "srt/models/muse_spark.py:gated_attention(rows)": "sglang PR <H>",
+    "srt/models/muse_spark.py:gated_attention(rows)": "sglang#58224",
 }
 
 

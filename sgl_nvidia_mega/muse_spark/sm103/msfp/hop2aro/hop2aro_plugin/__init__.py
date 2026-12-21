@@ -84,9 +84,9 @@ SGLANG_READS = {
         '"sp_active"',
     ),
 }
-# MegakernelBinding.push_workspace_lease lands with sglang PR <K02b>; until then the contract test reports it
+# MegakernelBinding.push_workspace_lease lands with sglang#60095; until then the contract test reports it
 SGLANG_REQUIRES = {
-    "srt/kernel_plugins/nvidia/binding.py:push_workspace_lease": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/binding.py:push_workspace_lease": "sglang#60095",
 }
 
 

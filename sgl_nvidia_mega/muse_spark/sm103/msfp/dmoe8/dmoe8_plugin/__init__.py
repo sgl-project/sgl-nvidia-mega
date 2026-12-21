@@ -63,13 +63,13 @@ SGLANG_READS = {
     ),
     "srt/utils/triton_utils.py": ("next_power_of_2",),
 }
-# The expert window of the BF16 call comes with sglang PR <K07b>
+# The expert window of the BF16 call comes with sglang#58270
 SGLANG_REQUIRES = {
     "srt/layers/muse_spark/muse_spark_bf16_moe.py:forward(window)": (
-        "sglang PR <K07b> (MuseSpark1xBf16Experts.forward window)"
+        "sglang#58270 (MuseSpark1xBf16Experts.forward window)"
     ),
     "srt/layers/muse_spark/muse_spark_bf16_moe.py:TrtllmExpertWindow": (
-        "sglang PR <K07b> (TrtllmExpertWindow)"
+        "sglang#58270 (TrtllmExpertWindow)"
     ),
 }
 
@@ -269,7 +269,7 @@ def _fill(mlps, rank):
 
 def _expert_window(w13, w2):
     """SGLang's window of the BF16 expert call: the 64 experts ``[own | r-1]`` of the stacks, from expert 0 of this
-    rank's id space. Assumes the sglang PR <K07b> signature: ``muse_spark_bf16_moe.TrtllmExpertWindow(gate_up_proj,
+    rank's id space. Assumes the sglang#58270 signature: ``muse_spark_bf16_moe.TrtllmExpertWindow(gate_up_proj,
     down_proj, local_expert_offset, num_local_experts)``, taken by ``MuseSpark1xBf16Experts.forward(..., window=)``."""
     from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import TrtllmExpertWindow
 

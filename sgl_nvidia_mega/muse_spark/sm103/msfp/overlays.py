@@ -31,11 +31,11 @@ SGLANG_READS = {
         "HookType",
     ),
 }
-# The names that land with sglang PR <S19a>
+# The names that land with sglang#58328
 SGLANG_REQUIRES = {
-    "srt/layers/attention/trtllm_mha_backend.py:target_verify_decode": "sglang PR <S19a>",
-    "srt/layers/attention/trtllm_mha_backend.py:verify_view": "sglang PR <S19a>",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAVerifyView": "sglang PR <S19a>",
+    "srt/layers/attention/trtllm_mha_backend.py:target_verify_decode": "sglang#58328",
+    "srt/layers/attention/trtllm_mha_backend.py:verify_view": "sglang#58328",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAVerifyView": "sglang#58328",
 }
 
 

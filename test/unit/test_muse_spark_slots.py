@@ -253,7 +253,7 @@ def hooks(monkeypatch):
         "register",
         lambda target, hook, kind=None, **kw: seen.setdefault(target, []).append(hook),
     )
-    # a BF16 GEMM provider (m11, fxt1) is that dispatch's registration (sglang PR <S19a>)
+    # a BF16 GEMM provider (m11, fxt1) is that dispatch's registration (sglang#58328)
     unquant = importlib.import_module("sglang.srt.layers.quantization.unquant")
     if "register_bf16_gemm_provider" in vars(unquant):
         monkeypatch.setattr(

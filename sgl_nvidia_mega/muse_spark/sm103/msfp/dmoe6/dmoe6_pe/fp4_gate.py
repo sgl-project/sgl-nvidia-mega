@@ -27,13 +27,13 @@ SGLANG_READS = {
         "fused_norm_fp4_quant_static_early(gate_err)",
     ),
 }
-# These names land with sglang PR <S19b>; until then the contract test reports them as pending
+# These names land with sglang#58333; until then the contract test reports them as pending
 SGLANG_REQUIRES = {
-    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early": "sglang PR <S19b>",
-    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate_mode)": "sglang PR <S19b>",
-    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate)": "sglang PR <S19b>",
-    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate_epoch)": "sglang PR <S19b>",
-    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate_err)": "sglang PR <S19b>",
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early": "sglang#58333",
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate_mode)": "sglang#58333",
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate)": "sglang#58333",
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate_epoch)": "sglang#58333",
+    "kernels/ops/layernorm/muse_spark_rmsnorm_nvfp4_quant.py:fused_norm_fp4_quant_static_early(gate_err)": "sglang#58333",
 }
 
 

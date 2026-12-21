@@ -91,16 +91,16 @@ SGLANG_READS = {
         "HookType",
     ),
 }
-# The megakernel binding's custom all-reduce views land with sglang PR <K02b>; until then the contract test reports
+# The megakernel binding's custom all-reduce views land with sglang#60095; until then the contract test reports
 # them as pending
 SGLANG_REQUIRES = {
-    "srt/kernel_plugins/nvidia/binding.py:lamport_two_shot_view": "sglang PR <K02b>",
-    "srt/kernel_plugins/nvidia/binding.py:uses_lamport_two_shot": "sglang PR <K02b>",
-    "srt/kernel_plugins/nvidia/collective_binding.py:LamportTwoShotView": "sglang PR <K02b>",
-    "srt/kernel_plugins/nvidia/collective_binding.py:rank": "sglang PR <K02b>",
-    "srt/kernel_plugins/nvidia/collective_binding.py:peer_ptrs": "sglang PR <K02b>",
-    "srt/kernel_plugins/nvidia/collective_binding.py:slot_bytes": "sglang PR <K02b>",
-    "srt/kernel_plugins/nvidia/collective_binding.py:epoch_counter": "sglang PR <K02b>",
+    "srt/kernel_plugins/nvidia/binding.py:lamport_two_shot_view": "sglang#60095",
+    "srt/kernel_plugins/nvidia/binding.py:uses_lamport_two_shot": "sglang#60095",
+    "srt/kernel_plugins/nvidia/collective_binding.py:LamportTwoShotView": "sglang#60095",
+    "srt/kernel_plugins/nvidia/collective_binding.py:rank": "sglang#60095",
+    "srt/kernel_plugins/nvidia/collective_binding.py:peer_ptrs": "sglang#60095",
+    "srt/kernel_plugins/nvidia/collective_binding.py:slot_bytes": "sglang#60095",
+    "srt/kernel_plugins/nvidia/collective_binding.py:epoch_counter": "sglang#60095",
 }
 
 

@@ -77,13 +77,13 @@ SGLANG_READS = {
     ),
     "srt/layers/muse_spark/muse_spark_megamoe.py": ("rebind_megamoe_shared_weights",),
 }
-# The expert relocation and the MegaMoE rebind come with sglang PR <K07b>
+# The expert relocation and the MegaMoE rebind come with sglang#58270
 SGLANG_REQUIRES = {
     "srt/layers/muse_spark/muse_spark_megamoe.py:rebind_megamoe_shared_weights": (
-        "sglang PR <K07b> (rebind_megamoe_shared_weights)"
+        "sglang#58270 (rebind_megamoe_shared_weights)"
     ),
     "srt/layers/muse_spark/muse_spark_fp4_moe.py:relocate_local_experts": (
-        "sglang PR <K07b> (relocate_local_experts)"
+        "sglang#58270 (relocate_local_experts)"
     ),
 }
 
@@ -352,17 +352,17 @@ def arm(forward_batch, ran: bool, num_tokens: int) -> None:
         fn(forward_batch, ran, num_tokens)
 
 
-# ---- the window stacks' expert relocation (SGLang's; sglang PR <K07b>) ----
+# ---- the window stacks' expert relocation (SGLang's; sglang#58270) ----
 def relocate_experts(experts, stacks: Mapping[str, torch.Tensor]) -> None:
     """Move ``experts``' parameters named in ``stacks`` onto the stacks' leading ``num_local_experts`` rows (values
-    kept; SGLang re-aliases its MegaMoE views). Assumes the sglang PR <K07b> signature:
+    kept; SGLang re-aliases its MegaMoE views). Assumes the sglang#58270 signature:
     ``MuseSpark1x{Fp4,Bf16}Experts.relocate_local_experts(stacks)``, stacks keyed by parameter name."""
     experts.relocate_local_experts(stacks)
 
 
 def rebind_megamoe(experts) -> None:
     """SGLang binds its MegaMoE views again from the experts' parameters (a no-op for a layer that never bound them).
-    Assumes the sglang PR <K07b> signature: ``muse_spark_megamoe.rebind_megamoe_shared_weights(layer)``."""
+    Assumes the sglang#58270 signature: ``muse_spark_megamoe.rebind_megamoe_shared_weights(layer)``."""
     from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
         rebind_megamoe_shared_weights,
     )

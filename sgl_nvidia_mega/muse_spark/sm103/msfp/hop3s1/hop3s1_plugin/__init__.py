@@ -57,17 +57,17 @@ SGLANG_READS = {
         "HookType",
     ),
 }
-# The names that land with sglang PR <K06>, <S19a> (the GEMM route) and <S19b> (the publish kernels)
+# The names that land with sglang#58261, sglang#58328 (the GEMM route) and sglang#58333 (the publish kernels)
 SGLANG_REQUIRES = {
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual_launch_config": "sglang PR <K06>",
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual_published": "sglang PR <S19b>",
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:prepare_all_gather_norm_residual_published": "sglang PR <S19b>",
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:publish_plane": "sglang PR <S19b>",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvPublish": "sglang PR <S19b>",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:cutedsl_bf16_gemm_publish": "sglang PR <S19b>",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:prepare_cutedsl_bf16_gemm_publish": "sglang PR <S19b>",
-    "srt/layers/quantization/unquant.py:Bf16GemmRoute": "sglang PR <S19a>",
-    "srt/layers/quantization/unquant.py:bf16_gemm_route": "sglang PR <S19a>",
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual_launch_config": "sglang#58261",
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual_published": "sglang#58333",
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:prepare_all_gather_norm_residual_published": "sglang#58333",
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:publish_plane": "sglang#58333",
+    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvPublish": "sglang#58333",
+    "kernels/ops/gemm/cutedsl_bf16_gemm.py:cutedsl_bf16_gemm_publish": "sglang#58333",
+    "kernels/ops/gemm/cutedsl_bf16_gemm.py:prepare_cutedsl_bf16_gemm_publish": "sglang#58333",
+    "srt/layers/quantization/unquant.py:Bf16GemmRoute": "sglang#58328",
+    "srt/layers/quantization/unquant.py:bf16_gemm_route": "sglang#58328",
 }
 
 
