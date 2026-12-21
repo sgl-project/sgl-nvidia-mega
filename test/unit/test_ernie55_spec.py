@@ -198,7 +198,8 @@ class TestErnie55Spec(unittest.TestCase):
             runtime.prepared = False
             self.assertIn("not prepared", _model_disable_reasons(model, None)[0])
 
-    def test_config_refusals(self):
+    @patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=Mock())
+    def test_config_refusals(self, _find_spec):
         self.assertEqual(_config_disable_reasons(_valid_cfg(), _valid_hf_config()), [])
         self.assertTrue(
             _config_disable_reasons(
@@ -233,6 +234,13 @@ class TestErnie55Spec(unittest.TestCase):
         )
         self.assertTrue(
             _config_disable_reasons(_valid_cfg(), _valid_hf_config(q_lora_rank=1600))
+        )
+
+    def test_config_refuses_missing_halops(self):
+        with patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=None):
+            reasons = _config_disable_reasons(_valid_cfg(), _valid_hf_config())
+        self.assertEqual(
+            reasons, ["ERNIE 5.5 low-latency decode requires halops==0.2.0"]
         )
 
     def test_shared_launch_admits_supported_speculative_algorithms(self):

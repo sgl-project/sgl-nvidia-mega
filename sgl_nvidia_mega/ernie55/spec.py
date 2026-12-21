@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from importlib.util import find_spec
 from typing import Any, Callable, Optional
 
 from sglang.kernels.plugin_kernels.megakernel.spec import (
@@ -123,6 +124,8 @@ def _pp_arg_index(model: Any, *, is_draft: bool) -> Optional[int]:
 
 def _config_disable_reasons(cfg: Any, hf_config: Any) -> list[str]:
     reasons = []
+    if find_spec("halops") is None:
+        reasons.append("ERNIE 5.5 low-latency decode requires halops==0.2.0")
     if cfg.attn_cp_size != 1 or cfg.attn_dp_size != 1:
         reasons.append(
             "ERNIE 5.5 low-latency decode requires attention TP without DP or CP"
