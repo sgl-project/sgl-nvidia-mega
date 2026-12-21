@@ -96,9 +96,8 @@ def register() -> None:
     from sgl_nvidia_mega.ernie55 import serving as ernie55_serving
 
     ernie55_serving.register()
-    # Muse Spark's kernels hook SGLang's own forward rather than replacing a
-    # whole step; each is opt-in and default off, so this is a no-op unless a
-    # MUSE_VR_* switch is set.
+    # On Rubin (sm_107), the Muse Spark Rubin line's loader; on GB300 Muse Spark's
+    # hooks register only with the flag (its spec's register_hooks).
     try:
         from sgl_nvidia_mega.muse_spark.components import register_all
     except ImportError:

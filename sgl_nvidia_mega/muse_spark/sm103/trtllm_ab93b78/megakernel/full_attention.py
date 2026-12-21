@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
+# Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see ../LICENSE.tensorrt_llm):
 # tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/full_attention.py
-# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+# at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16; geometry.py), blocks marked verify_mk tp16.
 """The megakernel's full-attention stages of one full-attention (NoPE) layer on one rank: the stock
 ``full_attention_prep_fold`` + ``combine_norm_gate`` pair as megakernel units (``stages/fullAttention.cuh``).
 
@@ -25,14 +25,14 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from . import library, schedule_fa
+from . import geometry, library, schedule_fa
 
 #: The checkpoint's Q / K norm epsilon and query pre-scale (``preattn_prep.CKPT_EPS``, ``CKPT_Q_SCALE``).
 EPS = 1e-5
 Q_SCALE = 43.7840518911 / 8.0
 HEAD_DIM = 64
-Q_HEADS = 16
-KV_HEADS = 2
+Q_HEADS = geometry.Q_HEADS  # verify_mk tp16: the rank's real heads (16 / 8)
+KV_HEADS = geometry.KV_HEADS  # 2 / 1
 ROWS = 8
 QKV_WIDTH = 2 * (Q_HEADS + KV_HEADS) * HEAD_DIM
 OUT_WIDTH = Q_HEADS * HEAD_DIM
@@ -45,6 +45,7 @@ def _f32_bits(x: float) -> int:
 def tensor_map(lib: library.Library, pool: torch.Tensor) -> torch.Tensor:
     """The pool's two TMA tensor maps (256 B) on the pool's device: box 64 x 32 (one head of a block; K) at 0 and box
     64 x 64 (a whole block; V) at 128."""
+    # verify_mk tp16: at 16 ranks only kv.py's placeholder pool comes here; its map is replaced (MSO_MK_SG_KV=1)
     assert pool.dtype == torch.float8_e4m3fn and pool.is_contiguous()
     assert tuple(pool.shape[1:]) == (KV_HEADS, 32, HEAD_DIM) and pool.data_ptr() % 16 == 0
     fn = lib.lib.msoMkFaTensorMap

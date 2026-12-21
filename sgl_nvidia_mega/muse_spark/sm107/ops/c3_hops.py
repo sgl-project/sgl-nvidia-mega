@@ -31,11 +31,25 @@ SGLANG_READS = {
         "load_jit",
         "make_cpp_args",
     ),
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py": (
+        "HIER_2SHOT_PUSH",
+        "ONE_SHOT_PUSH",
+        "Route",
+        "TWO_SHOT_PUSH",
+    ),
     "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "choose_algo",
+        "choose_route",
         "config",
         "forced_algo",
     ),
+}
+# choose_route and Route replace choose_algo and its algo / flag tuple in sglang#58238
+SGLANG_REQUIRES = {
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:HIER_2SHOT_PUSH": "sglang#58238",
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:ONE_SHOT_PUSH": "sglang#58238",
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:Route": "sglang#58238",
+    "srt/distributed/device_communicators/configs/custom_all_reduce_v2.py:TWO_SHOT_PUSH": "sglang#58238",
+    "srt/distributed/device_communicators/custom_all_reduce_v2.py:choose_route": "sglang#58238",
 }
 
 
@@ -69,15 +83,18 @@ def stock_zero_sign_flag(comm, nbytes: int, graph: bool = True) -> int:
         return 0
     if comm.forced_algo is not None:
         algo = comm.forced_algo
-    else:
-        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-            choose_algo,
-        )
+        name = getattr(algo, "name", str(algo)).upper()
+        return STOCK_ZERO_SIGN if "PUSH" in name else 0
+    from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+        Route,
+    )
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        choose_route,
+    )
 
-        choice = choose_algo(comm.config, nbytes, can_use_graph=bool(graph))
-        algo = None if choice is None else choice.algo
-    name = getattr(algo, "name", str(algo)).upper()
-    return STOCK_ZERO_SIGN if (algo is not None and "PUSH" in name) else 0
+    choice = choose_route(comm.config, nbytes, can_use_graph=bool(graph))
+    pushes = (Route.ONE_SHOT_PUSH, Route.HIER_2SHOT_PUSH, Route.TWO_SHOT_PUSH)
+    return STOCK_ZERO_SIGN if choice is not None and choice.route in pushes else 0
 
 
 def rs_width(hidden: int) -> int:

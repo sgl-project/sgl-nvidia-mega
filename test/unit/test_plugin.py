@@ -23,8 +23,20 @@ def hooks(monkeypatch):
     return seen
 
 
-def test_register_registers_every_spec_and_no_hook(hooks, monkeypatch):
+@pytest.mark.parametrize("capability", [None, (10, 3)])
+def test_register_registers_every_spec_and_no_hook(hooks, monkeypatch, capability):
+    # On GB300 too: Muse Spark's hooks register only with the flag (its spec's
+    # register_hooks), and nothing of SGLang's is replaced at plugin load.
+    from sgl_nvidia_mega.muse_spark import components
+    from sgl_nvidia_mega.muse_spark.components import sgl_compat, sgl_shims
+    from sgl_nvidia_mega.muse_spark.sm103 import msfp
+
     monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)
+    monkeypatch.setattr(components, "_capability", lambda: capability)
+    monkeypatch.setattr(components, "_registered", None)
+    monkeypatch.setattr(msfp, "_registered", None)
+    for module, name in ((sgl_compat, "install_aliases"), (sgl_shims, "install")):
+        monkeypatch.setattr(module, name, lambda: pytest.fail(f"{name} ran"))
     plugin.register()
     assert registry.registered_architectures() == sorted(dict(plugin.SPECS))
     assert hooks == []

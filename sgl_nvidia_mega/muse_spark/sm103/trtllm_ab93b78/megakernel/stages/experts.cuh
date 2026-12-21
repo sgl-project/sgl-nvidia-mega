@@ -14,10 +14,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Copied unchanged from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
+// Copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM, Apache-2.0, see
 // ../../LICENSE.tensorrt_llm):
 // tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/stages/experts.cuh
-// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e.
+// at commit ab93b785a476f01d2f1e1907c930780fc6d7832e. Modified by NVIDIA: the TEP group as MSO_MK_RANKS (8 / 16;
+// geometry.py), blocks marked verify_mk tp16.
 
 // MoE experts stage of the megakernel (namespace p4a), device code. Included inside namespace mso_mk and the
 // device-code guard, after the library's PTX helpers, Ctx, the Lamport family and waitBar.
@@ -575,6 +576,7 @@ __device__ __forceinline__ void pxSchedule(int E, int& G, int& early)
         }
     }
 }
+
 
 // The CTA's tiles of the stock queue (positions cta, cta + G, ...; FC1 positions below 64 E).
 __device__ __forceinline__ Cut makeCutPxBody(int E, int cta)
@@ -1220,7 +1222,7 @@ __device__ __noinline__ void place(Ctx const& ctx, Sm const s)
     __syncthreads();
     if (tid < 32)
     {
-        int const load = lane < kMoeRanks ? __popc(pres[lane]) : 0;
+        int const load = lane < kMoeRanks ? __popc(moeBlockBits(pres, lane)) : 0; // verify_mk tp16
         int const D = static_cast<int>(__reduce_add_sync(0xffffffffu, static_cast<uint32_t>(load)));
         // The smallest feasible maximum: ceil(D / 8) and every arc of n blocks over its min(n + 2, 8) ranks.
         int tr = 0;
@@ -1228,7 +1230,7 @@ __device__ __noinline__ void place(Ctx const& ctx, Sm const s)
 #pragma unroll
         for (int n = 1; n < kMoeRanks; ++n)
         {
-            arc += __shfl_sync(0xffffffffu, load, (lane - n + 1) & 7);
+            arc += __shfl_sync(0xffffffffu, load, (lane - n + 1) & (kMoeRanks - 1));
             int const reach = n + 2 < kMoeRanks ? n + 2 : kMoeRanks;
             tr = max(tr, (arc + reach - 1) / reach);
         }
@@ -1240,21 +1242,25 @@ __device__ __noinline__ void place(Ctx const& ctx, Sm const s)
 #pragma unroll
         for (int n = 1; n <= kMoeRanks; ++n)
         {
-            arc += __shfl_sync(0xffffffffu, load, (lane - n + 1) & 7);
+            arc += __shfl_sync(0xffffffffu, load, (lane - n + 1) & (kMoeRanks - 1));
             c = max(c, arc - n * T);
         }
         int const lv0 = min(c, load);
-        int const cNext = __shfl_sync(0xffffffffu, c, (lane + 1) & 7);
-        int const lv0Next = __shfl_sync(0xffffffffu, lv0, (lane + 1) & 7);
+        int const cNext = __shfl_sync(0xffffffffu, c, (lane + 1) & (kMoeRanks - 1));
+        int const lv0Next = __shfl_sync(0xffffffffu, lv0, (lane + 1) & (kMoeRanks - 1));
         int const lv1 = min(max(0, cNext - lv0Next), lv0);
         int const moved1 = lv0 - lv1;
         int const moved2 = lv1;
-        int const prev1 = __shfl_sync(0xffffffffu, moved1, (lane - 1) & 7);
-        int const prev2 = __shfl_sync(0xffffffffu, moved2, (lane - 2) & 7);
+        int const prev1 = __shfl_sync(0xffffffffu, moved1, (lane - 1) & (kMoeRanks - 1));
+        int const prev2 = __shfl_sync(0xffffffffu, moved2, (lane - 2) & (kMoeRanks - 1));
         if (lane < kMoeRanks)
         {
+#if MSO_MK_RANKS == 16
+            m12[lane] = moved1 | (moved2 << 16); // verify_mk tp16: one word per block (16 blocks fit the area)
+#else
             m12[lane] = moved1;
             m12[kMoeRanks + lane] = moved2;
+#endif
             uint8_t* dbg = dptr<uint8_t>(s, kMdDbg);
             if (dbg != nullptr && blockIdx.x == 0)
             {
@@ -1268,13 +1274,22 @@ __device__ __noinline__ void place(Ctx const& ctx, Sm const s)
     if (tid < kTok * kMoeTopK)
     {
         int const e = sel[tid];
+#if MSO_MK_RANKS == 16
+        int const b = e >> 4; // verify_mk tp16: the block of kMoeBlock = 16 experts
+        int const i = e & 15;
+        int const pos = __popc(static_cast<uint32_t>(static_cast<uint64_t>(moeBlockBits(pres, b)) >> (i + 1)));
+        int const mv2 = m12[b] >> 16;
+        int const mv1 = m12[b] & 0xffff;
+#else
         int const b = e >> 5;
         int const i = e & 31;
         int const pos = __popc(static_cast<uint32_t>(static_cast<uint64_t>(pres[b]) >> (i + 1)));
         int const mv2 = m12[kMoeRanks + b];
         int const mv1 = m12[b];
-        int const runsOn = pos < mv2 ? ((b + 2) & 7) : pos < mv2 + mv1 ? ((b + 1) & 7) : b;
-        int const id = runsOn == rank ? ((rank - b) & 7) * kMoeBlock + i : kMoeWindow + e % (kMoeExperts - kMoeWindow);
+#endif
+        constexpr int kM = kMoeRanks - 1;
+        int const runsOn = pos < mv2 ? ((b + 2) & kM) : pos < mv2 + mv1 ? ((b + 1) & kM) : b;
+        int const id = runsOn == rank ? ((rank - b) & kM) * kMoeBlock + i : kMoeWindow + e % (kMoeExperts - kMoeWindow);
         local[tid] = id;
         if (id < kMoeWindow)
         {
@@ -1357,6 +1372,10 @@ __device__ __forceinline__ uint32_t w2Pick8(uint32_t const (&w)[8], int b)
 
 __device__ __noinline__ void placeWarp(Ctx const& ctx, Sm const s)
 {
+    if (kMoeRanks != 8) // verify_mk tp16: placeWarp is TEP8 code (place() serves TEP16)
+    {
+        __trap();
+    }
     int const lane = threadIdx.x & 31;
     int const rank = static_cast<int>(dw(s, kMdRank));
     int const* sel = rd<int const>(s, kMoeRdSel);
@@ -3110,6 +3129,32 @@ __device__ __forceinline__ uint32_t lxProdEntry(Sm const& s, Cut const& c, int j
         | (static_cast<uint32_t>(fc) << 24);
 }
 
+#if MSO_MK_PF & 1
+// MINK-4 MSO_MK_PF bit 1: units [j0, n) into L2, lane-parallel (lane l: units j0 + l, j0 + l + 32, ...); the boxes and
+// scale rows of produceLoopLx's requests for the same units.
+template <bool kPx>
+__device__ __forceinline__ void pfTailLx(Sm const& s, Cut const& c, int j0, int n, int64_t tmap0, int64_t tmap1,
+    int64_t sf0, int64_t sf1, uint64_t pol)
+{
+#pragma unroll 1
+    for (int jj = j0 + static_cast<int>(threadIdx.x & 31); jj < n; jj += 32)
+    {
+        uint32_t const e = lxProdEntry<kPx>(s, c, jj, n);
+        int const y = static_cast<int>(e & 0xfffffu);
+        int const kb = static_cast<int>((e >> 20) & 15u);
+        bool const fc2 = ((e >> 24) & 1u) != 0;
+        uint8_t const* sf = reinterpret_cast<uint8_t const*>(fc2 ? sf1 : sf0)
+            + (static_cast<size_t>(y) * (kMoeHidden / 16) + kb * kMoeUnitSf);
+        asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile.L2::cache_hint [%0, {%1, %2}], %3;" ::"l"(
+                         fc2 ? tmap1 : tmap0),
+                     "r"(kb * 128), "r"(y), "l"(pol)
+                     : "memory");
+        prefetchBulkL2Hint(sf, kMoeUnitSf, pol);
+    }
+    __syncwarp();
+}
+#endif
+
 // The weight stream after the early requests, on the whole of warp 0 (produceLoop's requests, waits and order).
 template <int kNst, bool kPx = false> // kPx: the stock queue
 __device__ __noinline__ void produceLoopLx(Ctx const& ctx, Sm const s0, Cut const c, int from0)
@@ -3147,9 +3192,20 @@ __device__ __noinline__ void produceLoopLx(Ctx const& ctx, Sm const s0, Cut cons
         stc = (from - cap) % kNst;
         phc = ((from - cap) / kNst) & 1;
     }
+#if MSO_MK_PF & 1
+    // MINK-4 MSO_MK_PF bit 1: the units past the ring into L2 before unit pfJ's request (warp-uniform)
+    int const pfJ0 = n1 + kNst < n ? (n1 + MSO_MK_PF_AT < from ? from : n1 + MSO_MK_PF_AT) : n;
+    uint64_t const pfPol = lxBcast(policyEvictNormal());
+#endif
 #pragma unroll 1
     for (int j = from; j < n; ++j)
     {
+#if MSO_MK_PF & 1
+        if (j == pfJ0)
+        {
+            pfTailLx<kPx>(s, c, n1 + kNst, n, tmap0, tmap1, sf0, sf1, pfPol);
+        }
+#endif
         if (j - base >= 32)
         {
             base = j;
@@ -3175,6 +3231,15 @@ __device__ __noinline__ void produceLoopLx(Ctx const& ctx, Sm const s0, Cut cons
                 phc ^= 1u;
             }
         }
+#if MSO_MK_PF & 4
+        // MINK-4 MSO_MK_PF bit 4: an FC2 head unit waits until unit j - MSO_MK_PF_C2 has landed (that unit's stage is
+        // not requested again before unit j: MSO_MK_PF_C2 < kNst)
+        if (j >= n1 && j < n1 + kNst && j >= MSO_MK_PF_C2)
+        {
+            int const jj = j - MSO_MK_PF_C2;
+            waitBar(ctx, fullBar + 8 * (jj % kNst), (jj / kNst) & 1, kCodeMoeBar);
+        }
+#endif
         if (pd)
         {
             lxSpinNs(kLxAttrDelayNs);
@@ -3694,6 +3759,8 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
     {
         bool const fc2 = t >= nT1;
         int const acc = t & (kMoeAccs - 1);
+        constexpr int kbLo = 0;
+        constexpr int kbHi = kMoeKb;
         if constexpr (kUeLastTile) // MSO_MK_UE bit 2: the h loader's start at the CTA's last FC1 tile (two or more)
         {
             if (lane == 0 && nT1 >= 2 && t == nT1 - 1)
@@ -3729,7 +3796,7 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
         if constexpr (kUeSingle)
         {
 #pragma unroll 1
-            for (int kb = 0; kb < kMoeKb; ++kb)
+            for (int kb = kbLo; kb < kbHi; ++kb)
             {
                 uint32_t const stg = ring + st * kMoeUnitBytes;
                 uint32_t aLo = kDescSw128Lo | descLo(stg);
@@ -3764,11 +3831,11 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
                     {
                         moeStamp(ctx, kMoeStFirstFull);
                     }
-                    if (kb == kMoeKb - 1 && t == nT1 - 1)
+                    if (kb == kbHi - 1 && t == nT1 - 1)
                     {
                         moeStamp(ctx, kMoeStFc1LastFull);
                     }
-                    if (kb == kMoeKb - 1 && t == nT - 1)
+                    if (kb == kbHi - 1 && t == nT - 1)
                     {
                         moeStamp(ctx, kMoeStLastFull);
                     }
@@ -3797,12 +3864,12 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
                             for (int ks = 0; ks < 4; ++ks)
                             {
                                 mmaNvf4Lo(d, aLo + 2 * ks, bLo + 2 * ks, sfa + 4 * ks, sfb + 2 * ks,
-                                    (kb == 0 && ks == 0) ? 0u : 1u);
+                                    (kb == kbLo && ks == 0) ? 0u : 1u);
                             }
                         }
                     }
                     commit(e);
-                    if (kb == kMoeKb - 1)
+                    if (kb == kbHi - 1)
                     {
                         commit(accBar);
                         if (t == nT1 - 1)
@@ -3826,7 +3893,7 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
         else
         { // ---- end MSO_MK_UE bit 8 ----
 #pragma unroll 1
-            for (int kb = 0; kb < kMoeKb; kb += 2)
+            for (int kb = kbLo; kb < kbHi; kb += 2)
             {
                 int const st2 = st + 1 == kNst ? 0 : st + 1;
                 uint32_t const ph2 = st + 1 == kNst ? ph ^ 1u : ph;
@@ -3879,11 +3946,11 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
                     {
                         moeStamp(ctx, kMoeStFirstFull);
                     }
-                    if (kb == kMoeKb - 2 && t == nT1 - 1)
+                    if (kb == kbHi - 2 && t == nT1 - 1)
                     {
                         moeStamp(ctx, kMoeStFc1LastFull);
                     }
-                    if (kb == kMoeKb - 2 && t == nT - 1)
+                    if (kb == kbHi - 2 && t == nT - 1)
                     {
                         moeStamp(ctx, kMoeStLastFull);
                     }
@@ -3912,7 +3979,7 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
                             for (int ks = 0; ks < 4; ++ks)
                             {
                                 mmaNvf4Lo(d, aLo1 + 2 * ks, bLo1 + 2 * ks, sfa1 + 4 * ks, sfb1 + 2 * ks,
-                                    (kb == 0 && ks == 0) ? 0u : 1u);
+                                    (kb == kbLo && ks == 0) ? 0u : 1u);
                             }
                         }
                     }
@@ -3942,7 +4009,7 @@ __device__ __noinline__ void mmaLoopPx(Ctx const& ctx, Sm const s0, Cut const c,
                         }
                     }
                     commit(e2);
-                    if (kb == kMoeKb - 2)
+                    if (kb == kbHi - 2)
                     {
                         commit(accBar);
                         if (t == nT1 - 1)

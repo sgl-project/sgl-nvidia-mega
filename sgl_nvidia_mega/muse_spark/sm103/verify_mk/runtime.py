@@ -10,8 +10,9 @@
 * the KV cache: the stages are built on a placeholder pool, then each layer's KV fields are replaced by SGLang's
   buffers, page table and TMA maps (``kv.LayerKv``);
 * the per-forward decision: ``begin_sg`` on SGLang's ``ForwardBatch`` (one target-verify request of 8 rows on the
-  trtllm_mha verify graph's metadata), called from layer 0; ``run_layer`` launches one replaced layer from that layer's
-  own forward and returns ``(stream, next attention input)``, the decoder layer's contract.
+  trtllm_mha verify graph's metadata), made at layer 0's input (the hook on ``MuseSpark1xModel.run_layers``);
+  ``run_layer`` launches one replaced layer in place of SGLang's and returns ``(stream, next attention input)``, the
+  decoder layer's contract.
 
 The layers are given as facades (``facades``) that expose the attributes the vendored host code reads.
 """
@@ -24,7 +25,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from ..trtllm_ab93b78.megakernel import layer_mk, rl, serving
+from ..trtllm_ab93b78.megakernel import (  # verify_mk tp16: geometry
+    geometry,
+    layer_mk,
+    rl,
+    serving,
+)
 from . import comm as sg_comm
 from . import kv
 
@@ -42,6 +48,7 @@ SGLANG_READS = {
         "cache_seqlens_int32",
         "swa_out_cache_loc",
     ),
+    "srt/layers/attention/flashinfer_backend.py": ("token_to_kv_pool",),
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
         "get_req_to_token_pool",
@@ -50,6 +57,12 @@ SGLANG_READS = {
 
 #: The served build of ``serving.DEFAULT_MODE`` reading SGLang's paged KV cache (the vendored library's ``_sg`` modes).
 MODE = serving.DEFAULT_MODE[: -len("_s4")] + "_sg_s4"
+#: The TEP16 build (``geometry.RANKS == 16``) is the min-latency one: the c2 FC2 head cap (library ``MK7_C2_TWINS``,
+#: with the FaAttn phantom split ``MSO_MK_FA_PSPLIT=15``) and FaAttn's issuer path KM 456 (library ``MK6_KM_TWINS``).
+#: TEP8: the served build above (the PD decode).
+if geometry.RANKS == 16:
+    MODE = MODE[: -len("_sg_s4")] + "_mk4c2_sg_s4"
+    MODE = MODE.replace("_km8_", "_km456_", 1)
 ROWS = serving.ROWS
 HIDDEN = serving.HIDDEN
 
@@ -66,12 +79,13 @@ def sg_workspaces():
 
 
 def mapping_of(tp_rank: int, local_rank: int) -> SimpleNamespace:
-    """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP8 = EP8 group."""
+    """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP = EP group of the build's
+    ``geometry.RANKS`` (the TP size: 8 or 16)."""
     return SimpleNamespace(
         tp_rank=int(tp_rank),
         local_rank=int(local_rank),
-        tp_size=8,
-        moe_ep_size=8,
+        tp_size=geometry.RANKS,
+        moe_ep_size=geometry.RANKS,
         pp_size=1,
     )
 

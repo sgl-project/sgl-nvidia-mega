@@ -8,7 +8,7 @@ from __future__ import annotations
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py": (
+    "srt/kernel_plugins/nvidia/dflash_binding.py": (
         "sampling_params",
         "temperatures",
         "greedy_mask",
