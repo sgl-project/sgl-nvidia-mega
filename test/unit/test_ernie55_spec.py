@@ -198,6 +198,25 @@ class TestErnie55Spec(unittest.TestCase):
             runtime.prepared = False
             self.assertIn("not prepared", _model_disable_reasons(model, None)[0])
 
+    def test_sglang_admits_the_speculative_algorithms_the_decode_serves(self):
+        from sglang.srt.kernel_plugins.nvidia import binding
+
+        # every launch option SGLang refuses by default, at its unset value
+        unset = {arg: None for arg in binding._DEFAULT_LAUNCH_REJECTIONS}
+        for algorithm in (None, "DSPARK", "EAGLE", "NEXTN"):
+            with self.subTest(algorithm=algorithm):
+                cfg = SimpleNamespace(
+                    **{
+                        **unset,
+                        "pp_size": 1,
+                        "nnodes": 1,
+                        "speculative_algorithm": algorithm,
+                    }
+                )
+                self.assertEqual(
+                    binding.megakernel_launch_disable_reasons(cfg, SPEC), []
+                )
+
     def test_config_refusals(self):
         self.assertEqual(_config_disable_reasons(_valid_cfg(), _valid_hf_config()), [])
         self.assertTrue(
