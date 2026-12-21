@@ -124,7 +124,11 @@ SGLANG_MIRRORS = {
     # pooler, router on the side stream, routed top-8 and the expert call with the prepared input
     # sgl-project/sglang#52182 adds SM90-only SP expert paths and projection slicing.
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": (
-        "04c56c86a0d682b6",
+        # sgl-project/sglang#47517: SM107 now takes the gemm_ag pooler at TP4 / TP8 and,
+        # with static-scale NVFP4 experts, FlashInfer's fused all-gather + norm + NVFP4
+        # quantization, whose arithmetic can differ from the unfused norm and quantization;
+        # the owned-row pooler and front launch here are unchanged
+        "b9c16e72e6c5f27e",
         "2db2074831f3a957",
     ),
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",

@@ -224,7 +224,7 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
 
 
 # Slot moe_nofill launches FlashInfer's per-token NVFP4 kernel through these names of
-# flashinfer/quantization/kernels/nvfp4_quantize.py (FlashInfer 0.7.4), read here from
+# flashinfer/quantization/kernels/nvfp4_quantize.py (FlashInfer 0.7.8), read here from
 # the installed source without importing it; moe_nofill.config_reasons checks them again
 # at build, on the imported module, with the kernel getter's parameters
 FLASHINFER_NAMES = (
@@ -232,9 +232,9 @@ FLASHINFER_NAMES = (
     "SF_LAYOUT_LINEAR",
     "_env_flag_enabled",
     "resolve_nvfp4_4over6",
-    "_per_token_cta_threads",
+    "_per_token_cta_config",
+    "_per_token_target_threads_per_sm",
     "get_device_sm_count",
-    "_MAX_THREADS_PER_BLOCK",
 )
 FLASHINFER_QUANTIZE = "quantization/kernels/nvfp4_quantize.py"
 

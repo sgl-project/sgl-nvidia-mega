@@ -72,7 +72,6 @@ SGLANG_READS = {
     ),
     "kernels/ops/gemm/cutedsl_bf16_gemm.py": (
         "cutedsl_bf16_gemm",
-        "_resolve_tactic",
         "_run_tgv",
     ),
     "srt/models/qwen3_5.py": (
@@ -269,9 +268,13 @@ def _cublaslt_runner(device: torch.device, n: int, k: int, algo: bytes, workspac
 
 
 def _tgv_runner(tactic: int):
+    from flashinfer.gemm.kernels import tgv_gemm_cute_ext
     from sglang.kernels.ops.gemm import cutedsl_bf16_gemm
 
-    cutedsl_bf16_gemm._resolve_tactic(tactic)  # range check
+    # sgl-project/sglang#51931 runs the TGV GEMM from FlashInfer, which owns the
+    # tactic table now; its _resolve_tactic, like SGLang's former copy, maps a
+    # negative tactic to the default and raises on one past the table.
+    tgv_gemm_cute_ext._resolve_tactic(tactic)
 
     def run(x: torch.Tensor, weight: torch.Tensor, out=None) -> torch.Tensor:
         if out is None:
