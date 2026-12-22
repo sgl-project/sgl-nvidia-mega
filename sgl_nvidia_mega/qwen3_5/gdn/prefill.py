@@ -91,7 +91,7 @@ SGLANG_MIRRORS = {
         # Request-local arena scratch is used only by the recurrent verify arm.
         "7ee4c9674d131e0b",
     ),
-    "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
+    "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "75f96c875d603974",
 }
 
 FUSED_SPLIT_LIMIT = 8192
@@ -191,7 +191,7 @@ def step(gdn, hidden, view, forward_batch):
         inplace_update=True,
     )
     if view.has_track:
-        if view.track_ssm_h_src.numel():
+        if view.track_ssm_h_src is not None and view.track_ssm_h_src.numel():
             ssm[view.track_ssm_h_dst] = h.squeeze(0)[view.track_ssm_h_src].to(
                 ssm.dtype, copy=False
             )

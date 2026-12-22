@@ -2034,8 +2034,10 @@ def test_strided_prefill_falls_back_before_writes_and_preserves_the_sink(
         torch.testing.assert_close(state, expected)
 
 
+@pytest.mark.parametrize("aligned_checkpoint", [False, True])
 def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_staging(
     monkeypatch,
+    aligned_checkpoint,
 ):
     from sglang.srt.layers.attention.linear.kernels import state_pool_io
 
@@ -2051,6 +2053,15 @@ def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_stagin
     conv.copy_(before[0])
     temporal.copy_(before[1])
     calls.clear()
+    if aligned_checkpoint:
+        view.has_track = True
+        view.track_conv_indices = torch.tensor([[0, 1, 2]])
+        view.track_conv_dst = torch.tensor([6])
+        view.track_ssm_h_src = None
+        view.track_ssm_final_src = torch.tensor([5])
+        view.track_ssm_final_dst = torch.tensor([6])
+        expected[0][0, 6].zero_()
+        expected[1][0, 6].copy_(expected[1][0, 5])
     for name in ("stage_pool_states", "unstage_pool_states"):
         monkeypatch.setattr(
             state_pool_io, name, lambda *args: pytest.fail("unexpected staging")
