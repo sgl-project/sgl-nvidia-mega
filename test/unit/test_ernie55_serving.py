@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Baidu ERNIE Team and The SGLang Team. All rights reserved.
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +55,11 @@ def test_skips_when_disabled_or_other_model(resolve, kwargs):
     assert resolve(**kwargs) == []
     assert OPT_ENV not in os.environ
     assert SYNC_ENV not in os.environ
+
+
+def test_disabled_does_not_import_spec(resolve, monkeypatch):
+    monkeypatch.setitem(sys.modules, "sgl_nvidia_mega.ernie55.spec", None)
+    assert resolve(enabled=False) == []
 
 
 def test_preserves_user_overrides(resolve, monkeypatch):

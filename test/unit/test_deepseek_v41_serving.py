@@ -7,6 +7,7 @@ the user set, or a slot list without attn_core_lean leaves the layout alone."""
 
 import logging
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -88,6 +89,11 @@ def test_with_the_redundant_experts_no_idle_note(resolve):
 )
 def test_another_shape_keeps_sglang_s_defaults(resolve, over):
     assert resolve(_server(**over)) == ([], None, False)
+
+
+def test_disabled_does_not_import_spec(resolve, monkeypatch):
+    monkeypatch.setitem(sys.modules, "sgl_nvidia_mega.deepseek_v41.spec", None)
+    assert resolve(_server(enable_nvidia_megakernel=False)) == ([], None, False)
 
 
 def test_a_layout_the_user_set_is_kept(resolve, monkeypatch):
