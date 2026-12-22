@@ -37,6 +37,10 @@ class _Mode(enum.Enum):
     DECODE = 3
     TARGET_VERIFY = 4
     DRAFT_EXTEND_V2 = 5
+    IDLE = 6
+
+    def is_idle(self):
+        return self is _Mode.IDLE
 
     def is_extend_or_draft_extend_or_mixed(self):
         return self in (_Mode.EXTEND, _Mode.MIXED)
@@ -302,6 +306,7 @@ class TestRopeStoreContract(unittest.TestCase):
             "srt/models/qwen4_exp.py",
             "Qwen4ExpAttentionDecoderLayer",
             "self_attention",
+            _get_ple_forward_mode=lambda fb: fb.forward_mode,
             _shards_rows_over_cp=lambda fb: False,
         )
         fb = _fb()

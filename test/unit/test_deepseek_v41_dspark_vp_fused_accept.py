@@ -16,7 +16,7 @@ Needs NVLink multicast (2, 4 or 8 GPUs).
 
 Usage::
 
-    python test/registered/kernels/ops/speculative/test_dspark_vp_fused_accept.py --num-gpu 4
+    torchrun --standalone --nproc_per_node=4 -m pytest -q test/unit/test_deepseek_v41_dspark_vp_fused_accept.py
 """
 
 from __future__ import annotations
@@ -44,6 +44,11 @@ from sgl_nvidia_mega.deepseek_v41.dspark.kernels.vocab_parallel_rejection import
     make_vocab_parallel_exchange,
     vocab_parallel_accept_fused,
     vocab_parallel_rejection,
+)
+
+pytestmark = pytest.mark.skipif(
+    "LOCAL_RANK" not in os.environ,
+    reason="requires a multi-GPU torchrun launch with NVLink multicast",
 )
 
 VOCAB = 129280
