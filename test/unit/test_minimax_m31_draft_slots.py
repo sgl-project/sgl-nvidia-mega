@@ -49,14 +49,16 @@ def test_the_draft_slots_state_their_tolerances_in_the_draft_spec():
 # ------------------------------------------------------------------ the target's build
 
 
-def _build(slots, off=""):
-    """``runtime.build`` on the verify widths with ``slots`` requested and every slot's
-    build serving them; ``off``: why the server has no folded proposal."""
+def _build(slots, off="", tp=4):
+    """``runtime.build`` on the verify widths of a TP``tp`` server with ``slots``
+    requested and every slot's build serving them; ``off``: why the server has no
+    folded proposal."""
     served = mn.Bound(widths=VERIFY_WIDTHS)
     swap = moe_swap.Bound(widths=VERIFY_WIDTHS)
     ctx = SimpleNamespace(widths=VERIFY_WIDTHS)
     with (
         patch.object(m31_runtime, "SLOTS", frozenset(slots)),
+        patch.object(m31_runtime, "_tp_size", return_value=tp),
         patch.object(m31_moe, "build", return_value=served),
         patch.object(moe_swap, "build", return_value=swap),
         patch.object(m31_agree, "agree_tp", lambda value, what: None),
@@ -86,6 +88,19 @@ def test_the_targets_summary_names_the_draft_slots_and_arms_the_check():
     eager = _build({"moe_nofill", "moe_swap", "markov"}, off=off)
     assert f"draft slots ['markov'] not engaged: {off}" in eager.summary()
     assert eager._draft_check is None
+
+
+def test_at_tp8_the_draft_keeps_sglangs_forward_and_no_check_waits_for_it():
+    """The draft spec serves TP4, the backbone's ranks, whatever the target admits:
+    at TP8 SGLang finds its requirement unmet and the draft keeps its own forward.
+    The target's build then leaves slot markov off and arms no engagement check, which
+    would stop the server at its first step for a sampler nobody builds."""
+    assert draft.SPEC.requires.tp_sizes == {4}
+    assert m31_spec.SPEC.requires.tp_sizes > draft.SPEC.requires.tp_sizes
+    built = _build({"moe_nofill", "moe_swap", "markov"}, tp=8)
+    assert built._draft_check is None
+    assert "draft slots" not in built.summary()
+    assert built.summary().endswith("slots ['markov'] off at TP8 (built for TP4)")
 
 
 def test_the_executor_runs_the_engagement_check_until_it_passes():

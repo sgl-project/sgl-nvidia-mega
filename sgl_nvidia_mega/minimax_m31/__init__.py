@@ -12,10 +12,18 @@ token-parallel MoE (operands from ``weights``). At 2-16 requests (16-128 rows) t
 step runs SGLang's own modules in SGLang's order (``attention``, ``boundary``,
 ``logits``) with the bitwise MoE slots ``moe_nofill`` and ``moe_swap`` (``moe``). The
 draft's slot ``markov`` offers SGLang's folded proposal the draft sampler at 1-16
-requests."""
+requests.
+
+That is TP4 on one node. At TP8 (one node or two) the spec serves the same verify
+steps on the stock executor with the MoE slots alone, 8 rows included: slot ``mega``,
+the draft backbone and slot ``markov`` are built for four ranks (``TP``), so they are
+off there and SGLang's draft forward and proposal run (``runtime.SLOT_TP_SIZES``)."""
 
 # Fixed by the kernels; per TP4 rank unless noted
-TP = 4
+TP = 4  # the ranks slot mega, the draft backbone and slot markov are built for
+# The TP sizes the spec admits: TP's, and TP8, where the stock executor runs SGLang's
+# modules and the rank-local MoE slots (no kernel of theirs reads another rank)
+TP_SIZES = (TP, 8)
 ROWS = 8  # one request's eight verify rows
 MAX_REQUESTS = 16  # the covered verify steps: 1-16 requests
 MAX_ROWS = MAX_REQUESTS * ROWS  # 128 rows

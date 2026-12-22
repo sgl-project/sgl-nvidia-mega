@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The kernel directory this GPU runs: ``sm103/`` on SM103 (GB300), ``sm107/`` on SM107
-(Rubin). The two directories do not overlap (AGENTS.md): ``sm107/`` is a copy of
-``sm103/`` changed for Rubin, and neither checks for the other architecture.
+"""The kernel directory this GPU runs: ``sm103/`` on SM103 (GB300) and SM100 (GB200/B200,
+MoE slots only), ``sm107/`` on SM107 (Rubin). The two directories do not overlap
+(AGENTS.md): ``sm107/`` is a copy of ``sm103/`` changed for Rubin, and neither checks
+for the other architecture.
 
 ``select`` is the only place that maps an architecture to a directory. Model code
 imports the kernel modules from here (``from sgl_nvidia_mega.minimax_m31.kernels import
@@ -18,8 +19,8 @@ import importlib
 from types import ModuleType
 from typing import Optional, Sequence
 
-SM103, SM107 = (10, 3), (10, 7)
-DIRECTORIES = {SM103: "sm103", SM107: "sm107"}
+SM100, SM103, SM107 = (10, 0), (10, 3), (10, 7)
+DIRECTORIES = {SM100: "sm103", SM103: "sm103", SM107: "sm107"}
 
 # name -> module path inside a kernel directory
 MODULES = {
@@ -32,6 +33,7 @@ MODULES = {
 }
 
 _chosen: Optional[str] = None
+_chosen_sm: Optional[tuple[int, int]] = None
 
 
 def select(sm: Sequence[int]) -> Optional[str]:
@@ -41,19 +43,34 @@ def select(sm: Sequence[int]) -> Optional[str]:
 
 def use(sm: Sequence[int]) -> str:
     """Fix this process's directory to ``sm``'s before the first kernel use."""
-    global _chosen
-    directory = select(sm)
+    global _chosen, _chosen_sm
+    cap = tuple(int(v) for v in sm)
+    directory = select(cap)
     if directory is None:
-        raise ValueError(f"no MiniMax-M3.1 kernels for compute capability {tuple(sm)}")
+        raise ValueError(f"no MiniMax-M3.1 kernels for compute capability {cap}")
     if _chosen is not None and _chosen != directory:
         raise RuntimeError(f"kernel directory already {_chosen}, not {directory}")
     _chosen = directory
+    _chosen_sm = cap
     return directory
+
+
+def capability() -> tuple[int, int]:
+    """This process's compute capability, chosen on first call (SM103 on CPU)."""
+    global _chosen_sm
+    if _chosen_sm is None:
+        import torch
+
+        if torch.cuda.is_available():
+            use(torch.cuda.get_device_capability())
+        else:
+            _chosen_sm = SM103
+    return _chosen_sm
 
 
 def directory() -> str:
     """This process's kernel directory, chosen on first call."""
-    global _chosen
+    global _chosen, _chosen_sm
     if _chosen is None:
         import torch
 
@@ -61,6 +78,7 @@ def directory() -> str:
             use(torch.cuda.get_device_capability())
         else:
             _chosen = DIRECTORIES[SM103]
+            _chosen_sm = SM103
     return _chosen
 
 
