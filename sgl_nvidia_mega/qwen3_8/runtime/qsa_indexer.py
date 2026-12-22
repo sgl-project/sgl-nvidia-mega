@@ -130,6 +130,7 @@ SGLANG_READS = {
     ),
     "srt/layers/attention/qsa/mqa.py": (
         "qsa_mqa_decode",
+        "_qsa_decode_padded_heads(query_heads, *, grouped)",
         "_decode_ctas_per_row",
         "_tilelang_qsa_mqa_decode_kernel",
     ),
@@ -172,10 +173,8 @@ SGLANG_READS = {
 # _project_qk mirrors project_qk when BF16 pins are on. It serves decode/verify
 # without the prefill query_slice added for TP-sharded prefill.
 SGLANG_MIRRORS = {
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": (
-        "0df8761ad501b30a",
-        "e880a7499e73f953",
-    ),
+    # The fused norm/RoPE addition is NPU-only.
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": "b6051cc61e53167e",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
@@ -399,7 +398,9 @@ def _mode(forward_mode) -> Optional[str]:
 
 
 def _padded(heads: int) -> int:
-    return -(-heads // 8) * 8
+    from sglang.srt.layers.attention.qsa.mqa import _qsa_decode_padded_heads
+
+    return _qsa_decode_padded_heads(heads)
 
 
 def _capturing() -> bool:
