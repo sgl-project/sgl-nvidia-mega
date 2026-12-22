@@ -83,7 +83,10 @@ SGLANG_MIRRORS = {
     # This hook admits only EXTEND/MIXED, not the new Prims-TS verify path.
     # The persistent counter is scratch owned by FlashInfer: own-kernel calls
     # do not use it, and stock/subset calls forward it unchanged in kwargs.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5e9b98143fc5a04e",
+    # sgl-project/sglang#58432 reads the KV dtype per layer (--kv-cache-dtype-skip-layers
+    # keeps some layers in the model dtype); the vetting here still reads data_type, but
+    # the call check (_call_ok) requires an e4m3 KV cache, so such a layer runs stock.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5c2c917ac23f6a1e",
 }
 
 

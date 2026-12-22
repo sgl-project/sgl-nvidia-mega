@@ -78,6 +78,7 @@ SGLANG_READS = {
         "use_gfx950_fused_indexer",
         "dsa_enable_prefill_cp",
         "_aiter_fused_fp8_active",
+        "q_input_norm",
     ),
     "srt/state_capturer/indexer_topk.py": ("maybe_capture_indexer_topk",),
     "kernels/ops/attention/utils.py": ("mla_quantize_and_rope_for_fp8",),
@@ -176,13 +177,21 @@ SGLANG_MIRRORS = {
         # the served verify and draft steps have prefill CP off
         "2aca10d9002ec2d2",
         # sgl-project/sglang#52590: x reaches the ragged top-k of an eager prefill
-        # only; the served verify and draft steps take the paged top-k
-        "b6b7bc6c35a72e2e",
+        # only; the served verify and draft steps take the paged top-k.
+        # sgl-project/sglang#51672: the fused indexer path also needs 1-D positions
+        # (multimodal RoPE); GLM's verify and draft positions are 1-D
+        "fa681438f1745d24",
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "5741d0409ad70f90",
+    # sgl-project/sglang#58069: wq_b through _project_q, which adds only the indexer
+    # query input norm (refused in attention_step_reasons; GLM has none), and SSMax
+    # folded into the query kernel only without RoPE (refused: skip_rope).
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "f9ef679b531b3bd1",
     # The caller-owned output is used only for prefill; this step serves verify/draft.
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "08ee3b5219247d10",
+    # sgl-project/sglang#58069 (the prebuilt-query branch, which needs no cos_sin_cache,
+    # and the prefill-CP store) and #51672 (attention sinks) change branches this
+    # step does not take: RoPE fused into the FP8 quantization, no CP, no sinks.
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "6a55471774068d4a",
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._get_fused_topk_page_table": "b4cc1d5b7eef0b8d",
@@ -335,6 +344,10 @@ def attention_step_reasons(model, forward_batch, view) -> List[str]:
                 or indexer._aiter_fused_fp8_active(forward_batch)
             ):
                 why.append("unsupported indexer path")
+            if indexer.q_input_norm is not None:
+                # index_q projects with wq_b alone: _project_q's input norm
+                # (sgl-project/sglang#58069) is not copied
+                why.append("the indexer query has an input norm")
         if why:
             reasons.append(f"layer {i}: " + ", ".join(why))
             if len(reasons) > 8:
