@@ -8,7 +8,10 @@ import inspect
 import math
 from typing import Any, Callable, Optional
 
-from sglang.kernels.plugin_kernels.megakernel.spec import (
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.runtime_context import get_parallel
+
+from sgl_nvidia_mega._sglang_spec import (
     BuildContext,
     MegakernelSpec,
     Numerics,
@@ -16,8 +19,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     Requirements,
     Step,
 )
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.runtime_context import get_parallel
 
 from .low_latency_gemm import Ernie5_5LowLatencyGemm
 from .sm103.ernie55_combine_push import MAX_PUSH_BLOCKS

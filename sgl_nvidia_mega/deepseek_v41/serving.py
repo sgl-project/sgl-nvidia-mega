@@ -92,11 +92,11 @@ def choose(server_args) -> list[str]:
         resolving_view,
     )
 
-    from sgl_nvidia_mega.deepseek_v41.spec import ARCHITECTURE
-
     cfg = resolving_view(server_args)
     if not cfg.enable_nvidia_megakernel:
         return []
+
+    from sgl_nvidia_mega.deepseek_v41.spec import ARCHITECTURE
     hf_config = model_config_of(server_args).hf_config
     if (
         ARCHITECTURE not in (hf_config.architectures or ())
