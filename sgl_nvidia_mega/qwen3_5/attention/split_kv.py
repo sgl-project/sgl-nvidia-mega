@@ -80,13 +80,16 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     # Prims-TS verify is Ergo-only; the persistent context-attention counter is
     # prefill-only. This slot reads the same fixed-query-length verify metadata.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5e9b98143fc5a04e",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "e0b14791d523a019",
+    # sgl-project/sglang#58432 reads the KV dtype per layer (_layer_kv_dtype) for
+    # --kv-cache-dtype-skip-layers; pool_reasons refuses any non-FP8 pool buffer, so
+    # every layer this slot serves has the FP8 KV dtype the copy assumes.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5c2c917ac23f6a1e",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "cfbeeccf43695928",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fused_fp8_qkv_kv_cache": (
         "363661c3585e6a0f",
         "208190898701e7b0",
     ),
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "90a1387e8f561611",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "b7d9345bf86dbe97",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._reshape_paged_kv_cache": "53ae20937769b99a",
 }
 

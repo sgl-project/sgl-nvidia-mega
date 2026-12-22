@@ -36,7 +36,8 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
             resolve_engram_hasher=lambda: SimpleNamespace(history=history),
             resolve_pool=lambda: object(),
             resolve_req_to_token=None,
-            kv_injector=None,
+            # DeepSeek-V4.1 does not use a ring for the draft KV cache.
+            kv_injector=SimpleNamespace(draft_kv_ring=None),
         ),
     )
     epi.verify_lens_buf.fill_(stride)
