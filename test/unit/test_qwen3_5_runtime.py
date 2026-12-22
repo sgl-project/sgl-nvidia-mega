@@ -1918,6 +1918,7 @@ def _gdn_prefill_state_case(monkeypatch, strided):
         forward_mode=SimpleNamespace(is_target_verify=lambda: False),
         extend_prefix_lens=torch.ones(4, dtype=torch.int32),
         extend_seq_lens_cpu=[1] * 4,
+        retained_recurrent_state=None,
     )
     layer = SimpleNamespace(
         layer_id=0,
@@ -2035,9 +2036,11 @@ def test_strided_prefill_falls_back_before_writes_and_preserves_the_sink(
 
 
 @pytest.mark.parametrize("aligned_checkpoint", [False, True])
+@pytest.mark.parametrize("retained_state", [False, True])
 def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_staging(
     monkeypatch,
     aligned_checkpoint,
+    retained_state,
 ):
     from sglang.srt.layers.attention.linear.kernels import state_pool_io
 
@@ -2046,6 +2049,15 @@ def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_stagin
     view, fb, layer, calls, native, convolve, recurrence = _gdn_prefill_state_case(
         monkeypatch, None
     )
+    fb.extend_prefix_lens = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
+    if retained_state:
+        fb.retained_recurrent_state = torch.tensor([True, False, False, False])
+    initial_states = []
+
+    def record_conv(x, weight, bias, **kwargs):
+        initial_states.append(kwargs["has_initial_state"].clone())
+        return convolve(x, weight, bias, **kwargs)
+
     conv, temporal = view.state.conv[0], view.state.temporal
     before = (conv.clone(), temporal.clone())
     native_out = native()
@@ -2067,7 +2079,7 @@ def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_stagin
             state_pool_io, name, lambda *args: pytest.fail("unexpected staging")
         )
     monkeypatch.setattr(
-        "sglang.kernels.ops.mamba.causal_conv1d_triton.causal_conv1d_fn", convolve
+        "sglang.kernels.ops.mamba.causal_conv1d_triton.causal_conv1d_fn", record_conv
     )
     monkeypatch.setattr(
         "sglang.kernels.ops.attention.triton_gdn_fused_proj.qwen3_5_gdn_prefill_projection_views",
@@ -2106,6 +2118,9 @@ def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_stagin
     torch.testing.assert_close(got, native_out.reshape(4, 2))
     torch.testing.assert_close(conv, expected[0])
     torch.testing.assert_close(temporal, expected[1])
+    assert [mask.tolist() for mask in initial_states] == [
+        [retained_state, True, False, False]
+    ] * 3
     assert len(calls) == 4
     assert all(torch.equal(rows, view.state_indices) for rows in calls)
     assert calls[0][0].item() == 5

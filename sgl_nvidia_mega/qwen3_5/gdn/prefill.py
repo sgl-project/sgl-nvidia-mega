@@ -49,6 +49,7 @@ SGLANG_READS = {
     "srt/model_executor/forward_batch_info.py": (
         "extend_prefix_lens",
         "extend_seq_lens_cpu",
+        "retained_recurrent_state",
     ),
     "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "LinearPrefillView",
@@ -83,14 +84,7 @@ SGLANG_MIRRORS = {
     # mode, which refuses the trtllm_mha attention this spec requires.
     # sgl-project/sglang#42388 adds lossless tuple verify in the target-verify arm only.
     # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
-        "3ea1a8e0a1b5c8c2",
-        "3934190b77b77393",
-        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
-        "a82384cecc5a41da",
-        # Request-local arena scratch is used only by the recurrent verify arm.
-        "7ee4c9674d131e0b",
-    ),
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "a9bef5cff9dae701",
     "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "75f96c875d603974",
 }
 
@@ -125,6 +119,9 @@ def split_conv(attn, mixed_qkv, view, forward_batch, conv_states):
         else {}
     )
     has_initial_state = forward_batch.extend_prefix_lens > 0
+    retained = forward_batch.retained_recurrent_state
+    if retained is not None:
+        has_initial_state = has_initial_state | retained
     tokens = mixed_qkv.shape[0]
     outputs = []
     start = 0
