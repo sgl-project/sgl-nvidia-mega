@@ -73,6 +73,9 @@ REQUIREMENTS = Requirements(
         "attention_backend": frozenset({"ernie55"}),
         "kv_cache_dtype": frozenset({"fp8_e4m3"}),
         "page_size": frozenset({256}),
+        # admitted here (SGLang refuses it by default); _config_disable_reasons names
+        # the algorithms the decode serves
+        "speculative_algorithm": frozenset(),
     },
     hf_config={
         "hidden_size": 4096,
