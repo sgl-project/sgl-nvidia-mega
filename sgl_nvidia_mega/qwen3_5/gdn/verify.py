@@ -98,6 +98,7 @@ SGLANG_READS = {
         "bias",
     ),
     "srt/layers/quantization/fp8_utils.py": ("flashinfer_bmm_fp8",),
+    "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/distributed/device_communicators/pynccl_allocator.py": (
         "use_symmetric_memory",
     ),
@@ -167,7 +168,8 @@ SGLANG_MIRRORS = {
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path
     # _out_proj mirrors; the BF16 path remains the stock alternative.
-    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "8b93035af493c283",
+    # The build excludes batch-invariant mode, where SGLang uses deterministic Triton.
+    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "5d293a74936d85f0",
     "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "8990a7a07c5fef74",
 }
 
@@ -210,7 +212,11 @@ def engaged(slot: str, rows: int) -> None:
 
 def unsupported(gdn) -> str:
     """Why the slot cannot serve ``gdn`` (a Qwen3_5GatedDeltaNet) ("" when it can)."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
+
+    if is_batch_invariant_mode_enabled():
+        return "batch-invariant FP8 out_proj requires SGLang's deterministic kernel"
 
     attn, norm, out = gdn.attn, gdn.norm, gdn.out_proj
     if attn.head_k_dim != 128 or attn.head_v_dim != 128:

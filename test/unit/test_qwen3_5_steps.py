@@ -1087,6 +1087,17 @@ def test_gdn_verify_refuses_an_out_projection_with_a_dynamic_gemm_backend():
     assert "FlashInfer's BMM" in verify.unsupported(layer)
 
 
+def test_gdn_verify_leaves_batch_invariant_out_proj_to_sglang(monkeypatch):
+    from sglang.srt import batch_invariant_ops
+
+    from sgl_nvidia_mega.qwen3_5.gdn import verify
+
+    monkeypatch.setattr(
+        batch_invariant_ops, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert "batch-invariant FP8 out_proj" in verify.unsupported(object())
+
+
 @pytest.mark.parametrize("hoist", [False, True])
 def test_compiled_gdn_conv_launches_on_dense_storage(monkeypatch, hoist):
     from sglang.kernels.jit import utils as jit_utils
@@ -1463,21 +1474,22 @@ def test_the_gdn_verify_slot_runs_the_backend_chain_on_the_forward_views_rows(
         log.append(("symmetric",))
         yield
 
+    # Import the backend before patching the functions it imports by name.
     with (
-        patch(
-            "sglang.srt.layers.attention.linear.kernels.state_pool_io.stage_pool_states",
-            side_effect=AssertionError("target verify must not stage prefill state"),
-        ),
-        patch(
-            "sglang.srt.layers.attention.linear.kernels.state_pool_io.unstage_pool_states",
-            side_effect=AssertionError("target verify must not unstage prefill state"),
-        ),
         patch(
             "sglang.srt.layers.attention.linear.gdn_backend.stage_pool_states",
             side_effect=AssertionError("target verify must not stage prefill state"),
         ),
         patch(
             "sglang.srt.layers.attention.linear.gdn_backend.unstage_pool_states",
+            side_effect=AssertionError("target verify must not unstage prefill state"),
+        ),
+        patch(
+            "sglang.srt.layers.attention.linear.kernels.state_pool_io.stage_pool_states",
+            side_effect=AssertionError("target verify must not stage prefill state"),
+        ),
+        patch(
+            "sglang.srt.layers.attention.linear.kernels.state_pool_io.unstage_pool_states",
             side_effect=AssertionError("target verify must not unstage prefill state"),
         ),
         patch(
