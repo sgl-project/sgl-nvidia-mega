@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
+    "srt/environ.py": ("envs", "SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA"),
+    "srt/utils/device.py": ("is_sm100_supported",),
     "srt/models/qwen3_5.py": (
         "linear_attn",
         "_forward_input_proj",
@@ -142,23 +144,10 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#44195 changes the prefill arm's track snapshot only.
     # sgl-project/sglang#42388 adds lossless tuple verify only when ReplaySSM is off (this spec requires ReplaySSM).
     # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
-        "3ea1a8e0a1b5c8c2",
-        "3934190b77b77393",
-        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
-        "a82384cecc5a41da",
-        # Request-local arena scratch is used by recurrent verify, not ReplaySSM.
-        "7ee4c9674d131e0b",
-    ),
-    # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
-    # linear/; the first goes once all supported SGLangs have the move
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": (
-        "2aec3b7168214c1d",
-        # sgl-project/sglang#55046: an SM100/SM103 CUDA kernel behind
-        # SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA (off by default); the Triton
-        # kernel this slot mirrors is unchanged
-        "e195d2f3671bc407",
-    ),
+    # The eager helper keeps target verify's QKV split rules and isolates prefill.
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "a9bef5cff9dae701",
+    # The default dispatcher targets the shared Triton implementation.
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "adde14b954989713",
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
         "1d5fb1eabbb87ec4",
@@ -213,10 +202,18 @@ def engaged(slot: str, rows: int) -> None:
 def unsupported(gdn) -> str:
     """Why the slot cannot serve ``gdn`` (a Qwen3_5GatedDeltaNet) ("" when it can)."""
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.environ import envs
     from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
+    from sglang.srt.utils.device import is_sm100_supported
 
     if is_batch_invariant_mode_enabled():
         return "batch-invariant FP8 out_proj requires SGLang's deterministic kernel"
+    if (
+        envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
+        and is_sm100_supported()
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+    ):
+        return "SGLang's native ReplaySSM CUDA verify is enabled"
 
     attn, norm, out = gdn.attn, gdn.norm, gdn.out_proj
     if attn.head_k_dim != 128 or attn.head_v_dim != 128:
