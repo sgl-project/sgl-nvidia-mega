@@ -86,9 +86,11 @@ SGLANG_READS = {
         "forward(pre_expert_norm)",
         "forward(packed_topk_ids)",
         "forward(prepared_input)",
+        "forward(routing_metadata)",
         "forward(ar_workspace)",
     ),
     "srt/models/muse_spark.py": (
+        "gated_attention(self, positions, qkv, forward_batch, rows)",
         "MuseSpark1xDecoderLayer",
         "MuseSpark1xModel",
         "layers_to_capture",
@@ -114,23 +116,15 @@ SGLANG_MIRRORS = {
         "5988d557633cfd02",
     ),
     # the attention as served (qkv_proj, gated attention, o_proj), with the output projection's all-reduce skipped
-    # sgl-project/sglang#52182 adds SM90-only fused attention (glue returns None elsewhere).
-    "srt/models/muse_spark.py:MuseSpark1xAttention.forward": (
-        "68d6e28fc80defe8",
-        "b0c79fc5de18b7f3",
-    ),
+    # The Hopper shortcut is outside the SM107 path. SGLang runs the normal
+    # attention through the same gated_attention hook called by rs_layer.
+    "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "93decb74e77ceb62",
     # the two boundaries, on the owned rows with the launch configuration SGLang picks for M rows
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
     # pooler, router on the side stream, routed top-8 and the expert call with the prepared input
-    # sgl-project/sglang#52182 adds SM90-only SP expert paths and projection slicing.
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": (
-        # sgl-project/sglang#47517: SM107 now takes the gemm_ag pooler at TP4 / TP8 and,
-        # with static-scale NVFP4 experts, FlashInfer's fused all-gather + norm + NVFP4
-        # quantization, whose arithmetic can differ from the unfused norm and quantization;
-        # the owned-row pooler and front launch here are unchanged
-        "b9c16e72e6c5f27e",
-        "2db2074831f3a957",
-    ),
+    # This path builds packed routes on owned rows. The expert call builds
+    # FlashInfer's routing metadata from the gathered packed IDs.
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "a9cc153fab814237",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
     # unpooler
     # sgl-project/sglang#52182 adds SM90-only sliced projections (glue returns None elsewhere).
@@ -642,6 +636,7 @@ def rs_layer(layer, positions, stream, attn_input, forward_batch, f: _Fwd):
         pre_expert_norm=mlp.pre_expert_norm,
         packed_topk_ids=pk_all,
         prepared_input=(hs, sf.view(torch.float8_e4m3fn), pts),
+        routing_metadata=None,
         ar_workspace=None,
     )
     moe_own = rs_b(st, lv, part, f)

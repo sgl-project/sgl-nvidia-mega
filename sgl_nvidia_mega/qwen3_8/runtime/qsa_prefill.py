@@ -226,7 +226,8 @@ SGLANG_MIRRORS = {
         "191b6d63a9473398",
         "7d985b797c7ae63c",
     ),
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "7e0f72c269f0b3bc",
+    # QSA prefill uses unpadded query heads. The new block selector is NPU-only.
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "e2246ff9c7d949d3",
     "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": "feab8e32a1d869b2",
     # sglang#55863 applies RoPE / fuses the KV store only with positions. Qwen3.8
     # prepares rotated Q/K first and calls attention without positions, as before.
@@ -241,7 +242,8 @@ SGLANG_MIRRORS = {
     # this prefill keeps its own packed path. sglang#55684's branches read an FP4 KV pool,
     # which config_reasons refuses.
     # The fresh-prefill additions require SM120; this slot serves SM10x.
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "89a836faa265a955",
+    # Block-ID handling on the NPU path does not change CUDA prefill.
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "6e655405d0f20783",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",
         "1fce533c92103213",

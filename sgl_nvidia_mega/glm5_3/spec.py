@@ -110,7 +110,7 @@ SGLANG_READS = {
         "speculative_num_steps",
         "speculative_adaptive",
         "enable_multi_layer_eagle",
-        "enable_cp_decode_attn_tp",
+        "cp_decode_attn_mode",
         "enable_kv_cache_sharding",
         "enable_layernorm_sp",
         "enable_attn_tp_input_scattered",
@@ -175,9 +175,9 @@ SERVER_ARGS = {
     "speculative_adaptive": frozenset(_OFF),
     "enable_multi_layer_eagle": frozenset(_OFF),
     # layouts and communication variants that change the verify step's op sequence
+    "cp_decode_attn_mode": frozenset({None}),
     **dict.fromkeys(
         (
-            "enable_cp_decode_attn_tp",
             "enable_kv_cache_sharding",
             "enable_layernorm_sp",
             "enable_attn_tp_input_scattered",

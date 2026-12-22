@@ -1098,6 +1098,19 @@ def test_gdn_verify_leaves_batch_invariant_out_proj_to_sglang(monkeypatch):
     assert "batch-invariant FP8 out_proj" in verify.unsupported(object())
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_gdn_verify_leaves_native_cuda_replayssm_to_sglang(monkeypatch, capability):
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import device
+
+    from sgl_nvidia_mega.qwen3_5.gdn import verify
+
+    monkeypatch.setattr(device, "is_sm100_supported", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    with envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.override(True):
+        assert "native ReplaySSM CUDA verify" in verify.unsupported(object())
+
+
 @pytest.mark.parametrize("hoist", [False, True])
 def test_compiled_gdn_conv_launches_on_dense_storage(monkeypatch, hoist):
     from sglang.kernels.jit import utils as jit_utils
