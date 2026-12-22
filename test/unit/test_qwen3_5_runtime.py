@@ -1968,7 +1968,8 @@ def _gdn_prefill_state_case(monkeypatch, strided):
         state_checkpoint_every_n_tokens=None,
         prefill_state_staging=None,
     )
-    backend = SimpleNamespace(
+    backend = gdn_backend.GDNAttnBackend.__new__(gdn_backend.GDNAttnBackend)
+    vars(backend).update(
         prefill_graph_metadata=None,
         forward_metadata=meta,
         mis_metadata=None,
@@ -1987,19 +1988,10 @@ def _gdn_prefill_state_case(monkeypatch, strided):
         ),
         _prefill_gates=lambda *args: (torch.zeros(1, 4, 1), torch.zeros(1, 4, 1)),
     )
-    backend._convolve_prefill = lambda *args: (
-        gdn_backend.GDNAttnBackend._convolve_prefill(backend, *args)
-    )
-    backend._prefill_kernels_follow_slot_pitch = lambda *args: (
-        gdn_backend.GDNAttnBackend._prefill_kernels_follow_slot_pitch(backend, *args)
-    )
-    backend._prefill_state_staging = lambda: (
-        gdn_backend.GDNAttnBackend._prefill_state_staging(backend)
-    )
 
     def native():
-        return gdn_backend.GDNAttnBackend.forward_extend(
-            backend, layer, fb, torch.zeros(4, 6), torch.zeros(4, 1), torch.zeros(4, 1)
+        return backend.forward_extend(
+            layer, fb, torch.zeros(4, 6), torch.zeros(4, 1), torch.zeros(4, 1)
         )
 
     return view, fb, layer, calls, native, convolve, recurrence
