@@ -54,7 +54,8 @@ SGLANG_READS = {
         "attn_mqa",
         "attn_tp_size",
         "_multi_stream_bs_limit",
-        "_kernel_num_heads(attn_backend)",
+        # the whole parameter list: the step calls it positionally
+        "_kernel_num_heads(self, num_tokens, attn_backend)",
         "_local_attn_sink",
         "maybe_use_decode_attn_tp",
         "_FP8_WO_A_UE8M0",

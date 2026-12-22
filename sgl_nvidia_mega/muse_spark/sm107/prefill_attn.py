@@ -81,9 +81,13 @@ SGLANG_READS = {
 # the path ``_around_extend`` predicts. The hooks take none of its sliding-window, fmha_v2, CP or FP8 mixed-batch paths and
 # pass the context call SGLang's own arguments (a call over part of the batch fails the row check).
 SGLANG_MIRRORS = {
-    # Prims-TS is target-verify only. The split kernel has its own counters;
-    # stock subsets reuse the workspace SGLang sized for the full batch.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5e9b98143fc5a04e",
+    # This hook admits only EXTEND/MIXED, not the new Prims-TS verify path.
+    # The persistent counter is scratch owned by FlashInfer: own-kernel calls
+    # do not use it, and stock/subset calls forward it unchanged in kwargs.
+    # sgl-project/sglang#58432 reads the KV dtype per layer (--kv-cache-dtype-skip-layers
+    # keeps some layers in the model dtype); the vetting here still reads data_type, but
+    # the call check (_call_ok) requires an e4m3 KV cache, so such a layer runs stock.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5c2c917ac23f6a1e",
 }
 
 

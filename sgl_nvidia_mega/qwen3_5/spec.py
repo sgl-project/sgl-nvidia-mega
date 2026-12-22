@@ -56,7 +56,9 @@ SGLANG_READS = {
         "ep_size",
     ),
     "srt/runtime_context.py": ("derive_attn_tp_size",),
-    "srt/configs/qwen3_5.py": ("text_config",),
+    # Qwen3_5Config sets text_config through init_qwen3_vl_sub_configs
+    # (sgl-project/sglang#59086)
+    "srt/configs/qwen3_vl.py": ("text_config",),
     "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
         "EagleForwardView",
         "LinearPrefillView",
