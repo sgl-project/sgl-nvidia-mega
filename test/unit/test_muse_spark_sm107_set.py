@@ -14,6 +14,37 @@ from sgl_nvidia_mega.muse_spark import components
 MUSE_SPARK = Path(components.__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize(
+    "vocab_rows, num_org, output_rows", [(32, 18, 32), (18, 18, 18)]
+)
+def test_draft_head_leaves_vocabulary_alignment_to_sglang(
+    monkeypatch, vocab_rows, num_org, output_rows
+):
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.speculative.dflash_candidate_topk import _project_candidate_logits
+
+    from sgl_nvidia_mega.muse_spark.components import gemm_lt
+    from sgl_nvidia_mega.muse_spark.sm107 import draft_head_lt
+
+    monkeypatch.setitem(draft_head_lt._state, "rules", (object(),))
+    monkeypatch.setitem(gemm_lt._state, "engaged", True)
+    monkeypatch.setattr(
+        gemm_lt, "entry", lambda *_: pytest.fail("the stock projection must run")
+    )
+    hidden = torch.ones((2, 8), dtype=torch.bfloat16)
+    head = SimpleNamespace(weight=torch.ones((vocab_rows, 8), dtype=hidden.dtype))
+    logits = draft_head_lt.around_project(
+        _project_candidate_logits, hidden, head, num_org=num_org, use_quant_head=False
+    )
+    assert logits.shape == (2, output_rows)
+    torch.testing.assert_close(
+        logits[:, :num_org], torch.full_like(logits[:, :num_org], 8)
+    )
+    assert torch.isneginf(logits[:, num_org:]).all()
+
+
 def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
     from types import MethodType, SimpleNamespace
 

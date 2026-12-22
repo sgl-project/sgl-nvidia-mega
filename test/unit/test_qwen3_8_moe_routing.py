@@ -50,7 +50,11 @@ class _FusedMoE:
         self.intermediate_size_per_partition = INTER
         self.routing_method_type = _Routing.RenormalizeNaive
         self.moe_runner_config = SimpleNamespace(
-            activation="silu", is_gated=True, routed_scaling_factor=None, inplace=False
+            activation="silu",
+            is_gated=True,
+            routed_scaling_factor=None,
+            inplace=False,
+            no_combine_rows=False,
         )
         self.w13_weight = torch.zeros(
             EXPERTS, 2 * INTER, HIDDEN // 2, dtype=torch.uint8
@@ -993,6 +997,10 @@ class TestBuild(unittest.TestCase):
                 ),
             ),
             ("padded", lambda m: setattr(m.experts, "trtllm_padded_hidden_size", 2688)),
+            (
+                "routewise rows",
+                lambda m: setattr(m.experts.moe_runner_config, "no_combine_rows", True),
+            ),
             ("MegaMoE", lambda m: setattr(m.experts, "_mega_moe_nvfp4", True)),
             (
                 "shared expert",

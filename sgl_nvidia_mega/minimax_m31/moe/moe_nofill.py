@@ -202,7 +202,7 @@ SGLANG_READS = {
         "from_flashinfer(reduce)",
     ),
     "srt/runtime_context.py": ('"defer_moe_finalize"',),
-    "srt/layers/moe/moe_runner/base.py": ("activation", "is_gated"),
+    "srt/layers/moe/moe_runner/base.py": ("activation", "is_gated", "no_combine_rows"),
 }
 
 # The SGLang functions whose body the slot's chain mirrors, by the digest of their code
@@ -250,7 +250,7 @@ SGLANG_MIRRORS = {
     # scales and always defers its finalize, so SGLang's in-order finalize for
     # top_k > 8 does not apply.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": "f88a95db2b8e06d5",
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "5eb0753356eabf33",
 }
 
 logger = logging.getLogger(__name__)
@@ -895,6 +895,8 @@ def layer_reasons(layer) -> list[str]:
             )
         if runner.config.activation not in FP4_ACTIVATIONS:
             reasons.append(f"the activation {runner.config.activation!r}")
+        if runner.config.no_combine_rows:
+            reasons.append("the runner returns routewise rows")
     hidden = experts.hidden_size
     if (
         experts.w13_weight.shape[-1] * 2 != hidden

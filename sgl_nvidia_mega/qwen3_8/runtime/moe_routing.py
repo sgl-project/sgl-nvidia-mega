@@ -100,6 +100,7 @@ SGLANG_READS = {
     "srt/layers/moe/moe_runner/base.py": (
         "activation",
         "is_gated",
+        "no_combine_rows",
         "routed_scaling_factor",
     ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
@@ -142,7 +143,7 @@ SGLANG_MIRRORS = {
     # Only DeepseekV2MoE constructs Nvfp4RoutedInputPreQuant; Qwen3.8's router
     # cannot supply that payload.
     # The top-k > 8 workaround is gated on non-deferred finalize; this path defers it.
-    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": "f88a95db2b8e06d5",
+    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": "5eb0753356eabf33",
     "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": (
         "1dc4978c61c40ba6",
         "42c4bf5a25d06447",
@@ -227,6 +228,8 @@ def layer_reasons(mlp) -> str:
         return "the experts are not ModelOpt NVFP4 FusedMoE"
     if not experts.runner_backend.is_flashinfer_trtllm():
         return "the MoE runner is not FlashInfer TRT-LLM"
+    if experts.moe_runner_config.no_combine_rows:
+        return "the MoE runner returns routewise rows"
     if experts.quant_method.quant_config.use_per_token_activation:
         return "per-token NVFP4 activations"
     if experts.trtllm_padded_hidden_size is not None or experts._mega_moe_nvfp4:
