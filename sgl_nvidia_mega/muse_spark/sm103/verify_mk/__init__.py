@@ -95,7 +95,12 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": (
-        "04c56c86a0d682b6",
+        # sgl-project/sglang#47517: with static-scale NVFP4 experts, stock fuses the
+        # pooler all-gather, pre-expert norm and NVFP4 quantization (FlashInfer's
+        # all_gather_rmsnorm_fp4_quantize), whose arithmetic can differ from the
+        # unfused norm and quantization; the kernel keeps TensorRT-LLM's pooler, norm
+        # and quantization
+        "b9c16e72e6c5f27e",
         "2db2074831f3a957",  # with the Hopper paths
     ),
     "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": (
