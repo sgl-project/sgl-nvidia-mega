@@ -482,13 +482,13 @@ SGLANG_READS = {
         '"attn_tp_size"',
         '"moe_ep_size"',
     ),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "page_size",
         "tp_rank",
         "tp_size",
         "tp_device_group",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
         "megakernel_agree",
     ),
 }

@@ -53,7 +53,7 @@ SGLANG_READS = {
         "fused_fp8_qkv_kv_cache(v_scale)",
     ),
     "kernels/ops/attention/utils.py": ("canonicalize_stride",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "attn",
         "kv",
         "page_table",
@@ -73,25 +73,6 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_buffer",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-# SGLang aa3e34aa routes KV access through kv_layers. This slot already reads
-# the same caches through EagleBinding; its FP8 target-verify math is unchanged.
-SGLANG_MIRRORS = {
-    # Prims-TS verify is Ergo-only; the persistent context-attention counter is
-    # prefill-only. This slot reads the same fixed-query-length verify metadata.
-    # sgl-project/sglang#58432 reads the KV dtype per layer (_layer_kv_dtype) for
-    # --kv-cache-dtype-skip-layers; pool_reasons refuses any non-FP8 pool buffer, so
-    # every layer this slot serves has the FP8 KV dtype the copy assumes.
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5c2c917ac23f6a1e",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "cfbeeccf43695928",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fused_fp8_qkv_kv_cache": (
-        "363661c3585e6a0f",
-        "208190898701e7b0",
-    ),
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "b7d9345bf86dbe97",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._reshape_paged_kv_cache": "53ae20937769b99a",
-}
 
 PAGE_SIZE, HEAD_DIM, ROWS = 64, 256, 7
 # the producer's compiled plans and storage, per input layout (as the branch keeps them)

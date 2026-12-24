@@ -27,25 +27,19 @@ SGLANG_READS = {
         "layers",
         "start_layer",
         "end_layer",
-        "_prepare_qkv_gate",
         "_prepare_qkv_gate(positions)",
         "_prepare_qkv_gate(hidden_states)",
         "_prepare_qkv_gate(forward_batch)",
         "attn",
-        "attn_output_gate",
         "o_proj",
     ),
     "kernels/ops/elementwise/elementwise.py": (
         "fused_sigmoid_mul",
         "fused_sigmoid_mul(inplace)",
     ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.self_attention": "db0f4d98e0fb1abf",
-}
 
 ATTENTION_SLOTS = ("skv2", "skv2_cp", "mka", "mka_push", "route_lin")
 
@@ -128,6 +122,7 @@ def step(layer, x, st):
     """``layer``'s attention on the normed input ``x`` [rows, hidden]: the TP-partial
     output [rows, hidden]."""
     from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
 
     if st.slots.mka:
         from sgl_nvidia_mega.qwen3_5.attention import mka
@@ -141,16 +136,16 @@ def step(layer, x, st):
             layer, st.positions, x, x8, low_m=st.slots.lowm_in
         )
     else:
-        q, k, v, gate = layer._prepare_qkv_gate(
+        q, k, v, gate = member(layer, "attention.prepare_qkv_gate")(
             positions=st.positions, hidden_states=x, forward_batch=st.fb
         )
     from sgl_nvidia_mega.qwen3_5.attention import split_kv
 
     if st.slots.skv2 or split_kv.cp_multi(q.shape[0]):
-        o = split_kv.attend(layer.attn, q, k, v, st)
+        o = split_kv.attend(member(layer, "attention.attn"), q, k, v, st)
     else:
-        o = layer.attn(q, k, v, st.fb)
-    if layer.attn_output_gate:
+        o = member(layer, "attention.attn")(q, k, v, st.fb)
+    if member(layer, "attention.attn_output_gate"):
         o = fused_sigmoid_mul(o, gate, inplace=True)
     if st.slots.lowm_oproj:
         from sgl_nvidia_mega.qwen3_5 import lowm
@@ -161,6 +156,8 @@ def step(layer, x, st):
             st.bound["boundary"].hop, layer, st, o.shape[0]
         ):
             hop = st.bound["boundary"].hop
-        return lowm.row_parallel(layer.o_proj, o, o.dtype, "o_proj", hop)
-    out, _ = layer.o_proj(o)
+        return lowm.row_parallel(
+            member(layer, "attention.o_proj"), o, o.dtype, "o_proj", hop
+        )
+    out, _ = member(layer, "attention.o_proj")(o)
     return out

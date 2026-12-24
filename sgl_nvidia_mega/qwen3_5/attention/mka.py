@@ -67,7 +67,7 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
     "srt/layers/layer_boundary/fusions/norm.py": ("fused_norm_gamma",),
     "srt/model_executor/forward_batch_info.py": ("out_cache_loc",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "kv",
         "layer_ids",
         "k",

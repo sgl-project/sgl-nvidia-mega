@@ -61,7 +61,7 @@ SGLANG_READS = {
     # Qwen3_5Config sets text_config through init_qwen3_vl_sub_configs
     # (sgl-project/sglang#59086)
     "srt/configs/qwen3_vl.py": ("text_config",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "EagleForwardView",
         "LinearPrefillView",
     ),

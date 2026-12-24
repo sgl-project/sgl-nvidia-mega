@@ -5,15 +5,12 @@
 """The GatedDeltaNet mixer of a covered target-verify step, over the layer's loaded
 weights, SGLang's linear-attention backend and its mamba pool.
 
-Stock: the CUDA target-verify arm of ``Qwen3_5GatedDeltaNet.forward`` with SGLang's own
-ops in its order: the input projections, the fused split of q / k / v / z / b / a, the
-causal conv + ReplaySSM verify through the backend (``RadixLinearAttention``), the
-gated RMSNorm and ``out_proj``. ``step`` returns the TP-partial output, whose
-all-reduce the boundary runs. Slot ``gdn_verify`` (``verify.py``) runs the step with
-the backend's chain opened up and its launch choices changed; slot ``gdn_push`` pushes
-``out_proj``'s partial into the decode hop from its GEMM (numeric), and slot ``gdn_front``
-(``front.py``) runs the projections and the conv of one request of 7 rows in one launch
-(numeric).
+Stock: SGLang's own ``Qwen3_5GatedDeltaNet.forward``. ``step`` returns the TP-partial
+output, whose all-reduce the boundary runs. Slot ``gdn_verify`` (``verify.py``) runs
+the step with the backend's chain opened up and its launch choices changed; slot
+``gdn_push`` pushes ``out_proj``'s partial into the decode hop from its GEMM (numeric),
+and slot ``gdn_front`` (``front.py``) runs the projections and the conv of one request
+of 7 rows in one launch (numeric).
 """
 
 from __future__ import annotations
@@ -28,39 +25,16 @@ SGLANG_READS = {
         "start_layer",
         "end_layer",
         "linear_attn",
-        "_forward_input_proj",
         "num_k_heads",
         "num_v_heads",
-        "attn_tp_size",
-        "head_k_dim",
-        "head_v_dim",
         "attn",
         "norm",
         "out_proj",
     ),
-    "kernels/ops/attention/triton_gdn_fused_proj.py": (
-        "fused_qkvzba_split_reshape_cat_contiguous",
-    ),
-    "srt/layers/radix_linear_attention.py": (
-        "forward(mixed_qkv)",
-        "forward(a)",
-        "forward(b)",
-    ),
-    "srt/layers/attention/hybrid_linear_attn_backend.py": ("linear_attn_backend",),
-    "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/layer_boundary/fusions/norm.py": ("fused_norm_gamma",),
     "srt/layers/quantization/modelopt_quant.py": ("orig_dtype",),
     "srt/runtime_context.py": ("get_parallel",),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    # sgl-project/sglang#55051 moves an XPU-only kernel check into the model's resolution.
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
-        "604e1c2afbed13db",
-        "a26759d5c3c50dc3",
-    ),
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -183,6 +157,8 @@ def build(model, ctx) -> Bound:
 def step(layer, x, st):
     """``layer``'s GatedDeltaNet on the normed input ``x`` [rows, hidden]: the
     TP-partial output [rows, hidden]."""
+    from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
     if st.slots.gdn_verify:
         from sgl_nvidia_mega.qwen3_5.boundary import hop
         from sgl_nvidia_mega.qwen3_5.gdn import verify
@@ -208,44 +184,9 @@ def step(layer, x, st):
         if st.slots.gdn_front:
             from sgl_nvidia_mega.qwen3_5.gdn import front
 
-            return front.step(layer.linear_attn, x, st, opts)
-        return verify.step(layer.linear_attn, x, st, opts)
-    import triton
-    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
-        fused_qkvzba_split_reshape_cat_contiguous,
-    )
-    from sglang.srt.model_executor.forward_context import get_attn_backend
-
-    gdn = layer.linear_attn
-    qkvz, ba = gdn._forward_input_proj(x)
-    backend = get_attn_backend()
-    backend = getattr(backend, "linear_attn_backend", backend)
-    if getattr(backend, "supports_packed_verify", False):
-        # SGLang folds the split and conv into such a backend; this step does not
-        raise NotImplementedError("a linear-attention backend with packed verify")
-    mixed_qkv, z, b, a = fused_qkvzba_split_reshape_cat_contiguous(
-        qkvz,
-        ba,
-        triton.cdiv(gdn.num_k_heads, gdn.attn_tp_size),
-        triton.cdiv(gdn.num_v_heads, gdn.attn_tp_size),
-        gdn.head_k_dim,
-        gdn.head_v_dim,
-    )
-    core = gdn.attn(st.fb, mixed_qkv=mixed_qkv, a=a, b=b)
-    z_shape = z.shape
-    core = core.reshape(-1, core.shape[-1])
-    z = z.reshape(-1, z.shape[-1])
-    # DP attention may return only the real rows while the projection and z
-    # retain the graph's padded rows. Match SGLang before the gated norm.
-    if core.shape != z.shape:
-        padded = z.new_zeros(z.shape)
-        padded[: core.shape[0], :] = core
-        core = padded
-    core = gdn.norm(core, z)
-    core = core.reshape(z_shape)
-    core = core.reshape(*core.shape[:-2], core.shape[-2] * core.shape[-1])
-    out, _ = gdn.out_proj(core)
-    return out
+            return front.step(member(layer, "linear.linear_attn"), x, st, opts)
+        return verify.step(member(layer, "linear.linear_attn"), x, st, opts)
+    return member(layer, "linear.linear_attn")(x, st.fb)
 
 
 def _route_lin(m, gdns) -> tuple[dict, str]:
