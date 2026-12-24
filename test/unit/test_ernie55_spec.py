@@ -198,7 +198,10 @@ class TestErnie55Spec(unittest.TestCase):
             runtime.prepared = False
             self.assertIn("not prepared", _model_disable_reasons(model, None)[0])
 
-    def test_sglang_admits_the_speculative_algorithms_the_decode_serves(self):
+    @patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=Mock())
+    def test_sglang_admits_the_speculative_algorithms_the_decode_serves(
+        self, _find_spec
+    ):
         from sglang.srt.environ import envs
 
         from sgl_nvidia_mega.common.host import host_module
@@ -239,7 +242,8 @@ class TestErnie55Spec(unittest.TestCase):
                 )
                 self.assertEqual(reasons, [])
 
-    def test_config_refusals(self):
+    @patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=Mock())
+    def test_config_refusals(self, _find_spec):
         self.assertEqual(_config_disable_reasons(_valid_cfg(), _valid_hf_config()), [])
         self.assertTrue(
             _config_disable_reasons(
@@ -275,6 +279,26 @@ class TestErnie55Spec(unittest.TestCase):
         self.assertTrue(
             _config_disable_reasons(_valid_cfg(), _valid_hf_config(q_lora_rank=1600))
         )
+
+    def test_config_refuses_missing_halops(self):
+        with patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=None):
+            reasons = _config_disable_reasons(_valid_cfg(), _valid_hf_config())
+        self.assertEqual(
+            reasons, ["ERNIE 5.5 low-latency decode requires halops==0.2.0"]
+        )
+
+    def test_shared_launch_admits_supported_speculative_algorithms(self):
+        from sglang.srt.kernel_plugins.nvidia.binding import (
+            _DEFAULT_LAUNCH_REJECTIONS,
+            megakernel_launch_disable_reasons,
+        )
+
+        for algorithm in (None, "DSPARK", "EAGLE", "NEXTN"):
+            with self.subTest(algorithm=algorithm):
+                cfg = SimpleNamespace(**dict.fromkeys(_DEFAULT_LAUNCH_REJECTIONS))
+                cfg.pp_size = cfg.nnodes = 1
+                cfg.speculative_algorithm = algorithm
+                self.assertEqual(megakernel_launch_disable_reasons(cfg, SPEC), [])
 
 
 if __name__ == "__main__":

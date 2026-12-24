@@ -49,7 +49,6 @@ unchanged and the finalize reads rows through the returned permutation
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
 import os
 from dataclasses import dataclass
@@ -101,6 +100,7 @@ SGLANG_READS = {
     "srt/layers/moe/moe_runner/base.py": (
         "activation",
         "is_gated",
+        "no_combine_rows",
         "routed_scaling_factor",
     ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
@@ -111,7 +111,6 @@ SGLANG_READS = {
         "flashinfer_trtllm_deferred_finalize_context",
         "FlashInferTrtllmDeferredFinalizeOutput",
         "trtllm_padded_hidden_size",
-        "fused_experts_none_to_flashinfer_trtllm_fp4",
     ),
     "srt/layers/moe/token_dispatcher/standard.py": (
         "StandardDispatchOutput",
@@ -158,10 +157,6 @@ SGLANG_REQUIRES = {
         "sglang#48366",
         ("32d09f01b77d76b5",),
     ),
-    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "sglang#48468",
-        ("339d95256df67c5a",),
-    ),
 }
 
 # The FlashInfer releases whose sources the tuner-key mirror, default tile and PDL default
@@ -181,10 +176,7 @@ FLASHINFER_READS = {
         "get_trtllm_moe_sm100_module",
         "TrtllmMoERoutingMetadataSlot",
     ),
-    "flashinfer/fused_moe/shared/inputs.py": (
-        "MoeRunnerInputs",
-        "alloc_trtllm_moe_output",
-    ),
+    "flashinfer/fused_moe/shared/inputs.py": ("MoeRunnerInputs",),
 }
 
 
@@ -236,6 +228,8 @@ def layer_reasons(mlp) -> str:
         return "the experts are not ModelOpt NVFP4 FusedMoE"
     if not experts.runner_backend.is_flashinfer_trtllm():
         return "the MoE runner is not FlashInfer TRT-LLM"
+    if experts.moe_runner_config.no_combine_rows:
+        return "the MoE runner returns routewise rows"
     if experts.quant_method.quant_config.use_per_token_activation:
         return "per-token NVFP4 activations"
     if experts.trtllm_padded_hidden_size is not None or experts._mega_moe_nvfp4:
@@ -489,26 +483,11 @@ def _call_kwargs(experts, topk_output, x_fp4, x_sf) -> dict:
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _stock_deferred_call_passes_output() -> bool:
-    """Whether SGLang's deferred-finalize FP4 call hands FlashInfer an (N, hidden) output
-    (sglang#50195), which keys the tuner's entries, instead of FlashInfer's (N, 0) placeholder."""
-    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-        fused_experts_none_to_flashinfer_trtllm_fp4,
-    )
-
-    src = inspect.getsource(fused_experts_none_to_flashinfer_trtllm_fp4)
-    return "symm_output = None" not in src
-
-
 def _fused(experts, x, topk_output):
     """The stock call's deferred output from the fused kernel and FlashInfer's
     prepared-routing body, or None when the tensors' layout does not fit the kernel."""
     from flashinfer.autotuner import AutoTuner
-    from flashinfer.fused_moe.shared.inputs import (
-        MoeRunnerInputs,
-        alloc_trtllm_moe_output,
-    )
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         FlashInferTrtllmDeferredFinalizeOutput,
     )
@@ -526,16 +505,12 @@ def _fused(experts, x, topk_output):
     moe_kwargs = _call_kwargs(
         experts, topk_output, x_fp4, x_sf.view(torch.float8_e4m3fn)
     )
-    # Same shapes and dtypes as the stock op's own buffers: part of the tuner key. The
-    # stock deferred call passes a (rows, hidden) output since sglang#50195, else none.
+    # SGLang's deferred call passes a (rows, hidden) BF16 output for the tuner key.
     ids = torch.empty((num_tokens, op.TOP_K), dtype=torch.int32, device=device)
     weights = torch.empty((num_tokens, op.TOP_K), dtype=torch.bfloat16, device=device)
-    if _stock_deferred_call_passes_output():
-        output = torch.empty(
-            (num_tokens, op.HIDDEN_SIZE), dtype=torch.bfloat16, device=device
-        )
-    else:
-        output = alloc_trtllm_moe_output(num_tokens, op.HIDDEN_SIZE, False, device)
+    output = torch.empty(
+        (num_tokens, op.HIDDEN_SIZE), dtype=torch.bfloat16, device=device
+    )
     inputs = MoeRunnerInputs(
         output=output,
         routing_logits=router_logits,

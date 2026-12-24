@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
+    "srt/environ.py": ("envs", "SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA"),
+    "srt/utils/device.py": ("is_sm100_supported",),
     "srt/models/qwen3_5.py": (
         "linear_attn",
         "_forward_input_proj",
@@ -98,6 +100,7 @@ SGLANG_READS = {
         "bias",
     ),
     "srt/layers/quantization/fp8_utils.py": ("flashinfer_bmm_fp8",),
+    "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/distributed/device_communicators/pynccl_allocator.py": (
         "use_symmetric_memory",
     ),
@@ -141,9 +144,9 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#44195 changes the prefill arm's track snapshot only.
     # sgl-project/sglang#42388 adds lossless tuple verify only when ReplaySSM is off (this spec requires ReplaySSM).
     # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
+    # The eager helper keeps target verify's QKV split rules and isolates prefill.
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "a9bef5cff9dae701",
-    # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
-    # linear/; the first goes once all supported SGLangs have the move
+    # The default dispatcher targets the shared Triton implementation.
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "adde14b954989713",
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
@@ -154,6 +157,7 @@ SGLANG_MIRRORS = {
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path
     # _out_proj mirrors; the BF16 path remains the stock alternative.
+    # The build excludes batch-invariant mode, where SGLang uses deterministic Triton.
     "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "5d293a74936d85f0",
     "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "8990a7a07c5fef74",
 }
@@ -197,7 +201,19 @@ def engaged(slot: str, rows: int) -> None:
 
 def unsupported(gdn) -> str:
     """Why the slot cannot serve ``gdn`` (a Qwen3_5GatedDeltaNet) ("" when it can)."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.environ import envs
     from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
+    from sglang.srt.utils.device import is_sm100_supported
+
+    if is_batch_invariant_mode_enabled():
+        return "batch-invariant FP8 out_proj requires SGLang's deterministic kernel"
+    if (
+        envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
+        and is_sm100_supported()
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+    ):
+        return "SGLang's native ReplaySSM CUDA verify is enabled"
 
     attn, norm, out = gdn.attn, gdn.norm, gdn.out_proj
     if attn.head_k_dim != 128 or attn.head_v_dim != 128:

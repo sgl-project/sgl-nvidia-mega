@@ -27,6 +27,8 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
     "srt/speculative/eagle_utils.py": (
         "_PACKED_VERIFY_BCAST",
+        "_is_npu",
+        "SpecInputType",
         "_verify_outputs",
         "_verify_uses_greedy",
         "_can_use_sparse_uno_tree_target_sampling",
@@ -194,6 +196,8 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                is_ngram=_is_npu
+                and verify_input.spec_input_type == SpecInputType.NGRAM_VERIFY,
             )
 
         if _is_hip:

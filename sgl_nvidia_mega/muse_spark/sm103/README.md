@@ -2,6 +2,8 @@
 
 `verify_mk` runs TensorRT-LLM's Muse Spark decode megakernel on SGLang's one-request DFlash verify step: target layers 1-60 at TP8 = EP8, with FP8 KV pages of 128 slots and 8 draft tokens. Select the TP8 provider with `MUSE_VR_VERIFY_MK=1` and launch SGLang with `--enable-megakernel`. The environment variable alone no longer installs the kernel. The shared registry checks the device target (`sm_103`) and launch settings. The worker checks the GPU, parallelism, KV cache, draft width, conflicting components and loaded model.
 
+Pass `--no-enable-tf32-matmul` to keep SGLang's router products in FP32, matching the fused router's precision.
+
 The provider builds its weight packs and tap buffer before KV sizing, then binds the layer instances in `prepare` once the ranks agree. Only the one-request verify graph and its warm-ups run the kernel. A planned forward that fails to finish layers 1–60 aborts capture. Eager execution, prefill and other batch shapes keep SGLang's own layers.
 
 | Directory | What |

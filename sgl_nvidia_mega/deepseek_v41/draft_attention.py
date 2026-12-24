@@ -46,6 +46,7 @@ SGLANG_READS = {
         "_fused_wo_a_arch_supported",
         "is_dsv41",
         "attn_tp_size",
+        "freqs_cis",
         "wo_b",
         "wq_a",
         "wkv",

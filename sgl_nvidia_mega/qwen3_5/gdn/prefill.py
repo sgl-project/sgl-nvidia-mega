@@ -49,6 +49,7 @@ SGLANG_READS = {
     "srt/model_executor/forward_batch_info.py": (
         "extend_prefix_lens",
         "extend_seq_lens_cpu",
+        "retained_recurrent_state",
     ),
     "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "LinearPrefillView",
@@ -118,6 +119,9 @@ def split_conv(attn, mixed_qkv, view, forward_batch, conv_states):
         else {}
     )
     has_initial_state = forward_batch.extend_prefix_lens > 0
+    retained = forward_batch.retained_recurrent_state
+    if retained is not None:
+        has_initial_state = has_initial_state | retained
     tokens = mixed_qkv.shape[0]
     outputs = []
     start = 0

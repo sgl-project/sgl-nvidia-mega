@@ -37,6 +37,10 @@ class _Mode(enum.Enum):
     DECODE = 3
     TARGET_VERIFY = 4
     DRAFT_EXTEND_V2 = 5
+    IDLE = 6
+
+    def is_idle(self):
+        return self is _Mode.IDLE
 
     def is_idle(self):
         return False

@@ -1089,6 +1089,16 @@ class TestMoeMirrors(_Gemm):
         self.mlp._forward_router_experts.assert_called_once_with(x, defer_finalize=True)
         self.mlp._forward_shared_experts.assert_called_once_with(x, apply_gate=False)
 
+    def test_routed_split_gate_up_uses_stock_shared_expert(self):
+        from sgl_nvidia_mega.qwen3_8.runtime import moe
+
+        bp.enable_routes()
+        self.mlp.shared_expert.gate_up_proj = None
+        x = _x(6, k=16)
+        self.assertEqual(moe._shared_experts(self.mlp, x), "stock shared")
+        self.mlp._forward_shared_experts.assert_called_once_with(x, apply_gate=False)
+        self.assertEqual(self.runs, [])
+
     def test_routed_runs_the_mirrors_on_the_pins(self):
         from sgl_nvidia_mega.qwen3_8.runtime import moe
 

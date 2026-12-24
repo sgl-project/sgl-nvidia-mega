@@ -14,6 +14,37 @@ from sgl_nvidia_mega.muse_spark import components
 MUSE_SPARK = Path(components.__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize(
+    "vocab_rows, num_org, output_rows", [(32, 18, 32), (18, 18, 18)]
+)
+def test_draft_head_leaves_vocabulary_alignment_to_sglang(
+    monkeypatch, vocab_rows, num_org, output_rows
+):
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.speculative.dflash_candidate_topk import _project_candidate_logits
+
+    from sgl_nvidia_mega.muse_spark.components import gemm_lt
+    from sgl_nvidia_mega.muse_spark.sm107 import draft_head_lt
+
+    monkeypatch.setitem(draft_head_lt._state, "rules", (object(),))
+    monkeypatch.setitem(gemm_lt._state, "engaged", True)
+    monkeypatch.setattr(
+        gemm_lt, "entry", lambda *_: pytest.fail("the stock projection must run")
+    )
+    hidden = torch.ones((2, 8), dtype=torch.bfloat16)
+    head = SimpleNamespace(weight=torch.ones((vocab_rows, 8), dtype=hidden.dtype))
+    logits = draft_head_lt.around_project(
+        _project_candidate_logits, hidden, head, num_org=num_org, use_quant_head=False
+    )
+    assert logits.shape == (2, output_rows)
+    torch.testing.assert_close(
+        logits[:, :num_org], torch.full_like(logits[:, :num_org], 8)
+    )
+    assert torch.isneginf(logits[:, num_org:]).all()
+
+
 def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
     from types import MethodType, SimpleNamespace
 
@@ -50,6 +81,62 @@ def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
     expected = 2.0 * torch.tanh(tensors.reshape(1, 4)[:, :3] / 2.0)
     torch.testing.assert_close(logits[:, :3], expected)
     assert torch.isneginf(logits[0, 3])
+
+
+def test_prefill_hook_leaves_native_fp4_with_sglang(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.layers.attention import trtllm_mha_backend
+
+    from sgl_nvidia_mega.muse_spark.sm107 import prefill_attn
+
+    monkeypatch.setitem(prefill_attn._state, "window", object())
+    monkeypatch.setitem(prefill_attn._state, "preloaded", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(trtllm_mha_backend, "is_cp_active", lambda _: False)
+    backend = SimpleNamespace(
+        data_type=torch.float8_e4m3fn,
+        use_fmha_v2=False,
+        _forward_extend_uses_native_fp4=lambda _: True,
+    )
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"))
+    monkeypatch.setattr(
+        prefill_attn,
+        "_host_lens",
+        lambda _: pytest.fail("native FP4 must bypass the Mega hook"),
+    )
+    assert (
+        prefill_attn._around_extend(
+            lambda *args: "stock", backend, None, None, None, None, batch
+        )
+        == "stock"
+    )
+
+
+def test_fp8_prefill_dispatch_preserves_stock_addend(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.sm107 import fp8_prefill
+
+    x = torch.ones((2, 4), dtype=torch.bfloat16)
+    weight = torch.ones((3, 4), dtype=torch.bfloat16)
+    addend = torch.full((2, 3), 2, dtype=torch.bfloat16)
+    ctx = SimpleNamespace(reg={(weight.data_ptr(), tuple(weight.shape)): ("pool", 0)})
+    monkeypatch.setitem(fp8_prefill._state, "ctx", ctx)
+    monkeypatch.setitem(fp8_prefill._state, "pass", True)
+    monkeypatch.setitem(fp8_prefill._state, "groups", ("pool",))
+    monkeypatch.setattr(fp8_prefill.bed, "count", lambda *_: None)
+
+    def stock(x, weight, bias, addend):
+        assert bias is None
+        return torch.addmm(addend, x, weight.t(), out=addend)
+
+    output = fp8_prefill._wrap_dispatch(stock)(x, weight, None, addend)
+    assert output is addend
+    torch.testing.assert_close(output, torch.full_like(output, 6))
 
 
 def test_rubin_set_lives_in_sm107():
