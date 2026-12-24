@@ -25,6 +25,8 @@ SGLANG_READS = {
 
 class NvidiaBinding(ForwardBinding):
     entry_point = "nvidia_megakernel"
+    # Every NvidiaMegakernelSpec installs the provider's launch checks.
+    validates_launch_options = True
     flag_sets_env = frozenset({"SGLANG_ENABLE_EMBED_REPLICATION"})
     log_prefix = "NVIDIA "
     adapters = adapters

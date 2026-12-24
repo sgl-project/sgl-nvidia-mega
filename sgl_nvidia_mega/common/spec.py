@@ -3,6 +3,7 @@
 
 from typing import Any, Callable, Optional
 
+import msgspec
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     MEGAKERNEL_API_VERSION,
     BuiltMegakernel,
@@ -10,12 +11,16 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     Requirements,
 )
 
+from .launch import LaunchChecks
+
 SGLANG_READS = {
     "kernels/plugin_kernels/megakernel/spec.py": (
         "MEGAKERNEL_API_VERSION",
         "BuiltMegakernel",
         "MegakernelSpec",
         "Requirements",
+        "server_args",
+        "config_disable_reasons",
     ),
 }
 
@@ -53,3 +58,14 @@ class NvidiaMegakernelSpec(MegakernelSpec, frozen=True):
     binding: str = ""
     # The build offers SupportsPrefillBody.
     prefill_graph: bool = False
+
+    def __post_init__(self):
+        # SGLang v5 already applies the NVIDIA defaults before the model check.
+        if API_VERSION == 5:
+            return
+        # msgspec.structs.replace can pass through a previously wrapped check.
+        check = self.config_disable_reasons
+        if isinstance(check, LaunchChecks):
+            check = check.model_check
+        checks = LaunchChecks(self.name, self.requires.server_args, check)
+        msgspec.structs.force_setattr(self, "config_disable_reasons", checks)
