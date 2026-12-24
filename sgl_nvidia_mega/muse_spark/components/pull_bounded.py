@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Option ``pull_bounded`` (env ``MUSE_VR_PULL_BOUNDED=1``, default off): bounded barrier waits for the NVLink pull
-all-gather that ``verify_logits_gather`` and ``ctx_proj_overlap`` (shard mode) issue.
+all-gather that ``verify_logits_gather`` issues.
 
-Both components gather with SGLang's pull kernel (``nvlink_comm.all_gather_pull``). Its entry and exit barriers poll a
+That component gathers with SGLang's pull kernel (``nvlink_comm.all_gather_pull``). Its entry and exit barriers poll a
 semaphore until every rank of the group has arrived, with no limit, and the gather is issued from the eager part of
 the step: if one rank never issues its half (for example it raised between two collectives), the other ranks poll
-forever instead of failing. With this option on, those two call sites launch ``csrc/pull_gather_bounded.cuh``
+forever instead of failing. With this option on, that call site launches ``csrc/pull_gather_bounded.cuh``
 instead: SGLang's kernel and launcher with the same grid, block, barrier windows, loads, stores and memory ordering,
 except that each barrier wait ends the kernel with a trap (a CUDA error on the host, after one diagnostic line from
 the device) after ``MUSE_VR_PULL_BOUNDED_MAX_POLLS`` unsuccessful polls (default ``DEFAULT_MAX_POLLS``; the wall time
@@ -16,7 +16,7 @@ that takes is the poll count times the latency of one semaphore load, measured b
 The plugin copy is used only while the SGLang sources it was derived from match their sha256 pins and the copy itself
 matches ``SOURCE_SHA256`` (the validated file); otherwise (and with the option off) the call goes to SGLang's own
 ``all_gather_pull``. Both kernels keep the same barrier windows on the plane's semaphores, so calls of the two may be
-interleaved on one plane (the bitwise test does). ``prepare(dtype)`` builds the kernel module; the components call it
+interleaved on one plane (the bitwise test does). ``prepare(dtype)`` builds the kernel module; the component calls it
 before the collective that creates their gather plane, so no rank can wait on a peer that is still compiling.
 """
 
