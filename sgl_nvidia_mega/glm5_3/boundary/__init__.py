@@ -49,7 +49,7 @@ SGLANG_READS = {
         "device_group",
         "cpu_group",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
         "megakernel_agree",
         "megakernel_agree(what)",
     ),
@@ -157,11 +157,7 @@ class HopFamily:
         must find the same split-fold row limit (``megakernel_agree``), so the hop
         sequence is the same on every rank.
         """
-        try:
-            from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-        except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-            from sglang.srt.megakernels.runtime import megakernel_agree
-
+        from sgl_nvidia_mega.common.host import megakernel_agree
         from sgl_nvidia_mega.glm5_3.runtime import per_rank, tp_gather
 
         reason = self.check()

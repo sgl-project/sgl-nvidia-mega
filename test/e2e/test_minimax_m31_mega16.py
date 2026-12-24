@@ -11,7 +11,7 @@ server gives for mega16 off fails them.
   tolerances the spec declares for slot mega's steps (its rows run the same arithmetic;
   the eight-row steps are test_minimax_m31_parity.py's);
 - accuracy: chat GSM8K, greedy, real speculative acceptance, two requests at a time,
-  the candidate (--enable-nvidia-megakernel, mega16 serving the two-request steps)
+  the candidate (--enable-megakernel, mega16 serving the two-request steps)
   against native SGLang (the same launch without the flag), passing by the matched
   pair's rule (minimax_m31_verdict.accuracy_verdict). The candidate launches first, so
   a GPU without mega16 skips before the baseline launches.

@@ -25,7 +25,7 @@ from typing import Any
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("widths",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("widths",),
     "srt/models/minimax_m3.py": (
         "MiniMaxM3DecoderLayer",
         "MiniMaxM3Model",
