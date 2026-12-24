@@ -48,9 +48,7 @@ SGLANG_READS = {
         "view",
         "widths",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
-        "PreparationView",
-    ),
+    "srt/kernel_plugins/megakernel/views.py": ("PreparationView",),
     "srt/runtime_context.py": ("get_model",),
     "srt/arg_groups/fields/*.py": (
         "context_length",

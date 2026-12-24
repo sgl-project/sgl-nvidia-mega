@@ -13,6 +13,7 @@ import pytest
 from provider_admission import admission
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel import binding as guards
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -22,10 +23,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.deepseek_v41 import HF_CONFIG, spec
-
-guards = host_module()
 
 DOCUMENTED = dict(
     model_path="dummy",
@@ -60,7 +58,7 @@ def _refusal(hf=None, dtype="bfloat16", isa="sm_103", env=None, **args) -> str:
     )
     with (
         contextlib.ExitStack() as stack,
-        admission(guards, isa) as resolve,
+        admission(isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "flashinfer_ll_gemm_digest", return_value=None),
         patch.object(spec.importlib.util, "find_spec", return_value=object()),

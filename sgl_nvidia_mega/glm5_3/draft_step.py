@@ -57,7 +57,7 @@ SGLANG_READS = {
         "world_size",
         "device_group",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py": (
         "megakernel_agree",
         "megakernel_agree(what)",
     ),
@@ -281,7 +281,8 @@ class FusedDraft:
 
     def _arm(self, nextn) -> None:
         """Derive, compile, rendezvous (at build, on every rank)."""
-        from sgl_nvidia_mega.common.host import megakernel_agree
+        from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
         from sgl_nvidia_mega.glm5_3.sm103.draft.api import compile_specs
         from sgl_nvidia_mega.glm5_3.sm103.hop.transport import ErrorRecord
 
@@ -366,7 +367,7 @@ class FusedDraft:
         reads them). Every rank must agree; with slot hops requested the target
         serves them, so a miss stops every rank. Without slot hops the draft keeps its
         own error record and SGLang's all-gather."""
-        from sgl_nvidia_mega.common.host import megakernel_agree
+        from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
 
         if self._hops_checked:
             return

@@ -25,9 +25,8 @@ file may be absent, but all declared names must match when it is installed.
 The feature's tests must cover rejection when its extension is unavailable.
 The checks are static (AST and tokens): no package module is
 imported. Run them against every supported SGLang and nightly against main. The
-GLM-5.3 package reads SGLang's megakernel DSA binding view, and the Kimi K3.1
-DFlash runtime reads SGLang's DFlash
-binding; against an SGLang without them, those reads and pins are skipped, naming each.
+Kimi K3.1 DFlash runtime reads SGLang's DFlash binding. Against an SGLang
+without it, those reads and pins are skipped, naming each.
 The MiniMax-M3.1 package needs SGLang support newer than the oldest supported SGLang;
 against an SGLang without it its reads and pins are skipped, naming each file.
 A read or mirror that needs an SGLang change newer than the unit job's pin names it in
@@ -61,10 +60,7 @@ def _files(pattern: str) -> list:
     the next, so files that moved between SGLang versions are named newest first.
     """
     for alternative in pattern.split("|"):
-        # A single host module can be split across several files. Require
-        # every part before using a layout, preserving the declared order.
-        groups = [sorted(ROOT.glob(part)) for part in alternative.split("+")]
-        files = [path for group in groups for path in group] if all(groups) else []
+        files = sorted(ROOT.glob(alternative))
         if files:
             return files
     return []
@@ -180,9 +176,6 @@ def test_sglang_provides_what_the_plugin_reads(path):
         assert files, f"{_id(path)}: no file matches any alternative in {pattern!r}"
         provided = frozenset().union(*map(_provided, files))
         skipped = []
-        if files == _files(BINDING) and not _has_dsa_view():
-            skipped = [n for n in names if n.split("(", 1)[0] in DSA_VIEW_NAMES]
-            reason = NO_DSA_VIEW
         if files == _files(CORRECTOR) and not _files(CORRECTOR_FILE):
             skipped = [n for n in names if n in CORRECTOR_NAMES]
             reason = NO_CORRECTOR
@@ -212,7 +205,8 @@ def test_sglang_provides_what_the_plugin_reads(path):
 
 # What SGLang's binding file tolerates the megakernel still calling, writing and
 # reading; any change there must be reviewed here
-BINDING = "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py"
+BINDING = "srt/kernel_plugins/megakernel/binding.py"
+VIEWS = "srt/kernel_plugins/megakernel/views.py"
 PINNED_TOLERATED = {
     "TOLERATED_CALLABLES": (
         "ForwardView.attention",
@@ -245,36 +239,6 @@ PINNED_TOLERATED = {
         "KvPoolView.get_index_k_with_scale_buffer",
     ),
 }
-# What SGLang's megakernel DSA binding view adds to binding.py (the DSA view and the
-# MLA pool members): an SGLang without it skips these reads and pins
-DSA_VIEW_PINS = ("TOLERATED_DSA_CALLABLES", "TOLERATED_DSA_WRITES")
-DSA_VIEW_NAMES = frozenset(
-    {
-        "dsa",
-        "DsaView",
-        "kv_lora_rank",
-        "qk_nope_head_dim",
-        "qk_rope_head_dim",
-        "kv_cache_dim",
-        "physical_page_size",
-        "decode_impl",
-        "use_mha",
-        "kv_cache_dtype",
-        "use_fused_topk",
-        "topk_backend",
-        "dcp_size",
-        "index_kpool",
-        "hisparse",
-        "workspace_buffer",
-        "multi_ctas_kv_counter_buffer",
-        "indexer_metadata",
-        "get_key_buffer",
-        "get_index_k_with_scale_buffer",
-        "index_page_size",
-        "set_mla_kv_buffer",
-    }
-)
-NO_DSA_VIEW = "this SGLang has no megakernel DSA binding view (ForwardView.dsa)"
 # What the DFlash worker offers only with the Domino corrector draft
 # (sgl-project/sglang#52165); read by the K3.1 DFlash runtime only for that draft.
 CORRECTOR, CORRECTOR_NAMES = (
@@ -318,16 +282,6 @@ ERNIE55_HOST = "srt/kernel_plugins/nvidia/ernie55_low_latency_binding.py"
 NO_ERNIE55_HOST = "this SGLang has no ERNIE 5.5 low-latency binding"
 
 
-def _has_dsa_view() -> bool:
-    return any(
-        isinstance(node, ast.Assign)
-        and any(
-            isinstance(t, ast.Name) and t.id == DSA_VIEW_PINS[0] for t in node.targets
-        )
-        for node in _tree(_files(BINDING)[0]).body
-    )
-
-
 def _binding_tuple(name: str) -> tuple:
     for node in _tree(_files(BINDING)[0]).body:
         if isinstance(node, ast.Assign) and any(
@@ -339,14 +293,11 @@ def _binding_tuple(name: str) -> tuple:
 
 @pytest.mark.parametrize("name", sorted(PINNED_TOLERATED))
 def test_the_binding_tolerates_exactly_the_pinned_sglang_code(name):
-    if name in DSA_VIEW_PINS and not _has_dsa_view():
-        pytest.skip(NO_DSA_VIEW)
     assert _binding_tuple(name) == PINNED_TOLERATED[name]
 
 
 def _binding_functions() -> frozenset:
-    """The public functions of SGLang's binding file: its megakernel API (in
-    guards.py and runtime.py before sgl-project/sglang#45389), not view members."""
+    """Public functions in the shared binding module."""
     return frozenset(
         node.name
         for node in _tree(_files(BINDING)[0]).body
@@ -382,6 +333,7 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "logical_dtype",
         "KvPoolView",
         "DsaView",
+        "ForwardBinding",
         "MegakernelBinding",
         "metadata",
         "mla",
@@ -434,7 +386,7 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         names = {
             n.split("(", 1)[0]
             for pattern, declared in _declared(path).items()
-            if _files(pattern) == _files(BINDING)
+            if pattern in (BINDING, VIEWS)
             for n in declared
         }
         untolerated = names - callables - data - preparation - _binding_functions()

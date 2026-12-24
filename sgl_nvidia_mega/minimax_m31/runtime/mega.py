@@ -45,7 +45,7 @@ SGLANG_READS = {
         "widths",
         "deadline_s",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/views.py": (
         "metadata",
         "kv_pool",
         "pool",

@@ -9,7 +9,7 @@ import sglang.srt.kernel_plugins.nvidia.adapters as adapters
 import torch
 from sglang.srt.kernel_plugins.megakernel.binding import ForwardBinding
 
-SGLANG_OPTIONAL_READS = {
+SGLANG_READS = {
     "srt/kernel_plugins/megakernel/binding.py": ("ForwardBinding",),
     "srt/kernel_plugins/nvidia/adapters.py": (
         "build_widths",
@@ -17,14 +17,14 @@ SGLANG_OPTIONAL_READS = {
         "tensor_entry",
         "BINDING_KINDS",
     ),
-}
-SGLANG_READS = {
     "srt/utils/device.py": ("get_device_sm",),
 }
 
 
 class NvidiaBinding(ForwardBinding):
     entry_point = "nvidia_megakernel"
+    # Every NvidiaMegakernelSpec installs the provider's launch checks.
+    validates_launch_options = True
     flag_sets_env = frozenset({"SGLANG_ENABLE_EMBED_REPLICATION"})
     log_prefix = "NVIDIA "
     adapters = adapters

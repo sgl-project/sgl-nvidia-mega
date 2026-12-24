@@ -14,6 +14,8 @@ from unittest import mock
 
 import torch
 
+BINDING_MODULE = "sglang.srt.kernel_plugins.megakernel.binding"
+
 
 class _Mode(enum.Enum):
     EXTEND = 1
@@ -1120,7 +1122,6 @@ class TestQsaPoolFp8(unittest.TestCase):
     def test_build_agrees_and_checks_the_layers(self):
         from unittest import mock
 
-        from sgl_nvidia_mega.common.host import BINDING_MODULE
         from sgl_nvidia_mega.qwen3_8.runtime import attention
 
         binding = types.ModuleType(BINDING_MODULE)
@@ -1574,7 +1575,6 @@ class TestQsaCore(unittest.TestCase):
         self.assertEqual(kw, dict(width=4, store_new_kv=True, wait_primary=True))
 
     def test_build(self):
-        from sgl_nvidia_mega.common.host import BINDING_MODULE
         from sgl_nvidia_mega.qwen3_8.runtime import attention
 
         binding = types.ModuleType(BINDING_MODULE)
@@ -2100,7 +2100,6 @@ class TestPrefillBody(unittest.TestCase):
         context.get_server_args = lambda: SimpleNamespace()
         views = types.ModuleType("sglang.srt.arg_groups.model_override_base")
         views.resolved_view = lambda args: args
-        from sgl_nvidia_mega.common.host import BINDING_MODULE
 
         binding = types.ModuleType(BINDING_MODULE)
         agreed = []
@@ -2965,7 +2964,6 @@ class TestQsaDraft(unittest.TestCase):
         context.get_spec = lambda: SimpleNamespace(
             speculative_num_steps=cfg["steps"], speculative_eagle_topk=cfg["topk"]
         )
-        from sgl_nvidia_mega.common.host import BINDING_MODULE
 
         binding = types.ModuleType(BINDING_MODULE)
         agreed = []

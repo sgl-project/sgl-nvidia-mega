@@ -17,9 +17,7 @@ logger = logging.getLogger(__name__)
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_exec", "get_parallel", "get_server_args"),
     "srt/arg_groups/model_override_base.py": ("resolved_view",),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
-        "megakernel_agree",
-    ),
+    "srt/kernel_plugins/megakernel/binding.py": ("megakernel_agree",),
     "srt/models/qwen4_exp.py": (
         "Qwen4ExpAttentionDecoderLayer",
         "Qwen4ExpLinearDecoderLayer",
@@ -271,7 +269,7 @@ def build(model, hf_config, ctx):
     slots = requested_slots()
     qsa_slots = slots & QSA_SLOTS
     if qsa_slots:
-        from sgl_nvidia_mega.common.host import megakernel_agree
+        from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
 
         reason = _kv_fp4_reason(model)
         megakernel_agree(reason, what="Qwen3.8 QSA slots")
@@ -435,7 +433,8 @@ def prepare(built, view) -> None:
 
 def _build_hc(model, decompose) -> bool:
     """Whether slot hc runs, agreed on every rank."""
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import hc
 
     m = model.model
@@ -450,7 +449,8 @@ def _build_hc(model, decompose) -> bool:
 
 
 def _build_hc_wide(model, decompose, limits) -> bool:
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import hc, hc_wide
 
     m = model.model
@@ -465,7 +465,8 @@ def _build_hc_wide(model, decompose, limits) -> bool:
 
 
 def _build_gdn_pdl(model) -> bool:
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import gdn
 
     reason = gdn.verify_reasons(model)
@@ -476,7 +477,8 @@ def _build_gdn_pdl(model) -> bool:
 
 
 def _build_gdn_glue(model) -> bool:
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import gdn
 
     reason = gdn.glue_reasons(model)
@@ -497,8 +499,8 @@ def _build_gdn_front(model) -> bool:
     """Whether slot gdn_front runs, agreed on every rank. Its kernels compile at the
     first eager verify of each layout (a capture warmup), never while capturing."""
     import torch
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
 
-    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import gdn
 
     reason = gdn.front_reasons(model)
@@ -526,7 +528,8 @@ def _build_qsa_indexer(model):
     """The indexer kernels (qsa_indexer.IndexerKernels), or None (stock indexer)."""
     import tempfile
 
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import qsa_indexer
 
     source_dir = os.path.join(tempfile.gettempdir(), "qwen3_8-megakernel-sources")
@@ -542,7 +545,8 @@ def _build_qsa_indexer(model):
 
 def _build_qsa_draft(model):
     """The draft glue (qsa_draft.DraftGlue), or None (SGLang's lookup and capture)."""
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import qsa_draft
 
     reason = qsa_draft.build(model)
@@ -587,7 +591,8 @@ def _qsa_layers_reason(model) -> str:
 
 
 def _build_qsa_pool(model) -> bool:
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import attention
 
     reason = _qsa_layers_reason(model) or attention.build()
@@ -600,7 +605,8 @@ def _build_qsa_pool(model) -> bool:
 def _build_qsa_core():
     """Slot qsa_pool's tcgen05 core (attention.CoreKernels) where
     it builds on every rank, else None."""
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import attention
 
     reason = attention.core_build()
@@ -619,7 +625,8 @@ def _build_qsa_union(model):
     """The union kernels (attention.UnionKernels), or None (stock); the pool is checked
     at the first verify, the draft's at its first draft extend
     (Qwen3_8Executor._check_pools)."""
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.qwen3_8.runtime import attention
 
     reason = _qsa_layers_reason(model) or attention.union_build()
@@ -631,9 +638,9 @@ def _build_qsa_union(model):
 
 
 def _build_moe_finalize(model, decompose) -> bool:
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import moe
 
     m = model.model
@@ -710,7 +717,7 @@ def _gemm_call_sites(model) -> dict:
 
 def _built_options(slot: str, reason: str, options):
     """``options`` when the slot built on every rank ('' everywhere), else None."""
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
 
     megakernel_agree(reason, what=f"Qwen3.8 slot {slot}")
     if reason:

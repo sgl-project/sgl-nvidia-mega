@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from provider_admission import admission
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.kernel_plugins.megakernel import binding as guards
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -19,7 +20,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.qwen3_5 import (
     TEXT_CONFIG,
     plan,
@@ -27,8 +27,6 @@ from sgl_nvidia_mega.qwen3_5 import (
     spec,
     topology,
 )
-
-guards = host_module()
 
 
 @pytest.fixture(autouse=True)
@@ -71,7 +69,7 @@ def _refusal(text=None, dtype="bfloat16", isa="sm_103", **args) -> str:
         text_config=SimpleNamespace(**{**TEXT_CONFIG, **(text or {})}),
     )
     with (
-        admission(guards, isa) as resolve,
+        admission(isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
     ):
         model_config.return_value = SimpleNamespace(hf_config=hf_config, dtype=dtype)

@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import logging
 
-from sgl_nvidia_mega.common.host import RESOLUTION_STEP
-
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -32,7 +30,7 @@ SGLANG_READS = {
     "srt/platforms/device_mixin.py": ("is_cuda",),
     "srt/arg_groups/resolution_hooks.py": (
         "register_resolution_hook",
-        '"resolve_megakernel"|"handle_nvidia_megakernel"',
+        '"resolve_megakernel"',
     ),
     "srt/arg_groups/model_override_base.py": ("resolving_view", "model_config_of"),
     "srt/environ.py": ("envs", "SGLANG_DSV4_KV_LAYOUT"),
@@ -50,7 +48,7 @@ SGLANG_READS = {
 }
 
 # SGLang's resolution step this one runs ahead of
-STEP = RESOLUTION_STEP
+STEP = "resolve_megakernel"
 # the (tp_size, ep_size) and request count the settings suit
 TOPOLOGY = (8, 2)
 REQUESTS = 1

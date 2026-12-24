@@ -210,7 +210,7 @@ def build_cp_lite(binding) -> None:
     rank, so this runs once from each Qwen3.5 plugin build, before any package checks
     ``CpLite._instance`` or CUDA graph variant is created.
     """
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
 
     requested = tuple(sorted(SLOTS & CP_LITE_SLOTS))
     megakernel_agree(
@@ -482,15 +482,13 @@ SGLANG_READS = {
         '"attn_tp_size"',
         '"moe_ep_size"',
     ),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "page_size",
         "tp_rank",
         "tp_size",
         "tp_device_group",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
-        "megakernel_agree",
-    ),
+    "srt/kernel_plugins/megakernel/binding.py": ("megakernel_agree",),
 }
 
 

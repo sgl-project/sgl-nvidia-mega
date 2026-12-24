@@ -71,16 +71,15 @@ SGLANG_READS = {
         # slot draft: SGLang's EAGLE draft graph runners run a draft's capture check
         "EAGLE_DRAFT_CAPTURE_CHECK",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/guards.py": (
+    "srt/kernel_plugins/megakernel/binding.py": (
+        "MegakernelBinding",
         "deadline_s",
         "deadline_s(watchdog_timeout)",
     ),
-    # the binding members the covered step reads (BINDING_MEMBERS)
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/views.py": (
         "ForwardView",
         "KvPoolView",
         "DsaView",
-        "MegakernelBinding",
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "backend", '"disabled"'),
     "srt/runtime_context.py": ("get_parallel", "tp_size"),
@@ -404,48 +403,48 @@ def toolchain_reasons() -> list[str]:
     return reasons
 
 
-# The SGLang megakernel binding members the covered steps read: the
-# DSA view and the MLA pool members come with SGLang's megakernel DSA binding view
-BINDING_MEMBERS = {
-    "MegakernelBinding": ("forward_view",),
-    "ForwardView": ("dsa",),
-    "KvPoolView": (
-        "get_key_buffer",
-        "get_index_k_with_scale_buffer",
-        "index_page_size",
-        "set_mla_kv_buffer",
-    ),
-    "DsaView": (
-        "kv_lora_rank",
-        "qk_nope_head_dim",
-        "qk_rope_head_dim",
-        "kv_cache_dim",
-        "physical_page_size",
-        "decode_impl",
-        "use_mha",
-        "kv_cache_dtype",
-        "use_fused_topk",
-        "topk_backend",
-        "dcp_size",
-        "index_kpool",
-        "hisparse",
-        "workspace_buffer",
-        "multi_ctas_kv_counter_buffer",
-        "indexer_metadata",
-    ),
-}
-
-
 def binding_reasons() -> list[str]:
     """The SGLang binding members the covered steps read, each one present."""
-    from sgl_nvidia_mega.common.host import host_module
+    from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
+    from sglang.srt.kernel_plugins.megakernel.views import (
+        DsaView,
+        ForwardView,
+        KvPoolView,
+    )
 
-    binding, views = host_module(), host_module("views")
+    binding_members = {
+        MegakernelBinding: ("forward_view",),
+        ForwardView: ("dsa",),
+        KvPoolView: (
+            "get_key_buffer",
+            "get_index_k_with_scale_buffer",
+            "index_page_size",
+            "set_mla_kv_buffer",
+        ),
+        DsaView: (
+            "kv_lora_rank",
+            "qk_nope_head_dim",
+            "qk_rope_head_dim",
+            "kv_cache_dim",
+            "physical_page_size",
+            "decode_impl",
+            "use_mha",
+            "kv_cache_dtype",
+            "use_fused_topk",
+            "topk_backend",
+            "dcp_size",
+            "index_kpool",
+            "hisparse",
+            "workspace_buffer",
+            "multi_ctas_kv_counter_buffer",
+            "indexer_metadata",
+        ),
+    }
     missing = [
-        f"{owner}.{member}"
-        for owner, members in BINDING_MEMBERS.items()
+        f"{owner.__name__}.{member}"
+        for owner, members in binding_members.items()
         for member in members
-        if not hasattr(getattr(binding, owner, getattr(views, owner, None)), member)
+        if not hasattr(owner, member)
     ]
     if missing:
         return [
@@ -476,9 +475,7 @@ def draft_capture_reasons() -> list[str]:
 
 def deadline_reasons(cfg) -> list[str]:
     """The hops' compiled wait bound must fit SGLang's wait deadline."""
-    from sgl_nvidia_mega.common.host import host_module
-
-    deadline_s = host_module().deadline_s
+    from sglang.srt.kernel_plugins.megakernel.binding import deadline_s
 
     deadline = deadline_s(cfg.watchdog_timeout)
     if deadline < HOP_WAIT_S:

@@ -28,7 +28,7 @@ import torch
 SGLANG_READS = {
     "kernels/ops/attention/utils.py": ("canonicalize_stride",),
     "srt/environ.py": ("envs", "SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR"),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "AttnStepMetadata",
         "KvPoolBuffers",
         "page_table",

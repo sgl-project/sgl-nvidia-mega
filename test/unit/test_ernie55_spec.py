@@ -200,11 +200,10 @@ class TestErnie55Spec(unittest.TestCase):
 
     def test_sglang_admits_the_speculative_algorithms_the_decode_serves(self):
         from sglang.srt.environ import envs
-
-        from sgl_nvidia_mega.common.host import host_module
-
-        binding = host_module()
+        from sglang.srt.kernel_plugins.megakernel import binding
         from sglang.srt.server_args import ServerArgs
+
+        from sgl_nvidia_mega.binding import BINDING
 
         hf = _valid_hf_config(architectures=[ARCHITECTURE], **SPEC.requires.hf_config)
         for algorithm in (None, "DSPARK", "EAGLE", "NEXTN"):
@@ -228,13 +227,7 @@ class TestErnie55Spec(unittest.TestCase):
                         decode=SimpleNamespace(backend="full")
                     ),
                 )
-                if hasattr(binding, "ForwardBinding"):
-                    from sgl_nvidia_mega.binding import BINDING
-
-                    admission = BINDING
-                else:
-                    admission = binding
-                _, reasons = admission.megakernel_disable_reasons(
+                _, reasons = BINDING.megakernel_disable_reasons(
                     cfg=cfg, hf_config=hf, isa="sm_103"
                 )
                 self.assertEqual(reasons, [])

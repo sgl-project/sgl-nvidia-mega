@@ -163,9 +163,8 @@ def test_runtime_build_hands_every_package_the_binding(monkeypatch):
         "sglang.srt.runtime_context.get_parallel",
         lambda: SimpleNamespace(tp_group=None),
     )
-    from sgl_nvidia_mega.common.host import host_module
 
-    MegakernelBinding = host_module().MegakernelBinding
+    from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 
     model = SimpleNamespace()
     binding = MegakernelBinding(model=model)  # SGLang's own, as install builds it
@@ -327,9 +326,8 @@ def _ctx(binding=None):
 def test_the_host_table_comes_from_the_binding(monkeypatch):
     """SGLang's own MegakernelBinding hands the layer's host table (a shared one here,
     which the prefetch refuses)."""
-    from sgl_nvidia_mega.common.host import host_module
 
-    MegakernelBinding = host_module().MegakernelBinding
+    from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 
     model = _model()
     engram = model.model.layers[1].engram

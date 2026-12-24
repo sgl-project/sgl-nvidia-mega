@@ -63,9 +63,7 @@ SGLANG_READS = {
         "plan",
         "forward",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
-        "forward_view",
-    ),
+    "srt/kernel_plugins/megakernel/binding.py": ("forward_view",),
     "srt/runtime_context.py": ("get_parallel", '"tp_rank"'),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/layers/layer_boundary/adapters/attention.py": ("maybe_input_scattered",),

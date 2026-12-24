@@ -9,12 +9,11 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     NumericsKind,
     Step,
 )
-
-from sgl_nvidia_mega.common.host import host_module
-
-HybridPoolView = host_module("views").HybridPoolView
-HybridStepView = host_module("views").HybridStepView
-PreparationView = host_module("views").PreparationView
+from sglang.srt.kernel_plugins.megakernel.views import (
+    HybridPoolView,
+    HybridStepView,
+    PreparationView,
+)
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
@@ -25,7 +24,7 @@ SGLANG_READS = {
         "NumericsKind",
         "Step",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/views.py": (
         "HybridPoolView",
         "HybridStepView",
         "PreparationView",

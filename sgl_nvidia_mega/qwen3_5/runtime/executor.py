@@ -75,7 +75,7 @@ SGLANG_READS = {
         "get_global_expert_distribution_recorder",
         "with_current_layer",
     ),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "tokens_per_request",
         "mamba",
     ),

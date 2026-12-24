@@ -13,35 +13,16 @@ from unittest.mock import Mock, call, patch
 
 import torch
 from sglang.kernels.plugin_kernels.megakernel.spec import BuildContext
-
-try:
-    from sglang.srt.kernel_plugins.megakernel.views import (
-        _VIEW_DTYPES,
-        HybridPoolView,
-        HybridStepView,
-        KdaPoolView,
-        KdaStateView,
-        KdaStepView,
-        MlaPoolView,
-        MlaStepView,
-    )
-except ModuleNotFoundError as error:
-    if error.name not in (
-        "sglang.srt.kernel_plugins",
-        "sglang.srt.kernel_plugins.megakernel",
-        "sglang.srt.kernel_plugins.megakernel.views",
-    ):
-        raise
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        _VIEW_DTYPES,
-        HybridPoolView,
-        HybridStepView,
-        KdaPoolView,
-        KdaStateView,
-        KdaStepView,
-        MlaPoolView,
-        MlaStepView,
-    )
+from sglang.srt.kernel_plugins.megakernel.views import (
+    _VIEW_DTYPES,
+    HybridPoolView,
+    HybridStepView,
+    KdaPoolView,
+    KdaStateView,
+    KdaStepView,
+    MlaPoolView,
+    MlaStepView,
+)
 
 # MlaPoolView carries its dtypes as codes into this table
 

@@ -61,9 +61,7 @@ class _CudaMeta:
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
-    from sgl_nvidia_mega.common.host import host_module
-
-    plugin_binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding as plugin_binding
 
     monkeypatch.setattr(registry, "_REGISTRY", {})
     monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)

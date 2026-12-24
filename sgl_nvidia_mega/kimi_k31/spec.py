@@ -37,7 +37,7 @@ SGLANG_READS = {
         "enable_linear_replayssm_spec",
     ),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/views.py": (
         "hybrid",
         "indexer",
         "caches",

@@ -14,14 +14,12 @@ import torch
 from provider_admission import admission
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel import binding as guards
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.minimax_m31 import HF_CONFIG, SPARSE_CONFIG, draft, kernels, spec
-
-guards = host_module()
 
 # the nvcc helper of the kernel directory this host runs (sm103/ on GB300 and on CPU)
 nvcc = kernels.module("nvcc")
@@ -71,7 +69,7 @@ def _refusal(
     )
     with (
         contextlib.ExitStack() as stack,
-        admission(guards, isa) as resolve,
+        admission(isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "toolchain_reasons", return_value=list(toolchain)),
     ):
@@ -94,7 +92,7 @@ needs_host = pytest.mark.skipif(
 
 
 def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
-    """Megakernel API v5/v6: SGLang's registry resolves the target's and the draft's
+    """Megakernel API v6: SGLang's registry resolves the target's and the draft's
     spec, and its binding reads the optional entries and graph variants of what they
     build as absent, which keeps SGLang's own draft loop and graph path. (Slot markov
     sets ``draft_sampler`` on the draft's built object at its build.)"""

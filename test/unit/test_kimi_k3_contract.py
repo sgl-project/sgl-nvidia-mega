@@ -17,18 +17,18 @@ from unittest.mock import Mock, patch
 
 import torch
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.kernel_plugins.megakernel.views import (
+    _VIEW_DTYPES,
+    HybridPoolView,
+    HybridStepView,
+    KdaPoolView,
+    KdaStateView,
+    KdaStepView,
+    MlaPoolView,
+    MlaStepView,
+    PreparationView,
+)
 
-from sgl_nvidia_mega.common.host import host_module
-
-_VIEW_DTYPES = host_module("views")._VIEW_DTYPES
-HybridPoolView = host_module("views").HybridPoolView
-HybridStepView = host_module("views").HybridStepView
-KdaPoolView = host_module("views").KdaPoolView
-KdaStateView = host_module("views").KdaStateView
-KdaStepView = host_module("views").KdaStepView
-MlaPoolView = host_module("views").MlaPoolView
-MlaStepView = host_module("views").MlaStepView
-PreparationView = host_module("views").PreparationView
 # MlaPoolView carries its dtypes as codes into this table
 DTYPE_CODE = {dtype: code for code, dtype in _VIEW_DTYPES.items()}
 BuildContext = registry.BuildContext
@@ -177,9 +177,7 @@ class TestKimiK3Contract(unittest.TestCase):
         self.assertIs(importlib.import_module(prefetch.__name__), prefetch)
 
     def test_api2_optional_entries_keep_stock_draft_and_graph_paths(self):
-        from sgl_nvidia_mega.common.host import host_module
-
-        binding = host_module()
+        from sglang.srt.kernel_plugins.megakernel import binding
 
         from sgl_nvidia_mega.kimi_k3.spec import _Built
 
@@ -274,11 +272,11 @@ class TestKimiK3Contract(unittest.TestCase):
                 )
 
     def test_native_admission_enforces_declared_graph_backends(self):
-        from sgl_nvidia_mega.common.host import host_module
 
-        binding = host_module()
+        from sglang.srt.kernel_plugins.megakernel import binding
         from sglang.srt.server_args import ServerArgs
 
+        from sgl_nvidia_mega.binding import BINDING
         from sgl_nvidia_mega.kimi_k3.spec import SPEC
 
         cfg = ServerArgs(
@@ -305,13 +303,7 @@ class TestKimiK3Contract(unittest.TestCase):
                     cfg.cuda_graph_config = SimpleNamespace(
                         decode=SimpleNamespace(backend=backend)
                     )
-                    if hasattr(binding, "ForwardBinding"):
-                        from sgl_nvidia_mega.binding import BINDING
-
-                        admission = BINDING
-                    else:
-                        admission = binding
-                    _, reasons = admission.megakernel_disable_reasons(
+                    _, reasons = BINDING.megakernel_disable_reasons(
                         cfg=cfg, hf_config=hf_config, isa="sm_103"
                     )
                     self.assertEqual(

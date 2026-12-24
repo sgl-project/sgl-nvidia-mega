@@ -11,12 +11,11 @@ from unittest.mock import patch
 
 import pytest
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel import binding as sglang_runtime
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.common.host import host_module
+from sgl_nvidia_mega.binding import BINDING
 from sgl_nvidia_mega.glm5_3 import TP_SIZE, draft, spec
-
-sglang_runtime = host_module()
 
 # The top-level fields of config.json in nvidia/GLM-5.2-NVFP4 at revision
 # 53e0691e21895a3863a606dfd12910c69eba94ab (its git blob
@@ -136,13 +135,7 @@ def _reasons(megakernel_spec, config: dict) -> list[str]:
         )
         for name, value in megakernel_spec.requires.env.items():
             stack.enter_context(getattr(envs, name).override(value))
-        if hasattr(sglang_runtime, "ForwardBinding"):
-            from sgl_nvidia_mega.binding import BINDING
-
-            return BINDING.requirement_reasons(
-                spec=megakernel_spec, hf_config=SimpleNamespace(**config)
-            )
-        return sglang_runtime._requirement_reasons(
+        return BINDING.requirement_reasons(
             spec=megakernel_spec, hf_config=SimpleNamespace(**config)
         )
 

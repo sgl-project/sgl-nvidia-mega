@@ -137,7 +137,7 @@ SGLANG_READS = {
         "tokens_per_request",
         "deadline_s",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py": (
         "megakernel_agree",
         "megakernel_agree(what)",
     ),
@@ -468,7 +468,8 @@ def build(model, ctx):
 
         return composed.build(model, ctx, profile)
 
-    from sgl_nvidia_mega.common.host import megakernel_agree
+    from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+
     from sgl_nvidia_mega.glm5_3 import plan
     from sgl_nvidia_mega.glm5_3.runtime.compile import compile_stats
     from sgl_nvidia_mega.glm5_3.runtime.executor import GlmMegakernelVerify

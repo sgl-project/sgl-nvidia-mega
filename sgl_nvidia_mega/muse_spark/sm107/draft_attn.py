@@ -46,7 +46,7 @@ SGLANG_READS = {
 # The FA4 call this component serves for its shape class (``_eligible`` checks its keywords)
 SGLANG_MIRRORS = {
     "kernels/ops/attention/flash_attention.py:flash_attn_with_kvcache": "1172f10e2c266f68",
-    "kernels/ops/attention/flash_attention_v4.py:flash_attn_with_kvcache": "73ab230f312cf778",
+    "kernels/ops/attention/flash_attention_v4.py:flash_attn_with_kvcache": "3be4db1f864835bd",
 }
 
 

@@ -74,9 +74,7 @@ def registered(monkeypatch):
 
 @pytest.mark.parametrize("q", (1, 6))
 def test_registered_options_are_independent_default_off(monkeypatch, registered, q):
-    from sgl_nvidia_mega.common.host import host_module
-
-    binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding
 
     _, _, build = registered
     monkeypatch.setattr(
@@ -125,9 +123,7 @@ def test_invalid_options_fail_before_preparation(monkeypatch, registered, name):
 def test_capture_widths_agree_before_preparing(
     monkeypatch, registered, q, captures, expected
 ):
-    from sgl_nvidia_mega.common.host import host_module
-
-    binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding
 
     _, _, build = registered
     events = []

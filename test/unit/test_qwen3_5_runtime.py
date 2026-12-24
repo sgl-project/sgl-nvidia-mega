@@ -21,9 +21,7 @@ from sgl_nvidia_mega.qwen3_5.runtime.state import StepState
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
-    from sgl_nvidia_mega.common.host import host_module
-
-    plugin_binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding as plugin_binding
 
     monkeypatch.setattr(registry, "_REGISTRY", {})
     monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)
@@ -83,9 +81,7 @@ def test_an_explicit_empty_policy_keeps_every_slot_off(monkeypatch):
 
 
 def test_cp_slots_build_the_plugin_state_before_validation(monkeypatch):
-    from sgl_nvidia_mega.common.host import host_module
-
-    plugin_binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding as plugin_binding
 
     from sgl_nvidia_mega.qwen3_5.sm103.attention.q35_cp_lite import CpLite
 
@@ -119,9 +115,8 @@ def test_cp_slots_refuse_an_incompatible_page_and_skip_an_unbuilt_topology(
     monkeypatch, caplog
 ):
     monkeypatch.setenv(runtime.SLOTS_ENV, "skv2_cp")
-    from sgl_nvidia_mega.common.host import host_module
 
-    plugin_binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding as plugin_binding
 
     from sgl_nvidia_mega.qwen3_5.sm103.attention.q35_cp_lite import CpLite
 
@@ -1895,9 +1890,7 @@ def test_prefill_unsupported_view_returns_the_original_before_state_writes():
 
 
 def test_prefill_keeps_stock_speculative_hooks_under_the_runtime_switch(monkeypatch):
-    from sgl_nvidia_mega.common.host import host_module
-
-    plugin_binding = host_module()
+    from sglang.srt.kernel_plugins.megakernel import binding as plugin_binding
 
     from sgl_nvidia_mega.qwen3_5.runtime.prefill import Qwen35Prefill
 
@@ -1907,11 +1900,12 @@ def test_prefill_keeps_stock_speculative_hooks_under_the_runtime_switch(monkeypa
     built = Qwen35Prefill(model, SimpleNamespace(tokens_per_request=7), True)
     # A PD prefill worker with MTP binds its target's hooks at scheduler init.
     monkeypatch.setenv("SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION", "1")
-    monkeypatch.setattr(plugin_binding, "built_megakernel", lambda lm: built)
+    monkeypatch.setattr(
+        plugin_binding, "_installed", lambda lm: SimpleNamespace(built=built)
+    )
     defaults = object()
-    options = {"enabled": True} if hasattr(plugin_binding, "ForwardBinding") else {}
     assert (
-        plugin_binding.bind_speculative_runtime_hooks(model, defaults, **options)
+        plugin_binding.bind_speculative_runtime_hooks(model, defaults, enabled=True)
         is defaults
     )
 

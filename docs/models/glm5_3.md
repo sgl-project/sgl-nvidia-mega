@@ -16,7 +16,7 @@ scores 0.975 with the megakernel and 0.960 without it.
 
 ## Requirements
 
-- An SGLang with GLM-5.3's DSA binding view (`ForwardView.dsa` in `sglang/srt/kernel_plugins/nvidia/binding.py`); without it the spec refuses at startup. With it the flag also turns on the embedding replication slot `draft` needs (`SGLANG_ENABLE_EMBED_REPLICATION`, see below)
+- An SGLang with GLM-5.3's DSA binding view (`ForwardView.dsa` in `sglang/srt/kernel_plugins/megakernel/views.py`); without it the spec refuses at startup. With it the flag also turns on the embedding replication slot `draft` needs (`SGLANG_ENABLE_EMBED_REPLICATION`, see below)
 - 8 x B300, or 8 GPUs over two trays of one NVLink domain (GB300 NVL72, Rubin VR NVL72), or 4 x GB300 or 4 x Rubin (TP4, one tray or node)
 
 ## Launch

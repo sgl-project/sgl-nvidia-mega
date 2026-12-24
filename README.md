@@ -22,10 +22,9 @@ SGLang selects the binding through the active platform. On CUDA,
 SM residency checks, memory reporting and capture state. SGLang owns the
 model views, host adapters, TP coordination and forward dispatch.
 
-API v6 uses this shared binding. This release also supports API v5 on SGLang main
-before [sglang#53207](https://github.com/sgl-project/sglang/pull/53207).
-The older host provides its own binding. Upgrade this package before
-switching SGLang to the shared binding.
+This package requires SGLang megakernel API v6, introduced in
+[sglang#53207](https://github.com/sgl-project/sglang/pull/53207).
+For API v5, pin [a compatible revision](https://github.com/sgl-project/sgl-nvidia-mega/commit/f6147569b0d86d9836130bece83beec113d7e440).
 
 ## Supported models
 
@@ -50,7 +49,7 @@ default, behind its own switches); see [docs/spec_step.md](docs/spec_step.md).
 ## Installation
 
 Use SGLang's CUDA 13 image, which provides SGLang, FlashInfer, CuTe DSL and the
-CUDA Python bindings. This package supports the API v5 and v6 registries in
+CUDA Python bindings. Check that `MEGAKERNEL_API_VERSION` is `6` in
 `sglang.kernels.plugin_kernels.megakernel.spec`. The NVIDIA-specific spec
 and requirements live in [common/spec.py](sgl_nvidia_mega/common/spec.py).
 Some models need additional SGLang bindings listed on their pages.

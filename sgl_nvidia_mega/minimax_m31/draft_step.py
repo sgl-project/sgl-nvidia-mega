@@ -50,7 +50,7 @@ SGLANG_READS = {
         # the entry SGLang's folded DSpark proposal asks a built draft spec for
         "draft_sampler",
     ),
-    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/views.py": (
         "metadata",
         "kv_pool",
         "pool",

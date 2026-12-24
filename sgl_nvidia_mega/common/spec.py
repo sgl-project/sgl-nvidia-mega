@@ -3,37 +3,26 @@
 
 from typing import Any, Callable, Optional
 
+import msgspec
 from sglang.kernels.plugin_kernels.megakernel.spec import (
-    MEGAKERNEL_API_VERSION,
     BuiltMegakernel,
     MegakernelSpec,
     Requirements,
 )
 
+from .launch import LaunchChecks
+
 SGLANG_READS = {
     "kernels/plugin_kernels/megakernel/spec.py": (
-        "MEGAKERNEL_API_VERSION",
         "BuiltMegakernel",
         "MegakernelSpec",
         "Requirements",
+        "server_args",
+        "config_disable_reasons",
     ),
 }
 
-
-# Keep v5 during the transition to the provider-owned binding in SGLang v6.
-SUPPORTED_API_VERSIONS = (5, 6)
-
-
-def _supported_api_version(version: int) -> int:
-    if version not in SUPPORTED_API_VERSIONS:
-        raise RuntimeError(
-            f"sgl-nvidia-mega supports megakernel API versions {SUPPORTED_API_VERSIONS}, "
-            f"but SGLang provides version {version}"
-        )
-    return version
-
-
-API_VERSION = _supported_api_version(MEGAKERNEL_API_VERSION)
+API_VERSION = 6
 
 
 class NvidiaRequirements(Requirements, frozen=True):
@@ -53,3 +42,11 @@ class NvidiaMegakernelSpec(MegakernelSpec, frozen=True):
     binding: str = ""
     # The build offers SupportsPrefillBody.
     prefill_graph: bool = False
+
+    def __post_init__(self):
+        # msgspec.structs.replace can pass through a previously wrapped check.
+        check = self.config_disable_reasons
+        if isinstance(check, LaunchChecks):
+            check = check.model_check
+        checks = LaunchChecks(self.name, self.requires.server_args, check)
+        msgspec.structs.force_setattr(self, "config_disable_reasons", checks)

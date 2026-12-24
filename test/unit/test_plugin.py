@@ -10,19 +10,7 @@ from sgl_nvidia_mega import plugin
 from sgl_nvidia_mega.common.spec import (
     NvidiaMegakernelSpec,
     NvidiaRequirements,
-    _supported_api_version,
 )
-
-
-@pytest.mark.parametrize("version", [5, 6])
-def test_supported_api_versions(version):
-    assert _supported_api_version(version) == version
-
-
-@pytest.mark.parametrize("version", [4, 7])
-def test_unsupported_api_versions(version):
-    with pytest.raises(RuntimeError, match=f"SGLang provides version {version}"):
-        _supported_api_version(version)
 
 
 @pytest.fixture
@@ -49,7 +37,19 @@ def test_register_registers_every_spec_and_no_hook(hooks, monkeypatch):
         assert isinstance(spec.requires, registry.Requirements), architecture
         assert isinstance(spec, NvidiaMegakernelSpec), (architecture, why)
         assert isinstance(spec.requires, NvidiaRequirements), architecture
-        assert spec.api_version == registry.MEGAKERNEL_API_VERSION, architecture
+        assert spec.api_version == registry.MEGAKERNEL_API_VERSION == 6, architecture
+
+
+@pytest.mark.parametrize("version", [5, 7])
+def test_incompatible_host_rejected_before_registration(hooks, monkeypatch, version):
+    monkeypatch.setattr(registry, "MEGAKERNEL_API_VERSION", version)
+    with pytest.raises(
+        RuntimeError,
+        match=f"requires megakernel API version 6, but SGLang provides version {version}",
+    ):
+        plugin.register()
+    assert registry.registered_architectures() == []
+    assert hooks == []
 
 
 @pytest.mark.parametrize(
@@ -83,19 +83,19 @@ def test_muse_spark_tp8_admits_two_nodes(hooks, monkeypatch):
     from types import SimpleNamespace
 
     from provider_admission import admission
+    from sglang.srt.kernel_plugins.megakernel import binding
     from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
     from sglang.srt.server_args import ServerArgs
 
-    from sgl_nvidia_mega.common.host import host_module
     from sgl_nvidia_mega.muse_spark import ARCHITECTURE, HF_CONFIG
 
     monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
     monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     plugin.register()
-    host = host_module()
+
     hf_config = SimpleNamespace(architectures=[ARCHITECTURE], **HF_CONFIG)
     model = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
-    monkeypatch.setattr(host, "model_config_of", lambda args: model)
+    monkeypatch.setattr(binding, "model_config_of", lambda args: model)
     args = ServerArgs(
         model_path="dummy",
         enable_megakernel=True,
@@ -110,7 +110,7 @@ def test_muse_spark_tp8_admits_two_nodes(hooks, monkeypatch):
         page_size=128,
         cuda_graph_config=default_cuda_graph_config(),
     )
-    with admission(host, "sm_103") as resolve:
+    with admission("sm_103") as resolve:
         resolve(args)
 
 
@@ -134,13 +134,10 @@ def test_platform_loads_device_policy_after_opt_in(hooks, monkeypatch):
     from types import SimpleNamespace
 
     import torch
-    from sglang.srt.platforms.cuda import CudaSRTPlatform
-
-    if registry.MEGAKERNEL_API_VERSION == 5:
-        pytest.skip("the shared provider binding requires sglang#53207")
     from sglang.srt import platforms
     from sglang.srt.kernel_plugins.megakernel.lifecycle import ProviderBinding
     from sglang.srt.kernel_plugins.nvidia import settings
+    from sglang.srt.platforms.cuda import CudaSRTPlatform
 
     from sgl_nvidia_mega.muse_spark import ARCHITECTURE
     from sgl_nvidia_mega.muse_spark.spec import VERIFY_SPEC

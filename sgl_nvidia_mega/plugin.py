@@ -60,6 +60,7 @@ SGLANG_READS = {
     # the entry point name pyproject.toml declares (test/unit/test_plugin.py)
     "srt/kernel_plugins/nvidia/settings.py": ('"nvidia_megakernel"',),
     "kernels/plugin_kernels/megakernel/spec.py": (
+        "MEGAKERNEL_API_VERSION",
         "register",
         "register(architecture)",
         "register(path)",
@@ -71,6 +72,15 @@ SGLANG_READS = {
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
     import sglang.kernels.plugin_kernels.megakernel.spec as registry
+
+    from sgl_nvidia_mega.common.spec import API_VERSION
+
+    # Resolution hooks are installed before the registry checks individual specs.
+    if registry.MEGAKERNEL_API_VERSION != API_VERSION:
+        raise RuntimeError(
+            f"sgl-nvidia-mega requires megakernel API version {API_VERSION}, "
+            f"but SGLang provides version {registry.MEGAKERNEL_API_VERSION}"
+        )
 
     from sgl_nvidia_mega.muse_spark import ARCHITECTURE as muse_arch
     from sgl_nvidia_mega.muse_spark.components import bed
