@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The composition check of MiniMax-M3.1-Flash with --enable-nvidia-megakernel on
+"""The composition check of MiniMax-M3.1-Flash with --enable-megakernel on
 GB300, TP4, DSpark: each covered step against SGLang's forward on the same step.
 
 With SGLANG_NVIDIA_MEGAKERNEL_PARITY=1 (test only) and eager decode steps, the server

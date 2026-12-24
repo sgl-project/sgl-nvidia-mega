@@ -40,12 +40,12 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "view",
         "widths",
         "deadline_s",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
         "metadata",
         "kv_pool",
         "pool",

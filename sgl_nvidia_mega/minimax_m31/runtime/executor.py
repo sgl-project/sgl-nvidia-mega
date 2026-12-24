@@ -42,8 +42,8 @@ from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.minimax_m31 import ROWS, attention, boundary, logits, moe
 from sgl_nvidia_mega.minimax_m31.runtime import parity
 from sgl_nvidia_mega.minimax_m31.runtime.state import StepState
@@ -52,7 +52,7 @@ from sgl_nvidia_mega.minimax_m31.spec import serves_this_step
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # the BuiltMegakernel members SGLang reads and the Step it hands forward
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",

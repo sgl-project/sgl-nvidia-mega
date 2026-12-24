@@ -5,7 +5,7 @@
 TensorRT-LLM wrote the kernel for Rubin (sm_107a); this copy builds it for GB300 (sm_103a, ``ARCHS``): one CTA per SM
 of its 152, every launch planned for Rubin's 212 CTAs and folded onto them (sm103/README.md).
 
-Opt-in with ``MUSE_VR_VERIFY_MK=1`` (default off). The kernel and its host code are TensorRT-LLM's
+Opt-in with ``--enable-megakernel`` and ``MUSE_VR_VERIFY_MK=1`` (default off). The kernel and its host code are TensorRT-LLM's
 (``sm103/trtllm_ab93b78``, sm103/README.md); this package runs them on SGLang's model, KV cache and TP group:
 
 * ``facades``: TensorRT-LLM-shaped views of SGLang's decoder layers, and the replicated expert stacks;
@@ -14,21 +14,20 @@ Opt-in with ``MUSE_VR_VERIFY_MK=1`` (default off). The kernel and its host code 
 * ``kv``: SGLang's paged FP8 KV buffers and page tables as the kernel's TMA maps and parameters;
 * ``runtime``: ``SgMegakernel``, TensorRT-LLM's ``ServedMegakernel`` with SGLang's buffers and per-forward decision.
 
-``register`` adds an AROUND hook on SGLang's ``install_megakernel``, which the model runner calls after loading the
-model and its post-load transforms and before sizing the KV cache, so the weight packs come out of the KV budget. On the
-target model the hook:
+SGLang selects ``muse_spark.spec.VERIFY_SPEC``, checks the loaded model on every rank and builds the kernel before
+sizing the KV cache so the weight packs come out of the KV budget. The provider:
 
 1. checks the server (``refusals``: device, parallelism, KV cache, draft width, conflicting components, the model) and
    builds the layer facades, then agrees with every rank: any refusal or error fails the boot on every rank (an opted-in
    server never runs these layers stock);
 2. builds the kernels, the workspaces and the weight packs (``runtime.SgMegakernel.prepare``, collective);
-3. wraps the decoder layers' instances (an instance ``forward``, outside every class-level hook): layer 0 decides
+3. after build agreement, wraps the decoder layers' instances (an instance ``forward``, outside every class-level hook): layer 0 decides
    whether the forward runs the kernel (``begin_sg``) and then runs as before; layers 1-60 launch their kernel on such a
    forward and run as before on any other (prefill, other batch shapes). The kernel also writes the DFlash taps of
    layers 1-60 (TensorRT-LLM's capture, ``_wrap_taps``), so the layer loop makes no copy
    kernel between two launches; when every capture is such a tap, the forward hands over the taps' buffer itself, which
    is their concatenation, so no copy runs before the LM head either;
-4. adds a capture tail hook that fails the boot when the one-request verify graph is captured without the kernel.
+4. checks completion on each planned forward so the one-request verify graph cannot silently capture stock layers.
 
 The kernel computes layers 1-60 in place of SGLang's code for them, and reads SGLang's FP8 KV pool through the trtllm_mha
 backend's verify-graph metadata: ``SGLANG_MIRRORS`` lists that SGLang code with its digest, so a change to it fails
@@ -42,18 +41,15 @@ from types import SimpleNamespace
 from typing import Callable, List
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from ...components import bed
+from ...spec import VERIFY_TOKENS as DRAFT_TOKENS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/plugins/hook_registry.py": ("HookRegistry", "HookType", "register", "AROUND"),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
-        "install_megakernel",
-        "install_megakernel(model)",
-        "install_megakernel(capture_tail_hooks)",
-        "install_megakernel(is_draft)",
-    ),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
+    "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/runtime_context.py": ("get_parallel", "get_server_args"),
     "srt/environ.py": ("envs", "SGLANG_USE_HND_KVCACHE"),
     "srt/arg_groups/fields/*.py|srt/server_args.py": (
@@ -125,10 +121,7 @@ SGLANG_MIRRORS = {
 logger = logging.getLogger(__name__)
 
 NAME = "verify_mk"  # env MUSE_VR_VERIFY_MK
-# SGLang's install_megakernel at its original location; sgl_compat resolves where the installed SGLang has it
-TARGET = "sglang.srt.megakernels.runtime.install_megakernel"
 LAYERS = 62
-DRAFT_TOKENS = 8
 #: Compute capability -> (build target, SMs), GB300 only: the kernel launches one CTA per SM, and the build is laid out
 #: for that SM count (the vendored ``library.ARCH_CTAS``).
 ARCHS = {(10, 3): ("sm_103a", 152)}
@@ -137,32 +130,6 @@ ARCHS = {(10, 3): ("sm_103a", 152)}
 #: layers write (mid_rs keeps the residual stream split by rows between layers), and moe_ld, whose expert placements the
 #: kernel's expert stacks rebind; the kernel refuses a server that opts in to one of them.
 CONFLICTS = ("full_attn_wide", "mid_rs", "moe_ld", "moe_tail")
-
-
-def enabled() -> bool:
-    return bed.enabled(NAME)
-
-
-def register() -> bool:
-    if not enabled():
-        return False
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-
-    from ...components import sgl_compat
-
-    target = sgl_compat.target(TARGET)
-    HookRegistry.register(target, _around_install, HookType.AROUND)
-    bed.report(NAME, True, target=target)
-    return True
-
-
-def _around_install(original: Callable, *args, **kwargs):
-    out = original(
-        *args, **kwargs
-    )  # SGLang's own megakernel API (off unless --enable-nvidia-megakernel)
-    if not kwargs.get("is_draft", True):
-        install(kwargs["model"], kwargs["capture_tail_hooks"])
-    return out
 
 
 def refusals(lm) -> List[str]:
@@ -236,14 +203,14 @@ def refusals(lm) -> List[str]:
     return reasons
 
 
-def _text_model(model: torch.nn.Module):
+def text_model(model: torch.nn.Module):
     for module in model.modules():
         if type(module).__name__ == "MuseSpark1xModel":
             return module
     return None
 
 
-def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
+def build(model: torch.nn.Module) -> BuiltVerify:
     """Build the kernel for ``model``'s text decoder on every TP rank and route its verify forward through it, or
     raise on every rank. Collective over the TP group."""
     from sglang.srt.distributed.parallel_state import get_tp_group
@@ -252,9 +219,7 @@ def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
     from . import comm as sg_comm
     from . import facades, runtime
 
-    lm = _text_model(model)
-    if getattr(lm, "_verify_mk", None) is not None:
-        return
+    lm = text_model(model)
     group = get_tp_group()
     comm = sg_comm.TpComm(group.cpu_group)
     rank = comm.Get_rank()
@@ -262,7 +227,7 @@ def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
 
     # Each phase ends in an agreement, so a rank that fails alone raises with all the others, and the collective phases
     # (the expert stacks, the build) start only when every rank is ready for them.
-    layers = _phase(comm, rank, "checks", lambda: _checked_facades(lm, facades))
+    layers = _phase(comm, rank, "checks", lambda: facades.text_layers(lm))
     free_before = torch.cuda.mem_get_info()[0]
     stacks = _phase(
         comm,
@@ -290,21 +255,16 @@ def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
         "build",
         lambda: _raise_on([] if mk.kernels is not None else ["not built"]),
     )
-    taps = _wrap_taps(lm, mk)
-    _wrap_layers(lm, mk, taps)
-    capture_tail_hooks.append(_capture_check(mk))
-    lm.__dict__["_verify_mk"] = (
-        mk  # not an nn.Module attribute: nothing joins the state dict
-    )
+    built = BuiltVerify(lm, mk)
     bed.report(
-        NAME + ":install",
+        NAME,
         True,
         layers=f"{mk.indices[0]}-{mk.indices[-1]}",
         mode=mode,
         taps=sorted(mk.taps),
     )
     logger.info(
-        "[verify_mk] rank %d: installed on layers %d-%d (%s, kernel taps %s): %.2f GiB device memory, "
+        "[verify_mk] rank %d: built for layers %d-%d (%s, kernel taps %s): %.2f GiB device memory, "
         "expert replicas %.2f GiB (%.2f expected)",
         rank,
         mk.indices[0],
@@ -315,16 +275,12 @@ def install(model: torch.nn.Module, capture_tail_hooks: list) -> None:
         stacks["grown_gib"],
         stacks["expected_gib"],
     )
+    return built
 
 
 def _raise_on(reasons: List[str]) -> None:
     if reasons:
         raise ValueError("; ".join(reasons))
-
-
-def _checked_facades(lm, facades):
-    _raise_on(refusals(lm))
-    return facades.text_layers(lm)
 
 
 def _phase(comm, rank: int, what: str, fn: Callable):
@@ -341,16 +297,16 @@ def _phase(comm, rank: int, what: str, fn: Callable):
     return out
 
 
-def _wrap_layers(lm, mk, taps=None) -> None:
+def _wrap_layers(lm, mk, taps) -> None:
     """Instance ``forward`` of layers 0..60 (``MuseSpark1xDecoderLayer.forward``'s arguments and result); ``taps``: the
     state of ``_wrap_taps``, which layer 0 tells whether this forward runs the kernel."""
     first = lm.layers[0]
     original0 = first.forward
 
     def layer0_forward(positions, stream, attn_input, forward_batch):
-        ran = mk.begin_sg(forward_batch, positions, stream, attn_input)
-        if taps is not None:
-            taps.on = bool(ran)
+        taps.on = taps.active and mk.begin_sg(
+            forward_batch, positions, stream, attn_input
+        )
         return original0(positions, stream, attn_input, forward_batch)
 
     first.forward = layer0_forward
@@ -397,11 +353,12 @@ def _wrap_taps(lm, mk) -> SimpleNamespace:
     byte. The forward then returns ``tap_buf`` itself as the packed capture, which SGLang passes on unchanged. Its
     lifetime is the concatenation's: the DFlash worker consumes the verify's capture within the step, and only the next
     verify forward on the kernel rewrites ``tap_buf``."""
-    state = SimpleNamespace(on=False, mk=mk, packed=0)
-    mk.enable_taps()
+    state = SimpleNamespace(active=False, on=False, mk=mk, packed=0)
     original = lm.forward
 
     def forward(*args, **kwargs):
+        if not state.active:
+            return original(*args, **kwargs)
         if not isinstance(
             lm.layers_to_capture, _Taps
         ):  # set_dflash_layers_to_capture assigns a plain list
@@ -433,20 +390,54 @@ def _wrap_taps(lm, mk) -> SimpleNamespace:
     return state
 
 
-def _capture_check(mk) -> Callable:
-    """A capture tail hook (``capture_hook(runner, out, forward_batch, num_tokens)``, after every warm-up and capture
-    forward): the one-request verify graph must run the kernel. Every rank decides alike, so every rank raises."""
+class BuiltVerify:
+    """Only the one-request verify graph (including its warm-ups) owns these layers."""
 
-    def check(runner, out, forward_batch, num_tokens) -> None:
-        mode = forward_batch.forward_mode
+    widths = (DRAFT_TOKENS,)
+    draft_sampler = draft_loop = draft_extend = begin_draft_round = None
+    graph_variants = speculative_runtime_hooks = None
+
+    def __init__(self, lm, mk):
+        self.lm, self.mk = lm, mk
+        self.taps = None
+        mk.enable_taps()  # Account for the tap buffer before KV sizing.
+
+    def prepare(self):
+        # SGLang may prepare again before recapture. Wrap each instance once.
+        if self.taps is None:
+            self.taps = _wrap_taps(self.lm, self.mk)
+            _wrap_layers(self.lm, self.mk, self.taps)
+
+    def summary(self) -> str:
+        return "DFlash target verify, layers 1-60"
+
+    def plan(self, input_ids, forward_batch, *args, **kwargs):
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
         if (
-            mode.is_target_verify()
+            forward_batch.forward_mode.is_target_verify()
             and forward_batch.batch_size == 1
-            and num_tokens == DRAFT_TOKENS
+            and input_ids is not None
+            and input_ids.shape == (DRAFT_TOKENS,)
+            and get_is_capture_mode()
         ):
-            if mk.last_refusal:
-                raise RuntimeError(
-                    f"[verify_mk] the one-request verify graph would run layers 1-60 stock: {mk.last_refusal}"
-                )
+            return Step(mode="target_verify", rows=DRAFT_TOKENS)
+        return None
 
-    return check
+    def forward(
+        self, step, original, input_ids, positions, forward_batch, *args, **kwargs
+    ):
+        if self.taps is None:
+            raise RuntimeError("[verify_mk] forward called before preparation")
+        before = self.mk.forwards
+        self.taps.active = True
+        try:
+            out = original(input_ids, positions, forward_batch, *args, **kwargs)
+        finally:
+            self.taps.active = False
+            self.taps.on = False
+            self.mk.current = None
+        if self.mk.forwards != before + 1:
+            reason = self.mk.last_refusal or "the kernel did not finish layers 1-60"
+            raise RuntimeError(f"[verify_mk] one-request verify graph failed: {reason}")
+        return out

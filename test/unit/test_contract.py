@@ -4,7 +4,7 @@
 calling, pinned on CPU against the installed SGLang.
 
 The megakernel lives outside SGLang, so it reads SGLang by name (its specs plug into
-``sglang.kernels.plugin_kernels.nvidia``). Every module that imports from
+``sglang.kernels.plugin_kernels.megakernel.spec``). Every module that imports from
 ``sglang`` lists what it reads in ``SGLANG_READS``. A refactor that renames one
 fails here, naming the file to repair, instead of failing at a GPU server's startup.
 A module whose stock step mirrors an SGLang function lists it in ``SGLANG_MIRRORS``
@@ -25,8 +25,8 @@ file may be absent, but all declared names must match when it is installed.
 The feature's tests must cover rejection when its extension is unavailable.
 The checks are static (AST and tokens): no package module is
 imported. Run them against every supported SGLang and nightly against main. The
-GLM-5.3 package reads SGLang's megakernel DSA binding view, and its draft spec
-SGLang's draft capture check marker, and the Kimi K3.1 DFlash runtime SGLang's DFlash
+GLM-5.3 package reads SGLang's megakernel DSA binding view, and the Kimi K3.1
+DFlash runtime reads SGLang's DFlash
 binding; against an SGLang without them, those reads and pins are skipped, naming each.
 The MiniMax-M3.1 package needs SGLang support newer than the oldest supported SGLang;
 against an SGLang without it its reads and pins are skipped, naming each file.
@@ -59,12 +59,12 @@ def _files(pattern: str) -> list:
     """The files a ``SGLANG_READS`` key names: its first alternative that exists.
     A key like ``"new.py|old.py"`` tries the first path; if no file matches, tries
     the next, so files that moved between SGLang versions are named newest first.
-    Resolve NVIDIA spec declarations on both shared and legacy SGLang layouts.
     """
     for alternative in pattern.split("|"):
-        files = sorted(ROOT.glob(alternative))
-        if alternative == "kernels/plugin_kernels/nvidia/spec.py":
-            files.extend(ROOT.glob("kernels/plugin_kernels/megakernel/spec.py"))
+        # A single host module can be split across several files. Require
+        # every part before using a layout, preserving the declared order.
+        groups = [sorted(ROOT.glob(part)) for part in alternative.split("+")]
+        files = [path for group in groups for path in group] if all(groups) else []
         if files:
             return files
     return []
@@ -183,9 +183,6 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if files == _files(BINDING) and not _has_dsa_view():
             skipped = [n for n in names if n.split("(", 1)[0] in DSA_VIEW_NAMES]
             reason = NO_DSA_VIEW
-        if files == _files(DRAFT_CHECK) and not _has_draft_check():
-            skipped = [n for n in names if n in DRAFT_CHECK_NAMES]
-            reason = NO_DRAFT_CHECK
         if files == _files(CORRECTOR) and not _files(CORRECTOR_FILE):
             skipped = [n for n in names if n in CORRECTOR_NAMES]
             reason = NO_CORRECTOR
@@ -215,7 +212,7 @@ def test_sglang_provides_what_the_plugin_reads(path):
 
 # What SGLang's binding file tolerates the megakernel still calling, writing and
 # reading; any change there must be reviewed here
-BINDING = "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py"
+BINDING = "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py"
 PINNED_TOLERATED = {
     "TOLERATED_CALLABLES": (
         "ForwardView.attention",
@@ -278,12 +275,6 @@ DSA_VIEW_NAMES = frozenset(
     }
 )
 NO_DSA_VIEW = "this SGLang has no megakernel DSA binding view (ForwardView.dsa)"
-# The EAGLE draft runners' capture check marker in spec.py
-DRAFT_CHECK, DRAFT_CHECK_NAMES = (
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py",
-    ("EAGLE_DRAFT_CAPTURE_CHECK",),
-)
-NO_DRAFT_CHECK = "this SGLang's EAGLE draft graph runners run no draft capture check"
 # What the DFlash worker offers only with the Domino corrector draft
 # (sgl-project/sglang#52165); read by the K3.1 DFlash runtime only for that draft.
 CORRECTOR, CORRECTOR_NAMES = (
@@ -325,10 +316,6 @@ def _has_m31_host() -> bool:
 ERNIE55_PACKAGE = "sgl_nvidia_mega/ernie55/"
 ERNIE55_HOST = "srt/kernel_plugins/nvidia/ernie55_low_latency_binding.py"
 NO_ERNIE55_HOST = "this SGLang has no ERNIE 5.5 low-latency binding"
-
-
-def _has_draft_check() -> bool:
-    return any(DRAFT_CHECK_NAMES[0] in _provided(path) for path in _files(DRAFT_CHECK))
 
 
 def _has_dsa_view() -> bool:

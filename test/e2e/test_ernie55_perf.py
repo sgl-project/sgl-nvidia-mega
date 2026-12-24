@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Baidu ERNIE Team and The SGLang Team. All rights reserved.
-"""Paired decode speed of ERNIE 5.5 Flash with --enable-nvidia-megakernel vs native SGLang."""
+"""Paired decode speed of ERNIE 5.5 Flash with --enable-megakernel vs native SGLang."""
 
 import json
 import os

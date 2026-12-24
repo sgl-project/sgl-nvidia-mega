@@ -199,6 +199,50 @@ class TestErnie55Spec(unittest.TestCase):
             self.assertIn("not prepared", _model_disable_reasons(model, None)[0])
 
     @patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=Mock())
+    def test_sglang_admits_the_speculative_algorithms_the_decode_serves(
+        self, _find_spec
+    ):
+        from sglang.srt.environ import envs
+
+        from sgl_nvidia_mega.common.host import host_module
+
+        binding = host_module()
+        from sglang.srt.server_args import ServerArgs
+
+        hf = _valid_hf_config(architectures=[ARCHITECTURE], **SPEC.requires.hf_config)
+        for algorithm in (None, "DSPARK", "EAGLE", "NEXTN"):
+            with (
+                self.subTest(algorithm=algorithm),
+                patch.object(binding, "find_spec", return_value=(SPEC, "")),
+                envs.SGLANG_DSV4_KV_LAYOUT.override("v4"),
+            ):
+                cfg = ServerArgs(
+                    model_path="dummy",
+                    tp_size=4,
+                    ep_size=1,
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                    moe_dp_size=1,
+                    speculative_algorithm=algorithm,
+                    attention_backend="ernie55",
+                    kv_cache_dtype="fp8_e4m3",
+                    page_size=256,
+                    cuda_graph_config=SimpleNamespace(
+                        decode=SimpleNamespace(backend="full")
+                    ),
+                )
+                if hasattr(binding, "ForwardBinding"):
+                    from sgl_nvidia_mega.binding import BINDING
+
+                    admission = BINDING
+                else:
+                    admission = binding
+                _, reasons = admission.megakernel_disable_reasons(
+                    cfg=cfg, hf_config=hf, isa="sm_103"
+                )
+                self.assertEqual(reasons, [])
+
+    @patch("sgl_nvidia_mega.ernie55.spec.find_spec", return_value=Mock())
     def test_config_refusals(self, _find_spec):
         self.assertEqual(_config_disable_reasons(_valid_cfg(), _valid_hf_config()), [])
         self.assertTrue(

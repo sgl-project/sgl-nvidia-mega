@@ -17,8 +17,14 @@ SYNC_ENV = "SGLANG_SPEC_TP_SYNC"
 
 @pytest.fixture
 def resolve(monkeypatch):
+    from sglang.srt import platforms
+
+    monkeypatch.setattr(
+        platforms, "_current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+
     def run(*, enabled=True, arch="Ernie5_5_MoeForCausalLM"):
-        server = SimpleNamespace(enable_nvidia_megakernel=enabled)
+        server = SimpleNamespace(enable_megakernel=enabled)
         hf_config = SimpleNamespace(architectures=[arch])
         monkeypatch.setattr(model_override_base, "resolving_view", lambda sa: sa)
         monkeypatch.setattr(
@@ -69,7 +75,7 @@ def test_step_runs_only_after_admission_succeeds(resolve):
         raise ValueError("refused")
 
     with pytest.raises(ValueError, match="refused"):
-        serving._step(SimpleNamespace(enable_nvidia_megakernel=True), fail)
+        serving._step(SimpleNamespace(enable_megakernel=True), fail)
     assert OPT_ENV not in os.environ
     assert SYNC_ENV not in os.environ
 
@@ -82,3 +88,12 @@ def test_register_is_idempotent(monkeypatch):
     serving.register()
     serving.register()
     assert resolution_hooks._HOOKS == {serving.STEP: [serving._step]}
+
+
+def test_shared_flag_leaves_other_platforms_unchanged(resolve, monkeypatch):
+    from sglang.srt import platforms
+
+    monkeypatch.setattr(
+        platforms, "_current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    assert resolve() == []

@@ -1,20 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The SGLang plugin entry point: it registers the megakernel specs with SGLang's
-the shared megakernel registry, which serves them on a server started with
-``--enable-nvidia-megakernel``."""
+"""Register NVIDIA providers with SGLang's shared megakernel registry."""
 
 from __future__ import annotations
 
-import logging
 import os
 
-from sgl_nvidia_mega._sglang_spec import load_spec
-
-logger = logging.getLogger(__name__)
-
 # SGLang's server flag that turns the megakernel on
-FLAG_CLI = "--enable-nvidia-megakernel"
+FLAG_CLI = "--enable-megakernel"
 
 # HF architecture -> its spec, by "module:attribute" (imported only with the flag)
 SPECS = (
@@ -65,10 +58,8 @@ TEST_HOOKS = (
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # the entry point name pyproject.toml declares (test/unit/test_plugin.py)
-    "srt/kernel_plugins/nvidia/settings.py|kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        '"nvidia_megakernel"',
-    ),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "srt/kernel_plugins/nvidia/settings.py": ('"nvidia_megakernel"',),
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "register",
         "register(architecture)",
         "register(path)",
@@ -79,15 +70,16 @@ SGLANG_READS = {
 
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
-    try:
-        megakernels = load_spec()
-    except ModuleNotFoundError as error:
-        if error.name not in ("sglang.srt.megakernels", "sglang.srt.megakernels.spec"):
-            raise
-        logger.warning("sgl-nvidia-mega: this SGLang has no megakernel interface")
-        return
+    import sglang.kernels.plugin_kernels.megakernel.spec as registry
+
+    from sgl_nvidia_mega.muse_spark import ARCHITECTURE as muse_arch
+    from sgl_nvidia_mega.muse_spark.components import bed
+
     for architecture, path in SPECS:
-        megakernels.register(architecture=architecture, path=path)
+        # Distinct paths let SGLang detect a launcher/worker selection mismatch.
+        if architecture == muse_arch and bed.enabled("verify_mk"):
+            path = "sgl_nvidia_mega.muse_spark.spec:VERIFY_SPEC"
+        registry.register(architecture=architecture, path=path)
     # DeepSeek-V4.1: the KV layout it takes for one-request serving, chosen at
     # argument resolution when the user leaves it unset
     from sgl_nvidia_mega.deepseek_v41 import serving
@@ -96,9 +88,7 @@ def register() -> None:
     from sgl_nvidia_mega.ernie55 import serving as ernie55_serving
 
     ernie55_serving.register()
-    # Muse Spark's kernels hook SGLang's own forward rather than replacing a
-    # whole step; each is opt-in and default off, so this is a no-op unless a
-    # MUSE_VR_* switch is set.
+    # Independent Muse Spark components still register their own hooks.
     try:
         from sgl_nvidia_mega.muse_spark.components import register_all
     except ImportError:
