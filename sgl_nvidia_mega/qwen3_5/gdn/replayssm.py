@@ -25,7 +25,12 @@ import triton
 import triton.language as tl
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
-SGLANG_READS = {"kernels/ops/attention/fla/utils.py": ("is_tf32_supported",)}
+SGLANG_READS = {
+    "kernels/ops/attention/fla/utils.py": ("is_tf32_supported",),
+    "kernels/ops/attention/linear/gdn_replayssm_spec_decode.py": (
+        "prepare_gdn_replayssm_verify(scale, checkpoint_state, is_flush, launch_mode, rawv_cache, rawk_cache, beta_cache)",
+    ),
+}
 
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
@@ -534,7 +539,7 @@ def verify(
     *,
     max_cache_len: int,
     max_spec_len: int,
-    scale: float,
+    scale: float | None,
     null_block_id: int,
     block_v: int,
     num_warps: int,
@@ -548,9 +553,13 @@ def verify(
     with an optional dependent launch (``pdl``), whose wait comes before the gates'
     reads with ``wait_for_gate_producer`` (the launch before it writes b / a)."""
     from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+    from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+        prepare_gdn_replayssm_verify,
+    )
 
-    if is_flush.dtype != torch.int8:
-        is_flush = is_flush.to(torch.int8)
+    scale, is_flush = prepare_gdn_replayssm_verify(
+        scale, checkpoint_state, is_flush, "verify", None, None, None
+    )
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
     B = query_start_loc.shape[0] - 1

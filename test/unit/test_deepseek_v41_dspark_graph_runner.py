@@ -501,8 +501,12 @@ def test_the_draft_capture_leaves_the_deferred_kv_disarmed(monkeypatch):
 
 
 def test_a_recapture_drops_what_the_previous_runner_left_in_the_stores(monkeypatch):
-    epi = object.__new__(VerifyEpilogue)
-    epi.static_io = {}
+    epi = VerifyEpilogue(
+        max_bs=1,
+        verify_num_draft_tokens=6,
+        device="cpu",
+        tp_sync=NS(enabled=lambda site: False),
+    )
     region = DsparkSamplingAcceptGraph(
         epilogue=epi,
         resolve_draft_sampler=lambda: None,
@@ -515,13 +519,16 @@ def test_a_recapture_drops_what_the_previous_runner_left_in_the_stores(monkeypat
 
     def capture(self, model_runner, **kwargs):
         # What a capture leaves behind: private inputs, an output, static IO, a region.
+        assert not epi.greedy_full_logits and not epi.sampled_fold_io
         at_capture.append(
             (len(epi.static_io), len(region._graphs), early.discard.call_count)
         )
         self.buffers = NS(out_cache_loc=torch.zeros(6))
         hidden = torch.zeros(6, 4)
-        key = len(at_capture)
+        key = (1, hidden.data_ptr())
         epi.static_io[key] = hidden
+        epi.greedy_full_logits[key[0]] = hidden
+        epi.sampled_fold_io.add(key)
         region._graphs[key] = object()
         region._warmed_up.add(key)
         refs.append(
@@ -547,5 +554,6 @@ def test_a_recapture_drops_what_the_previous_runner_left_in_the_stores(monkeypat
             "a retired runner, its private inputs or its hidden output is retained"
         )
         assert all(ref() is not None for ref in refs[-1])
-        assert list(epi.static_io) == list(region._graphs) == [generation]
-        assert region._warmed_up == {generation}
+        key = (1, refs[-1][-1]().data_ptr())
+        assert list(epi.static_io) == list(region._graphs) == [key]
+        assert region._warmed_up == epi.sampled_fold_io == {key}

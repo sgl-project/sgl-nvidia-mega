@@ -101,6 +101,7 @@ SGLANG_READS = {
     "srt/layers/moe/moe_runner/base.py": (
         "activation",
         "is_gated",
+        "no_combine_rows",
         "routed_scaling_factor",
     ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
@@ -236,6 +237,8 @@ def layer_reasons(mlp) -> str:
         return "the experts are not ModelOpt NVFP4 FusedMoE"
     if not experts.runner_backend.is_flashinfer_trtllm():
         return "the MoE runner is not FlashInfer TRT-LLM"
+    if experts.moe_runner_config.no_combine_rows:
+        return "the MoE runner returns routewise rows"
     if experts.quant_method.quant_config.use_per_token_activation:
         return "per-token NVFP4 activations"
     if experts.trtllm_padded_hidden_size is not None or experts._mega_moe_nvfp4:

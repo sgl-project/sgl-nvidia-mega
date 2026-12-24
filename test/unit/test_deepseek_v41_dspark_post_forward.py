@@ -23,39 +23,30 @@ def _commit_reference(history, tokens, slots, commit, live_rows, gate):
 
 
 def _epilogue_for_accept(*, fused, bs, stride, history):
-    epi = dspark_verify.VerifyEpilogue.__new__(dspark_verify.VerifyEpilogue)
-    epi._draft_folds_static_commit_cache = False
-    epi._folds_static_commit_cache = None
-    z = lambda *shape, dtype: torch.zeros(*shape, dtype=dtype)
-    epi.stride, epi.gamma, epi.max_bs = stride, stride - 1, bs
-    epi.verify_lens_buf = torch.full((bs,), stride, dtype=torch.int64)
+    epi = dspark_verify.VerifyEpilogue(
+        max_bs=bs,
+        verify_num_draft_tokens=stride,
+        device="cpu",
+        tp_sync=SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False),
+        fused_accept_tail=fused,
+        # No fused-norm pool: return right after the engram commit.
+        commit_ctx=dspark_verify.CommitContext(
+            draft_model=None,
+            block_pos_offsets=None,
+            resolve_engram_hasher=lambda: SimpleNamespace(history=history),
+            resolve_pool=lambda: object(),
+            resolve_req_to_token=None,
+            # DeepSeek-V4.1 does not use a ring for the draft KV cache.
+            kv_injector=SimpleNamespace(draft_kv_ring=None),
+        ),
+    )
+    epi.verify_lens_buf.fill_(stride)
     epi.verify_lens_buf[-1] = 0  # a padded capture row
-    epi.inject_gate_buf = torch.ones(1, dtype=torch.int32)
-    epi.num_correct_drafts_buf = z(bs, dtype=torch.int64)
-    epi.bonus_buf = z(bs, dtype=torch.int64)
-    epi.cap_trim_lens_buf = z(bs, dtype=torch.int32)
-    epi.accept_lens_buf = z(bs, dtype=torch.int32)
-    epi.new_seq_lens_buf = z(bs, dtype=torch.int64)
-    epi.out_tokens_buf = z(bs, stride, dtype=torch.int64)
-    epi.gated_commit_lens_buf = z(bs, dtype=torch.int32)
-    epi.block_accept_lens_buf = torch.full((bs,), -1, dtype=torch.int32)
-    epi.simulated_num_correct_drafts = None
-    epi.simulate_fold = False
-    epi._fused_accept_tail = fused
-    epi._accept_tail_logged = set()
-    epi._tp_sync = SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False)
-    epi.folds_engram_commit = False
-    epi.static_io = {}
+    epi.inject_gate_buf.fill_(1)
+    epi.block_accept_lens_buf.fill_(-1)
     epi.future_relay = SimpleNamespace(
         new_seq_lens=torch.zeros(64, dtype=torch.int64),
         output_tokens=torch.zeros(64, dtype=torch.int64),
-    )
-    # No fused-norm pool: the epilogue returns right after the engram commit.
-    epi.commit_ctx = SimpleNamespace(
-        resolve_engram_hasher=lambda: SimpleNamespace(history=history),
-        resolve_pool=lambda: object(),
-        # SGLang keeps only Mistral Large 4's DSpark draft KV in a ring, never V4.1's
-        kv_injector=SimpleNamespace(draft_kv_ring=None),
     )
     return epi
 

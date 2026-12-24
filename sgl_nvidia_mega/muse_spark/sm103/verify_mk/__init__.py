@@ -133,6 +133,11 @@ def refusals(lm) -> List[str]:
     from sglang.srt.runtime_context import get_parallel, get_server_args
 
     reasons = []
+    if torch.get_float32_matmul_precision() != "highest":
+        reasons.append(
+            "verify_mk requires FP32 router products; disable TF32 with "
+            "--no-enable-tf32-matmul"
+        )
     cap = tuple(torch.cuda.get_device_capability())
     if cap not in ARCHS:
         reasons.append(

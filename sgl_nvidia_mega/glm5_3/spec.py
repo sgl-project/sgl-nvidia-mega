@@ -176,6 +176,7 @@ SERVER_ARGS = {
     "enable_multi_layer_eagle": frozenset(_OFF),
     "cp_decode_attn_mode": frozenset({None}),
     # layouts and communication variants that change the verify step's op sequence
+    "cp_decode_attn_mode": frozenset({None}),
     **dict.fromkeys(
         (
             "enable_kv_cache_sharding",

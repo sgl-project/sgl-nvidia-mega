@@ -88,7 +88,10 @@ def _install(test):
             Qwen4ExpAttentionDecoderLayer=_Attention,
             Qwen4ExpLinearDecoderLayer=_Linear,
         ),
-        "sglang.srt.layers.attention.qsa.mqa": dict(qsa_mqa_decode=stock_score),
+        "sglang.srt.layers.attention.qsa.mqa": dict(
+            qsa_mqa_decode=stock_score,
+            _qsa_decode_padded_heads=lambda heads: max(8, -(-heads // 8) * 8),
+        ),
         "sglang.srt.layers.attention.dsa.dsa_topk_backend": dict(
             topk_unfused_v2=stock_select
         ),
