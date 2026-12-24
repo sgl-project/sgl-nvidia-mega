@@ -78,7 +78,11 @@ def cluster_size(window_left: int, kchunk: int) -> int:
 # fusion (fma contractions, the mean as div.full), "unfused" = without (every product and sum rounded separately, the
 # mean as a product with div.approx(1, 64)). The kernel is launched without an explicit enable_fp_fusion, so the
 # release's default (triton.knobs.language) decides; any other combination keeps the stock call.
-QK_ARITH = {("3.8.0", True): "fused", ("3.9.0", False): "unfused"}
+QK_ARITH = {
+    ("3.8.0", True): "fused",
+    ("3.9.0", False): "unfused",
+    ("3.9.0", True): "fused",
+}
 
 
 @functools.lru_cache(maxsize=None)

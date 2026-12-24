@@ -97,6 +97,10 @@ PINS = {
 TIE_RULES = {
     "e0474491d782a73b73cf132f732a8513b3c9f49d": "network",
     "7bf52b3a9782d3440a17eb3f00983795f3b12af0": "rows",
+    # PyTorch 2.14.1
+    "5c4886908584029761b579af026dcfb627c84070": "network",
+    # PyTorch 2.15.0
+    "d0f2af8b66b20da4baa50644c0cd3f887a2eae2e": "rows",
 }
 VALIDATED_TORCH = tuple(TIE_RULES)
 
