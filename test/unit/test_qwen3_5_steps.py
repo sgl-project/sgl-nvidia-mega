@@ -1220,7 +1220,7 @@ def test_optional_gdn_push_or_route_lin_falls_back_independently(monkeypatch, ba
     assert bound.packed == ({} if bad_slot == "gdn_push" else {0: "packed"})
 
 
-def _gdn_module(log, x, core_rows=7):
+def _gdn_module(log, *, core_rows, packed_verify):
     """A Qwen3_5GatedDeltaNet whose projections, backend call, norm and out_proj log."""
     mod = qwen3_5.Qwen3_5GatedDeltaNet.__new__(qwen3_5.Qwen3_5GatedDeltaNet)
     torch.nn.Module.__init__(mod)
@@ -1235,7 +1235,7 @@ def _gdn_module(log, x, core_rows=7):
         head_k_dim=128,
         head_v_dim=128,
         _forward_input_proj=log.op("in_proj", (qkvz, ba)),
-        attn=log.op("linear_attention", core),
+        attn=log.op("linear_attention", (core, z) if packed_verify else core),
         norm=log.op("gated_norm", torch.ones(14, 3)),
         out_proj=log.op("out_proj", ("out", None)),
     )
@@ -1250,7 +1250,7 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
     for which in ("sglang", "plugin"):
         x = torch.zeros(7, 4)
         log = _log(x=x)
-        mod, split = _gdn_module(log, x, core_rows=core_rows)
+        mod, split = _gdn_module(log, core_rows=core_rows, packed_verify=packed_verify)
         norm_inputs = []
         norm = mod.norm
 
@@ -1273,7 +1273,6 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
             patch.object(qwen3_5, "_is_xpu", False),
             patch.object(qwen3_5, "_is_cpu", False),
             patch.object(qwen3_5, "_is_cuda", True),
-            patch.object(qwen3_5, "_gdn_decode_fused_proj_conv", True),
             patch.object(qwen3_5, "fused_qkvzba_split_reshape_cat_contiguous", split),
             patch(
                 "sglang.kernels.ops.attention.triton_gdn_fused_proj."
@@ -1292,13 +1291,13 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
                 else:
                     st = SimpleNamespace(fb=batch, slots=plan.Slots())
                     out = gdn.step(SimpleNamespace(linear_attn=mod), x, st)
-            except (NotImplementedError, RuntimeError, AttributeError) as e:
-                out = type(e).__name__
+            except NotImplementedError:
+                out = "NotImplementedError"
         runs.append((log, out, norm_inputs))
     (want_log, want, want_norm), (got_log, got, got_norm) = runs
     if packed_verify:
         # SGLang folds the split and conv into such a backend; the step refuses it
-        assert got == "NotImplementedError" and want != got
+        assert want == "out" and got == "NotImplementedError"
         return
     assert got_log == want_log and want == got == "out"
     assert torch.equal(got_norm[0], want_norm[0])
