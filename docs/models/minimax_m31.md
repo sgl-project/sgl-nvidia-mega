@@ -38,10 +38,10 @@ python -m sglang.launch_server \
   --disable-attn-tp-gather \
   --max-running-requests 16 --cuda-graph-max-bs-decode 16 \
   --mem-fraction-static 0.8 \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
-`SGLANG_PLUGINS=nvidia_megakernel` (SGLang's general-plugin whitelist) is needed where MSA's own SGLang plugin is installed too, as in SGLang's cu134 image: SGLang gives `--enable-nvidia-megakernel` to that plugin for this architecture when it is loaded, and the whitelist keeps it unloaded, so this package's specs serve the flag.
+`SGLANG_PLUGINS=nvidia_megakernel` (SGLang's general-plugin whitelist) is needed where MSA's own SGLang plugin is installed too, as in SGLang's cu134 image: SGLang gives `--enable-megakernel` to that plugin for this architecture when it is loaded, and the whitelist keeps it unloaded, so this package's specs serve the flag.
 
 One server serves 1 to 16 concurrent requests: the decode CUDA graphs of batch 1 run slot `mega`, on Rubin those of batch 2 slot `mega16`, and the others up to 16 the stock executor with `moe_nofill` and `moe_swap`; graphs of larger batches, if captured, run SGLang's forward. MegaAttention keeps all its CTAs resident (148; slot `mega16`'s sixteen-row build takes every SM): `SGLANG_FORCE_COARSE_WAR_BARRIER=1` (or `--disable-overlap-schedule`) keeps the next batch's preparation kernels from running beside it, and the GPUs must not be shared.
 
@@ -67,7 +67,7 @@ Every wait on another GPU (MegaAttention's mailbox, the MoE's exchange, the draf
 
 ## Tests
 
-The e2e tests run on 4 x GB300 on one host in SGLang's cu134 image (`test/e2e/ci_models.yaml`). `test_minimax_m31_acc.py` and `test_minimax_m31_perf.py` are a matched pair against native SGLang, the same launch without `--enable-nvidia-megakernel`: each launches the baseline, runs the workload and tears it down, then launches the candidate on the same GPUs with the same arguments and environment and runs the same workload. Both fail unless the candidate's log shows the megakernel active on every rank and running its decode graphs, and the baseline's log no megakernel line.
+The e2e tests run on 4 x GB300 on one host in SGLang's cu134 image (`test/e2e/ci_models.yaml`). `test_minimax_m31_acc.py` and `test_minimax_m31_perf.py` are a matched pair against native SGLang, the same launch without `--enable-megakernel`: each launches the baseline, runs the workload and tears it down, then launches the candidate on the same GPUs with the same arguments and environment and runs the same workload. Both fail unless the candidate's log shows the megakernel active on every rank and running its decode graphs, and the baseline's log no megakernel line.
 
 - `test_minimax_m31_acc.py` (accuracy): chat GSM8K, greedy, real speculative acceptance, the same questions one at a time (the fused path) and 16 at a time (the 16-128-row steps), and three pass keys at 13K tokens. With b the questions only the baseline answers correctly and c those only the candidate does, the candidate passes when b - c <= max(2, ceil(2 * sqrt(b + c))); it must also retrieve every pass key the baseline retrieves.
 - `test_minimax_m31_perf.py` (performance): `benchmark/static_table.py` at 8K / 1K with `SGLANG_SIMULATE_ACC_LEN=3.95` on both arms (measurement only: it fixes the accepted length), at concurrency 1 and the fallback widths 2 and 16, one untimed pass and then 3 timed passes an arm. At concurrency 1 the candidate's slowest pass must beat the baseline's fastest; at a fallback width the candidate's mean must not be below the baseline's by more than the larger of 3% and the two arms' pass-to-pass spreads.

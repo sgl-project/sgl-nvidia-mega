@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sglang.srt.kernel_plugins.nvidia import binding as sglang_runtime
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.kimi_k31.draft import serving
 from sgl_nvidia_mega.kimi_k31.sm103.draft import kernels
+
+sglang_runtime = host_module()
 
 SPEC_PATH = "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"
 # architectures and hidden_size in config.json of RadixArk/Kimi-K3.1-Dflash2-Preview
@@ -47,6 +49,12 @@ def _reasons(config: dict) -> list[str]:
                 ),
             )
         )
+        if hasattr(sglang_runtime, "ForwardBinding"):
+            from sgl_nvidia_mega.binding import BINDING
+
+            return BINDING.requirement_reasons(
+                spec=serving.SPEC, hf_config=SimpleNamespace(**config)
+            )
         return sglang_runtime._requirement_reasons(
             spec=serving.SPEC, hf_config=SimpleNamespace(**config)
         )

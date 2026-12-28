@@ -250,7 +250,7 @@ SGLANG_MIRRORS = {
     # scales, so it cannot take the per-tensor Nvfp4RoutedInputPreQuant branch.
     # The top-k > 8 workaround is gated on non-deferred finalize; this path defers it.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": "f88a95db2b8e06d5",
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "5eb0753356eabf33",
 }
 
 logger = logging.getLogger(__name__)

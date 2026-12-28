@@ -21,13 +21,15 @@ import importlib.util
 import os
 from pathlib import Path
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    launch_options,
-    make_requirements,
-    provider_api_version,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.minimax_m31 import (
     HF_CONFIG,
@@ -49,12 +51,12 @@ from sgl_nvidia_mega.minimax_m31.runtime import (
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "config_disable_reasons",
         "model_disable_reasons",
     ),
@@ -84,8 +86,6 @@ SGLANG_READS = {
     ),
 }
 
-# the SGLang megakernel contract this spec is written against
-API_VERSION = provider_api_version()
 # MXFP8 GEMM backends that keep each linear's checkpoint-layout weight (flashinfer_trtllm
 # shuffles it in place)
 MXFP8_GEMM_BACKENDS = frozenset(
@@ -111,7 +111,7 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or parity()
 
 
-REQUIREMENTS = make_requirements(
+REQUIREMENTS = NvidiaRequirements(
     # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
     device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset({TP}),
@@ -405,12 +405,9 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, hf_config, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="MiniMax-M3.1",
-    **launch_options(
-        REQUIREMENTS,
-        "speculative_algorithm",
-    ),
+    requires=REQUIREMENTS,
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,
