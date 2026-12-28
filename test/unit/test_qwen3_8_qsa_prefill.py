@@ -42,9 +42,6 @@ class _Mode(enum.Enum):
     def is_idle(self):
         return self is _Mode.IDLE
 
-    def is_idle(self):
-        return False
-
     def is_extend_or_draft_extend_or_mixed(self):
         return self in (_Mode.EXTEND, _Mode.MIXED)
 
