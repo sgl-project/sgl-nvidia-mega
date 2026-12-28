@@ -76,6 +76,7 @@ UNION_WARPS = 16
 SGLANG_READS = {
     "srt/models/qwen4_exp.py": (
         "_compute_qsa_topk_indices",
+        "_get_ple_forward_mode",
         "self_attention",
         "is_qsa",
         "indexer",
@@ -148,6 +149,7 @@ SGLANG_READS = {
 # through FP4 (kv_fp4_quant; the QSA slots refuse it at build, runtime._kv_fp4_reason) and
 # the output gate in the backend (the same fused_sigmoid_mul the slots apply after it).
 SGLANG_MIRRORS = {
+    # Idle QSA uses the stock projections and skips sparse attention.
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "b4b5c34d8dea4566",
     # The new fused prepare dispatch is AITER-only; the CUDA branch is unchanged.
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "827bf81a1921f3fb",
@@ -257,7 +259,14 @@ def step(executor, layer, x, st):
     ``qsa_draft``'s pack), the sparse attention (the pool, union or lookup kernels where
     they serve it) and the gate and o_proj. Otherwise SGLang's ``self_attention`` runs
     whole."""
+    from sglang.srt.models.qwen4_exp import _get_ple_forward_mode
+
     fb = st.fb
+    if layer.is_qsa and _get_ple_forward_mode(fb).is_idle():
+        st.ran("qsa", STOCK)
+        return layer.self_attention(
+            positions=st.positions, hidden_states=x, forward_batch=fb
+        )
     mode = fb.forward_mode
     if (
         (

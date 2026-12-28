@@ -76,14 +76,16 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.self_attn_input_norm": "a9a5fc977cd2bbee",
     # attention: QKV, the q / k norms, RoPE on the sliding-window layers, the FP8 KV store, attention, o_proj
     "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "93decb74e77ceb62",
+    # TARGET_VERIFY remains an extend mode and writes the same KV slots.
     "srt/models/muse_spark.py:MuseSpark1xAttention._fused_kv_store": "de57db81cb4a1d08",
-    # MoE: the FP32 router, routing, pooler, the NVFP4 experts and their finalize, unpooler
-    # Stock can select TF32 for multi-row logits. The kernel keeps its declared
-    # TRT-LLM router arithmetic and the same FP32 weight layout.
+    # The fused router uses FP32 products. Admission requires highest matmul
+    # precision so stock multi-row routing cannot switch to TF32.
     "srt/models/muse_spark.py:MuseSpark1xRouter.forward": "4de551d5e117eb43",
     "srt/models/muse_spark.py:MuseSpark1xMoE.forward": "72a174aadac5ceae",
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
+    # Stock FlashInfer can prepare the expert routing metadata on the router
+    # stream. The fused verify kernel builds routing from the same top-k itself.
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "a9cc153fab814237",
     "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": (
         "84d2840940f3c49b",
@@ -103,10 +105,13 @@ SGLANG_MIRRORS = {
     "srt/layers/muse_spark/muse_spark_layers.py:MuseSpark1xNormPreservingResidualConnection.forward": (
         "637fe0b9238b8bdb"
     ),
-    # the text model's layer loop and its DFlash capture (the kernel writes the taps of layers 1-60)
+    # run_layers still calls the wrapped decoder layers and collects DFlash taps
+    # in layer order. pack_taps preserves the forward result consumed by _wrap_taps.
     "srt/models/muse_spark.py:MuseSpark1xModel.forward": "f8ae4db85bfeb3c6",
     # the verify graph's page tables, KV lengths and SWA write locations, as the kernel reads them
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._build_cuda_graph_metadata": "b540ff4de3925ba4",
+    # The target uses its full/SWA page tables directly. Translated decode and
+    # the draft KV ring use other branches of the metadata update.
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": "df57f46f79bb9e7d",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fill_page_table_device": "e6551636b235cb8c",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_page_table": "2a2d3e0c63990341",
@@ -133,6 +138,11 @@ def refusals(lm) -> List[str]:
     from sglang.srt.runtime_context import get_parallel, get_server_args
 
     reasons = []
+    if torch.get_float32_matmul_precision() != "highest":
+        reasons.append(
+            "verify_mk requires FP32 router products; disable TF32 with "
+            "--no-enable-tf32-matmul"
+        )
     cap = tuple(torch.cuda.get_device_capability())
     if cap not in ARCHS:
         reasons.append(

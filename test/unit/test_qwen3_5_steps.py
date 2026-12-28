@@ -1087,6 +1087,30 @@ def test_gdn_verify_refuses_an_out_projection_with_a_dynamic_gemm_backend():
     assert "FlashInfer's BMM" in verify.unsupported(layer)
 
 
+def test_gdn_verify_leaves_batch_invariant_out_proj_to_sglang(monkeypatch):
+    from sglang.srt import batch_invariant_ops
+
+    from sgl_nvidia_mega.qwen3_5.gdn import verify
+
+    monkeypatch.setattr(
+        batch_invariant_ops, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert "batch-invariant FP8 out_proj" in verify.unsupported(object())
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_gdn_verify_leaves_native_cuda_replayssm_to_sglang(monkeypatch, capability):
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import device
+
+    from sgl_nvidia_mega.qwen3_5.gdn import verify
+
+    monkeypatch.setattr(device, "is_sm100_supported", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    with envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.override(True):
+        assert "native ReplaySSM CUDA verify" in verify.unsupported(object())
+
+
 @pytest.mark.parametrize("hoist", [False, True])
 def test_compiled_gdn_conv_launches_on_dense_storage(monkeypatch, hoist):
     from sglang.kernels.jit import utils as jit_utils
@@ -1196,7 +1220,7 @@ def test_optional_gdn_push_or_route_lin_falls_back_independently(monkeypatch, ba
     assert bound.packed == ({} if bad_slot == "gdn_push" else {0: "packed"})
 
 
-def _gdn_module(log, x, core_rows=7):
+def _gdn_module(log, *, core_rows, packed_verify):
     """A Qwen3_5GatedDeltaNet whose projections, backend call, norm and out_proj log."""
     mod = qwen3_5.Qwen3_5GatedDeltaNet.__new__(qwen3_5.Qwen3_5GatedDeltaNet)
     torch.nn.Module.__init__(mod)
@@ -1211,7 +1235,7 @@ def _gdn_module(log, x, core_rows=7):
         head_k_dim=128,
         head_v_dim=128,
         _forward_input_proj=log.op("in_proj", (qkvz, ba)),
-        attn=log.op("linear_attention", core),
+        attn=log.op("linear_attention", (core, z) if packed_verify else core),
         norm=log.op("gated_norm", torch.ones(14, 3)),
         out_proj=log.op("out_proj", ("out", None)),
     )
@@ -1226,7 +1250,7 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
     for which in ("sglang", "plugin"):
         x = torch.zeros(7, 4)
         log = _log(x=x)
-        mod, split = _gdn_module(log, x, core_rows=core_rows)
+        mod, split = _gdn_module(log, core_rows=core_rows, packed_verify=packed_verify)
         norm_inputs = []
         norm = mod.norm
 
@@ -1249,7 +1273,6 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
             patch.object(qwen3_5, "_is_xpu", False),
             patch.object(qwen3_5, "_is_cpu", False),
             patch.object(qwen3_5, "_is_cuda", True),
-            patch.object(qwen3_5, "_gdn_decode_fused_proj_conv", True),
             patch.object(qwen3_5, "fused_qkvzba_split_reshape_cat_contiguous", split),
             patch(
                 "sglang.kernels.ops.attention.triton_gdn_fused_proj."
@@ -1268,13 +1291,13 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
                 else:
                     st = SimpleNamespace(fb=batch, slots=plan.Slots())
                     out = gdn.step(SimpleNamespace(linear_attn=mod), x, st)
-            except (NotImplementedError, RuntimeError, AttributeError) as e:
-                out = type(e).__name__
+            except NotImplementedError:
+                out = "NotImplementedError"
         runs.append((log, out, norm_inputs))
     (want_log, want, want_norm), (got_log, got, got_norm) = runs
     if packed_verify:
         # SGLang folds the split and conv into such a backend; the step refuses it
-        assert got == "NotImplementedError" and want != got
+        assert want == "out" and got == "NotImplementedError"
         return
     assert got_log == want_log and want == got == "out"
     assert torch.equal(got_norm[0], want_norm[0])
@@ -1463,21 +1486,22 @@ def test_the_gdn_verify_slot_runs_the_backend_chain_on_the_forward_views_rows(
         log.append(("symmetric",))
         yield
 
+    # Import the backend before patching the functions it imports by name.
     with (
-        patch(
-            "sglang.srt.layers.attention.linear.kernels.state_pool_io.stage_pool_states",
-            side_effect=AssertionError("target verify must not stage prefill state"),
-        ),
-        patch(
-            "sglang.srt.layers.attention.linear.kernels.state_pool_io.unstage_pool_states",
-            side_effect=AssertionError("target verify must not unstage prefill state"),
-        ),
         patch(
             "sglang.srt.layers.attention.linear.gdn_backend.stage_pool_states",
             side_effect=AssertionError("target verify must not stage prefill state"),
         ),
         patch(
             "sglang.srt.layers.attention.linear.gdn_backend.unstage_pool_states",
+            side_effect=AssertionError("target verify must not unstage prefill state"),
+        ),
+        patch(
+            "sglang.srt.layers.attention.linear.kernels.state_pool_io.stage_pool_states",
+            side_effect=AssertionError("target verify must not stage prefill state"),
+        ),
+        patch(
+            "sglang.srt.layers.attention.linear.kernels.state_pool_io.unstage_pool_states",
             side_effect=AssertionError("target verify must not unstage prefill state"),
         ),
         patch(
@@ -2829,18 +2853,26 @@ def test_target_cp_multi_request_honors_fused_batch_cap(
         (dict(tp_k_head_num=2), "4 query / 2 KV heads a rank"),
         (dict(head_dim=128), "head_dim 128"),
         (dict(sliding_window_size=4096), "a sliding window of 4096"),
+        (dict(bidirectional=True), "SKV2 requires causal decoder attention"),
     ],
 )
 def test_the_skv2_slot_names_what_a_layer_lacks(kw, want):
+    from sglang.srt.layers.radix_attention import AttentionType
+
     from sgl_nvidia_mega.qwen3_5.attention import split_kv
 
+    kw = dict(kw)
     rows = kw.pop("rows", 7)
+    bidirectional = kw.pop("bidirectional", False)
     attn = SimpleNamespace(
         **{
             "tp_q_head_num": 4,
             "tp_k_head_num": 1,
             "head_dim": 256,
             "sliding_window_size": -1,
+            "attn_type": (
+                AttentionType.ENCODER_ONLY if bidirectional else AttentionType.DECODER
+            ),
             **kw,
         }
     )
@@ -2855,6 +2887,7 @@ def test_the_skv2_slot_names_what_a_layer_lacks(kw, want):
                     tp_k_head_num=1,
                     head_dim=256,
                     sliding_window_size=-1,
+                    attn_type=AttentionType.DECODER,
                 ),
                 7,
             )

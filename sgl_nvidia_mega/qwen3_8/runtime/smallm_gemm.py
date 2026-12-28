@@ -103,8 +103,6 @@ SGLANG_READS = {
 
 # shared_expert runs this body (its NVFP4 branch is refused at build)
 SGLANG_MIRRORS = {
-    # The split gate/up branch requires ModelSlim mixed precision; the served
-    # CUDA models retain the merged gate_up_proj.
     "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "e12cb50e47a673a9",
 }
 
@@ -342,6 +340,8 @@ def _act_reason(mlp) -> str:
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     gate_up = mlp.gate_up_proj
+    if gate_up is None:
+        return "the shared expert uses separate gate and up projections"
     w = gate_up.weight
     if mlp._enable_silu_fp4_quant_fusion:
         return "the NVFP4 silu fusion"
@@ -372,6 +372,8 @@ def _act_reason(mlp) -> str:
 def _down_reason(mlp) -> str:
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
+    if mlp.gate_up_proj is None:
+        return "the shared expert uses separate gate and up projections"
     down = mlp.down_proj
     if mlp._enable_silu_fp4_quant_fusion:
         return "the NVFP4 silu fusion"
@@ -568,7 +570,12 @@ def shared_expert(executor, mlp, x: torch.Tensor, st) -> Optional[torch.Tensor]:
     """``mlp(x)`` (``Qwen2MoeMLP.forward``) for a shared expert with the fused act
     and / or the TGV down_proj, or None when neither serves the call."""
     options = executor.smallm_gemm
-    if options is None or x.dim() != 2 or x.dtype != torch.bfloat16:
+    if (
+        options is None
+        or x.dim() != 2
+        or x.dtype != torch.bfloat16
+        or mlp.gate_up_proj is None
+    ):
         return None
     act = _fused_act(options, mlp, x)
     tgv = (

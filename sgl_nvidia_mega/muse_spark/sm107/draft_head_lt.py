@@ -11,7 +11,8 @@ so nothing is taken without entries) this component runs that call through ``gem
 cuBLASLt configuration behind the same first-use bit-for-bit check against the stock expression (a mismatch keeps that
 shape and row count on stock for the process; a row count first met inside a graph capture stays stock). The output has
 the stock call's dtype, shape and layout. Every other call runs stock: a quantized head, non-bf16 operands, a layout the
-entry form does not cover, SGLang's batch-invariant mode, no entry, or ``gemm_lt`` not engaged.
+entry form does not cover, a padded or split vocabulary projection, SGLang's batch-invariant mode, no entry, or
+``gemm_lt`` not engaged.
 
 Taken calls are counted ``lt_draft_head:<n>x<k>:m<m>``, the others ``stock_draft_head:<reason>``.
 """
@@ -32,10 +33,7 @@ SGLANG_READS = {
 # The dense branch this component replaces, hidden @ w[:num_org].T (SGLang may run it through its bf16 dispatch, which the
 # component's fixed cuBLASLt entries bypass; the split-K head branch before it is gfx1250's)
 SGLANG_MIRRORS = {
-    # sgl-project/sglang#55936 moves it out of models/dflash.py unchanged
-    "srt/speculative/dflash_candidate_topk.py:_project_candidate_logits": (
-        "a3598d0b8280b904"
-    ),
+    "srt/speculative/dflash_candidate_topk.py:_project_candidate_logits": "a3598d0b8280b904",
 }
 
 
@@ -60,6 +58,11 @@ def take(hidden, lm_head, num_org: int):
         why = "layout"
     else:
         m, (rows, k) = hidden.shape[0], w0.shape
+        if (rows > num_org and rows % 16 == 0) or (num_org > 16 and num_org % 16):
+            # SGLang either returns the full projection with a masked tail or
+            # splits the GEMM at the last aligned vocabulary row.
+            bed.count(NAME, "stock_draft_head:vocabulary alignment")
+            return None
         cfg = (
             gemm_lt.entry(m, num_org, k, _state["rules"])
             if 0 < num_org <= rows

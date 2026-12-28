@@ -216,6 +216,7 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#55684 rounds a Qwen4 checkpoint's K/V through FP4 (kv_fp4_quant),
     # which build refuses for slot qsa_prefill (runtime._kv_fp4_reason), and gives the
     # output gate to forward_extend, which applies it as finish does
+    # The attention dispatcher delegates idle QSA batches before prefill.
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "b4b5c34d8dea4566",
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
     # AITER now unwraps fused-AR tuples. CUDA still receives a tensor whose
@@ -225,6 +226,7 @@ SGLANG_MIRRORS = {
         "191b6d63a9473398",
         "7d985b797c7ae63c",
     ),
+    # QSA prefill uses unpadded query heads. The new block selector is NPU-only.
     "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "e2246ff9c7d949d3",
     "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": "feab8e32a1d869b2",
     # sglang#55863 applies RoPE / fuses the KV store only with positions. Qwen3.8
@@ -238,8 +240,9 @@ SGLANG_MIRRORS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "bd9d5d1388ad3003",
     # sgl-project/sglang#56491's in-place paged prefill for a saved KV has the same output;
     # this prefill keeps its own packed path. sglang#55684's branches read an FP4 KV pool,
-    # which config_reasons refuses.
-    # The fresh-prefill additions require SM120; this slot serves SM10x.
+    # which config_reasons refuses. SGLang's SM120 sparse prefill is outside the
+    # Qwen3.8 spec's device targets.
+    # Block-ID handling on the NPU path does not change CUDA prefill.
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "6e655405d0f20783",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",

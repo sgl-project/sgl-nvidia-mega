@@ -57,10 +57,16 @@ class _Holder:  # the fake _BreakablePLEBatch
 
 
 def _install_fakes():
+    def get_ple_forward_mode(fb):
+        if fb._original_forward_mode is not None:
+            return fb._original_forward_mode
+        return fb.forward_mode
+
     qwen4 = types.ModuleType("sglang.srt.models.qwen4_exp")
     qwen4.Qwen4ExpLinearDecoderLayer = _Linear
     qwen4.Qwen4ExpAttentionDecoderLayer = _Attention
     qwen4._shards_rows_over_cp = lambda fb: _STATE["cp"]
+    qwen4._get_ple_forward_mode = get_ple_forward_mode
     qwen4._BreakablePLEBatch = _Holder
     qwen4._MixStreams = lambda mixer, normalized: ("mix", normalized)
     sys.modules["sglang.srt.models.qwen4_exp"] = qwen4
@@ -148,7 +154,9 @@ class TestPlan(unittest.TestCase):
 class _St:
     def __init__(self, mode, rows=8):
         self.fb = SimpleNamespace(
-            forward_mode=mode, spec_info=SimpleNamespace(draft_token_num=4)
+            forward_mode=mode,
+            _original_forward_mode=None,
+            spec_info=SimpleNamespace(draft_token_num=4),
         )
         self.positions = torch.zeros(rows)
         self.step = SimpleNamespace(
@@ -531,6 +539,24 @@ class TestStepFallbacks(unittest.TestCase):
                 out = attention.step(ex, layer, torch.zeros(8, 4), _St(_Mode.DECODE))
                 self.assertEqual(out, "qsa-stock")
                 ext.assert_called_once()
+
+    def test_padded_idle_qsa_uses_stock_attention(self):
+        from unittest import mock
+
+        from sgl_nvidia_mega.qwen3_8.runtime import attention
+
+        layer = SimpleNamespace(
+            is_qsa=True, self_attention=mock.Mock(return_value="qsa-stock")
+        )
+        ex = SimpleNamespace(qsa_indexer=object())
+        st = _St(_Mode.DRAFT_EXTEND_V2)
+        st.fb._original_forward_mode = _Mode.IDLE
+        x = torch.zeros(8, 4)
+        self.assertEqual(attention.step(ex, layer, x, st), "qsa-stock")
+        layer.self_attention.assert_called_once_with(
+            positions=st.positions, hidden_states=x, forward_batch=st.fb
+        )
+        self.assertEqual(st.ran_ops, [("qsa", "stock")])
 
     def test_draft_prefill_qsa_takes_the_prefill_path(self):
         """The draft's slots for its decode and draft extend leave its prefill (the

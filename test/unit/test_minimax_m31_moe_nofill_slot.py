@@ -1039,6 +1039,11 @@ class TestBuild(CustomTestCase):
             "TRT-LLM routed runner alone": scheme("use_flashinfer_trtllm", False),
             "CuteDSL True": scheme("use_flashinfer_cutedsl", True),
             "does not run fused_experts": runner("lora_enabled", True),
+            "routewise rows": on_layer(
+                lambda layer: setattr(
+                    layer.mlp.experts.scheme.runner.config, "no_combine_rows", True
+                )
+            ),
             "padded past hidden size": on_layer(
                 lambda layer: setattr(
                     layer.mlp,

@@ -65,6 +65,7 @@ SGLANG_READS = {
         "TRTLLMHAAttnBackend",
         "data_type",
         "forward_extend",
+        "_forward_extend_uses_native_fp4",
         "is_cp_active",
         "use_fmha_v2",
     ),
@@ -199,6 +200,7 @@ def _around_extend(original, *args, **kwargs):
             and getattr(layer, "sliding_window_size", -1) in (-1, None)
             and getattr(self, "data_type", None) == torch.float8_e4m3fn
             and not getattr(self, "use_fmha_v2", False)
+            and not self._forward_extend_uses_native_fp4(forward_batch)
             and not torch.cuda.is_current_stream_capturing()
         )
         if ok:

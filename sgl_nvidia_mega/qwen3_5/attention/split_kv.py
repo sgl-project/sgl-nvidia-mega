@@ -40,6 +40,8 @@ SGLANG_READS = {
         "head_dim",
         "scaling",
         "sliding_window_size",
+        "AttentionType",
+        "attn_type",
     ),
     "kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": (
         "fused_fp8_qkv_kv_cache",
@@ -106,9 +108,12 @@ def unsupported(attn, tokens_per_request: int) -> str:
     """Why SKV2 cannot run this RadixAttention ("" when it can): the branch's
     ``_run_fixed_q_len_decode`` support check, on what build knows."""
     from sglang.srt.environ import envs
+    from sglang.srt.layers.radix_attention import AttentionType
 
     if tokens_per_request != ROWS:
         return f"{tokens_per_request} rows a request (SKV2 runs 7)"
+    if attn.attn_type != AttentionType.DECODER:
+        return "SKV2 requires causal decoder attention"
     if attn.tp_q_head_num not in (4, 8) or attn.tp_k_head_num != 1:
         return (
             f"{attn.tp_q_head_num} query / {attn.tp_k_head_num} KV heads a rank "

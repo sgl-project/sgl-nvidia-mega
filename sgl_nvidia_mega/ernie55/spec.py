@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from importlib.util import find_spec
 from typing import Any, Callable, Optional
 
 from sglang.kernels.plugin_kernels.megakernel.spec import (
@@ -63,6 +64,8 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", '"attn_tp_size"', '"moe_tp_size"'),
 }
 
+_SPECULATIVE_ALGORITHMS = frozenset({None, "DSPARK", "EAGLE", "NEXTN"})
+
 REQUIREMENTS = NvidiaRequirements(
     device_targets=frozenset({"sm_100", "sm_103"}),
     tp_sizes=frozenset({4}),
@@ -73,9 +76,7 @@ REQUIREMENTS = NvidiaRequirements(
         "attention_backend": frozenset({"ernie55"}),
         "kv_cache_dtype": frozenset({"fp8_e4m3"}),
         "page_size": frozenset({256}),
-        # admitted here (SGLang refuses it by default); _config_disable_reasons names
-        # the algorithms the decode serves
-        "speculative_algorithm": frozenset(),
+        "speculative_algorithm": _SPECULATIVE_ALGORITHMS,
     },
     hf_config={
         "hidden_size": 4096,
@@ -123,6 +124,8 @@ def _pp_arg_index(model: Any, *, is_draft: bool) -> Optional[int]:
 
 def _config_disable_reasons(cfg: Any, hf_config: Any) -> list[str]:
     reasons = []
+    if find_spec("halops") is None:
+        reasons.append("ERNIE 5.5 low-latency decode requires halops==0.2.0")
     if cfg.attn_cp_size != 1 or cfg.attn_dp_size != 1:
         reasons.append(
             "ERNIE 5.5 low-latency decode requires attention TP without DP or CP"
@@ -149,7 +152,7 @@ def _config_disable_reasons(cfg: Any, hf_config: Any) -> list[str]:
         reasons.append(
             f"ERNIE 5.5 low-latency decode requires --moe-a2a-backend none, got {cfg.moe_a2a_backend!r}"
         )
-    if cfg.speculative_algorithm not in (None, "DSPARK", "EAGLE", "NEXTN"):
+    if cfg.speculative_algorithm not in _SPECULATIVE_ALGORITHMS:
         reasons.append(
             "ERNIE 5.5 low-latency decode supports DSPARK, EAGLE, NEXTN or no speculation"
         )

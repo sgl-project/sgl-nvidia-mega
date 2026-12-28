@@ -55,6 +55,7 @@ SGLANG_READS = {
         "Qwen2MoeSparseMoeBlock",
         "_forward_shared_experts",
         "shared_expert",
+        "gate_up_proj",
         "_forward_router_experts",
         "supports_deferred_finalize",
         "shared_expert_gate",
@@ -344,4 +345,6 @@ def _shared_experts(mlp, x):
         return mlp._forward_shared_experts(x, apply_gate=False)
     if mlp.shared_expert is None:
         return None
+    if mlp.shared_expert.gate_up_proj is None:
+        return mlp._forward_shared_experts(x, apply_gate=False)
     return bf16_gemm_pins.mlp(mlp.shared_expert, x)
