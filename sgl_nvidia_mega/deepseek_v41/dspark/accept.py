@@ -8,13 +8,13 @@ import logging
 from typing import Optional
 
 import torch
+from sglang.kernels.ops.communication.dspark_sharded_accept import (
+    accept_sampling_sharded,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     AcceptSampling,
     SelectMixedAccept,
-)
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
-    accept_sampling_sharded,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
@@ -230,9 +230,7 @@ SGLANG_READS = {
         "bonus",
         "cap_trim_lens",
     ),
-    "kernels/ops/speculative/dspark/sharded_accept_hip.py": (
-        "accept_sampling_sharded",
-    ),
+    "kernels/ops/communication/dspark_sharded_accept.py": ("accept_sampling_sharded",),
     "srt/sampling/sampling_batch_info.py": (
         "SamplingFacts",
         "all_greedy",
