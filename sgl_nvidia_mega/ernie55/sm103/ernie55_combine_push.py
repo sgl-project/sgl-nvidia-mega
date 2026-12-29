@@ -9,6 +9,7 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from sgl_nvidia_mega.ernie55.sm103 import MAX_PUSH_BLOCKS
 from sgl_nvidia_mega.ernie55.sm103.swapab_gluon_partial import (
     _is_late,
     _pdl_launch_dependents,
@@ -18,8 +19,6 @@ from sgl_nvidia_mega.ernie55.sm103.swapab_gluon_partial import (
 # An all-zero 8-byte atom marks an empty Lamport slot, so a sender stores it
 # with bf16 -0 in its first element.
 NEG_ZERO = gl.constexpr(0x8000)
-# Cap co-resident push blocks so concurrent late-partial and gate streams keep SMs.
-MAX_PUSH_BLOCKS = 128
 
 
 def _validate_deadline(deadline_s: float, caller: str) -> int:
