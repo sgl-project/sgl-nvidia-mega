@@ -11,12 +11,14 @@ import logging
 from typing import List, Optional
 
 import torch
+from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.models.dflash import DFlashMLAAttention
 from sglang.srt.runtime_context import get_parallel
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
+    "kernels/ops/memory/small_copy.py": ("try_small_copy",),
     "srt/mem_cache/memory_pool.py": (
         "MLATokenToKVPool",
         "dsa_kv_cache_store_fp8",
@@ -31,7 +33,7 @@ SGLANG_READS = {
 }
 # A corrector draft's window (written only when the runtime binds a corrector).
 SGLANG_OPTIONAL_READS = {
-    "srt/speculative/domino_corrector.py": ("write", "project_context"),
+    "srt/speculative/domino_corrector.py": ("write", "project_context", "verify_locs"),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match, so both copies run the same code.
@@ -42,6 +44,14 @@ SGLANG_MOVED = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+def _copy_inputs(dsts, srcs) -> None:
+    """The step's inputs into the graph's static buffers: one launch where
+    try_small_copy takes them all (same dtypes), else one copy each."""
+    if not try_small_copy(list(dsts), list(srcs)):
+        for dst, src in zip(dsts, srcs):
+            dst.copy_(src)
 
 
 class AuxGraphs:
@@ -57,6 +67,9 @@ class AuxGraphs:
         # Megakernel mailbox slot: alternates on every call, eager or replayed, in the
         # same order on every rank.
         self._aux_parity = 0
+        # The megakernel aux writes a corrector's window itself (attach_corrector); else the
+        # graph runs CorrectorContext.verify_locs + project_context + write after it.
+        self.corrector_in_aux = False
 
     def _take_aux_parity(self) -> int:
         slot, self._aux_parity = self._aux_parity, self._aux_parity ^ 1
@@ -72,21 +85,21 @@ class AuxGraphs:
         commit_lens: torch.Tensor,
         corrector=None,
         corrector_context=None,
-        corrector_locs: Optional[torch.Tensor] = None,
+        req_pool_indices: Optional[torch.Tensor] = None,
     ) -> None:
         """With a corrector, the same graph also appends the committed rows' projected
-        context to its window (CorrectorContext.write at ``corrector_locs``), as SGLang's
-        aux does."""
+        context to its window, as SGLang's aux does: the graph computes the window's
+        ring locations itself (CorrectorContext.verify_locs over the requests, the
+        block's positions and the committed lengths) and writes there."""
         windowed = corrector is not None
         key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape), windowed)
         entry = self._megakernel_aux_graphs.get(key)
         inputs = (cache_loc, positions, commit_lens) + (
-            (corrector_locs,) if windowed else ()
+            (req_pool_indices,) if windowed else ()
         )
         parity = self._take_aux_parity()
         if entry is not None:
-            for dst, src in zip(entry[0], inputs):
-                dst.copy_(src)
+            _copy_inputs(entry[0], inputs)
             if target_hidden.data_ptr() != entry[2]:
                 raise RuntimeError(
                     "DFLASH megakernel aux: the target's capture buffer moved after capture"
@@ -97,13 +110,15 @@ class AuxGraphs:
             torch.empty_like(cache_loc, dtype=torch.int64),
             torch.empty_like(positions, dtype=torch.int64),
             torch.empty_like(commit_lens, dtype=torch.int32),
-        ) + ((torch.empty_like(corrector_locs),) if windowed else ())
-        for dst, src in zip(static, inputs):
-            dst.copy_(src)
+        ) + (
+            (torch.empty_like(req_pool_indices, dtype=torch.int64),) if windowed else ()
+        )
+        _copy_inputs(static, inputs)
         loc_buf, pos_buf, commit_buf = static[:3]
         caches = self._draft_mla_caches()
 
         def append(slot: int):
+            in_aux = windowed and self.corrector_in_aux
             ctx = self._megakernel_aux.draft_aux(
                 target_hidden=target_hidden,
                 positions=pos_buf,
@@ -111,9 +126,13 @@ class AuxGraphs:
                 commit_lens=commit_buf,
                 kv_caches=caches,
                 parity=slot,
+                **({"req_pool_indices": static[3]} if in_aux else {}),
             )
-            if windowed:
-                corrector_context.write(static[3], corrector.project_context(ctx))
+            if windowed and not in_aux:
+                locs = corrector_context.verify_locs(
+                    static[3], pos_buf.view(cache_loc_2d.shape), commit_buf
+                )
+                corrector_context.write(locs, corrector.project_context(ctx))
 
         stream = torch.cuda.Stream(device=target_hidden.device)
         current = torch.cuda.current_stream(target_hidden.device)

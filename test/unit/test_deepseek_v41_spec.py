@@ -10,17 +10,9 @@ from unittest.mock import patch
 
 import msgspec
 import pytest
+from provider_admission import admission
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.environ import envs
-
-try:
-    from sglang.kernels.plugin_kernels.nvidia import spec as registry
-    from sglang.kernels.plugin_kernels.nvidia.spec import Feature
-    from sglang.srt.kernel_plugins.nvidia import binding as guards
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels import guards
-    from sglang.srt.megakernels import spec as registry
-    from sglang.srt.megakernels.spec import Feature
-
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -30,11 +22,14 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.deepseek_v41 import HF_CONFIG, spec
+
+guards = host_module()
 
 DOCUMENTED = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=4,
     kv_cache_dtype="fp8_e4m3",
     speculative_algorithm="DSPARK",
@@ -65,8 +60,7 @@ def _refusal(hf=None, dtype="bfloat16", isa="sm_103", env=None, **args) -> str:
     )
     with (
         contextlib.ExitStack() as stack,
-        patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(guards, "device_isa", return_value=isa),
+        admission(guards, isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "flashinfer_ll_gemm_digest", return_value=None),
         patch.object(spec.importlib.util, "find_spec", return_value=object()),
@@ -75,7 +69,7 @@ def _refusal(hf=None, dtype="bfloat16", isa="sm_103", env=None, **args) -> str:
         for name, value in {**DOCUMENTED_ENV, **(env or {})}.items():
             stack.enter_context(getattr(envs, name).override(value))
         try:
-            guards.handle_nvidia_megakernel(ServerArgs(**{**DOCUMENTED, **args}))
+            resolve(ServerArgs(**{**DOCUMENTED, **args}))
         except ValueError as e:
             return str(e)
     return ""
@@ -146,11 +140,11 @@ TP8_EP2 = dict(
 
 def test_tp8_with_ep2_over_two_trays_is_accepted():
     assert _refusal(**TP8_EP2) == ""
-    assert {Feature.MULTI_NODE_TP, Feature.EXPERT_PARALLEL} <= spec.SPEC.features
+    assert {"nnodes", "ep_size"} <= spec.SPEC.requires.server_args.keys()
 
 
 def test_pd_disaggregation_is_accepted():
-    assert Feature.PD_DISAGGREGATION in spec.SPEC.features
+    assert "disaggregation_mode" in spec.SPEC.requires.server_args
     assert _refusal(disaggregation_mode="decode") == ""
     assert _refusal(disaggregation_mode="decode", **TP8_EP2) == ""
 
@@ -167,7 +161,10 @@ def test_pd_disaggregation_is_accepted():
             dict(nnodes=2, node_rank=0, dist_init_addr="127.0.0.1:5000"),
             "TP4 serves one tray",
         ),
-        (dict(TP8_EP2, enable_eplb=True), "EPLB"),
+        (
+            dict(TP8_EP2, enable_eplb=True),
+            "enable_eplb",
+        ),
     ],
 )
 def test_every_other_topology_is_refused_with_its_reason(kw, want):
@@ -258,7 +255,8 @@ def test_the_draft_spec_follows_the_target_spec():
     from sgl_nvidia_mega.deepseek_v41 import draft, runtime, spec
 
     assert draft.SPEC.api_version == spec.API_VERSION
-    for field in ("isas", "tp_sizes", "dtypes", "decode_graph_backends"):
+    assert draft.SPEC.requires.device_targets == spec.SPEC.requires.device_targets
+    for field in ("tp_sizes", "dtypes", "decode_graph_backends"):
         assert getattr(draft.SPEC.requires, field) == getattr(spec.SPEC.requires, field)
     # the draft forward's widest step with slot "draft", else SGLang's forward
     assert draft.SPEC.max_rows == (48 if "draft" in runtime.SLOTS else 0)

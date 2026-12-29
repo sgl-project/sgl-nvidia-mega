@@ -3,48 +3,35 @@
 """The Qwen3.5 megakernel's spec: the setups it serves and its build.
 
 SGLang checks the requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on
 every rank, listing every reason. This module stays light: SGLang imports it in the
 launcher.
 """
 
 from __future__ import annotations
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    Numerics,
+    NumericsKind,
+)
 
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.qwen3_5 import TEXT_CONFIG, runtime, topology
 from sgl_nvidia_mega.qwen3_5.plan import MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "DP_ATTENTION",
-        "KV_OFFLOAD",
-        "PD_DISAGGREGATION",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "BITWISE",
         "TOLERANCE",
-        "Requirements",
         "decode_graph_backends",
     ),
     "srt/arg_groups/fields/*.py": (
@@ -71,7 +58,9 @@ SGLANG_READS = {
         "ep_size",
     ),
     "srt/runtime_context.py": ("derive_attn_tp_size",),
-    "srt/configs/qwen3_5.py": ("text_config",),
+    # Qwen3_5Config sets text_config through init_qwen3_vl_sub_configs
+    # (sgl-project/sglang#59086)
+    "srt/configs/qwen3_vl.py": ("text_config",),
     "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
         "EagleForwardView",
         "LinearPrefillView",
@@ -79,17 +68,24 @@ SGLANG_READS = {
 }
 
 ARCHITECTURE = "Qwen3_5MoeForConditionalGeneration"
-# The SGLang megakernel contract this spec is written against.
-API_VERSION = 4
 
-REQUIREMENTS = Requirements(
-    isas=frozenset({"sm_100", "sm_103"}),
+REQUIREMENTS = NvidiaRequirements(
+    device_targets=frozenset({"sm_100", "sm_103"}),
     # TP8 over the two 4-GPU trays of one NVL72 rack, TP4 on one tray
     tp_sizes=frozenset({1, 2, 4, 8}),
     dtypes=frozenset({"bfloat16"}),
     # the decode CUDA graphs the covered step is tested with (eager steps too)
     decode_graph_backends=frozenset({"full", "disabled"}),
     server_args={
+        "pp_size": frozenset(),
+        "nnodes": frozenset(),
+        "enable_hierarchical_cache": frozenset(),
+        "disaggregation_decode_enable_offload_kvcache": frozenset(),
+        "enable_lmcache": frozenset(),
+        "enable_flexkv": frozenset(),
+        "ep_size": frozenset(),
+        "attn_dp_size": frozenset(),
+        "disaggregation_mode": frozenset(),
         "kv_cache_dtype": frozenset({"fp8_e4m3"}),
         # MTP (NEXTN resolves to EAGLE) as a chain: uniform verify steps of 7 rows
         "speculative_algorithm": frozenset({"EAGLE"}),
@@ -313,24 +309,9 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Qwen3.5",
     requires=REQUIREMENTS,
-    features=frozenset(
-        {
-            Feature.SPECULATIVE_DECODING,
-            Feature.PIPELINE_PARALLEL,
-            # TP8 spans the two 4-GPU trays of one NVL72 rack
-            Feature.MULTI_NODE_TP,
-            # HiCache: covered steps read only running requests' pages
-            Feature.KV_OFFLOAD,
-            # TEP (MoE TP x EP): the slots in runtime.EP_STOCK_SLOTS stay off
-            Feature.EXPERT_PARALLEL,
-            Feature.DP_ATTENTION,
-            # The decode side of PD; pd_reasons refuses the prefill side.
-            Feature.PD_DISAGGREGATION,
-        }
-    ),
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,

@@ -43,6 +43,7 @@ SGLANG_READS = {
         "compute_base_logits",
         "collapse_hc_head",
     ),
+    "srt/layers/layernorm.py": ("weight", "variance_epsilon"),
     "srt/layers/vocab_parallel_embedding.py": (
         "shard_indices",
         "org_vocab_start_index",
@@ -130,10 +131,21 @@ def low_m_lm_head_supported() -> bool:
 class DraftLmHead:
     """This rank's LM-head shard for the draft's rows: FlashInfer's low-M BF16 kernel
     at 1-LM_HEAD_MAX_ROWS rows, SGLang's projection otherwise. With slot
-    draft_lm_head_mxfp8 (measurement only, plan.MEASUREMENT_ONLY_SLOTS) the 1-8 rows
-    stream the shard's MXFP8 copy, the one the target's head reads."""
+    draft_lm_head_bf16 the 1-8 rows fuse the final stage's RMSNorm into a pure-BF16
+    tail-split SM103 kernel. With slot draft_lm_head_mxfp8 (measurement only,
+    plan.MEASUREMENT_ONLY_SLOTS) the 1-8 rows stream the shard's MXFP8 copy, the one
+    the target's head reads."""
 
-    def __init__(self, lm_head, *, low_m: bool, pinned: bool = False, mxfp8=None):
+    def __init__(
+        self,
+        lm_head,
+        *,
+        low_m: bool,
+        pinned: bool = False,
+        mxfp8=None,
+        bf16_fused: bool = False,
+        norm=None,
+    ):
         self.lm_head = lm_head
         # the CuTe DSL kernels take operands over DLPack, which refuses grad tensors
         self.weight_t = lm_head.weight.detach().t()
@@ -142,6 +154,24 @@ class DraftLmHead:
         self.pinned = pinned
         # slot draft_lm_head_mxfp8: lm_head_mxfp8.Mxfp8Weight of this shard
         self.mxfp8 = mxfp8 if self.low_m else None
+        # slot draft_lm_head_bf16: pure-BF16 fused RMSNorm + tail-split LM head at 1-8 rows
+        self.bf16_fused = False
+        self.norm_weight = None
+        self.norm_eps = 1e-6
+        if bf16_fused and self.low_m and self.mxfp8 is None and norm is not None:
+            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+
+            norm_w = norm.weight
+            eps = norm.variance_epsilon
+            reason = lm_head_bf16.unsupported_reason(lm_head.weight, norm_w)
+            if reason:
+                logger.warning(
+                    "NVIDIA megakernel: slot draft_lm_head_bf16 not built: %s", reason
+                )
+            else:
+                self.bf16_fused = True
+                self.norm_weight = norm_w.detach()
+                self.norm_eps = float(eps)
 
     def takes(self, rows: int) -> bool:
         return self.low_m and rows <= LM_HEAD_MAX_ROWS
@@ -151,18 +181,34 @@ class DraftLmHead:
 
         return self.mxfp8 is not None and rows <= lm_head_mxfp8.MAX_ROWS
 
+    def fuses_norm(self, rows: int) -> bool:
+        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+
+        return (
+            self.bf16_fused and rows <= lm_head_bf16.MAX_ROWS and not self.streams(rows)
+        )
+
     def kind(self, rows: int) -> str:
         if self.streams(rows):
             return "MXFP8 stream"
+        if self.fuses_norm(rows):
+            return "BF16 fused norm"
         return "low-M" if self.takes(rows) else "SGLang's"
 
     def tune(self, rows: tuple[int, ...]) -> None:
         """Tune the low-M kernel at the row counts the draft runs (compile the MXFP8
-        stream's); the same calls on every rank, before any graph is captured."""
+        stream's or pure-BF16 fused kernel's); the same calls on every rank, before any
+        graph is captured."""
         if self.mxfp8 is not None:
             from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
 
             lm_head_mxfp8.precompile(*self.mxfp8.shape, self.lm_head.weight.device)
+        if self.bf16_fused:
+            from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+
+            lm_head_bf16.precompile(
+                *self.lm_head.weight.shape, self.lm_head.weight.device, fuse_norm=True
+            )
         if self.pinned:
             return
         from flashinfer.autotuner import autotune
@@ -170,12 +216,22 @@ class DraftLmHead:
         weight = self.lm_head.weight
         with autotune(True):
             for r in rows:
-                if self.takes(r) and not self.streams(r):
+                if self.takes(r) and not self.streams(r) and not self.fuses_norm(r):
                     self(
                         torch.zeros(
                             r, weight.shape[1], dtype=weight.dtype, device=weight.device
                         )
                     )
+
+    def forward_with_norm(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_bf16
+
+        return lm_head_bf16.rmsnorm_matmul(
+            hidden_states.contiguous(),
+            self.norm_weight,
+            self.lm_head.weight.detach(),
+            eps=self.norm_eps,
+        )
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if self.streams(x.shape[0]):
@@ -269,11 +325,18 @@ def build_steps(
         low_m=low_m and low_m_lm_head_supported(),
         pinned="lm_head_pinned_tactic" in SLOTS,
         mxfp8=draft_mxfp8_copy(lm.lm_head.weight, SLOTS),
+        bf16_fused="draft_lm_head_bf16" in SLOTS,
+        norm=lm.stages[-1].norm,
     )
     mismatch = mismatch_message(
         _gather(
             cpu_group,
-            (chain.max_rows, lm_head.low_m, lm_head.mxfp8 is not None),
+            (
+                chain.max_rows,
+                lm_head.low_m,
+                lm_head.mxfp8 is not None,
+                lm_head.bf16_fused,
+            ),
         )
     )
     if mismatch:
@@ -305,7 +368,9 @@ def build_steps(
         gamma,
         "low-M" if lm_head.low_m else "SGLang's",
         LM_HEAD_MAX_ROWS,
-        " (MXFP8 stream at 1-8)" if lm_head.mxfp8 is not None else "",
+        " (MXFP8 stream at 1-8)"
+        if lm_head.mxfp8 is not None
+        else (" (BF16 fused norm at 1-8)" if lm_head.bf16_fused else ""),
         (", low-latency exchange" if chain.lowlat else "")
         + (", chain writes the tail" if chain.tail else "")
         + (", shard-only step logits" if chain.shard_logits else ""),
@@ -370,7 +435,11 @@ class _Step:
         self.is_logged = False
 
     def __call__(self, hidden_states: torch.Tensor, anchor_tokens: torch.Tensor):
-        if not self.is_logged and torch.cuda.is_current_stream_capturing():
+        if (
+            not self.is_logged
+            and hidden_states.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
             # engagement, through the model's dispatch, once per captured graph
             logger.info(
                 "NVIDIA megakernel: draft proposal engaged: batch %d, %d LM-head "
@@ -387,8 +456,14 @@ class _Step:
         # as compute_base_logits: identity (with a 2-D assert) when the draft collapses
         # its hc streams in forward(), as V4.1's does
         hidden_states = self.lm.collapse_hc_head(hidden_states)
-        x = self.lm.stages[-1].norm(hidden_states)
-        base_logits = self.lm_head(x).view(self.bs, self.gamma, -1)
+        fuses_norm = getattr(self.lm_head, "fuses_norm", None)
+        if fuses_norm is not None and fuses_norm(hidden_states.shape[0]):
+            base_logits = self.lm_head.forward_with_norm(hidden_states).view(
+                self.bs, self.gamma, -1
+            )
+        else:
+            x = self.lm.stages[-1].norm(hidden_states)
+            base_logits = self.lm_head(x).view(self.bs, self.gamma, -1)
         if not self.greedy_draft:
             self.chain.join_noise()
         tail = self.chain.tail
@@ -523,14 +598,15 @@ def refusal_message(reasons: list[str]) -> str:
 
 
 def mismatch_message(built: list[tuple]) -> str:
-    """ "" when every rank built the same (batch sizes, low-M LM head, MXFP8 stream),
-    else the split."""
+    """ "" when every rank built the same (batch sizes, low-M LM head, MXFP8 stream,
+    BF16 fused norm), else the split."""
     if len(set(built)) <= 1:
         return ""
     return "NVIDIA megakernel: the ranks built different draft proposals: " + "; ".join(
         f"rank {rank}: batch 1-{rows}, low-M LM head {low_m}"
-        + (f", MXFP8 stream {mxfp8[0]}" if mxfp8 else "")
-        for rank, (rows, low_m, *mxfp8) in enumerate(built)
+        + (f", MXFP8 stream {extra[0]}" if len(extra) >= 1 else "")
+        + (f", BF16 fused norm {extra[1]}" if len(extra) >= 2 else "")
+        for rank, (rows, low_m, *extra) in enumerate(built)
     )
 
 

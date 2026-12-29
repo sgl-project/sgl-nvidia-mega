@@ -17,12 +17,19 @@ Each op runs its slot's kernel where that kernel serves the step's width, and SG
 module everywhere else. The log records which implementation each op ran, once per new set
 for each (mode, width): `NVIDIA megakernel engagement: ...`.
 
-Every slot below runs by default, so `--enable-nvidia-megakernel` is the only setting the
+Every slot below runs by default, so `--enable-megakernel` is the only setting the
 model needs. A slot whose kernel cannot serve a setup (for example `qsa_pool_fp8` needs an
 FP8 KV pool) leaves that step to SGLang's module and logs the reason. At TP1 the executor
 runs each layer's HC read, mixer, HC write-back and MoE itself (the S1 layers, which `hc`,
 `hc_wide`, `moe_finalize` and the PLE add need); at larger TP the layers go through SGLang's
 stage boundaries.
+
+For a Qwen4 checkpoint (`model_type` `qwen4` or `qwen4_moe`) SGLang rounds the attention K/V
+through FP4 when the KV cache is not FP4 (sgl-project/sglang#55684). The QSA slots
+(`qsa_indexer`, `qsa_pool`, `qsa_pool_fp8`, `qsa_prefill`, `qsa_draft`) do not, so the build
+leaves the QSA attention to SGLang's module there and logs why. Qwen3.8's own checkpoint
+(`qwen4_exp`) is not affected. The FP4 KV cache itself (`--kv-cache-dtype fp4_e4m3_block16`)
+is refused.
 
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` (comma-separated) replaces the shipped list, for tests and
 bisecting. An empty value runs every op on SGLang's module.

@@ -21,7 +21,9 @@ NUMERICS_DEFAULT_ON = {
     "attn_core_lean",
     "attn_core_lean_window_split",
     "hop_final_collapse",
-    "hop_tp8_cluster",
+    "attn_compressor_fast",
+    "engram_gate_fuse",
+    "draft_lm_head_bf16",
 }
 
 
@@ -29,8 +31,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 44
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 84
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 48
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 88
     assert runtime.TP8_DEFAULT_SLOTS <= on
 
 
@@ -45,9 +47,11 @@ def test_the_numerics_changing_default_slots_are_labelled():
     # the bitwise default slots are not labelled
     for slot in (
         "gate_route_early",
+        "router_2stage_quant",
         "markov_tail",
         "draft_stage0_table",
         "engram_publish",
+        "engram_wkv_ll",
         "gemm2_pipe",
         "attn_indexer_logits_q6",
         "gemm2_reg_pool",
@@ -82,15 +86,23 @@ def test_no_measurement_only_slot_runs_by_default():
 
 
 def test_the_dropped_slots_are_unknown():
-    for slot in ("attn_core_staged", "draft_mx_boundary"):
+    for slot in (
+        "attn_core_staged",
+        "draft_mx_boundary",
+        "hop_tp8_cluster",
+        "gemm1_2cta",
+    ):
         assert slot not in (*runtime.SHIPPED_SLOTS, *runtime.OPT_IN_SLOTS)
 
 
-@pytest.mark.parametrize("slot", sorted(NUMERICS_DEFAULT_ON | {"gate_route_early"}))
+@pytest.mark.parametrize(
+    "slot", sorted(NUMERICS_DEFAULT_ON | {"gate_route_early", "router_2stage_quant"})
+)
 def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
     """Listing the shipped slots without one is a valid request (how a user turns a
     default slot off), unless another listed slot needs it."""
     needed_by = {
+        "gate_route_early": {"router_2stage_quant"},
         "target_lm_head": {"target_lm_head_mxfp8", "target_lm_head_xload"},
         "target_lm_head_mxfp8": {"target_lm_head_xload"},
         "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},

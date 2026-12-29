@@ -83,7 +83,7 @@ def random_layer(generator, device, experts=EXPERTS):
     w2_s = rand((e, h, p // 32), 118, 126)
     clamp = torch.full((e,), 10.0, dtype=torch.float32, device=device)
     tensors = (w13, w13_s, w2, w2_s, clamp)
-    maps1 = (reg._weight_map(w13, 2 * p, h, 2), reg._scale_map(w13_s, 4))
+    maps1 = (reg._weight_map(w13, 2 * p, h, 2), reg._scale_map(w13_s, 2))
     maps2 = (reg._weight_map(w2, h, p, 2), reg._scale_map(w2_s, 1))
     return tensors, maps1, maps2
 
@@ -124,7 +124,7 @@ def grids(variant: str, ctas: int, sms: int):
     gemm2 = {"clc": "gemm2", "pipe_clc": "gemm2_pipe", "pool_clc": "gemm2_pipe_pool"}
     if variant not in gemm2:
         raise ValueError(variant)
-    return ("gemm1", (reg.GEMM1_UNITS, ctas, 1)), (
+    return ("gemm1", (min(sms, reg.GEMM1_UNITS * ctas), 1, 1)), (
         gemm2[variant],
         (reg.GEMM2_UNITS, ctas, 1),
     )

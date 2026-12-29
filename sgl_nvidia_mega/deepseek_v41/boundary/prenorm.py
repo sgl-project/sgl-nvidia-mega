@@ -24,7 +24,10 @@ import torch
 SGLANG_READS = {
     "srt/layers/deep_gemm_wrapper/entrypoint.py": ("tf32_hc_prenorm_gemm",),
     "srt/layers/deep_gemm_wrapper/configurer.py": ("ENABLE_JIT_DEEPGEMM",),
-    "kernels/ops/layernorm/mhc.py": ("_hc_mix_reduce_sinkhorn_kernel",),
+    "kernels/ops/layernorm/mhc.py": (
+        "_hc_mix_reduce_sinkhorn_kernel",
+        "_hc_mix_reduce_sinkhorn_kernel(part_mix_residual_ptr)",
+    ),
     "srt/models/deepseek_v4_mhc.py": (
         "mix_stats",
         "fn",
@@ -196,6 +199,7 @@ def _pair(hc, x_flat: torch.Tensor):
         NUM_SLICES=SLICES,
         ITERS=cfg.sinkhorn_iters,
         EPS=cfg.eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb

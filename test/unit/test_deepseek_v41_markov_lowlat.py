@@ -45,3 +45,14 @@ def test_row_limits():
         2,
     ]
     assert markov.narrow_row_limit(world=8, max_bs=3, lowlat=True) == 3
+
+
+def test_direct_warps_keeps_single_pass_polling():
+    # GB300 (152 SMs) TP8 shard (1010 tiles): world=4 -> 12 warps (85 CTAs, 340 <= 384),
+    # world=8 -> 16 warps (64 CTAs, 512 <= 512), world=1,2 -> 8 warps (127 CTAs)
+    assert markov.direct_warps(tiles=1010, world=1, sms=152) == 8
+    assert markov.direct_warps(tiles=1010, world=2, sms=152) == 8
+    assert markov.direct_warps(tiles=1010, world=4, sms=152) == 12
+    assert markov.direct_warps(tiles=1010, world=8, sms=152) == 16
+    # GB300 TP4 full shard (2020 tiles): world=4 -> 16 warps (127 CTAs, 508 <= 512)
+    assert markov.direct_warps(tiles=2020, world=4, sms=152) == 16

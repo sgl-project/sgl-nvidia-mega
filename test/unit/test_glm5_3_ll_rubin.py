@@ -218,6 +218,28 @@ def test_other_gpus_take_no_ll_unit_at_tp4(sm):
         assert not owners, (sm, rows, owners)
 
 
+def test_draft_logits_falls_back_for_vocab_padding():
+    from types import SimpleNamespace
+
+    from sgl_nvidia_mega.glm5_3.draft_step import draft_logits
+
+    def stock_logits(*_):
+        return stock_result
+
+    stock_result = object()
+    stock_logits.valid_vocab_size = 3
+    stock_logits.vocab_size = 4
+    processor = SimpleNamespace(logits_processor=stock_logits, lm_head=object())
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True))
+
+    assert (
+        draft_logits(
+            SimpleNamespace(engaged=lambda: True), processor, None, None, batch
+        )
+        is stock_result
+    )
+
+
 def test_the_tp4_draft_admits_sm107(monkeypatch):
     """check_draft_config accepts GB300 and Rubin, and still names another GPU."""
     import torch

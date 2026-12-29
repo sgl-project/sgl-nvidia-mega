@@ -24,37 +24,27 @@ from __future__ import annotations
 import logging
 from typing import Callable, Optional
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    Numerics,
+    NumericsKind,
+)
 
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.qwen3_5 import spec as target
 
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         '"draft_loop"',
         '"draft_extend"',
         '"begin_draft_round"',
@@ -239,18 +229,21 @@ def _build(model, hf_config, ctx) -> MtpDraft:
     )
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Qwen3.5 MTP draft",
     # the target's devices, TP size, dtype and decode graphs: the draft shares its GPUs
-    requires=Requirements(
-        isas=target.REQUIREMENTS.isas,
+    requires=NvidiaRequirements(
+        device_targets=target.REQUIREMENTS.device_targets,
         tp_sizes=target.REQUIREMENTS.tp_sizes,
         dtypes=target.REQUIREMENTS.dtypes,
         decode_graph_backends=target.REQUIREMENTS.decode_graph_backends,
+        server_args={
+            "speculative_algorithm": frozenset(),
+            "ep_size": frozenset(),
+        },
     ),
     # under expert parallelism the draft MoE and the slots on it stay SGLang's
     # (runtime.EP_STOCK_SLOTS)
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.EXPERT_PARALLEL}),
     numerics=numerics(_requested()),
     # the draft's forward stays SGLang's: no width is built
     max_rows=0,

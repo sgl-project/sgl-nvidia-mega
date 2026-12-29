@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import NumericsKind
+from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind
 from sglang.srt import runtime_context
 from sglang.srt.environ import envs
 from sglang.srt.model_executor import cuda_graph_config

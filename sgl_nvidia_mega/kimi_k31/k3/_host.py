@@ -1,55 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-"""The SGLang megakernel contract names the Kimi K3/K3.1 megakernels import, from either host layout:
-sglang.kernels.plugin_kernels.nvidia.spec + sglang.srt.kernel_plugins.nvidia.binding (sgl-project/sglang#45389
-and later) or sglang.srt.megakernels.{spec,binding} (before it)."""
+"""SGLang megakernel contract and runtime views used by Kimi K3/K3.1."""
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        BuildContext,
-        BuiltMegakernel,
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        HybridPoolView,
-        HybridStepView,
-        PreparationView,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.binding import (
-        HybridPoolView,
-        HybridStepView,
-        PreparationView,
-    )
-    from sglang.srt.megakernels.spec import (
-        BuildContext,
-        BuiltMegakernel,
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    BuildContext,
+    BuiltMegakernel,
+    Numerics,
+    NumericsKind,
+    Step,
+)
+
+from sgl_nvidia_mega.common.host import host_module
+
+HybridPoolView = host_module("views").HybridPoolView
+HybridStepView = host_module("views").HybridStepView
+PreparationView = host_module("views").PreparationView
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "BuildContext",
         "BuiltMegakernel",
-        "Feature",
-        "MegakernelSpec",
         "Numerics",
         "NumericsKind",
-        "Requirements",
         "Step",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "HybridPoolView",
         "HybridStepView",
         "PreparationView",
@@ -59,13 +35,10 @@ SGLANG_READS = {
 __all__ = [
     "BuildContext",
     "BuiltMegakernel",
-    "Feature",
     "HybridPoolView",
     "HybridStepView",
-    "MegakernelSpec",
     "Numerics",
     "NumericsKind",
     "PreparationView",
-    "Requirements",
     "Step",
 ]

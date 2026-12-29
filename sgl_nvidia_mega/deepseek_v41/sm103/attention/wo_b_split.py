@@ -40,10 +40,14 @@ from sgl_nvidia_mega.deepseek_v41.sm103.attention import q_cluster
 SOURCE = Path(__file__).resolve().parent / "src" / "wo_b_split.cu"
 NVRTC_OPTIONS = ("-std=c++17", "-default-device")
 SYMBOL = "dsv41_wo_b_split"
+SYMBOL_S1_N48 = "dsv41_wo_b_split_s1_n48"
 
 MAX_ROWS = 8  # one fragment group
 THREADS = 256
+THREADS_S1_N48 = 768
 TILE_N = 64
+TILE_N_S1_N48 = 48
+K_S1_N48 = 1024
 SPAN = 64
 FX_WARP_SPANS = 4  # kFxWarpSpans: a warp holds at most four 64-value spans
 # muLLM's WO_B_SPLITS and the native kernels' bound behind wo_b_splits (graph/attention.py,
@@ -62,6 +66,14 @@ def splits(k: int) -> int:
     while s > 1 and k // s < _MIN_SPLIT_INPUTS:
         s //= 2
     return s
+
+
+def launch_geometry(n: int, k: int) -> tuple[int, int]:
+    """Return ``(ctas, cluster_size)`` for ``wo_b_split`` at output width ``n`` and input ``k``."""
+    if k == K_S1_N48:
+        return (n + TILE_N_S1_N48 - 1) // TILE_N_S1_N48, 1
+    s = splits(k)
+    return s * (n // TILE_N), s
 
 
 def reason(weight: torch.Tensor) -> str:
@@ -94,21 +106,35 @@ def pack(weight: torch.Tensor, swizzled_scales: torch.Tensor) -> q_cluster.Packe
 
 
 @cache
-def load_kernel(device_index: int) -> _Kernel:
+def _cubin(device_index: int) -> bytes:
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
         major, minor = torch.cuda.get_device_capability(device)
-        cubin = _compile_source(
+        return _compile_source(
             SOURCE.read_text(), "wo_b_split", f"sm_{major}{minor}a", NVRTC_OPTIONS
         )
-        return _load(cubin, SYMBOL, (THREADS, 1, 1), 0)
+
+
+@cache
+def load_kernel(device_index: int) -> _Kernel:
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        return _load(_cubin(device_index), SYMBOL, (THREADS, 1, 1), 0)
+
+
+@cache
+def load_s1_n48_kernel(device_index: int) -> _Kernel:
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        return _load(_cubin(device_index), SYMBOL_S1_N48, (THREADS_S1_N48, 1, 1), 0)
 
 
 def precompile(*, device_index: int | None = None) -> None:
     if device_index is None:
         device_index = torch.cuda.current_device()
     load_kernel(device_index)
+    load_s1_n48_kernel(device_index)
 
 
 def wo_b_split(
@@ -142,27 +168,38 @@ def wo_b_split(
         )
     if out is None:
         out = torch.empty(rows, n, dtype=torch.bfloat16, device=codes.device)
-    s = splits(k)
-    kernel = load_kernel(codes.device.index)
-    _launch(
-        kernel,
-        (s, n // TILE_N, 1),
-        [
-            _pointer(codes),
-            _pointer(scales),
-            _pointer(packed.weight),
-            _pointer(packed.scales),
-            _pointer(out),
-            ctypes.c_int32(rows),
-            ctypes.c_int32(n),
-            ctypes.c_int32(k),
-            ctypes.c_uint64(multicast),
-            ctypes.c_uint64(stage_state),
-            ctypes.c_int32(rank),
-            ctypes.c_int32(tp),
-            ctypes.c_int32(capacity),
-        ],
-        torch.cuda.current_stream(codes.device).cuda_stream,
-        cluster=(s, 1, 1),
-    )
+    args = [
+        _pointer(codes),
+        _pointer(scales),
+        _pointer(packed.weight),
+        _pointer(packed.scales),
+        _pointer(out),
+        ctypes.c_int32(rows),
+        ctypes.c_int32(n),
+        ctypes.c_int32(k),
+        ctypes.c_uint64(multicast),
+        ctypes.c_uint64(stage_state),
+        ctypes.c_int32(rank),
+        ctypes.c_int32(tp),
+        ctypes.c_int32(capacity),
+    ]
+    stream = torch.cuda.current_stream(codes.device).cuda_stream
+    if k == K_S1_N48:
+        kernel = load_s1_n48_kernel(codes.device.index)
+        _launch(
+            kernel,
+            (1, (n + TILE_N_S1_N48 - 1) // TILE_N_S1_N48, 1),
+            args,
+            stream,
+        )
+    else:
+        s = splits(k)
+        kernel = load_kernel(codes.device.index)
+        _launch(
+            kernel,
+            (s, n // TILE_N, 1),
+            args,
+            stream,
+            cluster=(s, 1, 1),
+        )
     return out

@@ -4,7 +4,7 @@
 # This file has been modified from its original version (the per-token NVFP4 quantize
 # launched into buffers built once).
 # Adapted from FlashInfer's flashinfer/quantization/kernels/nvfp4_quantize.py
-# (nvfp4_quantize_per_token_cute_dsl; flashinfer-ai/flashinfer v0.7.4).
+# (nvfp4_quantize_per_token_cute_dsl; flashinfer-ai/flashinfer v0.7.8).
 # Adapted from SGLang (Apache-2.0, SGLang Team):
 # python/sglang/srt/models/minimax_m3.py
 # (MiniMaxM3MoE.forward_normal, MiniMaxM3MoE._forward_router_experts),
@@ -22,7 +22,7 @@ TRT-LLM routed MoE (``fused_experts_none_to_flashinfer_trtllm_fp4``, branch
 ``use_per_token_activation``). One of that chain's launches only builds an input:
 ``torch.full`` of the global scale ``1 / (e4m3_max * 6)`` (``FillFunctor<float>``);
 FlashInfer's ``nvfp4_quantize_per_token_cute_dsl`` then allocates its three outputs
-(FlashInfer 0.7.0 also zeroed the block scales, a second fill; 0.7.2 and 0.7.4 leave
+(FlashInfer 0.7.0 also zeroed the block scales, a second fill; 0.7.2 to 0.7.8 leave
 them to the kernel, which in the linear layout writes all ``K / 16`` scale bytes of
 each row).
 
@@ -98,6 +98,7 @@ SGLANG_READS = {
     "srt/layers/quantization/minimax_m3_nvfp4.py": (
         "MiniMaxM3Nvfp4MoE",
         "use_marlin",
+        "use_flashinfer_cutedsl",
         "use_flashinfer_trtllm",
         "use_mega_moe_prefill",
         "requantizes_experts",
@@ -236,9 +237,7 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.run_moe_core": "7791bbcf5a6441c8",
     "srt/layers/quantization/compressed_tensors/compressed_tensors.py:"
     "CompressedTensorsFusedMoEMethod.apply": "0e18826e48132ded",
-    "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": (
-        "022f63bb0f5b24b8"
-    ),
+    "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": "c9bcbcf7557d0b41",
     # sgl-project/sglang#47588 passes a permute platform that only the SAIL backend sets.
     "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": (
         "23230fc181ea929e",
@@ -247,12 +246,11 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
-    # path too; the routed-top-k path the slot follows already passed it
+    # path too; the routed-top-k path already passed it. The slot uses per-token
+    # scales, so it cannot take the per-tensor Nvfp4RoutedInputPreQuant branch.
+    # The top-k > 8 workaround is gated on non-deferred finalize; this path defers it.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": (
-        "0dfa54f6aadafdb9",
-        "96b22ce858ed7e46",
-    ),
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "5eb0753356eabf33",
 }
 
 logger = logging.getLogger(__name__)
@@ -266,7 +264,7 @@ E4M3_MAXES = (448.0, 256.0)
 FP4_ACTIVATIONS = frozenset({"silu", "relu2", "gelu", "situ"})
 # The activations' dtype the build checks the kernel on (the spec serves bfloat16)
 DTYPE = torch.bfloat16
-# FlashInfer 0.7.4's per-token kernel getter (flashinfer/quantization/kernels/
+# FlashInfer 0.7.8's per-token kernel getter (flashinfer/quantization/kernels/
 # nvfp4_quantize.py): its parameters, all of which PerTokenQuant.kernel_key passes;
 # config_reasons checks them and the names the slot launches the kernel through
 # (spec.FLASHINFER_NAMES)
@@ -282,8 +280,12 @@ KEY_PARAMETERS = (
     "has_valid_rows",
     "rows_per_group",
     "sf_rows_per_group",
+    "threads_per_row",
+    "sf_zero_alignment",
 )
 KEY_THREADS = KEY_PARAMETERS.index("threads")
+KEY_THREADS_PER_ROW = KEY_PARAMETERS.index("threads_per_row")
+KEY_4OVER6 = KEY_PARAMETERS.index("nvfp4_4over6_config")
 
 
 def _flashinfer_trtllm():
@@ -344,8 +346,10 @@ class PerTokenQuant:
     ``nvfp4_quantize`` hands the call to ``nvfp4_quantize_per_token_cute_dsl``, which
     allocates the packed FP4 output, the block scales and the per-token scales and
     launches the kernel compiled for ``(dtype, K, layout, PDL, fast math, 4over6, folded
-    output scale, CTA width, valid rows, row groups)``, the CTA width chosen from ``K``
-    and the row count, on a grid of a CTA a row up to the device's occupancy budget.
+    output scale, CTA width, valid rows, row groups, threads per row, scale-zeroing
+    alignment)``, the CTA width and threads per row chosen from ``K``, the row count
+    and 4over6, on a grid of a CTA per ``CTA width // threads per row`` rows up to the
+    device's occupancy budget.
     ``__call__`` computes that key and grid the same way, from the same input and
     environment,
     per call (covered steps run while the decode graphs are captured, so this host work
@@ -407,40 +411,55 @@ class PerTokenQuant:
     @staticmethod
     def kernel_key(x: torch.Tensor) -> tuple:
         """``_get_compiled_kernel_nvfp4_per_token``'s arguments as
-        ``nvfp4_quantize_per_token_cute_dsl`` (FlashInfer 0.7.4) computes them for ``x``
+        ``nvfp4_quantize_per_token_cute_dsl`` (FlashInfer 0.7.8) computes them for ``x``
         now. The stock ``nvfp4_quantize`` passes ``enable_pdl=None`` (the device
         decides), no ``out_scale`` (no folded output scale), the 4over6 setting the
-        environment resolves to, and no ``valid_rows`` or ``row_limits`` (every row,
-        no row groups)."""
+        environment resolves to, no ``valid_rows`` or ``row_limits`` (every row, no
+        row groups), no ``expected_rows`` (the CTA shape follows all ``m`` rows) and
+        no ``sf_zero_alignment``."""
         from flashinfer import utils as fi_utils
         from flashinfer.quantization.kernels import nvfp4_quantize as nq
 
         dtype_key = {torch.float16: "float16", torch.bfloat16: "bfloat16"}[x.dtype]
         m, k = (int(d) for d in x.shape)
+        config = nq.resolve_nvfp4_4over6()
+        threads, threads_per_row = nq._per_token_cta_config(
+            k, m, strict_4over6=config is not None and not config.err_use_fast_math
+        )
         return (
             dtype_key,
             k,
             nq.SF_LAYOUT_LINEAR,
             fi_utils.device_support_pdl(x.device),
             nq._env_flag_enabled("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH"),
-            nq.resolve_nvfp4_4over6(),
+            config,
             False,
-            nq._per_token_cta_threads(k, m),
+            threads,
             False,
             0,
+            0,
+            threads_per_row,
             0,
         )
 
     @staticmethod
-    def num_blocks(x: torch.Tensor, threads: int) -> int:
+    def num_blocks(x: torch.Tensor, key: tuple) -> int:
         """The kernel's grid as ``nvfp4_quantize_per_token_cute_dsl`` launches it for
-        ``x``: a CTA a row (the linear layout pads none), at most the compiled
-        minimum-occupancy budget of the device."""
+        ``x`` under ``key``: a CTA per ``threads // threads_per_row`` rows (the linear
+        layout pads none), at most the compiled minimum-occupancy budget of the
+        device."""
         from flashinfer.quantization.kernels import nvfp4_quantize as nq
 
-        m = int(x.shape[0])
+        m, k = (int(d) for d in x.shape)
+        threads = key[KEY_THREADS]
+        threads_per_row = key[KEY_THREADS_PER_ROW]
+        rows_per_cta = threads // threads_per_row
+        threads_per_sm = nq._per_token_target_threads_per_sm(
+            k // SF_VEC, threads_per_row, key[KEY_4OVER6]
+        )
         return min(
-            m, nq.get_device_sm_count(x.device) * (nq._MAX_THREADS_PER_BLOCK // threads)
+            (m + rows_per_cta - 1) // rows_per_cta,
+            nq.get_device_sm_count(x.device) * max(1, threads_per_sm // threads),
         )
 
     def __call__(self, x: torch.Tensor):
@@ -480,7 +499,7 @@ class PerTokenQuant:
             m,
             global_scale_inv,
             global_scale_inv,
-            self.num_blocks(x, key[KEY_THREADS]),
+            self.num_blocks(x, key),
             None,
             None,
         )
@@ -852,16 +871,18 @@ def layer_reasons(layer) -> list[str]:
         ]
     reasons += _overridden(scheme, MiniMaxM3Nvfp4MoE, ("apply_weights",))
     if (
-        getattr(scheme, "requantizes_experts", False)
+        scheme.requantizes_experts
         or scheme.use_marlin
+        or scheme.use_flashinfer_cutedsl
         or not scheme.use_flashinfer_trtllm
         or scheme.use_mega_moe_prefill
     ):
         reasons.append(
             "the NVFP4 experts do not run on the TRT-LLM routed runner alone "
             f"(use_flashinfer_trtllm {scheme.use_flashinfer_trtllm}, marlin "
-            f"{scheme.use_marlin}, MegaMoE prefill {scheme.use_mega_moe_prefill}, "
-            f"requantized {getattr(scheme, 'requantizes_experts', False)})"
+            f"{scheme.use_marlin}, CuteDSL {scheme.use_flashinfer_cutedsl}, "
+            f"MegaMoE prefill {scheme.use_mega_moe_prefill}, "
+            f"requantized {scheme.requantizes_experts})"
         )
     runner = getattr(scheme, "runner", None)
     if not isinstance(runner, MoeRunner):
@@ -917,7 +938,7 @@ def config_reasons() -> list[str]:
         if params != KEY_PARAMETERS:
             reasons.append(
                 "FlashInfer's _get_compiled_kernel_nvfp4_per_token takes "
-                f"{params}, not FlashInfer 0.7.4's {KEY_PARAMETERS}"
+                f"{params}, not FlashInfer 0.7.8's {KEY_PARAMETERS}"
             )
     if not hasattr(fi_utils, "device_support_pdl"):
         reasons.append("flashinfer.utils has no device_support_pdl")

@@ -17,7 +17,9 @@ logger = logging.getLogger(__name__)
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_exec", "get_parallel", "get_server_args"),
     "srt/arg_groups/model_override_base.py": ("resolved_view",),
-    "srt/kernel_plugins/nvidia/binding.py": ("megakernel_agree",),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+        "megakernel_agree",
+    ),
     "srt/models/qwen4_exp.py": (
         "Qwen4ExpAttentionDecoderLayer",
         "Qwen4ExpLinearDecoderLayer",
@@ -26,6 +28,7 @@ SGLANG_READS = {
         "attn_hyper_connection",
         "mlp_hyper_connection",
         "hyper_connection_mixer",
+        "kv_fp4_quant",
     ),
     "srt/models/qwen3_vl.py": ("lm_head",),
     "srt/models/qwen2_moe.py": (
@@ -44,8 +47,10 @@ SGLANG_READS = {
         "o_proj",
     ),
     "srt/layers/attention/qsa/qsa_indexer.py": ("index_qk_proj",),
-    "kernels/plugin_kernels/nvidia/spec.py": ("MegakernelSpec",),
     "srt/environ.py": ("envs", "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND"),
+    "srt/arg_groups/fields/model.py": ("kv_cache_dtype",),
+    "srt/arg_groups/fields/spec.py": ("speculative_draft_kv_cache_dtype",),
+    "srt/arg_groups/choices.py": ('"fp4_e4m3_block16"',),
 }
 
 # For tests and bisecting: comma-separated kernel slots replace the shipped list; "" runs
@@ -107,6 +112,12 @@ KNOWN_SLOTS: tuple[str, ...] = (
     "draft_fold",
 )
 SHIPPED_SLOTS: tuple[str, ...] = KNOWN_SLOTS
+# The slots that run a QSA layer's attention from the K/V as projected
+QSA_SLOTS = frozenset(
+    {"qsa_indexer", "qsa_pool", "qsa_pool_fp8", "qsa_prefill", "qsa_draft"}
+)
+# sgl-project/sglang#55684's FP4 KV cache (E2M1 with E4M3 block-16 scales)
+FP4_KV_CACHE = "fp4_e4m3_block16"
 # The widest covered step: 4 rows a request x 256 requests.
 MAX_ROWS = 1024
 # Test only: compare every covered step with SGLang's forward (tools/parity.py)
@@ -155,14 +166,6 @@ def requested_slots() -> frozenset:
     return frozenset(name.strip() for name in raw.split(",")) - {""}
 
 
-def prefill_graph_supported() -> bool:
-    """Whether SGLang hands a spec's build the prefill body breakable prefill graphs
-    capture (``MegakernelSpec.prefill_graph``)."""
-    from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSpec
-
-    return "prefill_graph" in getattr(MegakernelSpec, "__struct_fields__", ())
-
-
 def _prefill_backend(graph_config) -> str:
     """The prefill CUDA graph backend of SGLang's cuda_graph_config ('disabled' when
     none is configured)."""
@@ -196,8 +199,15 @@ def config_reasons(cfg, hf_config) -> list[str]:
             "--enable-layernorm-sp is not supported: the executor's layers and PLE "
             "do not shard token rows"
         )
+    for arg in ("kv_cache_dtype", "speculative_draft_kv_cache_dtype"):
+        if getattr(cfg, arg, None) == FP4_KV_CACHE:
+            reasons.append(
+                f"--{arg.replace('_', '-')} {FP4_KV_CACHE} is not supported: the QSA "
+                "kernels and the executor's copies of SGLang's steps read a BF16 or "
+                "FP8 KV pool"
+            )
     prefill = _prefill_backend(getattr(cfg, "cuda_graph_config", None))
-    if prefill == "breakable" and prefill_graph_supported():
+    if prefill == "breakable":
         # the executor's prefill body is captured (Qwen3_8Executor.plan_body)
         if gdn_graph_tables() and "gdn_prefill" not in requested_slots():
             reasons.append(
@@ -207,11 +217,10 @@ def config_reasons(cfg, hf_config) -> list[str]:
             )
     elif prefill != "disabled":
         # A covered prefill step runs eagerly; only SGLang's prefill body routing
-        # (MegakernelSpec.prefill_graph) lets a breakable prefill graph capture it.
+        # (NvidiaMegakernelSpec.prefill_graph) lets a breakable prefill graph capture it.
         reasons.append(
             f"prefill CUDA graphs {prefill!r} are not supported by the Qwen3.8 "
-            "executor; use --cuda-graph-backend-prefill breakable (with an SGLang "
-            "whose megakernel spec has prefill_graph) or disabled"
+            "executor. Use --cuda-graph-backend-prefill breakable or disabled"
         )
     return reasons
 
@@ -222,10 +231,7 @@ def prefill_graphs_on() -> bool:
     graph)."""
     from sglang.srt.runtime_context import get_exec
 
-    return (
-        prefill_graph_supported()
-        and _prefill_backend(get_exec().graph.cuda_graph_config) == "breakable"
-    )
+    return _prefill_backend(get_exec().graph.cuda_graph_config) == "breakable"
 
 
 def model_reasons(model, hf_config) -> list[str]:
@@ -263,6 +269,16 @@ def build(model, hf_config, ctx):
 
     draft = type(model).__name__.endswith("MTP")
     slots = requested_slots()
+    qsa_slots = slots & QSA_SLOTS
+    if qsa_slots:
+        from sgl_nvidia_mega.common.host import megakernel_agree
+
+        reason = _kv_fp4_reason(model)
+        megakernel_agree(reason, what="Qwen3.8 QSA slots")
+        if reason:
+            for slot in sorted(qsa_slots):
+                unavailable(slot, reason)
+            slots -= qsa_slots
     if draft:
         # A draft decode step has one row a request; its draft-extend rows a
         # request are the target's verify width.
@@ -419,8 +435,7 @@ def prepare(built, view) -> None:
 
 def _build_hc(model, decompose) -> bool:
     """Whether slot hc runs, agreed on every rank."""
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import hc
 
     m = model.model
@@ -435,8 +450,7 @@ def _build_hc(model, decompose) -> bool:
 
 
 def _build_hc_wide(model, decompose, limits) -> bool:
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import hc, hc_wide
 
     m = model.model
@@ -451,8 +465,7 @@ def _build_hc_wide(model, decompose, limits) -> bool:
 
 
 def _build_gdn_pdl(model) -> bool:
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import gdn
 
     reason = gdn.verify_reasons(model)
@@ -463,8 +476,7 @@ def _build_gdn_pdl(model) -> bool:
 
 
 def _build_gdn_glue(model) -> bool:
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import gdn
 
     reason = gdn.glue_reasons(model)
@@ -485,8 +497,8 @@ def _build_gdn_front(model) -> bool:
     """Whether slot gdn_front runs, agreed on every rank. Its kernels compile at the
     first eager verify of each layout (a capture warmup), never while capturing."""
     import torch
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
 
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import gdn
 
     reason = gdn.front_reasons(model)
@@ -514,8 +526,7 @@ def _build_qsa_indexer(model):
     """The indexer kernels (qsa_indexer.IndexerKernels), or None (stock indexer)."""
     import tempfile
 
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import qsa_indexer
 
     source_dir = os.path.join(tempfile.gettempdir(), "qwen3_8-megakernel-sources")
@@ -531,8 +542,7 @@ def _build_qsa_indexer(model):
 
 def _build_qsa_draft(model):
     """The draft glue (qsa_draft.DraftGlue), or None (SGLang's lookup and capture)."""
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import qsa_draft
 
     reason = qsa_draft.build(model)
@@ -546,6 +556,20 @@ def _build_qsa_draft(model):
             "NVIDIA megakernel: Qwen3.8 slot qsa_draft: stock lookup (%s)", lookup
         )
     return qsa_draft.DraftGlue(lookup=not lookup)
+
+
+def _kv_fp4_reason(model) -> str:
+    """'' unless SGLang rounds the attention layers' K/V through FP4 before the store
+    (``kv_fp4_quant``, sgl-project/sglang#55684: a Qwen4 checkpoint without an FP4 KV
+    cache); the QSA slots take the K/V as projected."""
+    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
+
+    m = model.model
+    for i in range(m.start_layer, m.end_layer):
+        layer = m.layers[i]
+        if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.kv_fp4_quant:
+            return "SGLang rounds this checkpoint's attention K/V through FP4"
+    return ""
 
 
 def _qsa_layers_reason(model) -> str:
@@ -563,8 +587,7 @@ def _qsa_layers_reason(model) -> str:
 
 
 def _build_qsa_pool(model) -> bool:
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import attention
 
     reason = _qsa_layers_reason(model) or attention.build()
@@ -577,8 +600,7 @@ def _build_qsa_pool(model) -> bool:
 def _build_qsa_core():
     """Slot qsa_pool's tcgen05 core (attention.CoreKernels) where
     it builds on every rank, else None."""
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import attention
 
     reason = attention.core_build()
@@ -597,8 +619,7 @@ def _build_qsa_union(model):
     """The union kernels (attention.UnionKernels), or None (stock); the pool is checked
     at the first verify, the draft's at its first draft extend
     (Qwen3_8Executor._check_pools)."""
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import attention
 
     reason = _qsa_layers_reason(model) or attention.union_build()
@@ -610,9 +631,9 @@ def _build_qsa_union(model):
 
 
 def _build_moe_finalize(model, decompose) -> bool:
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_8.runtime import moe
 
     m = model.model
@@ -689,7 +710,7 @@ def _gemm_call_sites(model) -> dict:
 
 def _built_options(slot: str, reason: str, options):
     """``options`` when the slot built on every rank ('' everywhere), else None."""
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
+    from sgl_nvidia_mega.common.host import megakernel_agree
 
     megakernel_agree(reason, what=f"Qwen3.8 slot {slot}")
     if reason:

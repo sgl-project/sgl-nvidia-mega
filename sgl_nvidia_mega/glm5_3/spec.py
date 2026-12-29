@@ -5,7 +5,7 @@ GLM-5.2 as well, whose architecture and pinned config values (``HF_CONFIG``) are
 GLM-5.3's.
 
 SGLang checks the requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on every rank,
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on every rank,
 listing every reason. This module stays light: SGLang imports it in the launcher.
 
 Stated limits of this spec:
@@ -37,23 +37,16 @@ from __future__ import annotations
 import importlib.util
 import logging
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    Numerics,
+    NumericsKind,
+)
 
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE, ll
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
 from sgl_nvidia_mega.glm5_3.profile import ACCEPTED
@@ -66,29 +59,24 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "KV_OFFLOAD",
-        "PD_DISAGGREGATION",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "decode_graph_backends",
         "config_disable_reasons",
         "model_disable_reasons",
         # slot draft: SGLang's EAGLE draft graph runners run a draft's capture check
         "EAGLE_DRAFT_CAPTURE_CHECK",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/guards.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/guards.py": (
         "deadline_s",
         "deadline_s(watchdog_timeout)",
     ),
     # the binding members the covered step reads (BINDING_MEMBERS)
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "ForwardView",
         "KvPoolView",
         "DsaView",
@@ -124,7 +112,7 @@ SGLANG_READS = {
         "speculative_num_steps",
         "speculative_adaptive",
         "enable_multi_layer_eagle",
-        "enable_cp_decode_attn_tp",
+        "cp_decode_attn_mode",
         "enable_kv_cache_sharding",
         "enable_layernorm_sp",
         "enable_attn_tp_input_scattered",
@@ -143,8 +131,6 @@ SGLANG_READS = {
 }
 
 ARCHITECTURE = "GlmMoeDsaForCausalLM"
-# the SGLang megakernel contract this spec is written against
-API_VERSION = 4
 
 # The co-resident cooperative grid the served kernels need at one CTA per SM: the
 # 9-16-row MoE fold hop (sm103/hop/moe_fold.py, MoeFoldArBsum) launches rows x CLUSTER
@@ -188,10 +174,10 @@ SERVER_ARGS = {
     "speculative_num_steps": frozenset(t - 1 for _, t in ACCEPTED),
     "speculative_adaptive": frozenset(_OFF),
     "enable_multi_layer_eagle": frozenset(_OFF),
+    "cp_decode_attn_mode": frozenset({None}),
     # layouts and communication variants that change the verify step's op sequence
     **dict.fromkeys(
         (
-            "enable_cp_decode_attn_tp",
             "enable_kv_cache_sharding",
             "enable_layernorm_sp",
             "enable_attn_tp_input_scattered",
@@ -268,19 +254,27 @@ def decode_graph_backends() -> frozenset:
 # glm5_3/sm107's TP size (sm107.TP_SIZE; the package is imported only at TP16)
 SM107_TP_SIZE = 16
 
-REQUIREMENTS = Requirements(
+REQUIREMENTS = NvidiaRequirements(
     # B300 / GB300 (SM103) and Rubin / VR NVL72 (SM107): the same kernels (the TP4
     # kernel units run ll/target.py's measured plans on SM103 and sm107/tp4.py's derived
     # ones on SM107, picked by targets.py);
     # TP16 runs glm5_3/sm107, on SM107 only
-    isas=frozenset({"sm_103", "sm_107"}),
+    device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset(tp for tp, _ in ACCEPTED) | {SM107_TP_SIZE},
     resident_blocks=RESIDENT_BLOCKS,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=decode_graph_backends(),
     # per TP size: SERVER_ARGS and ENV at TP8 / TP4, sm107's at TP16
     # (_config_disable_reasons)
-    server_args={},
+    server_args={
+        "speculative_algorithm": frozenset(),
+        "nnodes": frozenset(),
+        "enable_hierarchical_cache": frozenset(),
+        "disaggregation_decode_enable_offload_kvcache": frozenset(),
+        "enable_lmcache": frozenset(),
+        "enable_flexkv": frozenset(),
+        "disaggregation_mode": frozenset(),
+    },
     hf_config={**HF_CONFIG, "model_type": MODEL_TYPE},
     env={},
 )
@@ -444,16 +438,14 @@ BINDING_MEMBERS = {
 
 def binding_reasons() -> list[str]:
     """The SGLang binding members the covered steps read, each one present."""
-    try:
-        import sglang.srt.kernel_plugins.nvidia.binding as binding
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        import sglang.srt.megakernels.binding as binding
+    from sgl_nvidia_mega.common.host import host_module
 
+    binding, views = host_module(), host_module("views")
     missing = [
         f"{owner}.{member}"
         for owner, members in BINDING_MEMBERS.items()
         for member in members
-        if not hasattr(getattr(binding, owner, None), member)
+        if not hasattr(getattr(binding, owner, getattr(views, owner, None)), member)
     ]
     if missing:
         return [
@@ -471,12 +463,9 @@ def draft_capture_reasons() -> list[str]:
 
     if "draft" not in runtime.SLOTS:
         return []
-    try:
-        import sglang.kernels.plugin_kernels.nvidia.spec as layer
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        import sglang.srt.megakernels.spec as layer
+    from sglang.kernels.plugin_kernels.megakernel.spec import EAGLE_DRAFT_CAPTURE_CHECK
 
-    if getattr(layer, "EAGLE_DRAFT_CAPTURE_CHECK", False):
+    if EAGLE_DRAFT_CAPTURE_CHECK:
         return []
     return [
         "slot draft: this SGLang's EAGLE draft graph runners do not run a draft "
@@ -487,10 +476,9 @@ def draft_capture_reasons() -> list[str]:
 
 def deadline_reasons(cfg) -> list[str]:
     """The hops' compiled wait bound must fit SGLang's wait deadline."""
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import deadline_s
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.guards import deadline_s
+    from sgl_nvidia_mega.common.host import host_module
+
+    deadline_s = host_module().deadline_s
 
     deadline = deadline_s(cfg.watchdog_timeout)
     if deadline < HOP_WAIT_S:
@@ -519,7 +507,7 @@ def pd_reasons(cfg) -> list[str]:
             return []
         return [
             f"PD disaggregation ({mode} role) is served at TP{tp} only in the decode "
-            f"role; launch the {mode} role without --enable-nvidia-megakernel"
+            f"role; launch the {mode} role without --enable-megakernel"
         ]
     return [
         f"PD disaggregation ({mode} role) is served at the TP4 profiles and at the "
@@ -559,7 +547,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             getattr(envs, name).clear()
         else:
             logger.info(
-                "--enable-nvidia-megakernel: set %s=%s for %s",
+                "--enable-megakernel: set %s=%s for %s",
                 name,
                 getattr(envs, name).get(),
                 SPEC.name,
@@ -587,22 +575,9 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="GLM-5.3 / GLM-5.2",
     requires=REQUIREMENTS,
-    features=frozenset(
-        {
-            # MTP verify steps
-            Feature.SPECULATIVE_DECODING,
-            # TP8 spans the two 4-GPU trays of one NVL72 rack (GB300, Rubin); TP16
-            # (glm5_3/sm107) four Rubin trays
-            Feature.MULTI_NODE_TP,
-            # HiCache: the covered steps read only the running requests' device KV pages
-            Feature.KV_OFFLOAD,
-            # the TP4 and TP8 decode roles of a PD-disaggregated deployment (pd_reasons)
-            Feature.PD_DISAGGREGATION,
-        }
-    ),
     numerics=NUMERICS,
     # the widest verify step of any accepted profile: whole requests up to 16 verify
     # rows at TP8 (plan.supported_rows), up to 48 at TP4 (profile.UNITS); 8 at TP16

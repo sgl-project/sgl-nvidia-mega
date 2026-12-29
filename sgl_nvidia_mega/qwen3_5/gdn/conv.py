@@ -21,6 +21,8 @@ import torch
 SGLANG_READS = {
     "kernels/ops/mamba/causal_conv1d_triton.py": (
         "_causal_conv1d_update_kernel",
+        "_is_dense",
+        "_launch_storage",
         "PAD_SLOT_ID",
     ),
     "kernels/jit/utils/__init__.py": ("is_arch_support_pdl",),
@@ -28,13 +30,8 @@ SGLANG_READS = {
 
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
-# SGLang aa3e34aa adds an optional deduplicated-window launch. The kernel
-# defaults retain the per-token stores used here, with identical window values.
 SGLANG_MIRRORS = {
-    "kernels/ops/mamba/causal_conv1d_triton.py:causal_conv1d_update": (
-        "3394efa20c88d580",
-        "e014f07a9fb4f68c",
-    ),
+    "kernels/ops/mamba/causal_conv1d_triton.py:causal_conv1d_update": "fd1b09c0a3012ce3",
 }
 
 
@@ -62,10 +59,19 @@ def conv_update(
     from sglang.kernels.ops.mamba.causal_conv1d_triton import (
         PAD_SLOT_ID,
         _causal_conv1d_update_kernel,
+        _is_dense,
+        _launch_storage,
     )
 
     if isinstance(activation, bool):
         activation = "silu" if activation is True else None
+    compiling = torch.compiler.is_compiling()
+    x_storage = x
+    if compiling:
+        x_storage = _launch_storage(x)
+        if not _is_dense(x_storage):
+            x_storage = x.transpose(-1, -2).contiguous()
+            x = x_storage.transpose(-1, -2)
     batch, dim, seqlen = x.shape
     _, width = weight.shape
     num_cache_lines, _, state_len = conv_state.size()
@@ -78,6 +84,15 @@ def conv_update(
     )
     state_len = width - 1
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    conv_state_storage, window_storage, out_storage = (
+        conv_state,
+        intermediate_conv_window,
+        out,
+    )
+    if compiling:
+        conv_state_storage = _launch_storage(conv_state)
+        window_storage = _launch_storage(intermediate_conv_window)
+        out_storage = _launch_storage(out)
 
     def grid(meta):
         return (batch, triton.cdiv(dim, meta["BLOCK_N"]))
@@ -94,14 +109,14 @@ def conv_update(
             )
         _HOISTED[0] = _HOISTED[0] or _hoisted_kernel()
         _HOISTED[0][grid](
-            x,
+            x_storage,
             weight,
             bias,
-            conv_state,
+            conv_state_storage,
             conv_state_indices,
-            intermediate_conv_window,
+            window_storage,
             intermediate_state_indices,
-            out,
+            out_storage,
             dim,
             seqlen,
             state_len,
@@ -126,19 +141,19 @@ def conv_update(
         return out
 
     _causal_conv1d_update_kernel[grid](
-        x,
+        x_storage,
         weight,
         bias,
-        conv_state,
+        conv_state_storage,
         None,
         conv_state_indices,
         None,
-        intermediate_conv_window,
+        window_storage,
         intermediate_state_indices,
         None,
         None,
         None,
-        out,
+        out_storage,
         batch,
         dim,
         seqlen,

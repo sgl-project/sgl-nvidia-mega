@@ -26,7 +26,7 @@ def chosen(monkeypatch):
 
 @pytest.mark.parametrize("which", [spec, draft])
 def test_the_specs_admit_sm103_and_sm107(which):
-    assert which.SPEC.requires.isas == frozenset({"sm_103", "sm_107"})
+    assert which.SPEC.requires.device_targets == frozenset({"sm_103", "sm_107"})
 
 
 @pytest.mark.parametrize(

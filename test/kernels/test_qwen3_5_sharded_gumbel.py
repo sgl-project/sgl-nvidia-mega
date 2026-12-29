@@ -11,7 +11,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from sglang.kernels.plugin_kernels.nvidia import spec
+from sglang.kernels.plugin_kernels.megakernel import spec
 
 from sgl_nvidia_mega.qwen3_5.runtime import hooks
 from sgl_nvidia_mega.qwen3_5.sm103.sharded_gumbel import (

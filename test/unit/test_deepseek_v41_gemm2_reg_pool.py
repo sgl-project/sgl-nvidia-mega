@@ -50,6 +50,14 @@ def test_gemm2_k128_dispatch_boundaries():
     assert reg.gemm2_k128_applies(reg.GEMM2_K128_MIN_CTAS)
     assert reg.gemm2_k128_applies(reg.GEMM2_K128_MAX_CTAS)
     assert not reg.gemm2_k128_applies(reg.GEMM2_K128_MAX_CTAS + 1)
-    # 1-row decode (top_k=6 -> 6 CTAs) is outside K128; 6-row verify (36 CTAs) is inside.
+    # 1-row decode (top_k=6 -> 6 CTAs) is outside K128; 5-row draft (15 CTAs) and
+    # 6-row verify (36 CTAs) are inside.
     assert not reg.gemm2_k128_applies(reg.max_ctas(1, 6, 192))
+    assert reg.gemm2_k128_applies(reg.max_ctas(5, 3, 128))
     assert reg.gemm2_k128_applies(reg.max_ctas(6, 6, 192))
+
+
+def test_gemm2_k128_smem_budget():
+    # Two 6-stage gemm2_k128 CTAs co-reside on one GB300 (SM103) SM.
+    assert reg.GEMM2_K128_SMEM_BYTES == 111616
+    assert 2 * reg.GEMM2_K128_SMEM_BYTES <= 227 * 1024

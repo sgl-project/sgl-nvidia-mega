@@ -25,7 +25,7 @@ from sgl_nvidia_mega.glm5_3.plan import SERVED_TOKENS_PER_REQUEST
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_server_args",),
     "srt/arg_groups/model_override_base.py": ("resolved_view",),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "BuildContext",
         "widths",
         "tokens_per_request",
@@ -73,7 +73,7 @@ class Profile:
     widths: Tuple[int, ...]  # the requested widths clipped to ACCEPTED[(tp, tokens)]
     sm: Tuple[int, int]  # compute capability, e.g. (10, 3)
     sms: int  # streaming multiprocessors of this rank's GPU
-    kv_offload: bool = False  # HiCache / KV offload (Feature.KV_OFFLOAD)
+    kv_offload: bool = False  # HiCache / KV offload
     pd_decode: bool = False  # the PD-disaggregation decode role
     multi_node: bool = False  # TP over more than one node (NVL72 trays)
     # every cross-GPU wait's deadline (BuildContext.deadline_s, below the watchdog)
