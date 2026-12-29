@@ -3,7 +3,7 @@
 """GLM-5.3-Flash (NVFP4) on GB300, TP2/TP4/TP8, MTP 4 steps / 5 draft tokens: the
 megakernel against SGLang's own path on short prefills and GSM8K questions.
 
-Each test class launches the baseline (no ``--enable-nvidia-megakernel``), scores it,
+Each test class launches the baseline (no ``--enable-megakernel``), scores it,
 stops it, then launches the candidate with the flag (and no extra model-specific
 environment variables) and scores it the same way:
 - Short-prefill parity (prompts <= 16 tokens, exercising ``moe_flash``,

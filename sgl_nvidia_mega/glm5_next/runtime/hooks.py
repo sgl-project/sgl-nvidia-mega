@@ -3,7 +3,7 @@
 """Live HookRegistry wiring for GLM-5.3-Flash SM103 slots.
 
 Hooks are registered only when ``BuiltGlm5Next.build`` or
-``BuiltGlm5NextDraft._build`` runs under ``--enable-nvidia-megakernel``.
+``BuiltGlm5NextDraft._build`` runs under ``--enable-megakernel``.
 Nothing is registered at plugin import or ``plugin.register()`` time.
 All per-layer megakernel state lives in module registries keyed by ``id(...)``
 so SGLang module instances are never mutated with private attributes.
@@ -45,11 +45,6 @@ SGLANG_READS = {
         "use_cutedsl_bf16_gemm",
     ),
     "kernels/ops/layernorm/fused_eh_norm.py": ("fused_eh_norm",),
-    "srt/arg_groups/fields/exec_.py": (
-        "enable_linear_replayssm_spec",
-        "enable_quant_communications",
-    ),
-    "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/distributed/communication_op.py": ("tensor_model_parallel_all_reduce",),
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
         "MambaAttnBackendBase",
@@ -131,14 +126,12 @@ SGLANG_READS = {
         "topk",
         "experts",
         "shared_experts",
-        "num_fused_shared_experts",
         "routed_scaling_factor",
         "reduce_results",
         "alt_stream",
         "_forward_shared_experts",
         "_shared_expert_tp1",
         "_adds_replicated_output",
-        "is_hash",
     ),
     "srt/models/glm5_next.py": (
         "Glm5NextDecoderLayer",
@@ -162,7 +155,6 @@ SGLANG_READS = {
         "o_norm",
         "o_proj",
         "head_dim",
-        "fused_fg_b_proj",
         "do_fuse_qkvbfg",
         "fused_qkvbfg_a_proj",
         "split_sizes",
@@ -172,7 +164,6 @@ SGLANG_READS = {
     ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
     "srt/runtime_context.py": (
-        "get_exec",
         "get_forward",
         "scoped",
         '"sp_active"',
@@ -191,7 +182,7 @@ _LOGGED_HANDBACKS: set[tuple[str, str]] = set()
 _DEFERRED_FFN: Optional[tuple[int, Any, Any]] = None
 
 # Per-layer megakernel registries (stored here instead of mutating SGLang modules).
-_MOE_FLASH_MODULES: set[int] = set()
+_MOE_FLASH_MODULES: dict[int, Optional[str]] = {}
 _MHC_LAYER_STATES: dict[int, Any] = {}
 _KDA_ROUTERS: dict[int, Any] = {}
 _KDA_CLUSTER_INPUTS: dict[int, tuple[Any, torch.Tensor, torch.Tensor]] = {}
@@ -227,8 +218,10 @@ def _log_handback_once(slot: str, reason: str) -> None:
         )
 
 
-def register_moe_flash_module(mlp: Any) -> None:
-    _MOE_FLASH_MODULES.add(id(mlp))
+def register_moe_flash_module(
+    mlp: Any, *, bypass_disable_reason: Optional[str] = None
+) -> None:
+    _MOE_FLASH_MODULES[id(mlp)] = bypass_disable_reason
 
 
 def register_mhc_layer(layer: Any, mhc_state: Any) -> None:
@@ -351,18 +344,11 @@ def _run_mega_moe_flash(
     assert rt is not None
     m = int(hidden_states.shape[0])
     has_shared_output = (
-        not skip_shared_experts
-        and m > 0
-        and getattr(self, "num_fused_shared_experts", 0) == 0
-        and getattr(self, "shared_experts", None) is not None
+        not skip_shared_experts and m > 0 and self.shared_experts is not None
     )
     current_stream = torch.cuda.current_stream()
 
-    if (
-        use_dual_stream
-        and has_shared_output
-        and getattr(self, "alt_stream", None) is not None
-    ):
+    if use_dual_stream and has_shared_output and self.alt_stream is not None:
         self.alt_stream.wait_stream(current_stream)
         out_fp32 = _launch_mega_moe_fp32(
             rt, self, hidden_states, topk_output, router_logits
@@ -383,7 +369,7 @@ def _run_mega_moe_flash(
         )
 
     _record_invocation("moe_flash")
-    shared_tp1 = bool(getattr(self, "_shared_expert_tp1", False))
+    shared_tp1 = bool(self._shared_expert_tp1)
 
     if has_shared_output and not shared_tp1 and get_forward().defer_moe_finalize:
         reduce_results = bool(self.reduce_results)
@@ -414,13 +400,7 @@ def _run_mega_moe_flash(
     if (
         shared_tp1
         and shared_output is not None
-        and (
-            self.reduce_results
-            or (
-                hasattr(self, "_adds_replicated_output")
-                and self._adds_replicated_output()
-            )
-        )
+        and (self.reduce_results or self._adds_replicated_output())
     ):
         final_hidden_states = final_hidden_states + shared_output
     return final_hidden_states
@@ -432,9 +412,8 @@ def _moe_call_handback_reason(
     kwargs: dict[str, Any],
     *,
     force_bypass: bool,
+    bypass_disable_reason: Optional[str] = None,
 ) -> Optional[str]:
-    if getattr(moe_module, "is_hash", False):
-        return "hash_moe"
     if kwargs.get("num_token_non_padded") is not None:
         return "num_token_non_padded"
     if kwargs.get("use_vision_topk", False):
@@ -444,7 +423,10 @@ def _moe_call_handback_reason(
     if kwargs.get("leave_output_sum", False):
         return "leave_output_sum"
     return mega_nvfp4_moe_handback_reason(
-        moe_module, hidden_states, force_bypass=force_bypass
+        moe_module,
+        hidden_states,
+        force_bypass=force_bypass,
+        bypass_disable_reason=bypass_disable_reason,
     )
 
 
@@ -464,7 +446,13 @@ def _around_moe_forward_dual_stream(
     from sglang.srt.runtime_context import get_forward
 
     bypass = bool(get_forward().flashinfer_trtllm_bypass)
-    reason = _moe_call_handback_reason(self, hidden_states, kwargs, force_bypass=bypass)
+    reason = _moe_call_handback_reason(
+        self,
+        hidden_states,
+        kwargs,
+        force_bypass=bypass,
+        bypass_disable_reason=_MOE_FLASH_MODULES[id(self)],
+    )
     if reason is not None:
         _log_handback_once("moe_flash", reason)
         return original(
@@ -501,7 +489,13 @@ def _around_moe_forward_normal(
             self, hidden_states, gemm_output_zero_allocator, *args, **kwargs
         )
 
-    reason = _moe_call_handback_reason(self, hidden_states, kwargs, force_bypass=False)
+    reason = _moe_call_handback_reason(
+        self,
+        hidden_states,
+        kwargs,
+        force_bypass=False,
+        bypass_disable_reason=_MOE_FLASH_MODULES[id(self)],
+    )
     if reason is not None:
         _log_handback_once("moe_flash", reason)
         return original(
@@ -585,9 +579,8 @@ def _decoder_layer_handback_reason(
     deferred: Optional[tuple[Any, Any]],
     capture_output: Any,
 ) -> Optional[str]:
-    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.layers.layer_boundary import get_attn_tp_context
-    from sglang.srt.runtime_context import get_exec, get_forward
+    from sglang.srt.runtime_context import get_forward
 
     if rt is None:
         return "runtime_unavailable"
@@ -597,12 +590,7 @@ def _decoder_layer_handback_reason(
         return "sp_active"
     if get_attn_tp_context().input_scattered:
         return "input_scattered"
-    if is_batch_invariant_mode_enabled():
-        return "batch_invariant_mode"
-    if get_exec().comm.enable_quant_communications:
-        return "quant_communications"
-    uses_rt = getattr(layer.ffn_boundary, "uses_row_transport", None)
-    if uses_rt is not None and uses_rt(forward_batch):
+    if layer.ffn_boundary.uses_row_transport(forward_batch):
         return "uses_row_transport"
     m = (
         _owed_num_tokens(deferred[1], hidden_states)
@@ -771,23 +759,16 @@ def _around_glm5_next_decoder_layer_forward(
 # Slot 3: kda_cluster (SM103 CTA-cluster KDA verify)
 # ---------------------------------------------------------------------------
 def _linear_attn_handback_reason(
-    module: Any, router: Any, hidden_states: torch.Tensor, forward_batch: Any
+    router: Any, hidden_states: torch.Tensor, forward_batch: Any
 ) -> Optional[str]:
     if forward_batch.forward_mode.is_idle():
         return "forward_mode=idle"
     if not forward_batch.forward_mode.is_target_verify():
         return "forward_mode!=target_verify"
-    if getattr(forward_batch, "ragged_verify_layout", None) is not None:
+    if forward_batch.ragged_verify_layout is not None:
         return "ragged_verify_layout"
-    if getattr(forward_batch, "spec_info", None) is None:
+    if forward_batch.spec_info is None:
         return "missing_spec_info"
-    if not hasattr(module, "fused_fg_b_proj"):
-        return "missing_fused_fg_b_proj"
-
-    from sglang.srt.runtime_context import get_exec
-
-    if not bool(get_exec().mamba.enable_linear_replayssm_spec):
-        return "replayssm_disabled"
 
     q_w = int(forward_batch.spec_info.draft_token_num)
     b_req = int(forward_batch.batch_size)
@@ -816,7 +797,7 @@ def _around_glm5_next_linear_attn_forward(
     if "kda_cluster" not in _ACTIVE_SLOTS or router is None:
         return original(self, hidden_states, forward_batch, **kwargs)
 
-    reason = _linear_attn_handback_reason(self, router, hidden_states, forward_batch)
+    reason = _linear_attn_handback_reason(router, hidden_states, forward_batch)
     if reason is not None:
         _log_handback_once("kda_cluster", reason)
         return original(self, hidden_states, forward_batch, **kwargs)
@@ -829,7 +810,7 @@ def _around_glm5_next_linear_attn_forward(
     gathered_rows = hidden_states.shape[0]
     hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
 
-    if getattr(self, "do_fuse_qkvbfg", False):
+    if self.do_fuse_qkvbfg:
         fused_states = self.fused_qkvbfg_a_proj(hidden_states)
         mixed_qkv, beta, fg_a_states = torch.split(
             fused_states, self.split_sizes, dim=-1
@@ -873,9 +854,9 @@ def _kda_verify_handback_reason(
     forward_batch: Any,
     seq_len: int,
 ) -> Optional[str]:
-    if getattr(mamba_cache_params, "replayssm_rawv", None) is None:
+    if mamba_cache_params.replayssm_rawv is None:
         return "missing_replayssm_rawv"
-    if getattr(forward_batch, "ragged_verify_layout", None) is not None:
+    if forward_batch.ragged_verify_layout is not None:
         return "ragged_verify_layout"
     if backend.state_pool is not None and backend.state_pool.replayssm_request_ring:
         return "replayssm_request_ring"
@@ -1005,10 +986,7 @@ def _around_compute_lm_head(
             and not (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
             and not should_apply_lm_head_quant_method(lm_head, quant_method)
         ):
-            want_fp32 = bool(
-                getattr(self, "use_fp32_lm_head", False)
-                or getattr(self, "use_fp32_lm_head_output", False)
-            )
+            want_fp32 = bool(self.use_fp32_lm_head or self.use_fp32_lm_head_output)
             tgv_logits = compute_lm_head_with_tgv(
                 hidden_states,
                 lm_head.weight,
@@ -1086,7 +1064,7 @@ def _around_stage_boundary_finish(
                 )
                 did_prune = True
             if did_prune:
-                rs = getattr(forward_batch, "residual_stream", None)
+                rs = forward_batch.residual_stream
                 if (
                     rs is not None
                     and rs.residual is not None
@@ -1106,7 +1084,7 @@ def _around_get_pruned_states(
     logits_metadata: Any,
 ):
     if "draft" in _ACTIVE_SLOTS:
-        sel = getattr(logits_metadata, "draft_extend_select_index", None)
+        sel = logits_metadata.draft_extend_select_index
         if sel is not None and hidden_states.shape[0] == sel.shape[0]:
             meta = copy.copy(logits_metadata)
             meta.draft_extend_select_index = None

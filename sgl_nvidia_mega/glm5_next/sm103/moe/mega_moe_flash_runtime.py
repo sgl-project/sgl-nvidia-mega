@@ -22,7 +22,6 @@ SGLANG_READS = {
         "align_fp4_moe_weights_for_flashinfer_trtllm",
         "quantize_hidden_states_fp4",
     ),
-    "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/layers/moe/topk.py": (
         "TopKOutputFormat",
         "BYPASSED",
@@ -33,6 +32,7 @@ SGLANG_READS = {
         "num_expert_group",
         "correction_bias",
     ),
+    "srt/models/deepseek_v2.py": ("is_hash", "num_fused_shared_experts"),
 }
 
 logger = logging.getLogger(__name__)
@@ -606,22 +606,30 @@ def _topk_num_expert_group(moe_module) -> Optional[int]:
     return int(n_grp) if n_grp is not None else None
 
 
-def moe_module_routing_handback_reason(
-    moe_module, *, force_bypass: bool = False
-) -> Optional[str]:
-    """Static routing checks that run before ``gate`` and ``topk`` (0 syncs)."""
+def moe_module_bypass_disable_reason(moe_module) -> Optional[str]:
+    """Model-static check for whether ``moe_module`` can run bypassed in-kernel routing."""
+    if get_routing_bias(moe_module) is None:
+        return "missing_routing_bias"
+    n_grp = _topk_num_expert_group(moe_module)
+    if n_grp is not None and n_grp > 1:
+        return f"num_expert_group={n_grp}"
+    return None
+
+
+def moe_module_static_disable_reason(moe_module) -> Optional[str]:
+    """Model-static eligibility check evaluated once at build time."""
     from sglang.srt.layers.moe.topk import TopKOutputFormat
 
+    if moe_module.is_hash:
+        return "hash_moe"
+    if moe_module.num_fused_shared_experts != 0:
+        return "fused_shared_experts"
     fmt = _topk_output_format(moe_module)
     if fmt == TopKOutputFormat.PACKED:
         return "topk_output_format=PACKED"
-    if fmt == TopKOutputFormat.BYPASSED or force_bypass:
-        if get_routing_bias(moe_module) is None:
-            return "missing_routing_bias"
-        n_grp = _topk_num_expert_group(moe_module)
-        if n_grp is not None and n_grp > 1:
-            return f"num_expert_group={n_grp}"
-    elif fmt is not None and fmt != TopKOutputFormat.STANDARD:
+    if fmt == TopKOutputFormat.BYPASSED:
+        return moe_module_bypass_disable_reason(moe_module)
+    if fmt is not None and fmt != TopKOutputFormat.STANDARD:
         return f"unsupported_topk_format={fmt}"
     return None
 
@@ -631,11 +639,13 @@ def mega_nvfp4_moe_handback_reason(
     hidden_states: torch.Tensor,
     *,
     force_bypass: bool = False,
+    bypass_disable_reason: Optional[str] = None,
 ) -> Optional[str]:
-    """Pre-gate eligibility check returning a hand-back reason or ``None`` if eligible.
+    """Per-step dynamic eligibility check before ``self.gate`` and ``self.topk``.
 
-    Every static and dynamic check runs before ``self.gate`` and ``self.topk`` so a
-    hand-back to SGLang never executes gate or topk twice.
+    Model- and server-static checks (``is_hash``, ``num_fused_shared_experts``,
+    ``topk_config.output_format``, and ``is_batch_invariant_mode_enabled``) run once
+    at build time in ``runtime.build()``; only per-step dynamic predicates run here.
     """
     experts = getattr(moe_module, "experts", None)
     if experts is None or get_prepared_moe_layer(experts) is None:
@@ -650,22 +660,25 @@ def mega_nvfp4_moe_handback_reason(
         return f"hidden_dtype={hidden_states.dtype}"
     if hidden_states.shape[-1] != HIDDEN:
         return f"hidden_dim={hidden_states.shape[-1]}"
-    if getattr(moe_module, "num_fused_shared_experts", 0) != 0:
-        return "fused_shared_experts"
-    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-    if is_batch_invariant_mode_enabled():
-        return "batch_invariant_mode"
-    return moe_module_routing_handback_reason(moe_module, force_bypass=force_bypass)
+    if force_bypass and bypass_disable_reason is not None:
+        return bypass_disable_reason
+    return None
 
 
 def can_precheck_mega_nvfp4_moe(
-    moe_module, hidden_states: torch.Tensor, *, force_bypass: bool = False
+    moe_module,
+    hidden_states: torch.Tensor,
+    *,
+    force_bypass: bool = False,
+    bypass_disable_reason: Optional[str] = None,
 ) -> bool:
     """Fast pre-gate eligibility check (0 syncs, CUDA-graph safe)."""
     return (
         mega_nvfp4_moe_handback_reason(
-            moe_module, hidden_states, force_bypass=force_bypass
+            moe_module,
+            hidden_states,
+            force_bypass=force_bypass,
+            bypass_disable_reason=bypass_disable_reason,
         )
         is None
     )

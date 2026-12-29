@@ -60,12 +60,22 @@ class KdaClusterVerifyRouter:
         gate_mode: int = 0,
         fast_math: bool = False,
         separate_ring_index: bool = False,
+        qkv_row_stride: Optional[int] = None,
+        beta_row_stride: Optional[int] = None,
+        layer_id: Optional[int] = None,
     ):
         self.heads = int(a_log.numel())
         self.head_dim = 128
         self.dim = self.heads * self.head_dim
         self.lower_bound = float(lower_bound)
         self.eps = float(eps)
+        self.layer_id = layer_id
+        self.qkv_row_stride = (
+            int(qkv_row_stride) if qkv_row_stride is not None else 3 * self.dim
+        )
+        self.beta_row_stride = (
+            int(beta_row_stride) if beta_row_stride is not None else self.heads
+        )
         self.g_b_weight = g_b_weight.detach().contiguous()
         self.f_b_weight = f_b_weight.detach().contiguous()
         self.onorm_weight_fp32 = norm_weight.detach().float().contiguous()
@@ -92,6 +102,54 @@ class KdaClusterVerifyRouter:
             fast_math=self.fast_math,
             separate_ring_index=self.separate_ring_index,
             zero_slot_valid=True,
+        )
+
+    def prepare_verify(
+        self,
+        *,
+        conv_state: torch.Tensor,
+        ssm_state: torch.Tensor,
+        conv_window: torch.Tensor,
+        ring_len: int,
+        query_widths: Tuple[int, ...],
+        rings: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None,
+    ) -> int:
+        """Precompile KdaClusterSplit verify executables for this layer's pool layout."""
+        if rings is None:
+            num_slots = max(2, int(ssm_state.shape[0]))
+            ring_l = int(ring_len)
+            rings = (
+                torch.empty(
+                    (num_slots, self.heads, ring_l, self.head_dim),
+                    device="meta",
+                    dtype=conv_state.dtype,
+                ),
+                torch.empty(
+                    (num_slots, self.heads, ring_l, self.head_dim),
+                    device="meta",
+                    dtype=conv_state.dtype,
+                ),
+                torch.empty(
+                    (num_slots, self.heads, ring_l, self.head_dim),
+                    device="meta",
+                    dtype=torch.float32,
+                ),
+                torch.empty(
+                    (num_slots, self.heads, ring_l),
+                    device="meta",
+                    dtype=torch.float32,
+                ),
+            )
+        return self.executor.prepare_verify(
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+            conv_window=conv_window,
+            rings=rings,
+            query_widths=query_widths,
+            qkv_row_stride=self.qkv_row_stride,
+            beta_row_stride=self.beta_row_stride,
         )
 
     def can_use_cluster(
@@ -253,6 +311,18 @@ def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRo
         f_b_w = linear_attn_module.f_b_proj.weight
         g_b_w = linear_attn_module.g_b_proj.weight
 
+    dim = int(linear_attn_module.A_log.numel()) * 128
+    if linear_attn_module.do_fuse_qkvbfg:
+        fused_width = sum(linear_attn_module.split_sizes)
+        qkv_row_stride = fused_width
+        beta_row_stride = fused_width
+    elif hasattr(linear_attn_module, "bfg_split_sizes"):
+        qkv_row_stride = 3 * dim
+        beta_row_stride = sum(linear_attn_module.bfg_split_sizes)
+    else:
+        qkv_row_stride = 3 * dim
+        beta_row_stride = int(linear_attn_module.A_log.numel())
+
     return KdaClusterVerifyRouter(
         conv_weight=linear_attn_module.qkv_conv1d.weight,
         f_b_weight=f_b_w,
@@ -263,4 +333,7 @@ def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRo
         lower_bound=float(layer.lower_bound),
         eps=norm_eps,
         conv_dim_first=False,
+        qkv_row_stride=qkv_row_stride,
+        beta_row_stride=beta_row_stride,
+        layer_id=layer.layer_id,
     )

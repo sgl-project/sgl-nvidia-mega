@@ -121,6 +121,32 @@ def select_decode_schedule(
     return None
 
 
+def _pool_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Normalize slot-indexed pool tensors to a fixed 2-row prefix view.
+
+    Preserves ``data_ptr`` and every stride (including non-zero ``stride(0)``) so
+    precompiled CuTe executables stay valid if SGLang narrows dim 0 after capture.
+    """
+    return tensor[:2] if tensor.ndim >= 1 and tensor.shape[0] >= 2 else tensor
+
+
+def _tensor_layout(tensor: torch.Tensor):
+    return tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
+
+
+def supported_verify_request_counts(heads: int) -> Tuple[int, ...]:
+    """Return every request count accepted by ``select_verify_schedule`` for ``heads``."""
+    if heads in (8, 16):
+        return tuple(range(1, 9))
+    if heads == 32:
+        return tuple(range(1, 5))
+    if heads == 64:
+        return (1, 2)
+    return tuple(
+        r for r in range(1, 129) if select_verify_schedule(heads, r, 2) is not None
+    )
+
+
 def _ensure_row_aligned_bf16(tensor: torch.Tensor) -> torch.Tensor:
     """Guarantee 16-byte base & row alignment for BF16 vector loads (zero-copy if already aligned)."""
     if (
@@ -264,6 +290,28 @@ class PreparedGlmKdaVerify:
         self.scalars = tuple(
             map(cutlass.Float32, (float(lower_bound), 128**-0.5, float(eps)))
         )
+        self._verify_cache: dict[Tuple, object] = {}
+
+    def _verify_key(
+        self,
+        specs,
+        requests: int,
+        query_width: int,
+        schedule: Tuple[int, ...],
+    ) -> Tuple:
+        return (
+            specs,
+            self.heads,
+            int(requests),
+            int(query_width),
+            self.gate_mode,
+            self.has_bias,
+            self.device.index,
+            tuple(schedule),
+            self.fast_math,
+            self.separate_ring_index,
+            self.zero_slot_valid,
+        )
 
     def _operands(
         self,
@@ -280,7 +328,8 @@ class PreparedGlmKdaVerify:
         conv_window: torch.Tensor,
         rings: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     ):
-        conv = conv_state if self.conv_dim_first else conv_state.transpose(-1, -2)
+        conv_v = _pool_view(conv_state)
+        conv = conv_v if self.conv_dim_first else conv_v.transpose(-1, -2)
         w, bias, fb, a_log, dt, norm = self.weights
         return (
             _ensure_row_aligned_bf16(mixed_qkv),
@@ -292,15 +341,107 @@ class PreparedGlmKdaVerify:
             a_log,
             dt,
             state_slots,
-            ssm_state,
+            _pool_view(ssm_state),
             _ensure_row_aligned_bf16(out),
             _ensure_row_aligned_bf16(onorm_g),
             norm,
             fb,
             scratch_rows,
-            conv_window.transpose(-1, -2),
-            *rings,
+            _pool_view(conv_window).transpose(-1, -2),
+            *(_pool_view(r) for r in rings),
         )
+
+    def prepare_verify(
+        self,
+        *,
+        conv_state: torch.Tensor,
+        ssm_state: torch.Tensor,
+        conv_window: torch.Tensor,
+        rings: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        query_widths: Tuple[int, ...],
+        request_counts: Optional[Tuple[int, ...]] = None,
+        qkv_row_stride: Optional[int] = None,
+        beta_row_stride: Optional[int] = None,
+    ) -> int:
+        """Precompile every ``select_verify_schedule`` executable before graph capture.
+
+        Idempotent: repeated calls reuse cached executables from ``_compile_verify_executable``.
+        """
+        if conv_state.dtype != torch.bfloat16 or ssm_state.dtype != torch.float32:
+            raise ValueError(
+                f"PreparedGlmKdaVerify requires BF16 conv_state and FP32 ssm_state, "
+                f"got {conv_state.dtype} and {ssm_state.dtype}"
+            )
+        if conv_window.dtype != torch.bfloat16:
+            raise ValueError(
+                f"PreparedGlmKdaVerify requires BF16 conv_window, got {conv_window.dtype}"
+            )
+        if len(rings) != 4:
+            raise ValueError(
+                f"PreparedGlmKdaVerify requires 4 ReplaySSM rings, got {len(rings)}"
+            )
+
+        qkv_width = 3 * self.dim
+        qkv_stride = int(qkv_row_stride) if qkv_row_stride is not None else qkv_width
+        beta_stride = (
+            int(beta_row_stride) if beta_row_stride is not None else self.heads
+        )
+        if qkv_stride < qkv_width:
+            raise ValueError(f"qkv_row_stride ({qkv_stride}) < 3 * dim ({qkv_width})")
+        if beta_stride < self.heads:
+            raise ValueError(f"beta_row_stride ({beta_stride}) < heads ({self.heads})")
+
+        req_counts = (
+            request_counts
+            if request_counts is not None
+            else supported_verify_request_counts(self.heads)
+        )
+        prepared = 0
+        for q_w in query_widths:
+            q_int = int(q_w)
+            for req in req_counts:
+                req_int = int(req)
+                schedule = select_verify_schedule(
+                    self.heads, req_int, q_int, self.device
+                )
+                if schedule is None:
+                    continue
+                total_tokens = req_int * q_int
+                mixed_qkv = torch.empty(
+                    (total_tokens, qkv_stride), device="meta", dtype=torch.bfloat16
+                )[:, :qkv_width]
+                f_a = torch.empty(
+                    (total_tokens, 128), device="meta", dtype=torch.bfloat16
+                )
+                beta = torch.empty(
+                    (total_tokens, beta_stride), device="meta", dtype=torch.bfloat16
+                )[:, : self.heads]
+                onorm_g = torch.empty(
+                    (total_tokens, self.dim), device="meta", dtype=torch.bfloat16
+                )
+                out = torch.empty(
+                    (total_tokens, self.dim), device="meta", dtype=torch.bfloat16
+                )
+                indices = torch.empty((req_int,), device="meta", dtype=torch.int32)
+                ops = self._operands(
+                    mixed_qkv,
+                    f_a,
+                    beta,
+                    onorm_g,
+                    out,
+                    conv_state=conv_state,
+                    ssm_state=ssm_state,
+                    state_slots=indices,
+                    scratch_rows=indices,
+                    conv_window=conv_window,
+                    rings=rings,
+                )
+                specs = tuple(_tensor_layout(t) for t in ops)
+                key = self._verify_key(specs, req_int, q_int, tuple(schedule))
+                if key not in self._verify_cache:
+                    self._verify_cache[key] = _compile_verify_executable(*key)
+                prepared += 1
+        return prepared
 
     def run(
         self,
@@ -350,26 +491,22 @@ class PreparedGlmKdaVerify:
             out,
             conv_state=conv_state,
             ssm_state=ssm_state,
-            state_slots=state_slots[:requests],
-            scratch_rows=scratch_rows[:requests],
+            state_slots=state_slots[:requests].contiguous(),
+            scratch_rows=scratch_rows[:requests].contiguous(),
             conv_window=conv_window,
             rings=rings,
         )
-        _, _, _, _, _, layout, stream, to_cute = _cute_deps()
-        specs = tuple(layout(t) for t in ops)
-        exe = _compile_verify_executable(
-            specs,
-            self.heads,
-            requests,
-            query_width,
-            self.gate_mode,
-            self.has_bias,
-            self.device.index,
-            tuple(schedule),
-            self.fast_math,
-            self.separate_ring_index,
-            self.zero_slot_valid,
-        )
+        specs = tuple(_tensor_layout(t) for t in ops)
+        key = self._verify_key(specs, requests, query_width, tuple(schedule))
+        exe = self._verify_cache.get(key)
+        if exe is None:
+            raise RuntimeError(
+                f"PreparedGlmKdaVerify executable not precompiled for "
+                f"heads={self.heads}, requests={requests}, query_width={query_width}, "
+                f"schedule={tuple(schedule)!r}; call prepare_verify() during prepare() "
+                "before running or capturing steps"
+            )
+        _, _, _, _, _, _, stream, to_cute = _cute_deps()
         views = tuple(to_cute(t, 16) for t in ops)
         exe(*views[:13], *self.scalars, *views[13:], stream(self.device))
         return out

@@ -13,12 +13,18 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.srt.kernel_plugins.nvidia import binding as guards
+from provider_admission import admission
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega.common.host import host_module
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.glm5_next import (
     ARCHITECTURE,
     DRAFT_ARCHITECTURE,
@@ -32,6 +38,7 @@ from sgl_nvidia_mega.glm5_next import (
 )
 from sgl_nvidia_mega.glm5_next.runtime import hooks as runtime_hooks
 from sgl_nvidia_mega.glm5_next.sm103 import gemm_plan
+from sgl_nvidia_mega.glm5_next.sm103.draft import helpers as draft_helpers
 from sgl_nvidia_mega.glm5_next.sm103.kda import (
     kda_cluster_integration as kda_integration,
 )
@@ -62,7 +69,7 @@ def registered(monkeypatch):
 
 DOCUMENTED_TP8 = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=8,
     nnodes=2,
     kv_cache_dtype="fp8_e4m3",
@@ -79,20 +86,23 @@ DOCUMENTED_TP8 = dict(
 
 
 def _refusal(text=None, dtype="bfloat16", isa="sm_103", **args) -> str:
+    host = host_module()
     hf_config = SimpleNamespace(
         architectures=[ARCHITECTURE],
         model_type=MODEL_TYPE,
         text_config=SimpleNamespace(**{**HF_CONFIG, **(text or {})}),
     )
     with (
-        patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(guards, "device_isa", return_value=isa),
-        patch.object(guards, "model_config_of") as model_config,
+        patch.object(
+            host,
+            "model_config_of",
+            return_value=SimpleNamespace(hf_config=hf_config, dtype=dtype),
+        ),
         patch.object(spec, "toolchain_reasons", return_value=[]),
+        admission(host, isa) as resolve,
     ):
-        model_config.return_value = SimpleNamespace(hf_config=hf_config, dtype=dtype)
         try:
-            guards.handle_nvidia_megakernel(ServerArgs(**{**DOCUMENTED_TP8, **args}))
+            resolve(ServerArgs(**{**DOCUMENTED_TP8, **args}))
         except ValueError as exc:
             return str(exc)
     return ""
@@ -104,9 +114,38 @@ def test_plugin_registers_target_and_draft_specs():
         assert found is not None, (arch, why)
 
 
+def test_spec_declares_the_shared_contract():
+    for item in (spec.SPEC, draft.SPEC):
+        assert isinstance(item, NvidiaMegakernelSpec)
+        assert isinstance(item, registry.MegakernelSpec)
+        assert isinstance(item.requires, NvidiaRequirements)
+        assert isinstance(item.requires, registry.Requirements)
+        assert item.api_version == API_VERSION == registry.MEGAKERNEL_API_VERSION
+        assert item.requires.device_targets == frozenset({"sm_103"})
+        assert "nnodes" in item.requires.server_args
+    assert spec.SPEC.prepare is runtime.prepare
+
+
 @pytest.mark.parametrize("tp_size,nnodes", [(2, 1), (4, 1), (8, 2)])
 def test_documented_tp_topologies_are_accepted(tp_size, nnodes):
     assert _refusal(tp_size=tp_size, nnodes=nnodes) == ""
+
+
+def test_hierarchical_cache_is_accepted():
+    assert _refusal(enable_hierarchical_cache=True) == ""
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"disaggregation_mode": "prefill"},
+        {"ep_size": 2, "tp_size": 4, "nnodes": 1},
+        {"attn_dp_size": 2, "tp_size": 4, "nnodes": 1},
+        {"attn_cp_size": 2, "tp_size": 4, "nnodes": 1},
+    ],
+)
+def test_launch_options_outside_the_spec_are_refused(override):
+    assert _refusal(**override) != ""
 
 
 @pytest.mark.parametrize("tp_size", [1, 16])
@@ -188,8 +227,9 @@ def test_empty_slots_disables_target_and_draft(monkeypatch):
     assert runtime.active_slots() == frozenset()
     assert runtime.slot_reasons() == []
 
-    ctx = SimpleNamespace(widths=(5, 10), deadline_s=30.0)
-    built = runtime.build(SimpleNamespace(), ctx)
+    ctx = SimpleNamespace(widths=(5, 10), deadline_s=30.0, tokens_per_request=5)
+    empty_model = SimpleNamespace(lm_head=None, model=SimpleNamespace(layers=[]))
+    built = runtime.build(empty_model, ctx)
     assert built.slots == frozenset()
     assert "no slot active" in built.summary()
     fb = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
@@ -228,18 +268,18 @@ def test_target_model_disable_reasons_checks_swiglu_limit():
             )
         )
     )
-    assert runtime.model_disable_reasons(SimpleNamespace(layers=[good_layer])) == []
-    reasons = runtime.model_disable_reasons(SimpleNamespace(layers=[bad_layer]))
+
+    def _wrap(layers):
+        return SimpleNamespace(lm_head=None, model=SimpleNamespace(layers=layers))
+
+    assert runtime.model_disable_reasons(_wrap([good_layer])) == []
+    reasons = runtime.model_disable_reasons(_wrap([bad_layer]))
     assert len(reasons) == 1 and "swiglu_limit" in reasons[0]
 
-    rc_reasons = runtime.model_disable_reasons(
-        SimpleNamespace(layers=[missing_rc_layer])
-    )
+    rc_reasons = runtime.model_disable_reasons(_wrap([missing_rc_layer]))
     assert len(rc_reasons) == 1 and "moe_runner_config" in rc_reasons[0]
 
-    lim_reasons = runtime.model_disable_reasons(
-        SimpleNamespace(layers=[missing_limit_layer])
-    )
+    lim_reasons = runtime.model_disable_reasons(_wrap([missing_limit_layer]))
     assert len(lim_reasons) == 1 and "swiglu_limit" in lim_reasons[0]
 
 
@@ -323,8 +363,12 @@ def test_draft_model_disable_reasons_enforces_pure_bf16():
 
 
 def test_built_handles_expose_contract_surface():
-    ctx = SimpleNamespace(widths=(5, 10, 20, 64), deadline_s=30.0)
-    built = runtime.build(SimpleNamespace(), ctx)
+    ctx = SimpleNamespace(widths=(5, 10, 20, 64), deadline_s=30.0, tokens_per_request=5)
+    empty_model = SimpleNamespace(lm_head=None, model=SimpleNamespace(layers=[]))
+    with patch.object(
+        runtime, "_server_static_flags", return_value=(False, False, True)
+    ):
+        built = runtime.build(empty_model, ctx)
     for attr in (
         "draft_sampler",
         "draft_loop",
@@ -457,6 +501,8 @@ def test_scoped_build_env_restores_process_environment(monkeypatch):
 
 
 def test_build_prepares_all_active_target_and_draft_slots_without_mutating_modules():
+    from sglang.srt.layers.moe.topk import TopKOutputFormat
+
     mhc_state = SimpleNamespace(h_res=None, h_post=None)
     edge = SimpleNamespace(
         incoming=SimpleNamespace(
@@ -465,20 +511,37 @@ def test_build_prepares_all_active_target_and_draft_slots_without_mutating_modul
     )
     attn_boundary = SimpleNamespace(plan=SimpleNamespace(edges={"ordinary": edge}))
     moe_experts = SimpleNamespace(quant_method=SimpleNamespace())
-    kda_attn = SimpleNamespace(attn=SimpleNamespace())
+    kda_attn = SimpleNamespace(
+        attn=SimpleNamespace(layer_id=0),
+        fused_fg_b_proj=SimpleNamespace(),
+    )
     layer = SimpleNamespace(
-        mlp=SimpleNamespace(experts=moe_experts),
+        mlp=SimpleNamespace(
+            experts=moe_experts,
+            is_hash=False,
+            num_fused_shared_experts=0,
+            topk=SimpleNamespace(
+                topk_config=SimpleNamespace(
+                    output_format=TopKOutputFormat.STANDARD,
+                    num_expert_group=1,
+                    correction_bias=torch.zeros(4),
+                )
+            ),
+        ),
         self_attn=kda_attn,
         is_linear_attn=True,
         hc_attn_fn=object(),
         hc_ffn_fn=object(),
         attn_boundary=attn_boundary,
     )
-    target_model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
-    ctx = SimpleNamespace(widths=(5, 10, 15), deadline_s=45.0)
+    target_model = SimpleNamespace(lm_head=None, model=SimpleNamespace(layers=[layer]))
+    ctx = SimpleNamespace(widths=(5, 10, 15), deadline_s=45.0, tokens_per_request=5)
     kda_router = object()
 
     with (
+        patch.object(
+            runtime, "_server_static_flags", return_value=(False, False, True)
+        ),
         patch.object(runtime, "prepare_nvfp4_moe_layer", return_value=True) as prep_moe,
         patch.object(
             runtime, "prepare_oneshot_ar_mhc_runtime", return_value=object()
@@ -497,8 +560,10 @@ def test_build_prepares_all_active_target_and_draft_slots_without_mutating_modul
             frozenset({"moe_flash", "oneshot_ar_mhc", "kda_cluster", "gemm_tgv"})
         )
         assert id(layer.mlp) in runtime_hooks._MOE_FLASH_MODULES
+        assert runtime_hooks._MOE_FLASH_MODULES[id(layer.mlp)] is None
         assert runtime_hooks._MHC_LAYER_STATES[id(layer)] is mhc_state
         assert runtime_hooks._KDA_ROUTERS[id(kda_attn)] is kda_router
+        assert built.kda_routers == [(0, kda_router)]
         assert runtime_hooks._GEMM_PLAN is gemm_plan
         # No monkey-patched private attributes on SGLang modules.
         assert not hasattr(layer.mlp, "_glm5_next_moe_flash")
@@ -707,25 +772,110 @@ def test_around_moe_forward_normal_handles_both_sglang_signatures():
 
 
 @pytest.mark.parametrize(
+    "case,expected_slot,expected_substr",
+    [
+        ("hash_moe", "moe_flash", "hash_moe"),
+        ("fused_shared", "moe_flash", "fused_shared_experts"),
+        ("packed_format", "moe_flash", "topk_output_format=PACKED"),
+        ("bypassed_missing_bias", "moe_flash", "missing_routing_bias"),
+        ("bypassed_grouped_topk", "moe_flash", "num_expert_group=4"),
+        ("batch_invariant_moe", "moe_flash", "batch_invariant_mode"),
+        ("batch_invariant_mhc", "oneshot_ar_mhc", "batch_invariant_mode"),
+        ("quant_comm", "oneshot_ar_mhc", "quant_communications"),
+        ("replayssm_off", "kda_cluster", "replayssm_disabled"),
+        ("missing_fused_fg", "kda_cluster", "missing_fused_fg_b_proj"),
+    ],
+)
+def test_build_disables_static_handback_cases_once(
+    case, expected_slot, expected_substr, caplog
+):
+    from sglang.srt.layers.moe.topk import TopKOutputFormat
+
+    mhc_state = SimpleNamespace(h_res=None, h_post=None)
+    edge = SimpleNamespace(
+        incoming=SimpleNamespace(
+            need=SimpleNamespace(read=SimpleNamespace(state=mhc_state))
+        )
+    )
+    attn_boundary = SimpleNamespace(plan=SimpleNamespace(edges={"ordinary": edge}))
+    fmt = TopKOutputFormat.STANDARD
+    n_grp = 1
+    bias = torch.zeros(4)
+    if case == "packed_format":
+        fmt = TopKOutputFormat.PACKED
+    elif case == "bypassed_missing_bias":
+        fmt = TopKOutputFormat.BYPASSED
+        bias = None
+    elif case == "bypassed_grouped_topk":
+        fmt = TopKOutputFormat.BYPASSED
+        n_grp = 4
+
+    kda_attn = SimpleNamespace(attn=SimpleNamespace(layer_id=0))
+    if case != "missing_fused_fg":
+        kda_attn.fused_fg_b_proj = SimpleNamespace()
+    layer = SimpleNamespace(
+        mlp=SimpleNamespace(
+            experts=SimpleNamespace(quant_method=SimpleNamespace()),
+            is_hash=(case == "hash_moe"),
+            num_fused_shared_experts=1 if case == "fused_shared" else 0,
+            topk=SimpleNamespace(
+                topk_config=SimpleNamespace(
+                    output_format=fmt,
+                    num_expert_group=n_grp,
+                    correction_bias=bias,
+                )
+            ),
+        ),
+        self_attn=kda_attn,
+        is_linear_attn=True,
+        hc_attn_fn=object(),
+        hc_ffn_fn=object(),
+        attn_boundary=attn_boundary,
+    )
+    target_model = SimpleNamespace(lm_head=None, model=SimpleNamespace(layers=[layer]))
+    ctx = SimpleNamespace(widths=(5,), deadline_s=30.0, tokens_per_request=5)
+    flags = (
+        case in ("batch_invariant_moe", "batch_invariant_mhc"),
+        case == "quant_comm",
+        case != "replayssm_off",
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger=runtime_hooks.logger.name),
+        patch.object(runtime, "_server_static_flags", return_value=flags),
+        patch.object(runtime, "prepare_nvfp4_moe_layer", return_value=True),
+        patch.object(runtime, "prepare_oneshot_ar_mhc_runtime", return_value=object()),
+        patch.object(runtime, "attach_to_glm5_next_layer", return_value=object()),
+        patch.object(runtime, "select_gemm_plan", return_value=None),
+        patch.object(runtime_hooks, "install_target_hooks"),
+    ):
+        built = runtime.build(target_model, ctx)
+
+    assert expected_slot not in built.prepared_layers
+    matching = [
+        r.message
+        for r in caplog.records
+        if f"slot {expected_slot} handing back" in r.message
+        and expected_substr in r.message
+    ]
+    assert len(matching) == 1, matching
+
+
+@pytest.mark.parametrize(
     "case,expected_substr",
     [
         ("m_too_large", "m_out_of_range"),
-        ("missing_routing_bias", "missing_routing_bias"),
-        ("grouped_topk", "num_expert_group=4"),
-        ("packed_format", "topk_output_format=PACKED"),
-        ("fused_shared", "fused_shared_experts"),
-        ("batch_invariant", "batch_invariant_mode"),
+        ("bypass_missing_routing_bias", "missing_routing_bias"),
+        ("bypass_grouped_topk", "num_expert_group=4"),
         ("leave_output_sum", "leave_output_sum"),
+        ("num_token_non_padded", "num_token_non_padded"),
+        ("use_vision_topk", "use_vision_topk"),
+        ("return_moe_output", "return_moe_output"),
     ],
 )
 def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
     case, expected_substr, caplog
 ):
-    class _FakeFmt:
-        BYPASSED = "BYPASSED"
-        STANDARD = "STANDARD"
-        PACKED = "PACKED"
-
     gate_calls = 0
     topk_calls = 0
     orig_calls = 0
@@ -736,17 +886,10 @@ def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
         return torch.zeros((4, 16))
 
     class _TopK:
-        def __init__(self, fmt, n_grp, bias):
-            self.topk_config = SimpleNamespace(
-                output_format=fmt,
-                num_expert_group=n_grp,
-                correction_bias=bias,
-            )
-
         def __call__(self, *args, **kwargs):
             nonlocal topk_calls
             topk_calls += 1
-            return SimpleNamespace(format=self.topk_config.output_format)
+            return SimpleNamespace(format="STANDARD")
 
         def forward_cuda(self, *args, **kwargs):
             return self(*args, **kwargs)
@@ -762,19 +905,28 @@ def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
         ),
     )
 
-    fmt = _FakeFmt.PACKED if case == "packed_format" else _FakeFmt.BYPASSED
-    n_grp = 4 if case == "grouped_topk" else 1
-    bias = None if case == "missing_routing_bias" else torch.zeros(16)
     moe = SimpleNamespace(
-        is_hash=False,
         experts=experts,
-        num_fused_shared_experts=1 if case == "fused_shared" else 0,
         gate=_gate,
-        topk=_TopK(fmt, n_grp, bias),
+        topk=_TopK(),
     )
     m = 20 if case == "m_too_large" else 4
     hs = torch.zeros((m, moe_constants.HIDDEN), dtype=torch.bfloat16)
-    extra_kw = {"leave_output_sum": True} if case == "leave_output_sum" else {}
+    extra_kw: dict[str, object] = {}
+    if case == "leave_output_sum":
+        extra_kw["leave_output_sum"] = True
+    elif case == "num_token_non_padded":
+        extra_kw["num_token_non_padded"] = torch.tensor([2])
+    elif case == "use_vision_topk":
+        extra_kw["use_vision_topk"] = True
+    elif case == "return_moe_output":
+        extra_kw["return_moe_output"] = True
+
+    bypass_reason = None
+    if case == "bypass_missing_routing_bias":
+        bypass_reason = "missing_routing_bias"
+    elif case == "bypass_grouped_topk":
+        bypass_reason = "num_expert_group=4"
 
     def _orig(self, hidden_states, alloc=None, *args, **kwargs):
         nonlocal orig_calls
@@ -782,12 +934,8 @@ def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
         return "orig"
 
     runtime_hooks._ACTIVE_SLOTS.add("moe_flash")
-    runtime_hooks.register_moe_flash_module(moe)
+    runtime_hooks.register_moe_flash_module(moe, bypass_disable_reason=bypass_reason)
     fake_rt = SimpleNamespace(max_m=16)
-    fake_topk_mod = SimpleNamespace(TopKOutputFormat=_FakeFmt)
-    fake_bi_mod = SimpleNamespace(
-        is_batch_invariant_mode_enabled=lambda: case == "batch_invariant"
-    )
     fake_ctx_mod = SimpleNamespace(
         get_forward=lambda: SimpleNamespace(flashinfer_trtllm_bypass=True)
     )
@@ -795,14 +943,7 @@ def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
     with (
         caplog.at_level(logging.INFO, logger=runtime_hooks.logger.name),
         patch.object(moe_runtime, "get_mega_moe_flash_runtime", return_value=fake_rt),
-        patch.dict(
-            sys.modules,
-            {
-                "sglang.srt.layers.moe.topk": fake_topk_mod,
-                "sglang.srt.batch_invariant_ops": fake_bi_mod,
-                "sglang.srt.runtime_context": fake_ctx_mod,
-            },
-        ),
+        patch.dict(sys.modules, {"sglang.srt.runtime_context": fake_ctx_mod}),
     ):
         assert (
             runtime_hooks._around_moe_forward_dual_stream(
@@ -811,7 +952,9 @@ def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
             == "orig"
         )
         assert (
-            runtime_hooks._around_moe_forward_normal(_orig, moe, hs, None, **extra_kw)
+            runtime_hooks._around_moe_forward_dual_stream(
+                _orig, moe, hs, None, **extra_kw
+            )
             == "orig"
         )
 
@@ -833,8 +976,6 @@ def test_moe_handback_never_double_runs_gate_or_topk_and_logs_once(
         ("capture_output", "capture_output"),
         ("sp_active", "sp_active"),
         ("input_scattered", "input_scattered"),
-        ("batch_invariant", "batch_invariant_mode"),
-        ("quant_comm", "quant_communications"),
         ("uses_row_transport", "uses_row_transport"),
         ("m_out_of_range", "m_out_of_range"),
     ],
@@ -866,9 +1007,6 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
         )
     )
     fake_comm_mod = SimpleNamespace(tensor_model_parallel_all_reduce=lambda x: x + 1)
-    fake_bi_mod = SimpleNamespace(
-        is_batch_invariant_mode_enabled=lambda: reason_case == "batch_invariant"
-    )
     fake_lb_mod = SimpleNamespace(
         get_attn_tp_context=lambda: SimpleNamespace(
             input_scattered=(reason_case == "input_scattered")
@@ -876,11 +1014,6 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
     )
     fake_ctx_mod = SimpleNamespace(
         get_forward=lambda: SimpleNamespace(sp_active=(reason_case == "sp_active")),
-        get_exec=lambda: SimpleNamespace(
-            comm=SimpleNamespace(
-                enable_quant_communications=(reason_case == "quant_comm")
-            )
-        ),
     )
     fake_batch_mod = SimpleNamespace(stream_of=lambda fb: stream)
     fake_prepare_mod = SimpleNamespace(AttentionInputs=object)
@@ -901,7 +1034,6 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
             sys.modules,
             {
                 "sglang.srt.distributed.communication_op": fake_comm_mod,
-                "sglang.srt.batch_invariant_ops": fake_bi_mod,
                 "sglang.srt.layers.layer_boundary": fake_lb_mod,
                 "sglang.srt.layers.layer_boundary.prepare": fake_prepare_mod,
                 "sglang.srt.layers.layer_boundary.residual.batch": fake_batch_mod,
@@ -939,16 +1071,12 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
         ("not_verify", "forward_mode!=target_verify"),
         ("ragged", "ragged_verify_layout"),
         ("no_spec", "missing_spec_info"),
-        ("no_fused_fg", "missing_fused_fg_b_proj"),
-        ("replayssm_off", "replayssm_disabled"),
         ("cluster_none", "cluster_unsupported"),
     ],
 )
 def test_linear_attn_handback_reasons_logged_once(case, expected_substr, caplog):
     router = SimpleNamespace(can_use_cluster=lambda **kw: None)
     linear_attn = SimpleNamespace(attn=SimpleNamespace())
-    if case != "no_fused_fg":
-        linear_attn.fused_fg_b_proj = SimpleNamespace()
     runtime_hooks._ACTIVE_SLOTS.add("kda_cluster")
     runtime_hooks.register_kda_router(linear_attn, router)
 
@@ -962,13 +1090,6 @@ def test_linear_attn_handback_reasons_logged_once(case, expected_substr, caplog)
         spec_info=None if case == "no_spec" else SimpleNamespace(draft_token_num=5),
         batch_size=1,
     )
-    fake_ctx_mod = SimpleNamespace(
-        get_exec=lambda: SimpleNamespace(
-            mamba=SimpleNamespace(
-                enable_linear_replayssm_spec=(case != "replayssm_off")
-            )
-        )
-    )
     orig_calls = 0
 
     def _orig(self, hs, forward_batch, **kwargs):
@@ -976,10 +1097,7 @@ def test_linear_attn_handback_reasons_logged_once(case, expected_substr, caplog)
         orig_calls += 1
         return "orig"
 
-    with (
-        caplog.at_level(logging.INFO, logger=runtime_hooks.logger.name),
-        patch.dict(sys.modules, {"sglang.srt.runtime_context": fake_ctx_mod}),
-    ):
+    with caplog.at_level(logging.INFO, logger=runtime_hooks.logger.name):
         assert (
             runtime_hooks._around_glm5_next_linear_attn_forward(
                 _orig, linear_attn, torch.zeros((5, 8)), fb
@@ -1000,6 +1118,199 @@ def test_linear_attn_handback_reasons_logged_once(case, expected_substr, caplog)
         if "slot kda_cluster handing back" in r.message and expected_substr in r.message
     ]
     assert len(matching) == 1, matching
+
+
+def test_kda_verify_prepare_precompiles_all_schedules_and_run_forbids_mid_step_compile():
+    heads = 16
+    dim = heads * 128
+    q_w = 5
+    ring_len = 16
+    fake_cutlass = SimpleNamespace(Float32=float)
+    fake_deps = (
+        fake_cutlass,
+        None,
+        None,
+        None,
+        None,
+        None,
+        lambda dev: 0,
+        lambda t, align: t,
+    )
+
+    conv_state_full = torch.zeros((16, 3 * dim, 3), dtype=torch.bfloat16)
+    ssm_state_full = torch.zeros((16, heads, 128, 128), dtype=torch.float32)
+    conv_window_full = torch.zeros((16, q_w, 3 * dim, 3), dtype=torch.bfloat16)
+    rings_full = (
+        torch.zeros((16, heads, ring_len, 128), dtype=torch.bfloat16),
+        torch.zeros((16, heads, ring_len, 128), dtype=torch.bfloat16),
+        torch.zeros((16, heads, ring_len, 128), dtype=torch.float32),
+        torch.zeros((16, heads, ring_len), dtype=torch.float32),
+    )
+
+    compile_calls = []
+    exec_calls = []
+
+    def _fake_compile(*key):
+        compile_calls.append(key[2])
+
+        def _compiled(*call_args):
+            exec_calls.append(len(call_args))
+
+        return _compiled
+
+    with (
+        patch.object(kda_verify, "_cute_deps", return_value=fake_deps),
+        patch.object(
+            kda_verify, "_compile_verify_executable", side_effect=_fake_compile
+        ),
+    ):
+        prepared = kda_verify.PreparedGlmKdaVerify(
+            conv_weight=torch.zeros((3 * dim, 1, 4), dtype=torch.bfloat16),
+            f_b_weight=torch.zeros((dim, 128), dtype=torch.bfloat16),
+            a_log=torch.zeros((heads,), dtype=torch.float32),
+            dt_bias=torch.zeros((heads,), dtype=torch.float32),
+            norm_weight=torch.zeros((128,), dtype=torch.float32),
+        )
+        n1 = prepared.prepare_verify(
+            conv_state=conv_state_full,
+            ssm_state=ssm_state_full,
+            conv_window=conv_window_full,
+            rings=rings_full,
+            query_widths=(q_w,),
+            qkv_row_stride=3 * dim,
+            beta_row_stride=heads,
+        )
+        expected_requests = kda_verify.supported_verify_request_counts(heads)
+        assert n1 == len(expected_requests)
+        assert compile_calls == list(expected_requests)
+
+        # Idempotent on repeat prepare_verify with identical shapes/strides.
+        prepared.prepare_verify(
+            conv_state=conv_state_full,
+            ssm_state=ssm_state_full,
+            conv_window=conv_window_full,
+            rings=rings_full,
+            query_widths=(q_w,),
+            qkv_row_stride=3 * dim,
+            beta_row_stride=heads,
+        )
+        assert len(compile_calls) == len(expected_requests)
+
+        # Post-capture dim-0 narrowing preserves strides and reuses the precompiled key.
+        b_req = expected_requests[0]
+        rows = b_req * q_w
+        rings_narrow = tuple(r[:6] for r in rings_full)
+        out = prepared.run(
+            torch.zeros((rows, 3 * dim), dtype=torch.bfloat16),
+            torch.zeros((rows, 128), dtype=torch.bfloat16),
+            torch.zeros((rows, heads), dtype=torch.bfloat16),
+            torch.zeros((rows, dim), dtype=torch.bfloat16),
+            conv_state=conv_state_full[:6],
+            ssm_state=ssm_state_full[:6],
+            state_slots=torch.zeros((b_req,), dtype=torch.int32),
+            scratch_rows=torch.zeros((b_req,), dtype=torch.int32),
+            conv_window=conv_window_full[:6],
+            rings=rings_narrow,
+            query_width=q_w,
+        )
+        assert out.shape == (rows, dim)
+        assert len(exec_calls) == 1
+        assert len(compile_calls) == len(expected_requests)
+
+        # Uncompiled layout/width must raise inside run() instead of compiling mid-step.
+        with pytest.raises(RuntimeError, match="not precompiled"):
+            prepared.run(
+                torch.zeros((b_req * 4, 3 * dim), dtype=torch.bfloat16),
+                torch.zeros((b_req * 4, 128), dtype=torch.bfloat16),
+                torch.zeros((b_req * 4, heads), dtype=torch.bfloat16),
+                torch.zeros((b_req * 4, dim), dtype=torch.bfloat16),
+                conv_state=conv_state_full[:6],
+                ssm_state=ssm_state_full[:6],
+                state_slots=torch.zeros((b_req,), dtype=torch.int32),
+                scratch_rows=torch.zeros((b_req,), dtype=torch.int32),
+                conv_window=conv_window_full[:6],
+                rings=rings_narrow,
+                query_width=4,
+            )
+        assert len(compile_calls) == len(expected_requests)
+
+
+@pytest.mark.parametrize(
+    "adaptive,expected_widths", [(False, (5,)), (True, (2, 3, 4, 5))]
+)
+def test_runtime_prepare_precompiles_kda_routers_from_preparation_view(
+    adaptive, expected_widths
+):
+    seen = []
+
+    class _FakeRouter:
+        def prepare_verify(self, **kwargs):
+            seen.append(kwargs)
+            return len(kwargs["query_widths"])
+
+    conv = torch.zeros((4, 16, 3), dtype=torch.bfloat16)
+    ssm = torch.zeros((4, 2, 8, 8), dtype=torch.bfloat16)
+    window = torch.zeros((4, 5, 16, 3), dtype=torch.bfloat16)
+    state = SimpleNamespace(
+        conv=(conv,),
+        temporal=ssm,
+        intermediate_conv_window=(window,),
+    )
+    view = SimpleNamespace(
+        hybrid=SimpleNamespace(
+            kda=SimpleNamespace(state=lambda layer_id: state if layer_id == 3 else None)
+        )
+    )
+    built = runtime.BuiltGlm5Next(
+        slots=frozenset({"kda_cluster"}),
+        prepared_layers={"kda_cluster": 1},
+        tokens_per_request=5,
+        kda_routers=[(3, _FakeRouter())],
+    )
+    fake_ctx_mod = SimpleNamespace(
+        get_context=lambda: SimpleNamespace(
+            is_config_namespace_published=lambda name: True
+        ),
+        get_exec=lambda: SimpleNamespace(
+            mamba=SimpleNamespace(linear_replayssm_cache_len=16)
+        ),
+        get_spec=lambda: SimpleNamespace(speculative_adaptive=adaptive),
+    )
+
+    with patch.dict(sys.modules, {"sglang.srt.runtime_context": fake_ctx_mod}):
+        runtime.prepare(built, view)
+
+    assert len(seen) == 1
+    assert seen[0]["conv_state"] is conv
+    assert seen[0]["ssm_state"] is ssm
+    assert seen[0]["conv_window"] is window
+    assert seen[0]["ring_len"] == 16
+    assert seen[0]["query_widths"] == expected_widths
+
+
+def test_compute_draft_extend_select_index_reads_spec_info_only():
+    mode = SimpleNamespace(is_draft_extend_v2=lambda: True)
+    expected = torch.tensor([2, 5], dtype=torch.int64)
+    fake_dp_mod = SimpleNamespace(is_dp_attention_enabled=lambda: False)
+    fb_spec = SimpleNamespace(
+        forward_mode=mode,
+        capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
+        return_logprob=False,
+        spec_info=SimpleNamespace(select_index=expected),
+        extend_seq_lens=None,
+    )
+    # Dead forward_batch.draft_extend_select_index attribute is ignored when spec_info has none.
+    fb_no_spec = SimpleNamespace(
+        forward_mode=mode,
+        capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
+        return_logprob=False,
+        spec_info=None,
+        extend_seq_lens=None,
+        draft_extend_select_index=expected,
+    )
+    with patch.dict(sys.modules, {"sglang.srt.layers.dp_attention": fake_dp_mod}):
+        assert draft_helpers.compute_draft_extend_select_index(fb_spec) is expected
+        assert draft_helpers.compute_draft_extend_select_index(fb_no_spec) is None
 
 
 @pytest.mark.parametrize(

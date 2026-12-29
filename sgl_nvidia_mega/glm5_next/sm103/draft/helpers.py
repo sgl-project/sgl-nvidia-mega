@@ -108,7 +108,7 @@ def compute_lm_head_with_tgv(
 # ---------------------------------------------------------------------------
 def compute_draft_extend_select_index(forward_batch) -> Optional[torch.Tensor]:
     """Return 1-D select_index [bs] for draft-extend forward modes, or None."""
-    fm = getattr(forward_batch, "forward_mode", None)
+    fm = forward_batch.forward_mode
     if fm is None or not fm.is_draft_extend_v2():
         return None
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -120,16 +120,14 @@ def compute_draft_extend_select_index(forward_batch) -> Optional[torch.Tensor]:
         return None
     if get_attn_tp_context().input_scattered:
         return None
-    if getattr(forward_batch, "capture_hidden_mode", None) != CaptureHiddenMode.LAST:
+    if forward_batch.capture_hidden_mode != CaptureHiddenMode.LAST:
         return None
-    if getattr(forward_batch, "return_logprob", False):
+    if forward_batch.return_logprob:
         return None
 
-    spec_info = getattr(forward_batch, "spec_info", None)
+    spec_info = forward_batch.spec_info
     sel = getattr(spec_info, "select_index", None) if spec_info is not None else None
-    if sel is None:
-        sel = getattr(forward_batch, "draft_extend_select_index", None)
-    if sel is None and getattr(forward_batch, "extend_seq_lens", None) is not None:
+    if sel is None and forward_batch.extend_seq_lens is not None:
         sel = torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
     return sel
 
