@@ -51,9 +51,9 @@ TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
 _CUH = Path(__file__).resolve().parent / "csrc" / "final_norm.cuh"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
-    "sglang/srt/layers/muse_spark_layers.py": "db0e136f91df2c1d1459ad5a2fff6eb9ac58b7d50e19b4ff8cac9803308d32f4",
-    "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
+    "sglang/srt/models/muse_spark.py": "b559180f3e2b88d64461ea69381fced5bb1e0c155aa9e05088245e12bc4905cd",
+    "sglang/srt/layers/muse_spark_layers.py": "6eb16378657b6f6aaf484279ef61ac55ce942e8dac8317e337a798692c04e4e4",
+    "sglang/srt/layers/layernorm_sp.py": "b93d561b61a1b9c5c502b937514282d98b261dbda1f772287b5b46ab55f52300",
 }
 # PyTorch builds whose row-wise RMSNorm summation order the bitwise test matched (torch.version.git_version), with the
 # vector width of that order: consecutive elements a thread sums per step (measured with tests/test_final_norm.py).

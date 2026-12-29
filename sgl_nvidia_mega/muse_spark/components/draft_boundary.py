@@ -76,7 +76,7 @@ SGLANG_READS = {
         "_can_fuse_fp8_kv",
     ),
     "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm",),
-    "srt/layers/linear.py": ("ReplicatedLinear",),
+    "srt/layers/linear.py": ("ReplicatedLinear", "RowParallelLinear"),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/layers/layernorm.py": ("RMSNorm",),
     "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
@@ -102,24 +102,24 @@ BLOCK = 8
 # dispatch, the RMSNorm module, the custom all-reduce (plane, protocol, kernel), the convolution's compiled source and
 # the draft QK-norm + RoPE kernel.
 PINS = {
-    "sglang/srt/models/dflash.py": "620ba2eda10d551490c09fa522c888b35b1dfae357628bc611b88c49115940b4",
-    "sglang/srt/layers/linear.py": "bc71bc65935862871ca9458648dac8ca6e63ad4035ccbe3947a1df889dc7e66d",
-    "sglang/srt/distributed/parallel_state.py": "44f14621d5fa681f2aff6303dbae4cf1ac53a977a3d2030dc858b6ce8160b4fe",
-    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "ee56443f900935b1a8156fa405869c9ea3642855bb528def7efd203c1cf70cca",
+    "sglang/srt/models/dflash.py": "e420666f9af0b54cfb46791097d4ec6c0a4c3624c513918b4b30f523a567f504",
+    "sglang/srt/layers/linear.py": "4c26ab1db035aa024d4efbec43166e16383e291c2803119c98e94eb4bfa4ae72",
+    "sglang/srt/distributed/parallel_state.py": "6829a0ff04eff9705b34b7aa3b91f3e74edd6b51a345fe1484a29843bc7a0e94",
+    "sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py": "dc5c53098e4f2a735cb6e00ee6d340ccd0c2461fbf71c67c574696b583487730",
     "sglang/srt/distributed/device_communicators/symm_workspace.py": "587989d38d64a6ac96a400c43ede18bdeecdee6e7317e73eafbbef93941073e0",
-    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": "4a8f1b2d031ed6258b79e5d8a9d7841af9a898ce6b1d52a0cc226e74409f764b",
+    "sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh": "b4a86c7f23f1231b56a819a027febe6e028442dc012142024eb845131ed6cc2e",
     "sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh": "29e9481ad0e3099d1817f85b0ab88e5dbed084341e6eb45854dab9a5323826a2",
     "sglang/kernels/jit/include/sgl_kernel/vec.cuh": "d8a34fa6bdf7bce6c3d68345aa5cda97fa793187365a57767ce29a5625ecf7f1",
     "sglang/kernels/jit/include/sgl_kernel/warp.cuh": "264e64c3f386a70de938ed831f05f7a5f3c4b3ed9cfea58e1fbad433a8f860db",
-    "sglang/srt/layers/layernorm.py": "5a2104c36720fa07e11b4e9e8f5c64109165993141dbe3b611727ceb168796b0",
+    "sglang/srt/layers/layernorm.py": "e78c01a0ec071a10709979c70e281d18b0c5acc95614b7d603d974be456c70e3",
     "sglang/kernels/ops/layernorm/norm.py": "69f1aa9fa8cf9cd085f68953ce39949e40dd213963fc25210a1a778b507b50fa",
     "sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh": "7258cf021d9a9cfb2384bdeba20e01f254fd9d0b111a24c3d5828aaec8d2e9ac",
-    "sglang/kernels/ops/speculative/dflash.py": "4b1e2eeed02c1d69dc280e42b5fff92f81676931a79b944ed7a32913ddac1a64",
+    "sglang/kernels/ops/speculative/dflash.py": "3b18ff2eb3630643fc2e786031fe491dae763906c1c03558becc7753746b27ab",
     "sglang/kernels/ops/attention/table_qk_norm_rope.py": "28a8cbcf32c9a4d7a10e7149df9fc8f48bbe552de97f8c45a8efdfe78abd7527",
-    "sglang/srt/layers/moe/utils.py": "b3e3e316b1e5084bedfb4c3d5e2171dfb6529f5fac21934d0679dc73fb663e6c",
-    "sglang/srt/speculative/dflash_utils.py": "58c7ae19c327fe1a215e6bddaffc6e3a6283e0001015083e5c484e41653d5e8a",
+    "sglang/srt/layers/moe/utils.py": "88081781a8ce451604ed317236923e72ae98002c4f6c69508cbe75025a0f34fa",
+    "sglang/srt/speculative/dflash_utils.py": "00c662a42eaa16786246bcc877d72ffc0f119125741f927da2484b22903e8996",
     "sglang/srt/model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
-    "sglang/srt/layers/quantization/unquant.py": "bd2246db0bebfb7ebe193cc678da114ef18e7dc3eed09d267808b664e119318b",
+    "sglang/srt/layers/quantization/unquant.py": "a638d4ed159c5b32a317ed3ca8bbcc726844b20ac037f6ff37b1ce7d3dae95e7",
 }
 
 _state: dict = {"loaded": set()}
@@ -208,9 +208,11 @@ def _reduce_group(linear):
 
 def _model_eligible(model, hidden: torch.Tensor):
     """(reason, context) for one draft forward."""
+    import sglang.srt.models.dflash as d
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.layers.linear import RowParallelLinear
     from sglang.srt.runtime_context import get_forward
 
     from .ar_attn_boundary import _stock_ar_is_one_shot_push
@@ -231,6 +233,9 @@ def _model_eligible(model, hidden: torch.Tensor):
         return "mla draft", None
     if model.use_hc:
         return "hc draft", None
+    # ROCm Muse: DFlashGroupedConv fuses the convolution into the next norm (_fused_applies)
+    if d.muse_gfx95_like:
+        return "fused convolution", None
     # A draft narrower than its target widens its input and output with adapters that the fused forward does not run
     if (
         type(model.input_adapter) is not torch.nn.Identity
@@ -261,10 +266,12 @@ def _model_eligible(model, hidden: torch.Tensor):
                 or conv.group_size != 16
                 or conv.block_size != BLOCK
                 or conv.base_kernel.dtype != torch.bfloat16
-                or conv.fused
             ):
                 return "convolution shape", None
         for lin in (ly.self_attn.o_proj, ly.mlp.down_proj):
+            # a pre-packed NVFP4 MLP (TP 1) replaces down_proj with a module that does not all-reduce
+            if not isinstance(lin, RowParallelLinear):
+                return "projection not row-parallel", None
             g = _reduce_group(lin)
             if g is None or (group is not None and g is not group):
                 return "reduce configuration", None

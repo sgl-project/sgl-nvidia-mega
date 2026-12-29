@@ -40,9 +40,13 @@ SGLANG_READS = {
         "TRTLLMHAAttnBackend",
         "is_cp_active",
         "_model_dtype_kv_layer_ids",
+        "dcp_size",
     ),
     "kernels/spec.py": ("KernelBackend",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
+    "srt/models/muse_spark.py": (
+        "gated_attention(self, positions, qkv, forward_batch, rows)",
+    ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 
@@ -52,9 +56,9 @@ logger = logging.getLogger("muse_vr_plugin")
 NAME = "prefill_qkn"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 PINS = {
-    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
+    "sglang/srt/models/muse_spark.py": "b559180f3e2b88d64461ea69381fced5bb1e0c155aa9e05088245e12bc4905cd",
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
-    "sglang/srt/layers/radix_attention.py": "dd48deb6ef37df07a828198c4b3e40df5a42ed822d076ca0e9d7eff927b8fab2",
+    "sglang/srt/layers/radix_attention.py": "fcf5657b426ff23df87604a632cd3ca10e8ca514cd9ca38df9b845969b2541aa",
 }
 # The arithmetic reproduces the fused QK-norm Triton kernel as each validated Triton release compiles it
 # (ops/swa_verify_attn.py, QK_ARITH / qk_arith); other releases keep the stock call.
@@ -73,11 +77,11 @@ TARGET_EXTEND = (
 )
 STORE_KW = "muse_vr_pqk_store"
 STORE_PINS = {
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": "ee05da0ff7dc4d38d12347a70e69eb37790db1e7f631fa59f37c199dfd4602ad",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "d3cd64f498509a998b1ea4c504886ddf1794ea8d5baf49e58463cc442b045f00",
     "sglang/kernels/ops/kvcache/fused_fp8_qkv_kv_cache.py": "3da1324272d82dd6cf5dcf14f6d150ecbee1292ccc21a52109006e532b9a4b62",
     "sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh": "89ef28410eca6e57267862382ff5a59cf1b5b69591ab1038ee1c731360a95b5f",
-    "sglang/srt/layers/attention/graph_utils.py": "eb723eaf2e69a1548afcbed6bd2cdb6d588703a5e3a95970b6328a4583b50582",
-    "sglang/srt/layers/attention/base_attn_backend.py": "804643cb1acf02da96c9332e0b15c5c7de691f0822c9f49287b52ce6ab974745",
+    "sglang/srt/layers/attention/graph_utils.py": "35fa3e4b5d4402046190fac9a1a321068d46133c28f8085e10e92a06ac6b30fc",
+    "sglang/srt/layers/attention/base_attn_backend.py": "f20131deef53f6490ed4b973d50e0b17c51bc8eed6bdf53479e09a4a6dc7655a",
 }
 _store_state = {"engaged": False}
 
@@ -187,6 +191,9 @@ def _store_reason(backend, layer, forward_batch, save_kv_cache) -> str | None:
         return "kv scales"
     if is_cp_active(forward_batch):
         return "context parallel"
+    # the backend's fused FP8 store runs only without decode context parallelism
+    if backend.dcp_size > 1:
+        return "decode context parallel"
     if getattr(forward_batch.forward_mode, "name", "") != "EXTEND":
         return "not plain extend"
     return None
@@ -484,8 +491,9 @@ def _extend_hook(original, *args, **kwargs):
 
 
 def hook(original, *args, **kwargs):
+    # a fifth argument is the Hopper prefill tail's rows
     if len(args) != 4 or kwargs:
-        return original(*args, **kwargs)
+        return _stock(original, args, kwargs, "hopper prefill tail")
     attn, positions, qkv, forward_batch = args
     try:
         reason, cos_sin = _reason(attn, positions, qkv, forward_batch)

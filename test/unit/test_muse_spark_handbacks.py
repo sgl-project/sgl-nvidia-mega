@@ -45,7 +45,6 @@ def _conv(block, **over):
         group_size=16,
         block_size=block,
         base_kernel=SimpleNamespace(dtype=BF16),
-        fused=False,
     )
     conv.update(over)
     return SimpleNamespace(**conv)
@@ -121,11 +120,29 @@ def test_boundary_hands_back_a_post_sublayer_norm(boundary):
     )
 
 
-def test_boundary_hands_back_a_fused_convolution(boundary):
-    layer = _draft_layer(boundary.BLOCK, conv=_conv(boundary.BLOCK, fused=True))
+def test_boundary_hands_back_a_fused_convolution(boundary, monkeypatch):
+    import sglang.srt.models.dflash as dflash
+
+    monkeypatch.setattr(dflash, "muse_gfx95_like", True)
+    model = _draft_model([_draft_layer(boundary.BLOCK)])
+    assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
+        "fused convolution"
+    )
+
+
+def test_boundary_hands_back_a_projection_that_is_not_row_parallel(
+    boundary, monkeypatch
+):
+    from sglang.srt.layers.linear import RowParallelLinear
+
+    # A pre-packed NVFP4 draft MLP (TP 1) replaces down_proj with a module without RowParallelLinear's all-reduce
+    monkeypatch.setattr(boundary, "_reduce_group", lambda linear: "tp group")
+    layer = _draft_layer(boundary.BLOCK)
+    layer.self_attn.o_proj = RowParallelLinear.__new__(RowParallelLinear)
+    layer.mlp.down_proj = SimpleNamespace(in_features=8, out_features=8)
     model = _draft_model([layer])
     assert boundary._model_eligible(model, _cuda_rows(boundary.BLOCK))[0] == (
-        "convolution shape"
+        "projection not row-parallel"
     )
 
 
@@ -183,6 +200,7 @@ def candidates(monkeypatch):
 
 def _head_model(top_k, lm_head, **extra):
     extra.setdefault("hot_head_weight", None)
+    extra.setdefault("merge_candidates_fused", False)
     return SimpleNamespace(
         lm_head=lm_head, candidate_selector=SimpleNamespace(top_k=top_k), **extra
     )
@@ -287,6 +305,22 @@ def test_ctx_proj_prefill_hands_back_a_collective_projection(
     monkeypatch.setattr(dflash, "muse_gfx95_like", gfx95)
     dm = _dflash_draft(dflash, fc_tp_columns=fc_tp_columns, shards_context_fc=shards)
     assert mod._eligible_draft(dm) is False
+
+
+@pytest.mark.parametrize(
+    "quantizable, fc_is_quantized, eligible",
+    [(False, False, True), (True, False, True), (True, True, False)],
+)
+def test_ctx_proj_prefill_hands_back_a_quantized_fc(
+    dflash, quantizable, fc_is_quantized, eligible
+):
+    from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as mod
+
+    dm = _dflash_draft(dflash)
+    dm.fc = torch.nn.Linear(8, 4, bias=False, dtype=BF16)
+    dm.quantizable = quantizable
+    dm._fc_is_quantized = fc_is_quantized
+    assert mod._eligible_fc(dm) is eligible
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -457,7 +491,7 @@ def test_verify_attn_reads_only_fp8_slot_rows(shape, dtype, slot_rows):
 # prefill_qkn / verify_attn: --kv-cache-dtype-skip-layers
 
 
-def _trtllm_backend(skip_layers):
+def _trtllm_backend(skip_layers=(), dcp_size=1):
     from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
@@ -465,6 +499,7 @@ def _trtllm_backend(skip_layers):
     backend.is_xqa_impl = False
     backend.forward_metadata = None
     backend._model_dtype_kv_layer_ids = frozenset(skip_layers)
+    backend.dcp_size = dcp_size
     return backend
 
 
@@ -492,20 +527,113 @@ def test_prefill_qkn_store_hands_back_kv_cache_dtype_skip_layers(
 def test_verify_attn_hands_back_kv_cache_dtype_skip_layers(
     monkeypatch, skip_layers, reason
 ):
+    assert _verify_reason(monkeypatch, _trtllm_backend(skip_layers)) == (reason, None)
+
+
+def _verify_reason(monkeypatch, backend):
     import sglang.srt.layers.radix_attention as ra
     import sglang.srt.model_executor.forward_context as forward_context
 
     from sgl_nvidia_mega.muse_spark.components import verify_attn
 
-    backend = _trtllm_backend(skip_layers)
     monkeypatch.setattr(forward_context, "get_attn_backend", lambda: backend)
     layer = SimpleNamespace(
         attn_type=ra.AttentionType.DECODER, use_prefill_attention_wrapper=False
     )
     batch = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
     qkv = torch.empty(verify_attn.TOKENS, 1)
-    out = verify_attn._common_reason(SimpleNamespace(attn=layer), qkv, batch)
-    assert out == (reason, None)
+    return verify_attn._common_reason(SimpleNamespace(attn=layer), qkv, batch)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# prefill_qkn / verify_attn: decode context parallelism and the Hopper prefill tail
+
+
+@pytest.mark.parametrize(
+    "dcp_size, reason", [(1, None), (2, "decode context parallel")]
+)
+def test_prefill_qkn_store_hands_back_decode_context_parallel(
+    monkeypatch, dcp_size, reason
+):
+    import sglang.srt.layers.attention.trtllm_mha_backend as trtllm_mha
+
+    from sgl_nvidia_mega.muse_spark.components import prefill_qkn
+
+    monkeypatch.setattr(trtllm_mha, "is_cp_active", lambda batch: False)
+    layer = SimpleNamespace(k_scale=None, v_scale=None)
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"))
+    backend = _trtllm_backend(dcp_size=dcp_size)
+    assert prefill_qkn._store_reason(backend, layer, batch, True) == reason
+
+
+@pytest.mark.parametrize(
+    "dcp_size, reason", [(1, "verify layout"), (2, "decode context parallel")]
+)
+def test_verify_attn_hands_back_decode_context_parallel(monkeypatch, dcp_size, reason):
+    backend = _trtllm_backend(dcp_size=dcp_size)
+    assert _verify_reason(monkeypatch, backend) == (reason, None)
+
+
+def _stock_count(name, reason):
+    from sgl_nvidia_mega.muse_spark.components import bed
+
+    return bed.counts().get(name, {}).get("stock:" + reason, 0)
+
+
+def test_verify_attn_hands_back_the_hopper_prefill_tail(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import verify_attn
+
+    def unexpected(*a):
+        raise AssertionError("a call with rows must not be checked")
+
+    monkeypatch.setattr(verify_attn, "_common_reason", unexpected)
+    calls = []
+    rows = torch.arange(3)
+    args = (SimpleNamespace(), torch.arange(4), torch.empty(4, 1), SimpleNamespace())
+    before = _stock_count("verify_attn", "hopper prefill tail")
+    out = verify_attn._around_gated_attention(
+        lambda *a: calls.append(a) or "stock", *args, rows
+    )
+    assert out == "stock" and calls == [(*args, rows)]
+    assert _stock_count("verify_attn", "hopper prefill tail") == before + 1
+
+
+@pytest.mark.parametrize(
+    "reason", ["kv-cache-dtype skip layers", "decode context parallel"]
+)
+def test_verify_attn_logs_a_setup_hand_back_once(monkeypatch, reason):
+    from sgl_nvidia_mega.muse_spark.components import verify_attn
+
+    monkeypatch.setattr(
+        verify_attn, "_common_reason", lambda attn, qkv, batch: (reason, None)
+    )
+    off = dict.fromkeys(("swa", "full", "fullv", "swa_t", "swa_t6"), False)
+    monkeypatch.setattr(
+        verify_attn, "_state", {**verify_attn._state, **off, "fullw": True}
+    )
+    monkeypatch.setattr(verify_attn, "_warned", set())
+    warned = []
+    monkeypatch.setattr(verify_attn.logger, "warning", lambda *a: warned.append(a))
+    attn = SimpleNamespace(attn=SimpleNamespace(sliding_window_size=None))
+    args = (attn, torch.arange(4), torch.empty(4, 1), SimpleNamespace())
+    before = _stock_count("verify_attn", reason)
+    for _ in range(2):
+        assert verify_attn._around_gated_attention(lambda *a: "stock", *args) == "stock"
+    assert _stock_count("verify_attn", reason) == before + 2
+    assert _stock_count(verify_attn.FULLW, reason) == 0
+    assert [a[1:] for a in warned] == [("verify_attn", reason)]
+
+
+def test_prefill_qkn_hands_back_the_hopper_prefill_tail():
+    from sgl_nvidia_mega.muse_spark.components import prefill_qkn
+
+    calls = []
+    args = (SimpleNamespace(), torch.arange(4), torch.empty(4, 1), SimpleNamespace())
+    rows = torch.arange(3)
+    before = _stock_count(prefill_qkn.NAME, "hopper prefill tail")
+    out = prefill_qkn.hook(lambda *a: calls.append(a) or "stock", *args, rows)
+    assert out == "stock" and calls == [(*args, rows)]
+    assert _stock_count(prefill_qkn.NAME, "hopper prefill tail") == before + 1
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -520,24 +648,16 @@ def _shim_modules(monkeypatch):
         return "main"
 
     ms = types.ModuleType("sglang.srt.models.muse_spark")
-    for cls in (
-        "MuseSpark1xModel",
-        "MuseSparkTextForCausalLM",
-        "MuseSpark1xAttention",
-        "MuseSpark1xDecoderLayer",
-    ):
+    for cls in ("MuseSpark1xModel", "MuseSparkTextForCausalLM"):
         setattr(ms, cls, type(cls, (), {"forward": forward}))
-    nr = types.ModuleType("sglang.kernels.ops.layernorm.muse_spark_norm_residual")
-    nr.FusedPostNormResidualPreNorm = type("FusedPostNormResidualPreNorm", (), {})
     monkeypatch.setitem(sys.modules, ms.__name__, ms)
-    monkeypatch.setitem(sys.modules, nr.__name__, nr)
-    return ms, nr, forward
+    return ms, forward
 
 
 def test_sgl_shims_install_main_forwards_at_the_checked_revision(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
 
-    ms, nr, main_forward = _shim_modules(monkeypatch)
+    ms, main_forward = _shim_modules(monkeypatch)
     monkeypatch.setattr(sgl_shims, "_installed", [])
     monkeypatch.setattr(sgl_compat, "layout", lambda: "main")
     monkeypatch.setattr(bed, "file_sha256", lambda rel: sgl_shims.MUSE_SPARK_MAIN)
@@ -546,23 +666,20 @@ def test_sgl_shims_install_main_forwards_at_the_checked_revision(monkeypatch):
         "MuseSpark1xModel._forward",
         "MuseSparkTextForCausalLM._forward",
         "MuseSpark1xForCausalLM",
-        "MuseSpark1xAttention.gated_attention",
-        "FusedPostNormResidualPreNorm.forward_with_ag",
-        "MuseSpark1xDecoderLayer._megakernel_capable",
     ]
     assert ms.MuseSpark1xModel._forward is main_forward
-    assert ms.MuseSpark1xAttention.forward is sgl_shims._attention_forward
-    assert ms.MuseSpark1xDecoderLayer.forward is sgl_shims._decoder_layer_forward
-    assert nr.FusedPostNormResidualPreNorm.forward_with_ag is sgl_shims._forward_with_ag
+    assert ms.MuseSparkTextForCausalLM._forward is main_forward
+    assert ms.MuseSpark1xModel.forward is not main_forward
+    assert ms.MuseSpark1xForCausalLM is ms.MuseSparkTextForCausalLM
 
 
 def test_sgl_shims_install_nothing_at_another_revision(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
 
-    ms, nr, main_forward = _shim_modules(monkeypatch)
+    ms, main_forward = _shim_modules(monkeypatch)
     monkeypatch.setattr(sgl_shims, "_installed", [])
     monkeypatch.setattr(sgl_compat, "layout", lambda: "main")
     monkeypatch.setattr(bed, "file_sha256", lambda rel: "0" * 64)
     assert sgl_shims.install() == []
-    assert ms.MuseSpark1xAttention.forward is main_forward
-    assert not hasattr(nr.FusedPostNormResidualPreNorm, "forward_with_ag")
+    assert ms.MuseSpark1xModel.forward is main_forward
+    assert "MuseSpark1xForCausalLM" not in vars(ms)

@@ -114,11 +114,15 @@ from . import bed
 SGLANG_READS = {
     "kernels/fused_op.py": ("_oot_dispatch_key", "get_fused_op_backend"),
     "srt/layers/radix_attention.py": ("AttentionType",),
+    "srt/models/muse_spark.py": (
+        "gated_attention(self, positions, qkv, forward_batch, rows)",
+    ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
     "kernels/spec.py": ("KernelBackend",),
     "srt/layers/attention/trtllm_mha_backend.py": (
         "TRTLLMHAAttnBackend",
         "_model_dtype_kv_layer_ids",
+        "dcp_size",
     ),
     "srt/layers/cp/utils.py": ("is_cp_active",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
@@ -139,10 +143,10 @@ SWAT6 = "swa_t6"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
-    "sglang/srt/layers/attention/trtllm_mha_backend.py": "ee05da0ff7dc4d38d12347a70e69eb37790db1e7f631fa59f37c199dfd4602ad",
-    "sglang/srt/layers/radix_attention.py": "dd48deb6ef37df07a828198c4b3e40df5a42ed822d076ca0e9d7eff927b8fab2",
-    "sglang/srt/layers/attention/base_attn_backend.py": "804643cb1acf02da96c9332e0b15c5c7de691f0822c9f49287b52ce6ab974745",
+    "sglang/srt/models/muse_spark.py": "b559180f3e2b88d64461ea69381fced5bb1e0c155aa9e05088245e12bc4905cd",
+    "sglang/srt/layers/attention/trtllm_mha_backend.py": "d3cd64f498509a998b1ea4c504886ddf1794ea8d5baf49e58463cc442b045f00",
+    "sglang/srt/layers/radix_attention.py": "fcf5657b426ff23df87604a632cd3ca10e8ca514cd9ca38df9b845969b2541aa",
+    "sglang/srt/layers/attention/base_attn_backend.py": "f20131deef53f6490ed4b973d50e0b17c51bc8eed6bdf53479e09a4a6dc7655a",
     "sglang/kernels/ops/muse_spark_v12/fused_qk_norm.py": "27d90ad202b4247f3c60cb3ae1fc9dea8983cec645282e606f659303cbe8cabf",
 }
 # Additionally for the fused output norm + gate.
@@ -646,6 +650,8 @@ def _common_reason(attn, qkv, forward_batch):
     # --kv-cache-dtype-skip-layers: the stock KV dtype is per layer
     if backend._model_dtype_kv_layer_ids:
         return "kv-cache-dtype skip layers", None
+    if backend.dcp_size > 1:
+        return "decode context parallel", None
     md = backend.forward_metadata
     if md is None or md.is_ragged_verify or md.max_seq_len_q != TOKENS:
         return "verify layout", None
@@ -1584,8 +1590,18 @@ def _scaled_sm_count(factor: float):
         _state["active_factor"] = None
 
 
-def _around_gated_attention(original, attn, positions, qkv, forward_batch):
+# reasons of the whole server setup, logged once for the component rather than per sub-feature
+_SETUP_REASONS = ("kv-cache-dtype skip layers", "decode context parallel")
+
+
+def _around_gated_attention(original, attn, positions, qkv, forward_batch, rows=None):
+    # rows: the Hopper prefill tail, never a target-verify step
+    if rows is not None:
+        _step_aside("verify_attn", "hopper prefill tail")
+        return original(attn, positions, qkv, forward_batch, rows)
     reason, backend = _common_reason(attn, qkv, forward_batch)
+    if reason in _SETUP_REASONS:
+        _step_aside("verify_attn", reason)
     if reason is None and _state["swa_t6"]:
         r = _swat6_reason(attn, qkv, forward_batch, backend)
         if r is None:
@@ -1644,7 +1660,7 @@ def _around_gated_attention(original, attn, positions, qkv, forward_batch):
                 _step_aside(FULLW, r)
             else:
                 bed.count(FULLW, "below min (stock path by design)")
-        elif reason != "not target verify":
+        elif reason != "not target verify" and reason not in _SETUP_REASONS:
             _step_aside(FULLW, reason)
     if reason is None and _state["full"]:
         r = _full_reason(attn, qkv)

@@ -85,6 +85,7 @@ SGLANG_READS = {
         "DFlash2DraftModel",
         "context_projected_by_target",
         "muse_gfx95_like",
+        "_fc_is_quantized",
     ),
     "srt/runtime_context.py": ("get_parallel", "get_exec"),
     "srt/model_executor/forward_batch_info.py": ("CaptureHiddenMode",),
@@ -105,13 +106,13 @@ TARGET_PROJ = "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
 # Muse Spark wrapper (pack, then sp_exit_gather of the taps on an SP pass, then the logits processor), the SP exit
 # gather, the logits processor's full-capture store, the taps packer and the draft's projection.
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": "91dce2688fd063b95260230b1f369906b2d619bdbbb65060a64bd6c94efcf0ed",
-    "sglang/srt/managers/tp_worker.py": "3debcf5ae9cfe259b0b2f99fbe1f8c72598e3778bbe6223462036d7a0c090c3c",
-    "sglang/srt/models/muse_spark.py": "fb746eddf4b371481559f9681bf8b540b0f2aaf57943aad7d55747952e90988c",
-    "sglang/srt/layers/layernorm_sp.py": "6225aace9a7268cde4957c76375b486deb1c3496438312a423888f1d53c188d4",
-    "sglang/srt/layers/logits_processor.py": "c9e9c452fdd39030ad62fe59f27006a57304bc1fb4630923c495414521c95efe",
+    "sglang/srt/speculative/dflash_worker_v2.py": "2bd50f7c83dd1c7ee87f25677885c23e22ca6a1bcd2cda460e712d33efc2f5e6",
+    "sglang/srt/managers/tp_worker.py": "97438cb5a456b85303c4216d427ddd30e74426891e9c6f25c56b79f45e21db5b",
+    "sglang/srt/models/muse_spark.py": "b559180f3e2b88d64461ea69381fced5bb1e0c155aa9e05088245e12bc4905cd",
+    "sglang/srt/layers/layernorm_sp.py": "b93d561b61a1b9c5c502b937514282d98b261dbda1f772287b5b46ab55f52300",
+    "sglang/srt/layers/logits_processor.py": "c6e264822fd8092b54179c0d8d9d5b88382818a611c982c769efef98aca523f7",
     "sglang/srt/layers/aux_hidden_states.py": "78ad1a3d0db35d0d60af36831bd9cbb284e96664e573f530716f5d58fec75933",
-    "sglang/srt/models/dflash.py": "620ba2eda10d551490c09fa522c888b35b1dfae357628bc611b88c49115940b4",
+    "sglang/srt/models/dflash.py": "e420666f9af0b54cfb46791097d4ec6c0a4c3624c513918b4b30f523a567f504",
 }
 
 ENV_MIN_ROWS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS"
@@ -178,7 +179,7 @@ def _eligible_fc(dm) -> bool:
     return (
         type(fc) is torch.nn.Linear
         and fc.bias is None
-        and not getattr(dm, "quantizable", True)
+        and not dm._fc_is_quantized
         and fc.weight.dtype == torch.bfloat16
         and fc.weight.is_contiguous()
     )
