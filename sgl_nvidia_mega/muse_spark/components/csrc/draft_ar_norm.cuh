@@ -20,13 +20,19 @@
 //   x    = bf16(sum of the ranks' partials in rank order, fp32 accumulation; a 32-bit word of two +0.0 is sent as
 //          (+0.0, -0.0) as the push protocol requires)
 //   y    = bf16(fma(base0 + coef0, x[t], (base1 + coef1) * x[t - 1]))   (x[t - 1] = 0 for the first token of a block)
-//   h    = float(y) + float(residual);  residual = bf16(h)
-//   out  = bf16(h * rsqrt(sum(h * h) / H + eps) * weight)
-// The sum of squares is accumulated per thread, then across a warp (butterfly) and across the cluster in CTA order:
-// a different summation order than the stock norm kernel (reduction order only).
+//   hb   = bf16(float(y) + float(residual));  residual = hb
+//   out  = bf16(fma(hb, weight, -0) * rsqrtf(sum(hb * hb) * (1 / H) + eps))
+// That is SGLang's JIT fused residual add + RMSNorm (kernels/jit/csrc/elementwise/rmsnorm.cuh, FUSED_ADD), which
+// normalizes the bf16-rounded residual. The sum of squares reproduces that kernel's decode schedule for H = 8192 (32-byte
+// vectors, 512 threads per row): per JIT thread, two fma chains over its 16 consecutive elements (even / odd) added,
+// warp::reduce_sum<32> per 512 columns, then the 16 warp sums added in column order; residual and output are bit for
+// bit the stock ones (jit_warp_sums below).
+//
+// Push plane: SGLang's protocol with one EpochCounter per plane. Every CTA reads the phase after the grid dependency
+// wait and commits once at the end (participant blockIdx.x of gridDim.x).
 //
 // Work split: one thread-block cluster of kCluster CTAs per request block (a cluster loops over several request blocks
-// when the grid is capped by the push plane's block counters); CTA c handles columns
+// when the grid is capped by the plane's default width); CTA c handles columns
 // [c * H / kCluster, (c + 1) * H / kCluster) of the block's kBlock rows, so a token's predecessor row is in the same
 // CTA. The CTA that pushes a vector is the CTA that consumes it on every rank. Row sums of squares are exchanged
 // through distributed shared memory after a cluster barrier (arrive.release / wait.acquire).
@@ -37,6 +43,7 @@
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/distributed/communicator.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -58,7 +65,6 @@ __device__ __noinline__ void poll_bound_exceeded() {
 template <uint32_t kWorld>
 struct Params {
   device::distributed::PushWorkSpace<kWorld> ws;
-  uint32_t num_counters;
   uint32_t rank;
   uint32_t num_requests;
   const uint4* partial;      // [M, H] bf16 as 16-byte vectors
@@ -91,12 +97,6 @@ SGL_DEVICE bool has_zero(const uint4& v) {
   return v.x == 0u || v.y == 0u || v.z == 0u || v.w == 0u;
 }
 
-SGL_DEVICE float rsqrt_approx(float x) {
-  float y;
-  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-  return y;
-}
-
 SGL_DEVICE uint32_t cluster_ctarank() {
   uint32_t r;
   asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
@@ -120,6 +120,50 @@ SGL_DEVICE void st_cluster_f32(const float* local_addr, uint32_t cta, float v) {
   asm volatile("st.shared::cluster.f32 [%0], %1;" ::"r"(remote), "f"(v) : "memory");
 }
 
+// Per row, the sums of squares of SGLang's JIT RMSNorm decode schedule (H = 8192: 512 threads per row, 16 warps of 512
+// columns). JIT thread L of a warp reads 16 consecutive bf16 (one 32-byte vector), runs two fma chains (even / odd
+// elements, from 0) and adds them; the warp then sums with warp::reduce_sum<32>. Lane l of this kernel holds, in vector
+// v, columns 256 v + 8 l .. + 8 of its CTA slice, so JIT warp q of the slice, lane L, is vector 2 q + L / 16, lanes
+// 2 (L % 16) (first 8 columns) then 2 (L % 16) + 1 (last 8): the even lane runs the first 4 pairs, hands its partial
+// chains to the odd lane, which continues them.
+// hb[v][e]: element e of this lane's vector v (the bf16-rounded residual, as fp32). out[q]: the sum of JIT warp q.
+template <uint32_t kVecsPerThread>
+SGL_DEVICE void jit_warp_sums(const float (&hb)[kVecsPerThread][8], uint32_t lane, float (&out)[kVecsPerThread / 2]) {
+  static_assert(kVecsPerThread % 2 == 0, "a JIT warp covers two 256-column vector rows");
+  const bool odd = (lane & 1u) != 0u;
+  float ts[kVecsPerThread];
+#pragma unroll
+  for (uint32_t v = 0; v < kVecsPerThread; ++v) {
+    float a0 = 0.0f, a1 = 0.0f;
+    if (!odd) {
+#pragma unroll
+      for (uint32_t p = 0; p < 4; ++p) {
+        a0 = __fmaf_rn(hb[v][2 * p], hb[v][2 * p], a0);
+        a1 = __fmaf_rn(hb[v][2 * p + 1], hb[v][2 * p + 1], a1);
+      }
+    }
+    const float b0 = __shfl_sync(0xffffffffu, a0, lane & ~1u);
+    const float b1 = __shfl_sync(0xffffffffu, a1, lane & ~1u);
+    if (odd) {
+      a0 = b0;
+      a1 = b1;
+#pragma unroll
+      for (uint32_t p = 0; p < 4; ++p) {
+        a0 = __fmaf_rn(hb[v][2 * p], hb[v][2 * p], a0);
+        a1 = __fmaf_rn(hb[v][2 * p + 1], hb[v][2 * p + 1], a1);
+      }
+    }
+    ts[v] = a0 + a1;  // the JIT thread's sum (meaningful on odd lanes)
+  }
+  const uint32_t src = 2u * (lane % 16u) + 1u;
+#pragma unroll
+  for (uint32_t q = 0; q < kVecsPerThread / 2; ++q) {
+    const float lo = __shfl_sync(0xffffffffu, ts[2 * q], src);
+    const float hi = __shfl_sync(0xffffffffu, ts[2 * q + 1], src);
+    out[q] = device::warp::reduce_sum<32>(lane < 16u ? lo : hi);
+  }
+}
+
 template <uint32_t kHidden, uint32_t kWorld, uint32_t kCluster, bool kUsePDL, bool kLoopback>
 __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_constant__ Params<kWorld> params) {
   constexpr uint32_t kSlice = kHidden / kCluster;  // columns per CTA
@@ -127,9 +171,14 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
   constexpr uint32_t kGroups = kHidden / 16;
   static_assert(kSlice % 256 == 0 && kVecsPerThread >= 1, "slice must be whole warp-wide vector rows");
   constexpr uint32_t kRowVecs = kHidden / 8;
+  static_assert(kHidden == 8192, "the JIT RMSNorm reduction order is reproduced for H = 8192 (512 threads per row)");
+  static_assert(kSlice % 512 == 0, "a CTA slice must hold whole JIT RMSNorm warps");
+  constexpr uint32_t kJW = kSlice / 512;  // JIT warps per CTA slice
+  constexpr uint32_t kJitWarps = kHidden / 512;
+  constexpr float kInvDim = 1.0f / static_cast<float>(kHidden);
 
   __shared__ uint16_t xs[kBlock][kSlice];
-  __shared__ float part[kCluster][kBlock];
+  __shared__ float part[kJitWarps][kBlock];  // per row, one sum per JIT warp
 
   const uint32_t c = cluster_ctarank();
   const uint32_t t = threadIdx.x / 32;
@@ -151,15 +200,10 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
 
   uint32_t phase = 0;
   if constexpr (!kLoopback) {
-    phase = params.ws.counter[blockIdx.x].get() & 1;
-    if (blockIdx.x == 0) {
-      for (uint32_t i = gridDim.x + threadIdx.x; i < params.num_counters; i += kThreads) {
-        params.ws.counter[i].set(phase ^ 1);
-      }
-    }
+    phase = params.ws.counter->load();
   }
 
-  // request blocks of this cluster (several when the grid is capped by the plane's block counters)
+  // request blocks of this cluster (several when the grid is capped by the plane's default width)
   for (uint32_t req = blockIdx.x / kCluster; req < params.num_requests; req += gridDim.x / kCluster) {
   const uint32_t row = req * kBlock + t;
   // later request blocks: this CTA's reads of the previous `part` are ordered before the peers' next stores into it
@@ -243,8 +287,7 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
   __syncthreads();
 
   // output-side convolution, residual add, sum of squares
-  float h[kVecsPerThread][8];
-  float ss = 0.0f;
+  float h[kVecsPerThread][8];  // the bf16-rounded residual
 #pragma unroll
   for (uint32_t v = 0; v < kVecsPerThread; ++v) {
     const uint32_t col = col0 + v * 256;
@@ -260,9 +303,8 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
       const float prev = t >= 1 ? bf(((&prev4.x)[w] >> sh) & 0xffffu) : 0.0f;
       const float yv = bf(to_bf16_bits(__fmaf_rn(c0, x[v][e], __fmul_rn(c1, prev))));
       const float hv = __fadd_rn(yv, bf(((&res4[v].x)[w] >> sh) & 0xffffu));
-      h[v][e] = hv;
-      ss = __fmaf_rn(hv, hv, ss);
       const uint32_t r16 = to_bf16_bits(hv);
+      h[v][e] = bf(r16);
       if (e % 2 == 0)
         res_out[w] = r16;
       else
@@ -271,17 +313,21 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
     *reinterpret_cast<uint4*>(params.residual + static_cast<size_t>(row) * kHidden + col) =
         make_uint4(res_out[0], res_out[1], res_out[2], res_out[3]);
   }
-#pragma unroll
-  for (uint32_t m = 16; m >= 1; m /= 2) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
+  float wsum[kJW];
+  jit_warp_sums<kVecsPerThread>(h, lane, wsum);
 
   cluster_wait_acquire();  // every CTA of the cluster is running (pairs with the arrive at entry)
-  if (lane < kCluster) st_cluster_f32(&part[c][t], lane, ss);
+  if (lane < kCluster) {
+#pragma unroll
+    for (uint32_t q = 0; q < kJW; ++q) st_cluster_f32(&part[c * kJW + q][t], lane, wsum[q]);
+  }
   cluster_arrive_release();
   cluster_wait_acquire();
-  float total = part[0][t];
+  // as the JIT kernel: sum = 0, add the warp sums in column order, r = rsqrtf(sum * (1 / H) + eps)
+  float total = 0.0f;
 #pragma unroll
-  for (uint32_t src = 1; src < kCluster; ++src) total = __fadd_rn(total, part[src][t]);
-  const float rstd = rsqrt_approx(__fadd_rn(__fdiv_rn(total, static_cast<float>(kHidden)), params.eps));
+  for (uint32_t src = 0; src < kJitWarps; ++src) total += part[src][t];
+  const float rstd = rsqrtf(total * kInvDim + params.eps);
 
 #pragma unroll
   for (uint32_t v = 0; v < kVecsPerThread; ++v) {
@@ -291,8 +337,9 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
     for (uint32_t e = 0; e < 8; ++e) {
       const uint32_t w = e / 2;
       const uint32_t sh = (e % 2) * 16;
-      const float wv = __fadd_rn(bf(((&w4[v].x)[w] >> sh) & 0xffffu), 0.0f);
-      const uint32_t o16 = to_bf16_bits(__fmul_rn(__fmul_rn(h[v][e], rstd), wv));
+      // as the JIT kernel: the exact product fma(hb, w, -0) (keeps the sign of zero), times r, one bf16 rounding
+      const float wv = bf(((&w4[v].x)[w] >> sh) & 0xffffu);
+      const uint32_t o16 = to_bf16_bits(__fmul_rn(__fmaf_rn(h[v][e], wv, -0.0f), rstd));
       if (e % 2 == 0)
         o[w] = o16;
       else
@@ -305,7 +352,7 @@ __global__ __launch_bounds__(kThreads) void draft_ar_norm_kernel(const __grid_co
   device::PDLTriggerSecondary<kUsePDL>();
   if constexpr (!kLoopback) {
     __syncthreads();
-    if (threadIdx.x == 0) params.ws.counter[blockIdx.x].set(phase ^ 1);
+    if (threadIdx.x == 0) params.ws.counter->commit(blockIdx.x, gridDim.x);  // every CTA reads the phase, then commits once
   }
 }
 
@@ -368,11 +415,10 @@ struct MuseVrDraftArNorm {
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
     const int64_t nbytes = int64_t(rows) * kHidden * 2;
     RuntimeCheck(nbytes <= int64_t(push.slot_bytes), "rows exceed the push slot size");
-    const uint32_t clusters = std::min<uint32_t>(p.num_requests, push.num_blocks / kCluster);
-    RuntimeCheck(clusters >= 1, "the push plane has fewer block counters than one cluster");
+    const uint32_t clusters = std::min<uint32_t>(p.num_requests, push.default_blocks / kCluster);
+    RuntimeCheck(clusters >= 1, "the push plane's default width is below one cluster");
     const uint32_t grid = clusters * kCluster;
     p.ws = push.get_workspace<kWorld>(nbytes);
-    p.num_counters = push.num_blocks;
     p.rank = push.rank;
     p.partial = static_cast<const uint4*>(partial.data_ptr());
     p.partial_all = nullptr;

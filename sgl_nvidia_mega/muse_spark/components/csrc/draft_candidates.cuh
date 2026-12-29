@@ -58,8 +58,7 @@ constexpr uint32_t kVecsPerRow = kRowBytes / 16;
 
 template <uint32_t kWorld>
 struct Params {
-  device::distributed::PushWorkSpace<kWorld> ws;
-  uint32_t num_counters;
+  device::distributed::PushWorkSpace<kWorld> ws;  // ws.counter: the plane's single EpochCounter
   uint32_t rank;
   uint32_t num_rows;
   int64_t vocab_start;  // this rank's first global id
@@ -317,16 +316,10 @@ __global__ __launch_bounds__(kThreads) void draft_candidates_kernel(const __grid
     }
     return;
   } else {
-    // the last block keeps the phase counters of the blocks this grid does not use in step
-    const uint32_t phase = params.ws.counter[bx].get() & 1;
-    if (bx == gridDim.x - 1) {
-      device::PDLTriggerSecondary<kUsePDL>();
-      for (uint32_t i = bx + threadIdx.x; i < params.num_counters; i += kThreads) {
-        params.ws.counter[i].set(phase ^ 1);
-      }
-      return;
-    }
-    const uint32_t work_blocks = gridDim.x - 1;
+    // SGLang's push-plane protocol: one EpochCounter per plane, its phase read after the grid dependency wait; every
+    // block of the grid is a participant and commits once at the end (no counter-keeping block)
+    const uint32_t phase = params.ws.counter->load();
+    const uint32_t work_blocks = gridDim.x;
     const uint32_t half = phase * kWorld;
 
     // push this rank's rows of this block to every peer
@@ -376,7 +369,8 @@ __global__ __launch_bounds__(kThreads) void draft_candidates_kernel(const __grid
     }
     device::PDLTriggerSecondary<kUsePDL>();
     __syncthreads();
-    if (threadIdx.x == 0) params.ws.counter[bx].set(phase ^ 1);
+    // every thread of the block has read the phase (above) and finished this round's accesses
+    if (threadIdx.x == 0) params.ws.counter->commit(blockIdx.x, gridDim.x);
   }
 }
 
@@ -443,15 +437,15 @@ struct MuseVrDraftCandidates {
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
     const int64_t nbytes = int64_t(p.num_rows) * muse_vr_draft_cand::kRowBytes;
     RuntimeCheck(nbytes <= int64_t(push.slot_bytes), "rows exceed the push slot size");
-    RuntimeCheck(push.num_blocks >= 2, "needs a work block and a counter block");
+    // any grid width is legal; capped at the plane's default width (the custom all-reduce's num_push_blocks)
+    RuntimeCheck(push.default_blocks >= 1, "the push plane has no default launch width");
     p.ws = push.get_workspace<kWorld>(nbytes);
-    p.num_counters = push.num_blocks;
     p.rank = push.rank;
     p.vocab_start = vocab_start;
     p.gathered = nullptr;
     const uint32_t want = div_ceil(p.num_rows, muse_vr_draft_cand::kWarpsPerBlock);
-    const uint32_t work = std::min<uint32_t>(want, push.num_blocks - 1);
-    LaunchKernel(work + 1, muse_vr_draft_cand::kThreads, device.unwrap())
+    const uint32_t work = std::min<uint32_t>(want, push.default_blocks);
+    LaunchKernel(work, muse_vr_draft_cand::kThreads, device.unwrap())
         .enable_pdl(kUsePDL)(muse_vr_draft_cand::draft_candidates_kernel<kWorld, kUsePDL, false>, p);
   }
 

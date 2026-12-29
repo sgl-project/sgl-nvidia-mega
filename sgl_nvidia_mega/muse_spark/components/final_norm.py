@@ -35,7 +35,7 @@ SGLANG_READS = {
         "load_jit",
         "make_cpp_args",
     ),
-    "srt/layers/muse_spark/muse_spark_layers.py|srt/layers/muse_spark_layers.py": (
+    "srt/layers/muse_spark/muse_spark_layers.py": (
         "MuseSpark1xNormPreservingResidualConnection",
         "MuseSpark1xRMSNorm",
         "MuseSpark1xRMSNormWithInputScale",
@@ -51,16 +51,9 @@ TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
 _CUH = Path(__file__).resolve().parent / "csrc" / "final_norm.cuh"
 
 PINS = {
-    "sglang/srt/models/muse_spark.py": (
-        "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
-        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-        "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
-    ),
-    "sglang/srt/layers/muse_spark_layers.py": "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",
-    "sglang/srt/layers/layernorm_sp.py": (
-        "ffdde97e6282103614d7cec20cc29fb3cf0157d051778e315b03a99bb8e81090",
-        "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
-    ),
+    "sglang/srt/models/muse_spark.py": "b559180f3e2b88d64461ea69381fced5bb1e0c155aa9e05088245e12bc4905cd",
+    "sglang/srt/layers/muse_spark_layers.py": "6eb16378657b6f6aaf484279ef61ac55ce942e8dac8317e337a798692c04e4e4",
+    "sglang/srt/layers/layernorm_sp.py": "b93d561b61a1b9c5c502b937514282d98b261dbda1f772287b5b46ab55f52300",
 }
 # PyTorch builds whose row-wise RMSNorm summation order the bitwise test matched (torch.version.git_version), with the
 # vector width of that order: consecutive elements a thread sums per step (measured with tests/test_final_norm.py).
@@ -197,6 +190,9 @@ def _eligible(model, forward_batch) -> str | None:
     mode = forward_batch.forward_mode
     if not (mode.is_decode() or mode.is_target_verify()):
         return "not decode/verify"
+    if model.hopper_kernels:
+        # SGLang's Hopper path applies the final norm inside the last layer instead
+        return "hopper kernels"
     if layernorm_sp.runs_sp(mode):
         return "sequence parallel"
     last = model.layers[-1]
