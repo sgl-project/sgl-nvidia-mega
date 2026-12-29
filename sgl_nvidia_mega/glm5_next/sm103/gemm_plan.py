@@ -10,6 +10,7 @@ cuBLAS wins (for example ``kda_o_proj`` at M >= 17 on TP4 and TP8).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -29,7 +30,10 @@ ROLE_DTYPES: Dict[str, str] = {
     "kda_qkvbfg": "bfloat16",
     "kda_o_proj": "bfloat16",
     "mla_q_b": "bfloat16",
+    "mla_o_proj": "bfloat16",
+    "indexer_wq_b": "bfloat16",
     "shared_gate_up": "bfloat16",
+    "shared_down": "bfloat16",
     "eh_proj": "bfloat16",
     "lm_head": "bfloat16",
     "router": "float32",
@@ -153,6 +157,103 @@ PLAN: Tuple[Entry, ...] = (
         preferred=False,
     ),
 )
+
+# Measured TP4 (one tray) entries for the per-rank shapes the calibrated plan lacked (GB300: cold L2
+# (weights rotated over > 2.5x L2), 40 back-to-back calls per CUDA graph, PDL, median of 15 replays;
+# best of TGV tactics 0..28 at M=1 and M=6). Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_SHAPES=1.
+#
+# IMPORTANT: these entries are the best *TGV* tactics, which matter only off the graph path.
+# Under CUDA-graph capture SGLang serves every bias-free M <= 16 BF16 linear through FlashInfer's
+# autotuned cute-dsl mm_bf16, and that kernel beat every TGV tactic and cuBLAS on every shape
+# (us, M=1/M=6): qkvbfg FI 8.22/8.61 vs TGV 8.85/8.93; q_b 2.72/2.84 vs 2.84/3.12; gate_up
+# 2.49/2.58 vs 4.43/4.56; down 1.77/1.68 vs 1.98/2.09; o_proj 3.41/3.27 vs 3.72/3.73; MLA o_proj
+# 5.22/5.61 vs 6.29/6.33; lm_head 44.25/44.46 vs 47.10/47.85, so graph-captured calls stay on
+# FlashInfer. The lm_head is routed to FlashInfer by SGLANG_NVIDIA_MEGA_LM_HEAD_FI.
+# Note: the plan is keyed on (N, K) only, so one entry serves every role with that shape
+# (MLA q_b and the replicated indexer wq_b are both 4096 x 1536 at TP4; MLA o_proj at TP4 is
+# 4096 x 4096 like the TP2 eh_proj entry above, whose default ladder picks tactic 18, the
+# measured best at M=1 and within 1% at M=6). lm_head 38720 x 4096 and KDA o_proj 4096 x 2048
+# keep their calibrated tactics (measured best within 0.3-2%).
+TP4_SHAPES_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_SHAPES"
+TP4_SHAPES: Tuple[Entry, ...] = (
+    # TP4 KDA fused QKV + b/f/g (6416 x 4096): M=1 tgv18 8.85 us, M=6 tgv3 8.93 us (cuBLAS 10.6/10.2).
+    Entry(
+        "kda_qkvbfg",
+        (6416, 4096),
+        (_tgv(1, 1, 18), _tgv(2, 16, 3)),
+    ),
+    # TP4 MLA q_b / indexer wq_b (4096 x 1536): tgv18 2.84/3.12 us (cuBLAS 6.06/5.35).
+    Entry(
+        "mla_q_b",
+        (4096, 1536),
+        (_tgv(1, 16, 18),),
+    ),
+    # TP4 shared expert gate_up (1024 x 4096): tgv18 4.43/4.56 us (cuBLAS 5.67/6.08).
+    Entry(
+        "shared_gate_up",
+        (1024, 4096),
+        (_tgv(1, 16, 18),),
+    ),
+    # TP4 shared expert down (4096 x 512): M=1 tgv0 1.98 us, M=6 tgv3 2.09 us (cuBLAS 3.10/2.99).
+    Entry(
+        "shared_down",
+        (4096, 512),
+        (_tgv(1, 1, 0), _tgv(2, 16, 3)),
+    ),
+)
+
+
+# Measured TP2 (one worker on 2 GPUs) entries (same method).
+# Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_SHAPES=1. Same caveat as TP4: FlashInfer
+# mm_bf16 beat every TGV tactic on every TP2 shape (qkvbfg 15.30/15.68 vs 16.71/16.91; MLA o_proj
+# 10.28/10.42 vs 11.85/11.90; q_b 8192x1536 4.13/4.22 vs 4.60/4.93; lm_head 85.75/88.11 vs
+# 88.58/90.43). TP2 kda_qkvbfg (12576 x 4096) keeps its calibrated tactics (within 0.2-1%).
+TP2_SHAPES_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_SHAPES"
+TP2_SHAPES: Tuple[Entry, ...] = (
+    # TP2 MLA q_b (8192 x 1536): tgv18 4.60/4.93 us (cuBLAS 5.75/5.73).
+    Entry(
+        "mla_q_b",
+        (8192, 1536),
+        (_tgv(1, 16, 18),),
+    ),
+    # Replicated indexer wq_b (4096 x 1536): tgv18 2.81/3.09 us (cuBLAS 6.03/5.28).
+    Entry(
+        "indexer_wq_b",
+        (4096, 1536),
+        (_tgv(1, 16, 18),),
+    ),
+    # TP2 MLA o_proj (4096 x 8192): tgv3 11.85/11.90 us (ladder tgv18 12.07/11.91, cuBLAS 13.4/13.6);
+    # M 17-32 keeps the calibrated replicated-eh_proj tactic.
+    Entry(
+        "mla_o_proj",
+        (4096, 8192),
+        (_tgv(1, 16, 3), _tgv(17, 32, 21)),
+    ),
+    # TP2 lm_head (77440 x 4096): M=1 tgv18 88.58 us, M=6 tgv3 90.43 us (calibrated tgv12
+    # 90.88/91.71); M 17-32 keeps the calibrated tactic. Superseded by SGLANG_NVIDIA_MEGA_LM_HEAD_FI.
+    Entry(
+        "lm_head",
+        (77440, 4096),
+        (_tgv(1, 1, 18), _tgv(2, 16, 3), _tgv(17, 32, 21)),
+    ),
+    # TP2 shared expert down (4096 x 1024): M=1 tgv18 2.40 us, M=6 tgv17 2.52 us (calibrated TP8
+    # entry tgv2 2.57/2.87). M >= 17 keeps the calibrated TP8 cuBLAS range.
+    Entry(
+        "shared_down",
+        (4096, 1024),
+        (_tgv(1, 1, 18), _tgv(2, 16, 17), _cublas(17, 64)),
+    ),
+)
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
+
+
+if _env_on(TP4_SHAPES_ENV):
+    PLAN = PLAN + TP4_SHAPES
+if _env_on(TP2_SHAPES_ENV):
+    PLAN = PLAN + TP2_SHAPES
 
 # Shape-indexed view for fast TGV dispatch overrides in SGLang BF16 GEMM paths.
 TGV_SHAPE_INDEX: Dict[Tuple[int, int], Tuple[Range, ...]] = {

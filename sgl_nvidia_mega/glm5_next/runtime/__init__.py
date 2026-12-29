@@ -9,7 +9,7 @@ import os
 from typing import Any, Callable, Optional
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega.glm5_next import SWIGLU_LIMIT
 from sgl_nvidia_mega.glm5_next.runtime import hooks
@@ -28,7 +28,11 @@ from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("BuildContext", "deadline_s", "Step"),
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "BuildContext",
+        "deadline_s",
+        "Step",
+    ),
 }
 
 logger = logging.getLogger(__name__)
@@ -215,6 +219,11 @@ def _prepare_target_model(
 
     if "kda_cluster" in slots:
         kda_count = 0
+        from sgl_nvidia_mega.glm5_next.sm103.kda import persist as kda_persist
+
+        persist_on = kda_persist.persist_level() >= 1
+        persist_count = 0
+        persist_tokens = kda_persist.served_draft_tokens() if persist_on else ()
         for layer in layers:
             self_attn = getattr(layer, "self_attn", None)
             if self_attn is None or not getattr(layer, "is_linear_attn", False):
@@ -223,6 +232,21 @@ def _prepare_target_model(
             if router is not None:
                 hooks.register_kda_router(self_attn, router)
                 kda_count += 1
+                if persist_on:
+                    kp = kda_persist.build_for_layer(self_attn, router)
+                    if kp is not None:
+                        for tokens in persist_tokens:
+                            kp.precompile(tokens)
+                        hooks.register_kda_persist(self_attn, kp)
+                        persist_count += 1
+        if persist_count > 0:
+            prepared["kda_persist"] = persist_count
+            if _is_rank0():
+                logger.info(
+                    "NVIDIA megakernel: persistent KDA verify kernel on %d layers (tokens %s)",
+                    persist_count,
+                    persist_tokens,
+                )
         if kda_count > 0:
             prepared["kda_cluster"] = kda_count
             live_slots.add("kda_cluster")

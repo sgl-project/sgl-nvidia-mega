@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import importlib.util
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    Requirements,
 )
 
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.glm5_next import (
     ARCHITECTURE,
     HF_CONFIG,
@@ -39,17 +41,12 @@ from sgl_nvidia_mega.glm5_next.sm103 import gemm_plan as sm103_gemm_plan
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "KV_OFFLOAD",
-        "PD_DISAGGREGATION",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "decode_graph_backends",
         "config_disable_reasons",
         "model_disable_reasons",
@@ -73,10 +70,12 @@ SGLANG_READS = {
     ),
 }
 
-API_VERSION = 4
 TP_SIZES = frozenset({2, 4, 8})
-ISAS = frozenset({"sm_103"})
+DEVICE_TARGETS = frozenset({"sm_103"})
 
+# The resolved server arguments it serves. A key with an empty set accepts any value
+# of a launch option SGLang refuses by default: multi-node TP (TP8 on two trays),
+# KV offload (HiCache and the PD decode offload) and PD disaggregation.
 SERVER_ARGS = {
     "kv_cache_dtype": frozenset({"fp8_e4m3"}),
     "mamba_ssm_dtype": frozenset({None, "float32"}),
@@ -84,6 +83,12 @@ SERVER_ARGS = {
     "dsa_decode_backend": frozenset({None, "trtllm"}),
     "speculative_algorithm": frozenset({"EAGLE", "NEXTN"}),
     "speculative_eagle_topk": frozenset({1}),
+    "nnodes": frozenset(),
+    "enable_hierarchical_cache": frozenset(),
+    "disaggregation_decode_enable_offload_kvcache": frozenset(),
+    "enable_lmcache": frozenset(),
+    "enable_flexkv": frozenset(),
+    "disaggregation_mode": frozenset(),
 }
 
 # Named tolerances per kernel family against SGLang / TRT-LLM / FP32 references on SM103.
@@ -112,8 +117,8 @@ def decode_graph_backends() -> frozenset[str]:
     return frozenset({"full", "disabled"} if eager_steps_allowed() else {"full"})
 
 
-REQUIREMENTS = Requirements(
-    isas=ISAS,
+REQUIREMENTS = NvidiaRequirements(
+    device_targets=DEVICE_TARGETS,
     tp_sizes=TP_SIZES,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=decode_graph_backends(),
@@ -204,17 +209,9 @@ def _build(model, hf_config, ctx):
     return _runtime_build(model, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="GLM-5.3-Flash",
     requires=REQUIREMENTS,
-    features=frozenset(
-        {
-            Feature.SPECULATIVE_DECODING,
-            Feature.MULTI_NODE_TP,
-            Feature.KV_OFFLOAD,
-            Feature.PD_DISAGGREGATION,
-        }
-    ),
     numerics=NUMERICS,
     # Target slots run live through prepared layer runtimes and HookRegistry hooks
     # inside SGLang's forward rather than replacing model.forward.
@@ -228,7 +225,7 @@ SPEC = MegakernelSpec(
 __all__ = [
     "API_VERSION",
     "ARCHITECTURE",
-    "ISAS",
+    "DEVICE_TARGETS",
     "NUMERICS",
     "REQUIREMENTS",
     "SERVER_ARGS",

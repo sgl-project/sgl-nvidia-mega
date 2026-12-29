@@ -69,7 +69,13 @@ class MoeRouteTop8_Flash:
         multi_cta: bool = True,
         logits_bf16: bool = False,
         bias_bf16: bool = False,
+        trigger_after_wait: bool = False,
     ):
+        # trigger_after_wait=True issues griddepcontrol.launch_dependents only after this kernel's
+        # griddepcontrol.wait (the router GEMM, and the AR before it, complete), so a dependent MoE
+        # engine may read x before its own wait (engine xpre). The static correction bias is then
+        # loaded before the wait as well. Numerics unchanged.
+        self.trigger_after_wait = bool(trigger_after_wait)
         self.max_rows = int(max_rows)
         self.multi_cta = bool(multi_cta)
         self.logits_bf16 = bool(logits_bf16)
@@ -113,8 +119,8 @@ class MoeRouteTop8_Flash:
         weights_out: Int64,
         rows: Int32,
     ):
-        cute.arch.griddepcontrol_launch_dependents()
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(not self.trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         if cutlass.const_expr(self.multi_cta):
             bid, _, _ = cute.arch.block_idx()
@@ -123,6 +129,18 @@ class MoeRouteTop8_Flash:
         else:
             n = tid >> 5
             lane = tid & 31
+        bvs = []
+        if cutlass.const_expr(self.trigger_after_wait):
+            for jb in cutlass.range_constexpr(PER_LANE):
+                if cutlass.const_expr(self.bias_bf16):
+                    bvs.append(
+                        P.bf16_to_f32(P.ld_nc_u16(bias + Int64(32 * jb + lane) * 2))
+                    )
+                else:
+                    bvs.append(P.ld_nc_f32(bias + Int64(32 * jb + lane) * 4))
+        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
         if n < rows:
             scores = []
             keys = []
@@ -134,7 +152,9 @@ class MoeRouteTop8_Flash:
                     )
                 else:
                     lv = P.ld_cg_f32(logits + Int64(n * NUM_EXPERTS + idx) * 4)
-                if cutlass.const_expr(self.bias_bf16):
+                if cutlass.const_expr(self.trigger_after_wait):
+                    bv = bvs[j]
+                elif cutlass.const_expr(self.bias_bf16):
                     bv = P.bf16_to_f32(P.ld_nc_u16(bias + Int64(idx) * 2))
                 else:
                     bv = P.ld_nc_f32(bias + Int64(idx) * 4)

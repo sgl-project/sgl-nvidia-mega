@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Decode speed of GLM-5.3-Flash (NVFP4) with ``--enable-nvidia-megakernel`` against
+"""Decode speed of GLM-5.3-Flash (NVFP4) with ``--enable-megakernel`` against
 native SGLang on 4 x GB300 (TP4, MTP 4 steps / 5 draft tokens).
 
 The accuracy half of the pair is ``test_glm5_next_server.py``; correctness is judged

@@ -15,15 +15,16 @@ import logging
 from typing import Any, Callable, Optional
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    Requirements,
     Step,
 )
 
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.glm5_next import DRAFT_ARCHITECTURE, MODEL_TYPE
 from sgl_nvidia_mega.glm5_next import spec as target
 from sgl_nvidia_mega.glm5_next.runtime import active_slots, hooks
@@ -34,15 +35,12 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MULTI_NODE_TP",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "config_disable_reasons",
         "model_disable_reasons",
         "Step",
@@ -235,17 +233,21 @@ def _build(model, hf_config, ctx) -> BuiltGlm5NextDraft:
     return BuiltGlm5NextDraft(active=draft_on)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="GLM-5.3-Flash NextN draft",
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
+    # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
+    requires=NvidiaRequirements(
+        device_targets=target.SPEC.requires.device_targets,
         tp_sizes=target.SPEC.requires.tp_sizes,
         dtypes=target.SPEC.requires.dtypes,
         decode_graph_backends=target.SPEC.requires.decode_graph_backends,
         hf_config={"model_type": MODEL_TYPE},
         env=target.SPEC.requires.env,
+        server_args={
+            "speculative_algorithm": frozenset(),
+            "nnodes": frozenset(),
+        },
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.MULTI_NODE_TP}),
     numerics=NUMERICS,
     max_rows=target.SPEC.max_rows,
     build=_build,

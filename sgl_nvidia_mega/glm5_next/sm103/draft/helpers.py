@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 import torch
@@ -187,6 +188,49 @@ class RowParallelEhProjModule(torch.nn.Module):
         return tensor_model_parallel_all_reduce(self.forward_partial(eh_input))
 
 
+# SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI=1: at TP8 keep eh_proj replicated (4096x8192 on every rank) but run
+# FlashInfer mm_bf16 (cute-dsl, PDL) under graph capture at M <= 16 (default: SGLang's nn.Linear, cuBLAS).
+# GB300, cold, graph: M=1 14.21 -> 10.22 us. Same products, FP32 accumulation, BF16 out: accumulation
+# order only, no new collective.
+_EH_PROJ_TP8_FI = os.environ.get(
+    "SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI", "0"
+).strip().lower() in ("1", "true", "yes")
+
+
+class ReplicatedFiEhProjModule(torch.nn.Module):
+    """The replicated BF16 eh_proj on FlashInfer mm_bf16 inside CUDA graphs (M <= 16); F.linear elsewhere."""
+
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self._fi_tuned: set = set()
+
+    def forward(self, eh_input: torch.Tensor) -> torch.Tensor:
+        m = int(eh_input.shape[0]) if eh_input.dim() == 2 else -1
+        if (
+            0 < m <= 16
+            and eh_input.is_cuda
+            and eh_input.dtype == torch.bfloat16
+            and eh_input.is_contiguous()
+        ):
+            from flashinfer.gemm import mm_bf16
+
+            capturing = torch.cuda.is_current_stream_capturing()
+            if m not in self._fi_tuned and not capturing:
+                try:
+                    from flashinfer.autotuner import autotune
+                except ImportError:  # pragma: no cover
+                    from flashinfer import autotune
+                with autotune(True):
+                    mm_bf16(eh_input, self.weight.T, None, pdl=True, backend="cute-dsl")
+                self._fi_tuned.add(m)
+            if capturing and m in self._fi_tuned:
+                return mm_bf16(
+                    eh_input, self.weight.T, None, pdl=True, backend="cute-dsl"
+                )
+        return F.linear(eh_input, self.weight)
+
+
 def install_row_parallel_eh_proj(draft_model) -> bool:
     """Replace draft_model.model.eh_proj with RowParallelEhProjModule after weight load."""
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -195,6 +239,24 @@ def install_row_parallel_eh_proj(draft_model) -> bool:
     if is_dp_attention_enabled():
         return False
     tp = get_parallel().tp_group
+    if tp.world_size == 8 and _EH_PROJ_TP8_FI:
+        inner = getattr(draft_model, "model", None)
+        eh = getattr(inner, "eh_proj", None)
+        if (
+            eh is not None
+            and not isinstance(eh, ReplicatedFiEhProjModule)
+            and getattr(eh, "weight", None) is not None
+            and eh.weight.dtype == torch.bfloat16
+            and eh.weight.dim() == 2
+            and getattr(eh, "bias", None) is None
+        ):
+            inner.eh_proj = ReplicatedFiEhProjModule(eh.weight.data)
+            if tp.rank_in_group == 0:
+                logger.info(
+                    "glm5_next: replicated eh_proj on FlashInfer (TP8, weight=%s)",
+                    tuple(eh.weight.shape),
+                )
+        return False  # still replicated (no row-parallel all-reduce)
     if tp.world_size not in (2, 4):
         return False
     inner = getattr(draft_model, "model", None)

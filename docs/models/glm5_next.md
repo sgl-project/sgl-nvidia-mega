@@ -18,7 +18,7 @@ Long prefills and steps outside each slot's covered width run SGLang's standard 
 
 ## Launch
 
-GLM-5.3-Flash NVFP4 on 4 x GB300 (TP4) — all slots engage directly under `--enable-nvidia-megakernel` with no extra environment flags required:
+GLM-5.3-Flash NVFP4 on 4 x GB300 (TP4) — all slots engage directly under `--enable-megakernel` with no extra environment flags required:
 
 ```bash
 python -m sglang.launch_server \
@@ -32,7 +32,7 @@ python -m sglang.launch_server \
   --speculative-algorithm EAGLE --speculative-num-steps 4 \
   --speculative-eagle-topk 1 --speculative-num-draft-tokens 5 \
   --enable-linear-replayssm-spec \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
 On two GB300 trays (TP8), pass `--tp-size 8 --nnodes 2 --node-rank <0|1> --dist-init-addr <tray-0 host>:<port>`.
@@ -53,5 +53,5 @@ On two GB300 trays (TP8), pass `--tp-size 8 --nnodes 2 --node-rank <0|1> --dist-
 
 - CPU unit tests (`test/unit/test_glm5_next.py`) cover plugin registration, topology and ISA admission/refusal, precision invariants (including rejecting missing/mismatched `swiglu_limit`, FP8 KV, FP32 SSM state, pure-BF16 draft weights), slot handling, CUDA-graph guards, fail-stop deadline propagation, scoped JIT build environment, every hook hand-back reason and rank-0 once-only logging, live hook activation/inertness, architecture-selected GEMM and KDA cluster planners, and SM103 directory isolation.
 - SGLang contract checks (`test/unit/test_contract.py`) verify every `SGLANG_READS` declaration and built-object hook surface statically.
-- GPU E2E accuracy tests (`test/e2e/test_glm5_next_server.py`, registered in `test/e2e/ci_models.yaml` under `glm5_next`) run paired baseline vs `--enable-nvidia-megakernel` comparisons on GB300 (`nvidia/GLM-5.3-Flash-NVFP4`) at TP4, TP2 (same 4-GPU runner), and TP8 (when 8 GPUs are present), asserting live activation of every target and draft slot, short-prefill (`<= 16` tokens) parity, GSM8K accuracy parity, and speculative acceptance length parity.
-- GPU E2E performance test (`test/e2e/test_glm5_next_perf.py`, registered in `test/e2e/ci_models.yaml` under `glm5_next`) runs repeated `benchmark/static_table.py` passes (mean and half-range spread across passes) for baseline vs `--enable-nvidia-megakernel` across covered and boundary concurrencies.
+- GPU E2E accuracy tests (`test/e2e/test_glm5_next_server.py`, registered in `test/e2e/ci_models.yaml` under `glm5_next`) run paired baseline vs `--enable-megakernel` comparisons on GB300 (`nvidia/GLM-5.3-Flash-NVFP4`) at TP4, TP2 (same 4-GPU runner), and TP8 (when 8 GPUs are present), asserting live activation of every target and draft slot, short-prefill (`<= 16` tokens) parity, GSM8K accuracy parity, and speculative acceptance length parity.
+- GPU E2E performance test (`test/e2e/test_glm5_next_perf.py`, registered in `test/e2e/ci_models.yaml` under `glm5_next`) runs repeated `benchmark/static_table.py` passes (mean and half-range spread across passes) for baseline vs `--enable-megakernel` across covered and boundary concurrencies.

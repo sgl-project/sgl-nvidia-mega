@@ -16,6 +16,7 @@ Design:
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -29,6 +30,26 @@ SGLANG_READS = {
 }
 
 logger = logging.getLogger(__name__)
+
+# Opt-in cluster-verify levels (default off = level 0: the cluster path refuses SGLang's request-scoped
+# ReplaySSM ring, so the verify falls back to cuBLAS f_b + kda_decode_mtp + cuBLAS g_b + layer_norm_gated).
+#   SGLANG_NVIDIA_MEGA_KDA_CLUSTER_REQUEST_RING=1 (level 1): the cluster kernel takes the request ring rows
+#     (a separate operand), so f_b, conv, recurrence and the gated o_norm run in one launch; g_b stays a
+#     cuBLAS GEMV.
+#   SGLANG_NVIDIA_MEGA_KDA_CLUSTER_FOLD_GATE_PROJ=1 (level 2, implies level 1): g_b_proj is folded into the
+#     cluster kernel and f_a / g_a are read as strided views (no copies).
+KDA_CLUSTER_REQUEST_RING_ENV = "SGLANG_NVIDIA_MEGA_KDA_CLUSTER_REQUEST_RING"
+KDA_CLUSTER_FOLD_GATE_PROJ_ENV = "SGLANG_NVIDIA_MEGA_KDA_CLUSTER_FOLD_GATE_PROJ"
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def kda_cluster_level() -> int:
+    if _env_on(KDA_CLUSTER_FOLD_GATE_PROJ_ENV):
+        return 2
+    return 1 if _env_on(KDA_CLUSTER_REQUEST_RING_ENV) else 0
 
 
 def _is_sm103(device: torch.device) -> bool:
@@ -92,6 +113,7 @@ class KdaClusterVerifyRouter:
             fast_math=self.fast_math,
             separate_ring_index=self.separate_ring_index,
             zero_slot_valid=True,
+            g_b_weight=self.g_b_weight if kda_cluster_level() >= 2 else None,
         )
 
     def can_use_cluster(
@@ -128,6 +150,8 @@ class KdaClusterVerifyRouter:
         query_width: int,
         force_schedule: Optional[Tuple[int, ...]] = None,
         allow_cluster: bool = True,
+        ring_rows: Optional[torch.Tensor] = None,
+        fold_gate_proj: bool = False,
     ) -> Tuple[torch.Tensor, str]:
         """Execute verify via KdaClusterSplit (when C>=2) or fall through to kda_decode_mtp + onorm.
 
@@ -154,8 +178,9 @@ class KdaClusterVerifyRouter:
         )
 
         if schedule is not None:
-            # Cluster-split path: skip f_b_proj completely; run only g_b_proj for onorm_g.
-            onorm_g = F.linear(g_a, self.g_b_weight)
+            # Cluster-split path: skip f_b_proj completely; run only g_b_proj for onorm_g
+            # (or fold it in too: the kernel then takes g_a in onorm_g's place).
+            onorm_g = g_a if fold_gate_proj else F.linear(g_a, self.g_b_weight)
             out = self.executor.run(
                 mixed_qkv,
                 f_a,
@@ -169,6 +194,8 @@ class KdaClusterVerifyRouter:
                 rings=rings,
                 query_width=query_width,
                 schedule=schedule,
+                ring_rows=ring_rows,
+                fold_gate_proj=fold_gate_proj,
             )
             return out, f"kda_cluster_c{schedule[3]}"
 
@@ -198,7 +225,9 @@ class KdaClusterVerifyRouter:
         beta_3d = beta.unsqueeze(0) if beta.ndim == 2 else beta
 
         extra_kw = {}
-        if self.separate_ring_index:
+        if ring_rows is not None:
+            extra_kw["replayssm_ring_indices"] = ring_rows[:requests]
+        elif self.separate_ring_index:
             extra_kw["replayssm_ring_indices"] = scratch_rows[:requests]
 
         out_4d = fused_kda_decode_mtp_dspark(

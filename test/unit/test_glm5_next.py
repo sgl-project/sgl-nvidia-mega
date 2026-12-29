@@ -13,12 +13,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.srt.kernel_plugins.nvidia import binding as guards
+from provider_admission import admission
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.glm5_next import (
     ARCHITECTURE,
     DRAFT_ARCHITECTURE,
@@ -39,6 +40,8 @@ from sgl_nvidia_mega.glm5_next.sm103.kda import verify as kda_verify
 from sgl_nvidia_mega.glm5_next.sm103.mhc import api as mhc_api
 from sgl_nvidia_mega.glm5_next.sm103.moe import constants as moe_constants
 from sgl_nvidia_mega.glm5_next.sm103.moe import mega_moe_flash_runtime as moe_runtime
+
+guards = host_module()
 
 _ISOLATED_ENVS = (
     plugin.PARITY_SORT_ENV,
@@ -62,7 +65,7 @@ def registered(monkeypatch):
 
 DOCUMENTED_TP8 = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=8,
     nnodes=2,
     kv_cache_dtype="fp8_e4m3",
@@ -85,14 +88,13 @@ def _refusal(text=None, dtype="bfloat16", isa="sm_103", **args) -> str:
         text_config=SimpleNamespace(**{**HF_CONFIG, **(text or {})}),
     )
     with (
-        patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(guards, "device_isa", return_value=isa),
+        admission(guards, isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "toolchain_reasons", return_value=[]),
     ):
         model_config.return_value = SimpleNamespace(hf_config=hf_config, dtype=dtype)
         try:
-            guards.handle_nvidia_megakernel(ServerArgs(**{**DOCUMENTED_TP8, **args}))
+            resolve(ServerArgs(**{**DOCUMENTED_TP8, **args}))
         except ValueError as exc:
             return str(exc)
     return ""
@@ -116,9 +118,44 @@ def test_unsupported_tp_sizes_are_refused(tp_size):
 
 
 @pytest.mark.parametrize("isa", ["sm_100", "sm_107"])
-def test_unsupported_isas_are_refused(isa):
+def test_unsupported_device_targets_are_refused(isa):
     msg = _refusal(isa=isa)
     assert msg != ""
+
+
+def test_spec_declares_the_shared_contract():
+    from sgl_nvidia_mega.common.spec import (
+        API_VERSION,
+        NvidiaMegakernelSpec,
+        NvidiaRequirements,
+    )
+
+    for served in (spec.SPEC, draft.SPEC):
+        assert isinstance(served, NvidiaMegakernelSpec)
+        assert isinstance(served.requires, NvidiaRequirements)
+        assert served.api_version == API_VERSION
+        assert served.requires.device_targets == spec.DEVICE_TARGETS
+    # the launch options the target accepts beyond SGLang's startup defaults
+    for arg in (
+        "speculative_algorithm",
+        "nnodes",
+        "enable_hierarchical_cache",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_mode",
+    ):
+        assert arg in spec.SPEC.requires.server_args, arg
+    assert set(draft.SPEC.requires.server_args) == {"speculative_algorithm", "nnodes"}
+
+
+def test_hierarchical_cache_is_accepted():
+    assert _refusal(enable_hierarchical_cache=True) == ""
+
+
+def test_launch_options_outside_the_spec_are_refused():
+    msg = _refusal(enable_two_batch_overlap=True)
+    assert "enable_two_batch_overlap" in msg, msg
 
 
 def test_wrong_swiglu_limit_is_refused():
@@ -404,6 +441,112 @@ def test_kda_cluster_schedule_supports_glm5_next_heads(num_heads, requests, expe
     assert cluster_size == expected_c
 
 
+def test_kda_cluster_level_env(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.kda import kda_cluster_integration as kci
+
+    monkeypatch.delenv(kci.KDA_CLUSTER_REQUEST_RING_ENV, raising=False)
+    monkeypatch.delenv(kci.KDA_CLUSTER_FOLD_GATE_PROJ_ENV, raising=False)
+    assert kci.kda_cluster_level() == 0
+    monkeypatch.setenv(kci.KDA_CLUSTER_REQUEST_RING_ENV, "1")
+    assert kci.kda_cluster_level() == 1
+    monkeypatch.setenv(kci.KDA_CLUSTER_FOLD_GATE_PROJ_ENV, "1")
+    assert kci.kda_cluster_level() == 2
+    monkeypatch.delenv(kci.KDA_CLUSTER_REQUEST_RING_ENV)
+    assert kci.kda_cluster_level() == 2  # folding implies the request-ring operand
+
+
+@pytest.mark.parametrize("level", ["0", "1", "2"])
+def test_kda_tuned_verify_schedules_are_opt_in(monkeypatch, level):
+    monkeypatch.setenv(kda_verify.KDA_TUNED_SCHEDULES_ENV, level)
+    kda_verify._sched_overrides.cache_clear()
+    try:
+        b2 = kda_verify.select_verify_schedule(heads=16, requests=2, queries=6)
+        b1 = kda_verify.select_verify_schedule(heads=16, requests=1, queries=6)
+        tuned_b2 = kda_verify._TP4_BATCH_SCHEDULES[(16, 2)]
+        tuned_b1 = kda_verify._TP4_B1_SCHEDULES[(16, 1, 6)]
+        assert (b2 == tuned_b2) == (level in ("1", "2"))
+        assert (b1 == tuned_b1) == (level == "2")
+        # TP8 (8 heads) never takes the TP4 table
+        assert (
+            kda_verify.select_verify_schedule(heads=8, requests=2, queries=6)
+            != tuned_b2
+        )
+    finally:
+        kda_verify._sched_overrides.cache_clear()
+
+
+def test_kda_persist_is_opt_in_and_build_options_are_checked(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.kda import persist as kda_persist
+
+    monkeypatch.delenv(kda_persist.KDA_PERSIST_ENV, raising=False)
+    for env, _ in kda_persist.KDA_PERSIST_BUILD_OPTION_ENVS:
+        monkeypatch.delenv(env, raising=False)
+    assert kda_persist.persist_level() == 0
+    monkeypatch.setenv(kda_persist.KDA_PERSIST_ENV, "1")
+    assert kda_persist.persist_level() == 1
+    # measured defaults per local head count; the named build options append in a fixed order
+    assert kda_persist.default_defs(16) == ("S4",)
+    assert kda_persist.default_defs(32) == ("ASYNCEPI", "C32", "S5")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GATE_OFF_CRITICAL_PATH", "1")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL", "1")
+    assert kda_persist.default_defs(16) == ("S4", "PB", "GOFF")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_KDA_PERSIST_ACQUIRE_EXIT_TICKET", "1")
+    assert kda_persist.default_defs(8) == ("S4", "PB", "GOFF", "EXITF2")
+    assert kda_persist._split_defs(("S4", "PB", "GOFF")) == (4, ("PB", "GOFF"))
+    kda_persist.check_build_options(8, ("PB", "GOFF", "EXITF2"))
+    with pytest.raises(ValueError):
+        kda_persist.check_build_options(16, ("PAIR",))  # PAIR needs PB and GOFF
+    with pytest.raises(ValueError):
+        kda_persist.check_build_options(16, ("LON", "DYNT"))
+    assert kda_persist.ncore_of(("PAIR",), 16) == 32
+    assert kda_persist.ncore_of((), 8) == 8
+
+
+def test_gemm_plan_tp4_tp2_shapes_are_opt_in(monkeypatch):
+    import importlib
+
+    monkeypatch.delenv(gemm_plan.TP4_SHAPES_ENV, raising=False)
+    monkeypatch.delenv(gemm_plan.TP2_SHAPES_ENV, raising=False)
+    base = importlib.reload(gemm_plan)
+    try:
+        assert (6416, 4096) not in base.TGV_SHAPE_INDEX
+        assert (8192, 1536) not in base.TGV_SHAPE_INDEX
+        monkeypatch.setenv(base.TP4_SHAPES_ENV, "1")
+        tp4 = importlib.reload(gemm_plan)
+        assert {e.shape for e in tp4.TP4_SHAPES} <= set(tp4.TGV_SHAPE_INDEX)
+        assert (8192, 1536) not in tp4.TGV_SHAPE_INDEX
+        monkeypatch.setenv(base.TP2_SHAPES_ENV, "1")
+        both = importlib.reload(gemm_plan)
+        assert (8192, 1536) in both.TGV_SHAPE_INDEX
+    finally:
+        monkeypatch.delenv(gemm_plan.TP4_SHAPES_ENV, raising=False)
+        monkeypatch.delenv(gemm_plan.TP2_SHAPES_ENV, raising=False)
+        importlib.reload(gemm_plan)
+
+
+def test_lm_head_on_flashinfer_is_opt_in(monkeypatch):
+    monkeypatch.delenv(runtime_hooks.LM_HEAD_FI_ENV, raising=False)
+    assert not runtime_hooks._lm_head_fi_enabled()
+    monkeypatch.setenv(runtime_hooks.LM_HEAD_FI_ENV, "1")
+    assert runtime_hooks._lm_head_fi_enabled()
+
+
+def test_l2_prefetch_is_opt_in_with_measured_defaults(monkeypatch):
+    for name in ("", "_MB", "_MODE", "_POINTS", "_MAX_M", "_BULK", "_ISSUER", "_CTAS"):
+        monkeypatch.delenv(runtime_hooks.L2_PREFETCH_ENV + name, raising=False)
+    monkeypatch.setattr(runtime_hooks, "_PF_STATE", {})
+    assert runtime_hooks._pf_config() is None
+    monkeypatch.setattr(runtime_hooks, "_PF_STATE", {})
+    monkeypatch.setenv(runtime_hooks.L2_PREFETCH_ENV, "1")
+    cfg = runtime_hooks._pf_config()
+    assert cfg["issuer"] == "pl2" and cfg["points"] == frozenset({"attn"})
+    assert cfg["budget"] == 26 << 20 and cfg["mode"] == "strided" and cfg["ctas"] == 0
+    monkeypatch.setattr(runtime_hooks, "_PF_STATE", {})
+    monkeypatch.setenv(runtime_hooks.L2_PREFETCH_ENV + "_ISSUER", "nope")
+    with pytest.raises(ValueError):
+        runtime_hooks._pf_config()
+
+
 def test_moe_and_mhc_constants_match_glm5_next():
     assert moe_constants.NUM_EXPERTS == 288
     assert moe_constants.HIDDEN == 4096
@@ -570,6 +713,102 @@ def test_gemm_tgv_hook_inert_when_inactive_and_active_when_enabled():
     assert len(orig_called) == 2
 
 
+def test_fused_route_max_m_env_defaults_parses_and_clamps(monkeypatch):
+    env = moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert (
+        moe_runtime.fused_route_max_m()
+        == moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M
+        == 4
+    )
+    monkeypatch.setenv(env, "6")
+    assert moe_runtime.fused_route_max_m() == 6
+    monkeypatch.setenv(env, "99")
+    assert moe_runtime.fused_route_max_m() == moe_constants.MAX_ROWS
+    monkeypatch.setenv(env, "-3")
+    assert moe_runtime.fused_route_max_m() == 0
+    monkeypatch.setenv(env, "six")
+    with pytest.raises(ValueError):
+        moe_runtime.fused_route_max_m()
+
+
+def test_moe_flash_max_m_env_defaults_and_clamps(monkeypatch):
+    env = moe_runtime.MOE_FLASH_MAX_M_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert moe_runtime.mega_nvfp4_moe_max_m() == moe_constants.MOE_FLASH_MAX_M
+    monkeypatch.setenv(env, "18")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 18
+    monkeypatch.setenv(env, "64")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == moe_constants.MAX_ROWS
+    monkeypatch.setenv(env, "0")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 1
+
+
+def test_moe_small_m_engine_options_default_off_and_validate(monkeypatch):
+    for env in (
+        moe_runtime.MOE_FQ_ENV,
+        moe_runtime.MOE_FP_ENV,
+        moe_runtime.MOE_DEPTH_ENV,
+        moe_runtime.MOE_XPRE_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+        assert not moe_runtime._env_flag(env)
+    assert moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3)) == 0
+    monkeypatch.setenv(moe_runtime.MOE_DEPTH_ENV, "3")
+    assert moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3)) == 3
+    monkeypatch.setenv(moe_runtime.MOE_DEPTH_ENV, "4")
+    with pytest.raises(ValueError):
+        moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3))
+
+
+def test_moe_engine_option_combinations_are_checked():
+    pytest.importorskip("cutlass")
+    from sgl_nvidia_mega.glm5_next.sm103.moe.engine_flash import Nvfp4MoeSmallM_Flash
+
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, fused_route=True, fast_pack=True)
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, fuse_quant=True, xpre=True)
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, depth=4)
+    eng = Nvfp4MoeSmallM_Flash(
+        inter=256, fuse_quant=True, fast_pack=True, depth=3, xpre=True
+    )
+    assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
+    base = Nvfp4MoeSmallM_Flash(inter=256)
+    scales = Nvfp4MoeSmallM_Flash(
+        inter=256, smem_expert_scales=True, skip_exit_cluster_barrier=True
+    )
+    # one (g1, gs2, g2) FP32 triple per unit, at most MAX_TILES units per CTA
+    assert scales.smem_bytes >= base.smem_bytes + 256 * 12
+    assert (
+        scales.knobs()["smem_expert_scales"]
+        and scales.knobs()["skip_exit_cluster_barrier"]
+    )
+
+
+def test_router_fused_env_defaults_off_and_max_m_clamps(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.moe import router_route
+
+    monkeypatch.delenv(router_route.ROUTER_FUSED_ENV, raising=False)
+    monkeypatch.delenv(router_route.ROUTER_FUSED_MAX_M_ENV, raising=False)
+    assert not router_route.router_fused_enabled()
+    assert router_route.router_fused_max_m() == 8
+    monkeypatch.setenv(router_route.ROUTER_FUSED_ENV, "1")
+    assert router_route.router_fused_enabled()
+    monkeypatch.setenv(router_route.ROUTER_FUSED_MAX_M_ENV, "40")
+    assert router_route.router_fused_max_m() == router_route.MAX_ROWS
+
+
+def test_fused_router_route_declines_without_a_built_kernel():
+    x = torch.zeros(6, 4096, dtype=torch.bfloat16)
+    with patch.object(runtime_hooks, "get_mega_moe_flash_runtime", return_value=None):
+        assert not runtime_hooks._fused_router_route_ok(SimpleNamespace(), x)
+    rt = SimpleNamespace(router_fused=None, fused_route_max_m=4)
+    with patch.object(runtime_hooks, "get_mega_moe_flash_runtime", return_value=rt):
+        assert not runtime_hooks._fused_router_route_ok(SimpleNamespace(), x)
+
+
 def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
     import inspect
 
@@ -689,6 +928,9 @@ def test_around_moe_forward_normal_handles_both_sglang_signatures():
             runtime_hooks, "mega_nvfp4_moe_handback_reason", return_value=None
         ),
         patch.object(runtime_hooks, "_run_mega_moe_flash", side_effect=fake_run),
+        # The fake MoE has no real gate: keep the fused router+route out of the call
+        # (on a GPU host it would build the real MoE runtime).
+        patch.object(runtime_hooks, "_fused_router_route_ok", return_value=False),
     ):
         # Fast path engages even when SGLang passes leave_output_sum=False.
         out = runtime_hooks._around_moe_forward_normal(
@@ -845,6 +1087,7 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
     stream = SimpleNamespace(residual=torch.zeros((4, 8)))
     cleared = []
     prev_mhc = SimpleNamespace(
+        h_res=None,
         apply_post=lambda completed, res: completed + res,
         clear_coefficients=lambda: cleared.append(True),
     )
@@ -863,6 +1106,7 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
         else SimpleNamespace(
             max_m=32,
             supports_m=lambda m: reason_case != "m_out_of_range" and m <= 32,
+            finalize_comb=lambda comb: comb,
         )
     )
     fake_comm_mod = SimpleNamespace(tensor_model_parallel_all_reduce=lambda x: x + 1)

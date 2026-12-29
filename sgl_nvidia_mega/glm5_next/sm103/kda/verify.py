@@ -42,6 +42,40 @@ def decode_conv_weight(weight: torch.Tensor) -> torch.Tensor:
     return w.view(3, -1, width).transpose(1, 2).contiguous().float()
 
 
+# TP4 verify schedules measured on GB300 in a PDL chain (FlashInfer qkvbfg GEMM -> KDA -> FlashInfer
+# o_proj). Opt-in: SGLANG_NVIDIA_MEGA_KDA_VERIFY_TUNED_SCHEDULES=1 -> the B=2/3 entries; =2 -> also B=1.
+# Schedule = (early, lanes, occ, C, evict, trigger, owned_gates); every entry is bit-exact to the
+# stock one (same per-row math and reduction order; only the CTA split, launch bounds and the
+# folded g_b dot of tokens a CTA never writes differ). Keys (heads, B) or (heads, B, T).
+KDA_TUNED_SCHEDULES_ENV = "SGLANG_NVIDIA_MEGA_KDA_VERIFY_TUNED_SCHEDULES"
+_TP4_BATCH_SCHEDULES = {
+    # chain us/layer stock -> entry (v4): T=6 28.58 -> 23.33, T=5 27.44 -> 21.73. occ 1 (no
+    # 204-register cap; 128 CTAs fit one per SM) + owned gates.
+    (16, 2): (0, 8, 1, 4, 0, 0, 1),
+    # T=6 32.91 -> 28.07, T=5 28.72 -> 24.46: occ 2 kept (192 CTAs; every 1-CTA/SM split is
+    # slower: C=4 occ 1 two waves, C=3 clusters do not co-schedule), owned gates.
+    (16, 3): (0, 8, 2, 4, 0, 0, 1),
+}
+_TP4_B1_SCHEDULES = {
+    # T=6 22.68 -> 20.64, T=5 21.10 -> 19.33 (owned gates; occ 1 at T=5).
+    (16, 1, 6): (0, 8, 0, 4, 0, 0, 1),
+    (16, 1, 5): (0, 8, 1, 4, 0, 0, 1),
+}
+
+
+@cache
+def _sched_overrides():
+    import os
+
+    table = {}
+    level = os.environ.get(KDA_TUNED_SCHEDULES_ENV, "0").strip().lower()
+    if level in ("1", "2", "true", "yes"):
+        table.update(_TP4_BATCH_SCHEDULES)
+    if level == "2":
+        table.update(_TP4_B1_SCHEDULES)
+    return table
+
+
 def select_verify_schedule(
     heads: int,
     requests: int,
@@ -62,6 +96,11 @@ def select_verify_schedule(
     """
     if queries < 2 or queries > 16 or requests < 1:
         return None
+    if queries <= 8:
+        table = _sched_overrides()
+        forced = table.get((heads, requests, queries), table.get((heads, requests)))
+        if forced is not None:
+            return forced
     occ_multi = 1 if queries > 8 else 2
     if heads == 8:  # TP8
         if requests == 1:
@@ -145,10 +184,14 @@ def _compile_verify_executable(
     fast_math: bool,
     separate_ring_index: bool,
     zero_slot_valid: bool,
+    ring_rows_arg: bool = False,
+    fold_gate_proj: bool = False,
 ):
     cutlass, cute, make_fake_stream, KdaClusterSplit, fake, _, _, _ = _cute_deps()
     args = tuple(fake(*spec) for spec in specs)
     kernel = KdaClusterSplit(
+        ring_rows_arg=ring_rows_arg,
+        fold_gate_proj=fold_gate_proj,
         heads=heads,
         batch=requests,
         gate_mode=gate_mode,
@@ -229,6 +272,7 @@ class PreparedGlmKdaVerify:
         fast_math: bool = False,
         separate_ring_index: bool = False,
         zero_slot_valid: bool = True,
+        g_b_weight: Optional[torch.Tensor] = None,
     ):
         self.heads = int(a_log.numel())
         self.dim = self.heads * 128
@@ -239,6 +283,15 @@ class PreparedGlmKdaVerify:
         self.fast_math = bool(fast_math)
         self.separate_ring_index = bool(separate_ring_index)
         self.zero_slot_valid = bool(zero_slot_valid)
+        # Layer-megakernel step 1: g_b_proj folded into the kernel (run(..., onorm_g=g_a)).
+        self.g_b_weight = None
+        if g_b_weight is not None:
+            gb = g_b_weight.detach().contiguous()
+            if gb.shape != (self.dim, 128) or gb.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"Expected g_b_weight BF16[{(self.dim, 128)}], got {gb.dtype}{tuple(gb.shape)}"
+                )
+            self.g_b_weight = gb
 
         conv_w = decode_conv_weight(conv_weight)
         fb = f_b_weight.detach().contiguous()
@@ -318,7 +371,14 @@ class PreparedGlmKdaVerify:
         rings: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         query_width: int,
         schedule: Optional[Tuple[int, ...]] = None,
+        ring_rows: Optional[torch.Tensor] = None,
+        fold_gate_proj: bool = False,
     ) -> torch.Tensor:
+        """``ring_rows``: request-scoped ReplaySSM ring rows [B_req] (else the ring is
+        indexed like ``separate_ring_index`` says). ``fold_gate_proj``: ``onorm_g`` is
+        g_a [M, 128] and the kernel applies g_b_weight itself."""
+        if fold_gate_proj and self.g_b_weight is None:
+            raise ValueError("fold_gate_proj needs g_b_weight at construction")
         total_tokens = mixed_qkv.shape[0]
         if total_tokens % query_width != 0:
             raise ValueError(
@@ -355,6 +415,10 @@ class PreparedGlmKdaVerify:
             conv_window=conv_window,
             rings=rings,
         )
+        if ring_rows is not None:
+            ops = (*ops, ring_rows[:requests])
+        if fold_gate_proj:
+            ops = (*ops, self.g_b_weight)
         _, _, _, _, _, layout, stream, to_cute = _cute_deps()
         specs = tuple(layout(t) for t in ops)
         exe = _compile_verify_executable(
@@ -369,6 +433,8 @@ class PreparedGlmKdaVerify:
             self.fast_math,
             self.separate_ring_index,
             self.zero_slot_valid,
+            ring_rows is not None,
+            bool(fold_gate_proj),
         )
         views = tuple(to_cute(t, 16) for t in ops)
         exe(*views[:13], *self.scalars, *views[13:], stream(self.device))
