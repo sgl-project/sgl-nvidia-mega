@@ -72,23 +72,32 @@ def env_int(var: str, default: int) -> int:
 
 def sglang_root() -> Path | None:
     """Directory that contains the ``sglang`` package (found without importing it)."""
-    spec = importlib.util.find_spec("sglang")
+    return package_root("sglang")
+
+
+def package_root(package: str) -> Path | None:
+    """Directory that contains the top-level ``package`` (found without importing it)."""
+    spec = importlib.util.find_spec(package)
     if spec is None or not spec.submodule_search_locations:
         return None
     return Path(list(spec.submodule_search_locations)[0]).resolve().parent
 
 
 def file_sha256(relpath: str) -> str | None:
-    """sha256 of the pinned source ``relpath``, read at its installed location (``sgl_compat.relpath``)."""
+    """sha256 of the pinned source ``relpath``, read at its installed location (``sgl_compat.relpath``).
+
+    ``flashinfer/...`` sources are read next to the installed ``flashinfer`` package: with an editable SGLang install
+    the directory that holds ``sglang`` is the source checkout, not site-packages."""
     from . import sgl_compat
 
-    root = sglang_root()
+    if relpath.startswith("flashinfer/"):
+        root, rel = package_root("flashinfer"), relpath
+    else:
+        root, rel = sglang_root(), sgl_compat.relpath(relpath)
     if root is None:
         return None
     try:
-        return hashlib.sha256(
-            (root / sgl_compat.relpath(relpath)).read_bytes()
-        ).hexdigest()
+        return hashlib.sha256((root / rel).read_bytes()).hexdigest()
     except OSError:
         return None
 
