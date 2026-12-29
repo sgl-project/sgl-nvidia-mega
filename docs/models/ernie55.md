@@ -34,10 +34,10 @@ python -m sglang.launch_server \
   --mem-fraction-static 0.8 \
   --context-length 131072 \
   --trust-remote-code \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
-When `--enable-nvidia-megakernel` is admitted for ERNIE 5.5 Flash, the plugin sets `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=True` and `SGLANG_SPEC_TP_SYNC=rng` if left unset.
+When `--enable-megakernel` is admitted for ERNIE 5.5 Flash, the plugin sets `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=True` and `SGLANG_SPEC_TP_SYNC=rng` if left unset.
 
 ## What a covered step runs
 

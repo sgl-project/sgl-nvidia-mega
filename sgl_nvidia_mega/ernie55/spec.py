@@ -10,29 +10,30 @@ from typing import Any, Callable, Optional
 
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuildContext,
-    MegakernelSpec,
     Numerics,
     NumericsKind,
-    Requirements,
     Step,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 
-from .low_latency_gemm import Ernie5_5LowLatencyGemm
-from .sm103.ernie55_combine_push import MAX_PUSH_BLOCKS
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 
-ARCHITECTURE = "Ernie5_5_MoeForCausalLM"
-API_VERSION = 5
+from .low_latency_gemm import Ernie5_5LowLatencyGemm
+from .serving import ARCHITECTURE as ARCHITECTURE
+from .sm103 import MAX_PUSH_BLOCKS
+
 MAX_ROWS = Ernie5_5LowLatencyGemm.MAX_TOKENS
 SGLANG_READS = {
     "kernels/plugin_kernels/megakernel/spec.py": (
         "BuildContext",
-        "MegakernelSpec",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "Step",
         "api_version",
         "binding",
@@ -43,7 +44,6 @@ SGLANG_READS = {
         "model_disable_reasons",
         "numerics",
         "requires",
-        "resident_blocks",
     ),
     "srt/arg_groups/fields/*.py": (
         "attn_cp_size",
@@ -63,7 +63,7 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", '"attn_tp_size"', '"moe_tp_size"'),
 }
 
-REQUIREMENTS = Requirements(
+REQUIREMENTS = NvidiaRequirements(
     device_targets=frozenset({"sm_100", "sm_103"}),
     tp_sizes=frozenset({4}),
     dtypes=frozenset({"bfloat16"}),
@@ -324,7 +324,7 @@ def _build(model: Any, hf_config: Any, context: BuildContext) -> BuiltErnie55:
     )
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="ERNIE 5.5 Flash low-latency decode",
     requires=REQUIREMENTS,
     numerics=NUMERICS,

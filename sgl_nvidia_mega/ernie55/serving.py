@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Baidu ERNIE Team and The SGLang Team. All rights reserved.
-"""Runtime-optimization defaults for ERNIE 5.5 under ``--enable-nvidia-megakernel``."""
+"""Runtime-optimization defaults for ERNIE 5.5 under ``--enable-megakernel``."""
 
 from __future__ import annotations
 
 import logging
 
+from sgl_nvidia_mega.common.host import RESOLUTION_STEP
+
 logger = logging.getLogger(__name__)
 
 SGLANG_READS = {
+    "srt/platforms/__init__.py": ("current_platform",),
+    "srt/platforms/device_mixin.py": ("is_cuda",),
     "srt/arg_groups/resolution_hooks.py": (
         "register_resolution_hook",
-        '"handle_nvidia_megakernel"',
+        '"resolve_megakernel"|"handle_nvidia_megakernel"',
     ),
     "srt/arg_groups/model_override_base.py": ("resolving_view", "model_config_of"),
     "srt/environ.py": (
@@ -20,10 +24,11 @@ SGLANG_READS = {
         "SGLANG_SPEC_TP_SYNC",
     ),
     "srt/configs/model_config.py": ("hf_config",),
-    "srt/arg_groups/fields/*.py": ("enable_nvidia_megakernel",),
+    "srt/arg_groups/fields/*.py": ("enable_megakernel",),
 }
 
-STEP = "handle_nvidia_megakernel"
+ARCHITECTURE = "Ernie5_5_MoeForCausalLM"
+STEP = RESOLUTION_STEP
 _DEFAULTS = (
     ("SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION", True),
     ("SGLANG_SPEC_TP_SYNC", "rng"),
@@ -53,12 +58,12 @@ def choose(server_args) -> list[str]:
         resolving_view,
     )
     from sglang.srt.environ import envs
-
-    from sgl_nvidia_mega.ernie55.spec import ARCHITECTURE
+    from sglang.srt.platforms import current_platform
 
     cfg = resolving_view(server_args)
-    if not cfg.enable_nvidia_megakernel:
+    if not cfg.enable_megakernel or not current_platform.is_cuda():
         return []
+
     hf_config = model_config_of(server_args).hf_config
     if ARCHITECTURE not in (hf_config.architectures or ()):
         return []

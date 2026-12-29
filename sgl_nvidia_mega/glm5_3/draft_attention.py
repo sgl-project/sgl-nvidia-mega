@@ -47,7 +47,7 @@ from sgl_nvidia_mega.glm5_3.runtime import DerivedWeights
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "dsa",
         "dcp_size",
         "use_fused_topk",

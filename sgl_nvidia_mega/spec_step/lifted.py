@@ -56,7 +56,7 @@ SGLANG_READS = {
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
     # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
-    "srt/speculative/eagle_utils.py:_tree_accept": "08a9e8d02aeefa9b",
+    "srt/speculative/eagle_utils.py:_tree_accept": "d7416b1bd450e6a4",
 }
 
 logger = logging.getLogger(__name__)
