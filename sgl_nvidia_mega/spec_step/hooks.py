@@ -37,6 +37,7 @@ SGLANG_READS = {
         "forward_batch_generation",
         "activate_step_by_batch",
         "_hosts_draft",
+        "_simulated_acc_len_rng",
         "server_args",
         "EagleDraftWorker",
         "_draft_extend_for_decode",
@@ -45,7 +46,22 @@ SGLANG_READS = {
     ),
     "srt/managers/tp_worker.py": ("sampling_barrier",),
     "srt/speculative/eagle_utils.py": ("_tree_accept",),
-    "srt/speculative/spec_utils.py": ("generate_simulated_accept_index",),
+    "srt/speculative/eagle_worker_common.py": (
+        "accept_draft_tree(post_verify_graphs)",
+        "accept_draft_tree(simulated_acc_len_rng)",
+    ),
+    "srt/speculative/eagle_post_verify_graphs.py": (
+        "eager_simulated_accept_length(max_tree_depth)",
+        "eager_simulated_accept_length(device)",
+    ),
+    "srt/speculative/spec_utils.py": (
+        "generate_simulated_accept_index",
+        "SIMULATE_ACC_LEN",
+        "SIMULATE_ACC_METHOD",
+        "sample_simulated_acc_len",
+        "simulated_acc_len_generator",
+        "prepare_mamba_track_for_verify",
+    ),
     "srt/sampling/grammar_mask.py": ("build_verify_grammar_mask",),
     "srt/sampling/host_verify_tree.py": (
         "HostVerifyTree",
@@ -136,6 +152,110 @@ def after_cleanup(result, self, *args, **kwargs):
 # ------------------------------------------------------------- the worker
 
 
+def _ensure_simulated_acc_len_rng(worker) -> None:
+    """Simulated acceptance (benchmarking): draw the forced lengths from SGLang's own
+    dedicated, server-seeded generator, as the stock worker does when its post-verify
+    graphs are on. The step graph needs those graphs off, which leaves the worker
+    without the generator, and the draws would come from the process-global CPU RNG
+    instead: a stream any other host code on one TP rank can advance, desynchronizing
+    the ranks' accepted lengths. Same distribution either way."""
+    import sglang.srt.speculative.spec_utils as spec_utils
+
+    if spec_utils.SIMULATE_ACC_LEN <= 0:
+        return
+    if worker._simulated_acc_len_rng is not None:
+        return
+    worker._simulated_acc_len_rng = spec_utils.simulated_acc_len_generator(
+        worker.target_worker.random_seed
+    )
+    logger.info(
+        "Simulated acceptance draws from the dedicated server-seeded generator "
+        "(EAGLE post-verify graphs off)."
+    )
+
+
+class _DeviceSimLen:
+    """``EaglePostVerifyGraphs.eager_simulated_accept_length`` for a worker whose
+    post-verify graphs are off (STEP_GRAPH_CHAIN_VERIFY). ``accept_draft_tree`` then
+    hands ``eagle_sample`` the forced length on the device, so the verify takes the
+    fused chain acceptance (and chain top-p sampling) that the stock worker takes with
+    those graphs on, instead of drawing the length on the host and leaving the chain.
+
+    The draw is the host-length path's: ``sample_simulated_acc_len`` with the same
+    arguments and generator, once per verify. Eager rounds stage it through a pinned
+    4-slot ring (an event per slot, as the post-verify graphs do); inside the step-graph
+    capture the runner's handler returns the graph's device input instead, which every
+    replay refills from the same draw (``_load_simulated_accept_len``)."""
+
+    _SLOTS = 4
+
+    def __init__(self, rng):
+        self._rng = rng
+        self._host = None
+        self._done = [None] * self._SLOTS
+        self._turn = 0
+
+    def eager_simulated_accept_length(self, *, max_tree_depth, device):
+        from sglang.srt.speculative.spec_utils import (
+            SIMULATE_ACC_LEN,
+            SIMULATE_ACC_METHOD,
+            sample_simulated_acc_len,
+        )
+
+        from sgl_nvidia_mega.spec_step.child_graph_capture import _current_capture_var
+
+        if SIMULATE_ACC_LEN <= 0:
+            return None
+        capture = _current_capture_var.get()
+        if capture is not None:
+            handler = capture.overrides.get("spec_simulated_accept_length")
+            if handler is not None:
+                return handler(
+                    SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_tree_depth, self._rng
+                )
+        if self._host is None:
+            self._host = [
+                torch.zeros((1,), dtype=torch.int64, pin_memory=True)
+                for _ in range(self._SLOTS)
+            ]
+        turn = self._turn
+        self._turn = (turn + 1) % self._SLOTS
+        done = self._done[turn]
+        if done is not None and not done.query():
+            done.synchronize()
+        host = self._host[turn]
+        host[0] = sample_simulated_acc_len(
+            SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_tree_depth, generator=self._rng
+        )
+        staged = host.to(device, non_blocking=True)
+        if done is None:
+            done = self._done[turn] = torch.cuda.Event()
+        done.record()
+        return staged
+
+
+# one provider per forced-length generator (None = the global CPU RNG)
+_DEVICE_SIM_LEN: dict = {}
+
+
+def around_accept_draft_tree(original, *args, **kwargs):
+    if kwargs.get("post_verify_graphs") is None:
+        import sglang.srt.speculative.spec_utils as spec_utils
+
+        if spec_utils.SIMULATE_ACC_LEN > 0:
+            rng = kwargs.get("simulated_acc_len_rng")
+            entry = _DEVICE_SIM_LEN.get(id(rng))
+            if entry is None or entry[0] is not rng:
+                entry = _DEVICE_SIM_LEN[id(rng)] = (rng, _DeviceSimLen(rng))
+                logger.info(
+                    "%s: the verify stages the forced acceptance length on the device "
+                    "(fused chain acceptance; post-verify graphs off).",
+                    switches.STEP_GRAPH_CHAIN_VERIFY,
+                )
+            kwargs["post_verify_graphs"] = entry[1]
+    return original(*args, **kwargs)
+
+
 def after_init_cuda_graphs(result, self, *args, **kwargs):
     from sgl_nvidia_mega.spec_step.runner import (
         EagleStepCudaGraphRunner,
@@ -145,6 +265,7 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
     self.step_cuda_graph_runner = None
     if not self._hosts_draft:
         return
+    _ensure_simulated_acc_len_rng(self)
     reason = step_cuda_graph_unsupported_reason(self.server_args)
     if reason is not None:
         logger.warning(
@@ -160,16 +281,27 @@ def around_forward_batch_generation(
     original, self, batch, on_publish=None, pp_proxy_tensors=None
 ):
     runner = getattr(self, "step_cuda_graph_runner", None)
-    if runner is not None and not (
-        batch.forward_mode.is_extend() or batch.is_extend_in_batch
-    ):
+    if runner is None or batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        return original(self, batch, on_publish, pp_proxy_tensors)
+    from sgl_nvidia_mega.spec_step.runner import MAMBA_TRACK_PREPARED_ATTR
+
+    try:
         self.activate_step_by_batch(batch.seq_lens.shape[0])
         out = runner.try_replay(
             batch, on_publish, self.target_worker.sampling_barrier, pp_proxy_tensors
         )
         if out is not None:
             return out
-    return original(self, batch, on_publish, pp_proxy_tensors)
+        return original(self, batch, on_publish, pp_proxy_tensors)
+    finally:
+        # The prepared-slots flag belongs to this one step. It is not a ScheduleBatch
+        # field, so the scheduler's forward isolation (which restores every field,
+        # including the extend-time mamba_track_mask/indices of a running batch that
+        # started as the prefill batch) does not undo it; left set, the next step
+        # of the same batch object would skip both the host build and SGLang's
+        # in-step prepare_mamba_track_for_verify, and run on the stale extend-time
+        # track mask and indices.
+        batch.__dict__.pop(MAMBA_TRACK_PREPARED_ATTR, None)
 
 
 def after_add_speculative(result, self, state, *args, **kwargs):
@@ -341,6 +473,16 @@ def _sampling(*args, **kwargs):
     return tree_speculative_sampling_target_only(*args, **kwargs)
 
 
+def around_prepare_mamba_track_for_verify(original, batch, *args, **kwargs):
+    """Skip the in-step build when the step-graph runner already built the slots on the
+    host for this batch (``EagleStepCudaGraphRunner._prepare_mamba_track``)."""
+    from sgl_nvidia_mega.spec_step.runner import MAMBA_TRACK_PREPARED_ATTR
+
+    if getattr(batch, MAMBA_TRACK_PREPARED_ATTR, False):
+        return None
+    return original(batch, *args, **kwargs)
+
+
 # ------------------------------------------------------------- registration
 
 
@@ -376,6 +518,21 @@ def hooks():
                 f"{_SPEC_UTILS}.generate_simulated_accept_index",
                 "AROUND",
                 around_override("spec_simulated_accept_index"),
+            ),
+        ]
+        if switches.enabled(switches.STEP_GRAPH_CHAIN_VERIFY):
+            out.append(
+                (
+                    "sglang.srt.speculative.eagle_worker_common.accept_draft_tree",
+                    "AROUND",
+                    around_accept_draft_tree,
+                )
+            )
+        out += [
+            (
+                f"{_SPEC_UTILS}.prepare_mamba_track_for_verify",
+                "AROUND",
+                around_prepare_mamba_track_for_verify,
             ),
             (
                 "sglang.srt.sampling.host_verify_tree.HostVerifyTree.from_device",

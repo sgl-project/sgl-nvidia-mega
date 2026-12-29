@@ -70,6 +70,11 @@ SGLANG_READS = {
 
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
+    from sgl_nvidia_mega.common import switch_keyed_cache
+
+    if switch_keyed_cache.enabled():
+        # Before anything resolves a cache path.
+        switch_keyed_cache.apply()
     import sglang.kernels.plugin_kernels.megakernel.spec as registry
 
     from sgl_nvidia_mega.muse_spark import ARCHITECTURE as muse_arch

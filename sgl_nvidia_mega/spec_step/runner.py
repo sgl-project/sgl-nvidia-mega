@@ -43,6 +43,7 @@ import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import msgspec
 import torch
 from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
@@ -78,7 +79,10 @@ SGLANG_READS = {
         "graph_capture",
     ),
     "srt/environ.py": ("envs",),
-    "srt/layers/attention/base_attn_backend.py": ("SharedReadEnds",),
+    "srt/layers/attention/base_attn_backend.py": (
+        "SharedReadEnds",
+        "requires_eager_metadata",
+    ),
     "srt/model_executor/forward_batch_info.py": ("ForwardMode",),
     "srt/model_executor/runner_backend/full_cuda_graph_backend.py": (
         "FullCudaGraphBackend",
@@ -91,16 +95,28 @@ SGLANG_READS = {
     "srt/model_executor/runner_utils/pool.py": ("graph_pool_replay_scope",),
     "srt/runtime_context.py": (
         "get_stream",
+        "get_exec",
         "attn_dp_enabled_of",
     ),
+    "srt/arg_groups/fields/exec_.py": ("enable_prefill_weight_versions",),
+    "srt/speculative/eagle_info.py": ("window_kv_indptr", "window_kv_indices"),
     "srt/utils/device.py": ("is_cuda",),
     "srt/sampling/sampling_batch_info.py": (
+        "facts",
+        "custom_logit_processors",
+        "custom_logit_processor",
+        "all_greedy",
+        "sanitize",
         "penalties",
         "logit_bias",
         "watermark",
         "sampling_mask_batch_indices",
     ),
-    "srt/managers/schedule_batch.py": ("ScheduleBatch",),
+    "srt/managers/schedule_batch.py": (
+        "ScheduleBatch",
+        "mamba_track_indices",
+        "state_track_metadata",
+    ),
     "srt/managers/utils.py": ("GenerationBatchResult",),
     "srt/server_args.py": ("ServerArgs",),
     "srt/speculative/eagle_worker_v2.py": ("EAGLEWorkerV2",),
@@ -115,9 +131,46 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/cuda_utils.py": (
         "checkCudaErrors",
     ),
-    "srt/speculative/spec_utils.py": ("sample_simulated_acc_len",),
+    "srt/speculative/spec_utils.py": (
+        "sample_simulated_acc_len",
+        "prepare_mamba_track_for_verify",
+    ),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": (
+        "HybridLinearAttnBackend",
+        "MambaAttnBackendBase",
+        "_validate_mamba_replay_state_indices",
+        "replayssm_write_pos_list",
+        "attn_backend_list",
+    ),
     "srt/sampling/grammar_mask.py": ("_generate_token_bitmask",),
-    "kernels/ops/memory/small_copy.py": ("try_small_copy",),
+    "kernels/ops/memory/small_copy.py": (
+        "try_small_copy",
+        "try_small_copy_with_host_ints",
+        "write_host_ints",
+    ),
+    "srt/managers/overlap_utils.py": (
+        "seq_lens_only_publish",
+        "record_publish",
+        "new_seq_lens_buf",
+    ),
+    "srt/mem_cache/kv/track_slots.py": (
+        "StateTrackMetadata",
+        "indices",
+        "defer_track_slot_gather",
+        "DeferredTrackSlotGather",
+        "run",
+    ),
+}
+
+# Reads that need an SGLang change not yet on main; test/unit/test_contract.py skips
+# them, naming the change, until SGLang provides them.
+SGLANG_REQUIRES = {
+    "kernels/ops/memory/small_copy.py:try_small_copy_with_host_ints": "sglang#62654",
+    "srt/managers/overlap_utils.py:seq_lens_only_publish": "sglang#62654",
+    "srt/managers/overlap_utils.py:record_publish": "sglang#62654",
+    "srt/mem_cache/kv/track_slots.py:defer_track_slot_gather": "sglang#62654",
+    "srt/mem_cache/kv/track_slots.py:DeferredTrackSlotGather": "sglang#62654",
+    "srt/mem_cache/kv/track_slots.py:run": "sglang#62654",
 }
 
 if TYPE_CHECKING:
@@ -149,15 +202,43 @@ _FIRST_KEY_MEMORY_ESTIMATE = 256 << 20
 _MEMORY_RETRY_STEPS = 256
 _MAX_WARMUP_KEYS = 1024
 _CAPTURE_STREAM_NAME = "speculative_step_cuda_graph"
+# Every this many decode steps, log the cumulative per-step outcome counts
+# (replayed / probe / warmup / fallback by reason); 0 (default) = off.
+_STATS_LOG_INTERVAL = switches.int_value(switches.STEP_GRAPH_STATS_INTERVAL)
 
 # Device tensors of the schedule batch that a decode step reads and that change
 # from step to step. Every CUDA tensor of the draft input and of the sampling
 # info is a per-step input as well, except the ones listed as step outputs.
-_BATCH_STEP_INPUTS = ("req_pool_indices", "seq_lens", "orig_seq_lens")
+_BATCH_STEP_INPUTS = (
+    "req_pool_indices",
+    "seq_lens",
+    "orig_seq_lens",
+    # Mamba extra-buffer radix tracking: the verify's checkpoint slots. Built on the host
+    # before each replay (``_prepare_mamba_track``) and copied in like any other input.
+    "mamba_track_indices",
+)
+# Batch step inputs that ScheduleBatch exposes as read-only views of a frozen record
+# (name -> (record field, record attribute)): ``mamba_track_indices`` reads
+# ``state_track_metadata.indices`` (a StateTrackMetadata). The capture copy of the
+# batch gets a new record that holds the static tensor.
+_BATCH_STEP_INPUT_RECORDS = {
+    "mamba_track_indices": ("state_track_metadata", "indices"),
+}
+# Set on a batch whose mamba track indices ``_prepare_mamba_track`` already built; the
+# ``prepare_mamba_track_for_verify`` hook (spec_step/hooks.py) then leaves them alone.
+MAMBA_TRACK_PREPARED_ATTR = "_mega_step_graph_mamba_track_prepared"
 # Assigned by the decode step before anything reads them (the capture copy sets
 # them to None, so a read before the assignment fails the capture loudly).
 _BATCH_STEP_OUTPUTS = ("input_ids", "out_cache_loc")
-_DRAFT_INPUT_STEP_OUTPUTS = ("positions", "kv_indptr", "kv_indices")
+_DRAFT_INPUT_STEP_OUTPUTS = (
+    "positions",
+    "kv_indptr",
+    "kv_indices",
+    # The window-clipped counterparts of the pair above, assigned by the same draft
+    # metadata prep.
+    "window_kv_indptr",
+    "window_kv_indices",
+)
 
 _UNSUPPORTED_ENVS = (
     envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH,
@@ -170,6 +251,11 @@ _UNSUPPORTED_ENVS = (
     envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
     envs.SGLANG_ENABLE_ASYNC_ASSERT,
     envs.SGLANG_SANITIZE_NAN_LOGITS,
+    # The EAGLE post-verify graphs are not per-stage FullCudaGraphBackend graphs: the
+    # step capture cannot splice them, and they draw the simulated acceptance length
+    # from their own host RNG, which a capture would freeze. Their eager work is
+    # captured into the step graph instead, so turning them off loses nothing.
+    envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH,
 )
 
 
@@ -194,6 +280,35 @@ def out_graph_metadata_capturable(backend, forward_mode: ForwardMode) -> bool:
             or forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
         )
+    return _hybrid_linear_capturable(backend, forward_mode)
+
+
+def _hybrid_linear_capturable(backend, forward_mode: ForwardMode) -> bool:
+    """Hybrid linear-attention backends (e.g. GLM-5.3-Flash: DSA full attention + KDA linear
+    attention). The wrapper's prep is its children's preps. A linear (mamba-family) child's
+    ``_replay_metadata`` for decode / target verify is device work on static buffers
+    (``fused_replay_state_indices`` or the gather/translate chain, the track-slot copy, the
+    static query_start_loc copy) as long as (a) the per-step decode ReplaySSM ring is off (its
+    GDN force-flush reads ``seq_lens_cpu`` and advances a cursor), (b) the debug replay-index
+    validation (a D2H sync) is off, and (c) the backend does not declare host work per
+    replay. The same prep is what SGLANG_ENABLE_METADATA_GLUE_GRAPH already captures."""
+    import sglang.srt.layers.attention.hybrid_linear_attn_backend as hla
+
+    if isinstance(backend, hla.HybridLinearAttnBackend):
+        return all(
+            out_graph_metadata_capturable(b, forward_mode)
+            for b in backend.attn_backend_list
+        )
+    if isinstance(backend, hla.MambaAttnBackendBase):
+        if not (forward_mode.is_decode() or forward_mode.is_target_verify()):
+            return False
+        if backend.requires_eager_metadata:
+            return False
+        if hla._validate_mamba_replay_state_indices:
+            return False
+        if backend.replayssm_write_pos_list is not None:
+            return False
+        return True
     return False
 
 
@@ -239,9 +354,19 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
     unsupported_features = (
         ("enable_two_batch_overlap", cfg.enable_two_batch_overlap),
         ("enable_single_batch_overlap", cfg.enable_single_batch_overlap),
-        ("enable_pdmux", cfg.enable_pdmux),
         ("enable_lora", cfg.enable_lora or cfg.lora_paths),
-        ("disaggregation_mode", cfg.disaggregation_mode != "null"),
+        # PD decode admits transferred requests as plain decode rows (KV already in
+        # pool slots, the first draft round from SGLang's draft input); prebuilt and
+        # extend batches fall back per step, and the per-step eligibility checks, key
+        # and probe guard the rest. Opt-in: SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_PD_DECODE=1.
+        (
+            "disaggregation_mode",
+            cfg.disaggregation_mode != "null"
+            and not (
+                cfg.disaggregation_mode == "decode"
+                and switches.enabled(switches.STEP_GRAPH_PD_DECODE)
+            ),
+        ),
         ("enable_hisparse", cfg.enable_hisparse),
         ("enable_memory_saver", cfg.enable_memory_saver),
         ("debug_cuda_graph", cfg.debug_cuda_graph),
@@ -252,13 +377,20 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
         ("enable_return_indexer_topk", cfg.enable_return_indexer_topk),
         ("kv_canary", cfg.kv_canary not in (None, "none")),
         ("elastic_ep_backend", cfg.elastic_ep_backend),
+        # A verify result would carry the host KV weight-version record of
+        # capture time, which every replay would repeat.
+        ("enable_prefill_weight_versions", cfg.enable_prefill_weight_versions),
     )
     for name, value in unsupported_features:
         if value:
             return f"{name} is not supported"
     for env in _UNSUPPORTED_ENVS:
         if env.get():
-            return f"{env.name} is not supported"
+            # Several of these follow a preset by default (on main,
+            # SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1 turns on the EAGLE
+            # post-verify graphs): say how to turn the switch off.
+            default = "" if env.is_set() else ", on by default"
+            return f"{env.name} is not supported{default}: set {env.name}=0"
     return None
 
 
@@ -383,12 +515,39 @@ def _step_tensors(batch: ScheduleBatch) -> List[Tuple[str, str, torch.Tensor]]:
     return tensors
 
 
+def _set_step_input(holder: str, obj: Any, name: str, value: torch.Tensor) -> None:
+    """Point the per-step input ``name`` of ``obj`` at ``value`` (a static copy)."""
+    record = _BATCH_STEP_INPUT_RECORDS.get(name) if holder == "batch" else None
+    if record is None:
+        setattr(obj, name, value)
+        return
+    field, attr = record
+    # The record is frozen and the batch copy shares it with the live batch: replace
+    # it on the copy only.
+    setattr(obj, field, msgspec.structs.replace(getattr(obj, field), **{attr: value}))
+
+
 def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
     return {
         "batch": batch,
         "spec_info": batch.spec_info,
         "sampling_info": batch.sampling_info,
     }
+
+
+def _commit_output_ring(*args) -> bool:
+    from sgl_nvidia_mega.spec_step.ops import commit_output_ring
+
+    return commit_output_ring(*args)
+
+
+def _prelude_track_gather_wanted() -> bool:
+    # The gather rides on the fused prelude, which needs the host-int writes.
+    return (
+        switches.enabled(switches.STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER)
+        and switches.enabled(switches.STEP_GRAPH_FUSED_PRELUDE)
+        and switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS)
+    )
 
 
 # try_small_copy's per-tensor element limit.
@@ -488,7 +647,9 @@ class _GrammarStep:
         )
         self.mask = torch.empty(host_mask.shape, dtype=host_mask.dtype, device=device)
         _check_host_copies()
-        eager_on_graph(self._build_mask, capture_stub=lambda: self.mask)()
+        # output_factory gives the capture-time return value; a replay copies the
+        # body's return into it (here the same buffer).
+        eager_on_graph(self._build_mask, output_factory=lambda: self.mask)()
         return GrammarMask(grammar, self.mask)
 
     def _build_mask(self) -> torch.Tensor:
@@ -506,7 +667,6 @@ class _GrammarStep:
             batch.sampling_info.vocab_size,
         )
         self.mask.copy_(vocab_mask, non_blocking=True)
-        batch.sampling_info.grammar_mask = None
         return self.mask
 
 
@@ -535,8 +695,11 @@ class _StepGraph:
     # Simulated acceptance: device length read by the graph and the arguments
     # of the host draw.
     sim_accept_len: Optional[torch.Tensor] = None
-    sim_draw_args: Optional[Tuple[float, str, int]] = None
+    sim_draw_args: Optional[Tuple[float, str, int, Optional[torch.Generator]]] = None
     grammar: Optional[_GrammarStep] = None
+    # STEP_GRAPH_PUBLISH_IN_GRAPH: the FutureMap whose seq-lens publish the graph
+    # makes (at the static req_pool_indices); its replays only record the event.
+    publish_future_map: Any = None
     num_replays: int = 0
     memory_bytes: int = 0
 
@@ -601,11 +764,17 @@ class EagleStepCudaGraphRunner:
         self._in_worker_call = False
         self._fallbacks: Counter = Counter()
         self._stats = Counter()
+        # Per decode step: what ran it (replayed, probe, warmup, fallback: <reason>).
+        self._outcomes: Counter = Counter()
+        self._step_outcome: Optional[str] = None
         self._sim_host: Optional[torch.Tensor] = None
         self._sim_events: List[Optional[torch.cuda.Event]] = [None] * _SIM_LEN_SLOTS
         self._sim_slot = 0
         # SGLANG_SPEC_STEP_GRAPH_FUSED_INPUT_COPY: the one-launch input copy.
         self._small_copy = None
+        # STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER: this step's deferred track-slot
+        # gather (track_slots.DeferredTrackSlotGather), until written.
+        self._pending_track_gather = None
         self._logged_input_copy = set()
         self._stream: Optional[torch.cuda.Stream] = None
         self._sampled_broadcast_ok = True
@@ -688,14 +857,23 @@ class EagleStepCudaGraphRunner:
             return "host sequence lengths"
         if batch.hisparse_coordinator is not None:
             return "hisparse"
-        if batch.mamba_track_indices is not None:
+        if batch.mamba_track_indices is not None and not getattr(
+            batch, MAMBA_TRACK_PREPARED_ATTR, False
+        ):
             return "mamba state tracking"
         if batch.multimodal_inputs is not None and any(
             x is not None for x in batch.multimodal_inputs
         ):
             return "multimodal inputs"
         sampling_info = batch.sampling_info
-        if sampling_info.has_custom_logit_processor:
+        # The per-launch sampling facts live in ``sampling_info.facts``
+        # (SamplingFacts); set_launch_state sets facts.custom_logit_processor and
+        # custom_logit_processors together.
+        facts = sampling_info.facts
+        if (
+            facts.custom_logit_processor
+            or sampling_info.custom_logit_processors is not None
+        ):
             return "custom logit processor"
         if sampling_info.penalties is not None:
             return "penalties"
@@ -705,7 +883,9 @@ class EagleStepCudaGraphRunner:
             return "watermark"
         if sampling_info.sampling_mask_batch_indices is not None:
             return "sampling masks requested"
-        if not sampling_info.is_all_greedy and not self._sampled_broadcast_ok:
+        if facts.sanitize:
+            return "logit sanitize stage"
+        if not facts.all_greedy and not self._sampled_broadcast_ok:
             return "sampled verify without a capturable TP broadcast"
         for name, value in vars(batch).items():
             if (
@@ -717,14 +897,13 @@ class EagleStepCudaGraphRunner:
         return None
 
     def _key(self, batch: ScheduleBatch, step_tensors) -> tuple:
-        sampling_info = batch.sampling_info
+        facts = batch.sampling_info.facts
         spec_info = batch.spec_info
         return (
             batch.seq_lens.shape[0],
-            sampling_info.is_all_greedy,
-            sampling_info.need_top_k_sampling,
-            sampling_info.need_top_p_sampling,
-            sampling_info.need_min_p_sampling,
+            # Every sampling fact (all_greedy, need_top_k/top_p/min_p, max_top_k,
+            # seeded, the stage flags, ...): the verify branches on them.
+            tuple(getattr(facts, name) for name in facts.__struct_fields__),
             spec_info.capture_hidden_mode,
             spec_info.future_dsa_topk_indices_available,
             spec_info.cuda_graph_compatible,
@@ -747,6 +926,7 @@ class EagleStepCudaGraphRunner:
                 reason,
             )
         self._fallbacks[reason] += 1
+        self._step_outcome = f"fallback: {reason}"
 
     def try_replay(
         self,
@@ -757,21 +937,69 @@ class EagleStepCudaGraphRunner:
     ) -> Optional[GenerationBatchResult]:
         """Run this decode step as one graph. Returns None when the caller must
         run the regular step instead."""
-        if self._in_worker_call or self.disabled_reason is not None:
+        if self._in_worker_call:
             return None
+        if self.disabled_reason is not None:
+            self._count_step("disabled")
+            return None
+        self._step_outcome = None
+        out = self._try_replay(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+        self._count_step(
+            self._step_outcome or ("replayed" if out is not None else "warmup")
+        )
+        return out
+
+    def _count_step(self, outcome: str) -> None:
+        self._outcomes[outcome] += 1
+        steps = sum(self._outcomes.values())
+        if _STATS_LOG_INTERVAL > 0 and steps % _STATS_LOG_INTERVAL == 0:
+            replayed = self._outcomes["replayed"]
+            logger.info(
+                "Speculative step CUDA graph step stats: steps %d, replayed %d "
+                "(%.1f%%), keys %d; %s",
+                steps,
+                replayed,
+                100.0 * replayed / steps,
+                len(self._steps),
+                ", ".join(
+                    f"{name}={count}"
+                    for name, count in sorted(self._outcomes.items())
+                    if name != "replayed"
+                )
+                or "no other outcome",
+            )
+
+    def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
-        reason = self._ineligible_reason(batch, pp_proxy_tensors)
-        if reason is not None:
-            self._fallback(reason)
-            return None
-        step_tensors = _step_tensors(batch)
-        key = self._key(batch, step_tensors)
+        self._prepare_mamba_track_deferred(batch)
+        try:
+            reason = self._ineligible_reason(batch, pp_proxy_tensors)
+            if reason is not None:
+                self._run_pending_track_gather()
+                self._fallback(reason)
+                return None
+            step_tensors = _step_tensors(batch)
+            key = self._key(batch, step_tensors)
+        except BaseException:
+            self._run_pending_track_gather()
+            raise
 
         step = self._steps.get(key)
+        current = step is not None and all(
+            backend.graph_epoch == epoch for backend, epoch in step.stage_graphs
+        )
+        if not current or step.sim_accept_len is None:
+            # Only a replay's prelude writes a deferred gather; anything else
+            # (regular step, probe, capture) reads the live tensor.
+            self._run_pending_track_gather()
         if step is not None:
-            if all(
-                backend.graph_epoch == epoch for backend, epoch in step.stage_graphs
-            ):
+            if current:
+                if step.publish_future_map is not None and not self._publishes_into(
+                    step.publish_future_map, on_publish, batch
+                ):
+                    self._run_pending_track_gather()
+                    self._fallback("the step's seq-lens publish target differs")
+                    return None
                 return self._replay(step, batch, on_publish, grammar_barrier)
             self._reset("the per-stage CUDA graphs were recaptured")
 
@@ -798,6 +1026,64 @@ class EagleStepCudaGraphRunner:
         return self._capture_and_replay(
             key, batch, step_tensors, on_publish, grammar_barrier
         )
+
+    @staticmethod
+    def _prepare_mamba_track(batch: ScheduleBatch) -> None:
+        """Build the verify's mamba checkpoint slots on the host, before the step.
+
+        ``prepare_for_verify`` calls ``prepare_mamba_track_for_verify`` inside the step: a
+        host list plus a pinned host-to-device copy, which a capture would freeze at its
+        capture-time values. Running it here instead (same function, same batch, before the
+        replay or the regular step; it mutates no request or pool state) turns its output into
+        an ordinary per-step device input (``_BATCH_STEP_INPUTS``); the hook on
+        ``prepare_mamba_track_for_verify`` then skips the in-step call for this batch."""
+        if getattr(batch, MAMBA_TRACK_PREPARED_ATTR, False):
+            return
+        if batch.forward_mode.is_idle() or batch.spec_info is None:
+            return
+        from sglang.srt.runtime_context import get_exec
+
+        if not get_exec().mamba.enable_mamba_extra_buffer:
+            return
+        import sglang.srt.speculative.spec_utils as spec_utils
+
+        # The hooked function runs the original while the flag is unset.
+        spec_utils.prepare_mamba_track_for_verify(batch)
+        setattr(batch, MAMBA_TRACK_PREPARED_ATTR, True)
+
+    def _prepare_mamba_track_deferred(self, batch: ScheduleBatch) -> None:
+        """``_prepare_mamba_track``; with STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER its
+        track-slot gather is deferred, for a replay's prelude launch to write."""
+        self._pending_track_gather = None
+        if self._small_copy is None or not _prelude_track_gather_wanted():
+            self._prepare_mamba_track(batch)
+            return
+        from sglang.srt.mem_cache.kv.track_slots import defer_track_slot_gather
+
+        with defer_track_slot_gather() as deferred:
+            try:
+                self._prepare_mamba_track(batch)
+            finally:
+                self._pending_track_gather = deferred[0] if deferred else None
+
+    def _run_pending_track_gather(self) -> None:
+        pending, self._pending_track_gather = self._pending_track_gather, None
+        if pending is not None:
+            pending.run()
+
+    @staticmethod
+    def _seq_lens_publish_map(on_publish, batch):
+        """The FutureMap a captured step may publish into: ``on_publish`` only
+        writes its seq lens at ``batch.req_pool_indices`` and records the event."""
+        from sglang.srt.managers.overlap_utils import seq_lens_only_publish
+
+        target = seq_lens_only_publish(on_publish)
+        if target is None or target[1] is not batch.req_pool_indices:
+            return None
+        return target[0]
+
+    def _publishes_into(self, future_map, on_publish, batch) -> bool:
+        return self._seq_lens_publish_map(on_publish, batch) is future_map
 
     # ------------------------------------------------------- warmup probe
 
@@ -836,6 +1122,7 @@ class EagleStepCudaGraphRunner:
                 (tuple(t.shape), t.dtype)
                 for t in (result.next_token_ids, result.accept_lens)
             )
+            self._step_outcome = "probe"
         return result
 
     # --------------------------------------------------------------- capture
@@ -868,7 +1155,12 @@ class EagleStepCudaGraphRunner:
         gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
-            step = self._capture(batch, step_tensors, self._output_layouts.get(key))
+            publish_map = None
+            if switches.enabled(switches.STEP_GRAPH_PUBLISH_IN_GRAPH):
+                publish_map = self._seq_lens_publish_map(on_publish, batch)
+            step = self._capture(
+                batch, step_tensors, self._output_layouts.get(key), publish_map
+            )
         except Exception as e:  # noqa: BLE001 (the key runs the regular step)
             error = e
         finally:
@@ -890,6 +1182,7 @@ class EagleStepCudaGraphRunner:
                 else "capture failed on a peer rank"
             )
             self._uncapturable[key] = "capture failed"
+            self._step_outcome = "fallback: capture failed"
             logger.warning(
                 "Speculative step CUDA graph: capture failed for batch size %d; "
                 "this key runs the regular step (%s).",
@@ -919,7 +1212,7 @@ class EagleStepCudaGraphRunner:
             "Speculative step CUDA graph captured: batch size %d, %s, %s, "
             "%d static inputs, %d graph segment(s), %.1f ms, %.1f MB (%d keys).",
             batch.seq_lens.shape[0],
-            "greedy" if batch.sampling_info.is_all_greedy else "sampled",
+            "greedy" if batch.sampling_info.facts.all_greedy else "sampled",
             "constrained" if batch.has_grammar else "unconstrained",
             len(step.static_inputs),
             len(step.graph._segments),
@@ -943,12 +1236,14 @@ class EagleStepCudaGraphRunner:
         names, static_copies = [], []
         for holder, name, tensor in step_tensors:
             static = tensor.clone()
-            setattr(holders[holder], name, static)
+            _set_step_input(holder, holders[holder], name, static)
             names.append((holder, name))
             static_copies.append(static)
         return capture_batch, names, static_copies
 
-    def _capture(self, batch, step_tensors, output_layout) -> _StepGraph:
+    def _capture(
+        self, batch, step_tensors, output_layout, publish_map=None
+    ) -> _StepGraph:
         if output_layout is None:
             raise RuntimeError("no output layout from the warm-up step")
         capture_batch, names, static_copies = self._capture_batch(batch, step_tensors)
@@ -962,11 +1257,16 @@ class EagleStepCudaGraphRunner:
         # Simulated acceptance (benchmarking): whenever the step applies it, the
         # length comes from this device scalar, drawn on the host per replay.
         sim_accept_len = torch.ones(1, dtype=torch.int32, device=self.device)
-        draw_args: List[Tuple[float, str, int]] = []
+        draw_args: List[Tuple[float, str, int, Optional[torch.Generator]]] = []
         overrides = {
             "spec_simulated_accept_index": self._simulated_accept_override(
                 sim_accept_len, draw_args
-            )
+            ),
+            # STEP_GRAPH_CHAIN_VERIFY: the verify asks for the length on the device
+            # (hooks._DeviceSimLen) instead of applying it on the host path.
+            "spec_simulated_accept_length": self._simulated_accept_length_override(
+                sim_accept_len, draw_args
+            ),
         }
 
         grammar = _GrammarStep(self) if batch.has_grammar else None
@@ -998,11 +1298,28 @@ class EagleStepCudaGraphRunner:
                     )
                 finally:
                     target_worker.sampling_barrier = barrier
-                ring_next_token_ids.index_copy_(
-                    0, ring_slot, result.next_token_ids[None]
-                )
-                ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
-                ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
+                if not (
+                    switches.enabled(switches.STEP_GRAPH_RING_COMMIT_ONE_LAUNCH)
+                    and _commit_output_ring(
+                        ring_next_token_ids,
+                        ring_accept_lens,
+                        ring_slot,
+                        result.next_token_ids,
+                        result.accept_lens,
+                    )
+                ):
+                    ring_next_token_ids.index_copy_(
+                        0, ring_slot, result.next_token_ids[None]
+                    )
+                    ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
+                    ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
+                if publish_map is not None:
+                    # The device part of the FutureMap publish, at the end of the
+                    # step as the regular step makes it, at the static indices.
+                    buf = publish_map.new_seq_lens_buf
+                    buf[capture_batch.req_pool_indices] = result.new_seq_lens.to(
+                        buf.dtype
+                    )
                 _check_host_copies()
         finally:
             self._in_worker_call = False
@@ -1042,6 +1359,7 @@ class EagleStepCudaGraphRunner:
             sim_accept_len=sim_accept_len if draw_args else None,
             sim_draw_args=draw_args[0] if draw_args else None,
             grammar=grammar,
+            publish_future_map=publish_map,
         )
 
     @staticmethod
@@ -1060,9 +1378,17 @@ class EagleStepCudaGraphRunner:
             simulate_acc_len: float = spec_utils.SIMULATE_ACC_LEN,
             simulate_acc_method: str = spec_utils.SIMULATE_ACC_METHOD,
             simulate_acc_token_mode: str = spec_utils.SIMULATE_ACC_TOKEN_MODE,
+            generator: Optional[torch.Generator] = None,
         ):
+            # ``generator``: the worker's forced-length RNG that SGLang's verify passes
+            # (None = the global CPU RNG). The replay draws from the same generator,
+            # so the step graph consumes the eager path's stream, one draw per step.
+            # (Without this parameter the call raised a TypeError inside the capture
+            # and every simulated-acceptance key fell back to the regular step.)
             assert simulate_acc_len > 0.0
-            draw_args.append((simulate_acc_len, simulate_acc_method, spec_steps + 1))
+            draw_args.append(
+                (simulate_acc_len, simulate_acc_method, spec_steps + 1, generator)
+            )
             return simulated_accept_index_from_device_length(
                 accept_index,
                 predict,
@@ -1076,11 +1402,43 @@ class EagleStepCudaGraphRunner:
 
         return generate_simulated_accept_index
 
+    @staticmethod
+    def _simulated_accept_length_override(sim_accept_len, draw_args):
+        def simulated_accept_length(
+            simulate_acc_len, simulate_acc_method, max_len, generator
+        ):
+            # Same draw arguments as the host-length override; the int64 [1] view the
+            # fused chain reads is computed inside the graph from the int32 input.
+            assert simulate_acc_len > 0.0
+            draw_args.append(
+                (simulate_acc_len, simulate_acc_method, max_len, generator)
+            )
+            return sim_accept_len.to(torch.int64)
+
+        return simulated_accept_length
+
     # ---------------------------------------------------------------- replay
+
+    @staticmethod
+    def _draw_simulated_accept_len(step: _StepGraph) -> int:
+        from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
+
+        acc_len, method, max_len, generator = step.sim_draw_args
+        return int(
+            sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
+        )
 
     def _load_simulated_accept_len(self, step: _StepGraph) -> None:
         from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 
+        if switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS):
+            # The drawn length travels as a kernel argument: one launch, no copy
+            # engine, no pinned ring. Same draw, same generator, once per replay.
+            from sglang.kernels.ops.memory.small_copy import write_host_ints
+
+            value = self._draw_simulated_accept_len(step)
+            write_host_ints((step.sim_accept_len,), ((value,),))
+            return
         if self._sim_host is None:
             self._sim_host = torch.empty(
                 _SIM_LEN_SLOTS, dtype=torch.int32, pin_memory=True
@@ -1093,19 +1451,77 @@ class EagleStepCudaGraphRunner:
         else:
             # The copy that last read this slot was enqueued steps ago.
             event.synchronize()
-        self._sim_host[slot] = sample_simulated_acc_len(*step.sim_draw_args)
+        acc_len, method, max_len, generator = step.sim_draw_args
+        self._sim_host[slot] = sample_simulated_acc_len(
+            acc_len, method, max_len, generator=generator
+        )
         step.sim_accept_len.copy_(self._sim_host[slot : slot + 1], non_blocking=True)
         event.record()
+
+    def _fused_prelude(self, step: _StepGraph, live_inputs) -> str:
+        """STEP_GRAPH_FUSED_PRELUDE: a replay's input copy and the drawn simulated
+        length in one launch, and with STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER the
+        deferred track-slot gather too, written into the graph's static input and
+        the live tensor. One draw and the same bytes on every path; where the
+        launch does not apply, the regular input copy and length write run.
+        Returns the input-copy path taken."""
+        from sglang.kernels.ops.memory.small_copy import try_small_copy_with_host_ints
+
+        pending = self._pending_track_gather
+        value = None
+        if pending is not None:
+            at = [i for i, t in enumerate(live_inputs) if t is pending.out]
+            if len(at) == 1:
+                keep = [i for i in range(len(live_inputs)) if i != at[0]]
+                value = self._draw_simulated_accept_len(step)
+                if try_small_copy_with_host_ints(
+                    [step.static_inputs[i] for i in keep],
+                    [live_inputs[i] for i in keep],
+                    (step.sim_accept_len,),
+                    ((value,),),
+                    (
+                        pending.mapping,
+                        pending.req_pool_indices,
+                        pending.positions,
+                        (step.static_inputs[at[0]], pending.out),
+                    ),
+                ):
+                    self._pending_track_gather = None
+                    return "prelude_track_gather"
+            # The gather first, then the prelude copies its output like any input.
+            self._run_pending_track_gather()
+        if value is None:
+            value = self._draw_simulated_accept_len(step)
+        if try_small_copy_with_host_ints(
+            step.static_inputs, live_inputs, (step.sim_accept_len,), ((value,),)
+        ):
+            return "prelude"
+        from sglang.kernels.ops.memory.small_copy import write_host_ints
+
+        path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
+        write_host_ints((step.sim_accept_len,), ((value,),))
+        return path
 
     def _replay(
         self, step: _StepGraph, batch, on_publish, grammar_barrier
     ) -> GenerationBatchResult:
         holders = _holders(batch)
-        path = _copy_step_inputs(
-            step.static_inputs,
-            [getattr(holders[holder], name) for holder, name in step.input_names],
-            self._small_copy,
-        )
+        live_inputs = [
+            getattr(holders[holder], name) for holder, name in step.input_names
+        ]
+        path = None
+        if (
+            step.sim_accept_len is not None
+            and self._small_copy is not None
+            and switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS)
+            and switches.enabled(switches.STEP_GRAPH_FUSED_PRELUDE)
+        ):
+            path = self._fused_prelude(step, live_inputs)
+        self._run_pending_track_gather()
+        if path is None:
+            path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
+            if step.sim_accept_len is not None:
+                self._load_simulated_accept_len(step)
         if self._small_copy is not None:
             self._stats[f"{path}_input_copies"] += 1
             key = (path, len(step.static_inputs))
@@ -1116,8 +1532,6 @@ class EagleStepCudaGraphRunner:
                     path.replace("_", "-"),
                     len(step.static_inputs),
                 )
-        if step.sim_accept_len is not None:
-            self._load_simulated_accept_len(step)
 
         slot = step.num_replays % _OUTPUT_RING_SIZE
         previous = step.ring_results[slot]
@@ -1153,7 +1567,10 @@ class EagleStepCudaGraphRunner:
         result.copy_done = None
         step.ring_results[slot] = result
 
-        if on_publish is not None:
+        if step.publish_future_map is not None:
+            # The graph wrote the seq lens; the event stays on the host.
+            step.publish_future_map.record_publish()
+        elif on_publish is not None:
             on_publish(result.new_seq_lens)
         if self._draft_extend_read_ends is SharedReadEnds.UNKNOWN:
             self.draft_model_runner.shared_read_done_event = None
@@ -1192,8 +1609,13 @@ class EagleStepCudaGraphRunner:
             "fused_input_copies": self._stats["fused_input_copies"],
             "partial_input_copies": self._stats["partial_input_copies"],
             "per_tensor_input_copies": self._stats["per_tensor_input_copies"],
+            "prelude_input_copies": self._stats["prelude_input_copies"],
+            "prelude_track_gather_input_copies": self._stats[
+                "prelude_track_gather_input_copies"
+            ],
             "keys": len(self._steps),
             "fallbacks": dict(self._fallbacks),
+            "step_outcomes": dict(self._outcomes),
             "uncapturable_keys": len(self._uncapturable),
             "disabled_reason": self.disabled_reason,
         }

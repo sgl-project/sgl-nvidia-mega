@@ -4,6 +4,7 @@ load / compile / export flow and its fallbacks (no compiler needed)."""
 
 import dataclasses
 import enum
+import os
 from collections import namedtuple
 from pathlib import Path
 
@@ -247,12 +248,19 @@ def test_experimental_compile_has_its_own_key(monkeypatch, tmp_path):
 def test_key_reads_only_the_package_environment(monkeypatch, tmp_path):
     """The key path a factory takes on GPU (``_through_cache``) with the real
     ``_switches``: it reads the package's own variables and imports nothing else."""
+    for name in list(os.environ):
+        if name.startswith(cute_cache._SWITCH_PREFIXES):
+            monkeypatch.delenv(name)
     monkeypatch.setenv("SGLANG_NVIDIA_MEGAKERNEL_X", "1")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_W", "4")
+    monkeypatch.setenv("SGLANG_OPT_V", "5")
     monkeypatch.setenv("K31DRAFT_Y", "2")
     monkeypatch.setenv("UNRELATED_Z", "3")
     assert cute_cache._switches() == [
         ("K31DRAFT_Y", "2"),
         ("SGLANG_NVIDIA_MEGAKERNEL_X", "1"),
+        ("SGLANG_NVIDIA_MEGA_W", "4"),
+        ("SGLANG_OPT_V", "5"),
     ]
 
     keys = []

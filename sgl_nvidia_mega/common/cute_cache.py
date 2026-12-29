@@ -20,9 +20,9 @@ call ``cached_compile`` instead of ``cute.compile`` inside it. The disk key is
 - the compiler and runtime identity (CuTe DSL and FlashInfer files and versions,
   torch and its CUDA version, the driver version, Python, compute capability,
   device name and SM count, the CuTe DSL environment variables);
-- the megakernel's own environment variables in effect (``SGLANG_NVIDIA_MEGAKERNEL_*``
-  and ``K31DRAFT_*``), so a value read inside a factory instead of passed to it
-  still separates the entries.
+- the switches in effect that this package and SGLang read (``SGLANG_NVIDIA_MEGA*``,
+  ``SGLANG_OPT_*``, ``K31DRAFT_*`` and ``MUSE_VR_*``), so a value read inside a factory
+  instead of passed to it still separates the entries.
 
 Limit: only this package's own modules are in the source closure. A kernel that
 also depends on code outside it (an ``sglang`` or ``flashinfer`` helper traced into
@@ -64,7 +64,7 @@ from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA = 3
+_SCHEMA = 4
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]  # .../sgl_nvidia_mega
 _CONTEXT: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "sgl_nvidia_mega_compile_factory", default=None
@@ -333,7 +333,9 @@ def _environment() -> dict:
     }
 
 
-_SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGAKERNEL_", "K31DRAFT_")
+# SGLANG_NVIDIA_MEGA_* and SGLANG_OPT_* are read inside factories too; without them an entry
+# compiled under one value would load under another.
+_SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGA", "SGLANG_OPT_", "K31DRAFT_", "MUSE_VR_")
 
 
 def _switches() -> list:

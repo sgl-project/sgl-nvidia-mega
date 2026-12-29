@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Kernels of the speculative step fusions: the one-launch relay scatter, the topk-1
-draft-extend tail, and the chain verify sampling without a draft_probs buffer.
+draft-extend tail, the step graph's output ring commit, and the chain verify
+sampling without a draft_probs buffer.
 
 The sampling kernel is SGLang's JIT kernel with a target-only chain form and a
-two-pass chunked form (``csrc/``); the other two are Triton.
+two-pass chunked form (``csrc/``); the others are Triton.
 """
 
 from __future__ import annotations
@@ -168,6 +169,60 @@ def draft_extend_tail(
             num_warps=4,
         )
     return probs, index, seed
+
+
+@triton.jit
+def _commit_output_ring_kernel(
+    ring_a,
+    ring_b,
+    slot_ptr,
+    a,
+    b,
+    NA: tl.constexpr,
+    NB: tl.constexpr,
+    SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    slot = tl.load(slot_ptr)
+    offs = tl.arange(0, BLOCK)
+    tl.store(ring_a + slot * NA + offs, tl.load(a + offs, offs < NA), offs < NA)
+    tl.store(ring_b + slot * NB + offs, tl.load(b + offs, offs < NB), offs < NB)
+    # Every thread has read the slot before it moves on.
+    tl.debug_barrier()
+    tl.store(slot_ptr, (slot + 1) % SIZE)
+
+
+def commit_output_ring(ring_a, ring_b, slot, a, b) -> bool:
+    """``ring_a[slot] = a; ring_b[slot] = b; slot = (slot + 1) % len(ring_a)`` in one
+    launch (``index_copy_`` twice, ``add_`` and ``remainder_`` otherwise); the same
+    bytes. False = not applicable (nothing launched)."""
+    size = ring_a.shape[0]
+    if (
+        not all(t.is_contiguous() for t in (ring_a, ring_b, a, b))
+        or ring_a.dtype != a.dtype
+        or ring_b.dtype != b.dtype
+        or ring_a.shape[1:] != a.shape
+        or ring_b.shape[1:] != b.shape
+        or ring_b.shape[0] != size
+        or slot.dtype != torch.int64
+        or slot.numel() != 1
+        or max(a.numel(), b.numel()) > 4096
+    ):
+        return False
+    block = max(16, triton.next_power_of_2(max(a.numel(), b.numel(), 1)))
+    _commit_output_ring_kernel[(1,)](
+        ring_a,
+        ring_b,
+        slot,
+        a,
+        b,
+        NA=a.numel(),
+        NB=b.numel(),
+        SIZE=size,
+        BLOCK=block,
+        num_warps=1,
+    )
+    return True
 
 
 def _load(name: str, wrapper: str, *marker):

@@ -13,3 +13,9 @@ Off by default; each switch installs its SGLang hooks only when set to `1`.
 | `SGLANG_SPEC_FUSED_RELAY` | The relay stash in one scatter, row views for a single request |
 
 Every fusion's outputs are bitwise identical to the path it replaces.
+
+The step graph does not run with SGLang's EAGLE post-verify graphs
+(`SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH`): their work is captured into the step
+graph instead. `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` turns the post-verify
+graphs on by default, so set `SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH=0` with it;
+otherwise the step graph turns itself off at startup and logs why.
