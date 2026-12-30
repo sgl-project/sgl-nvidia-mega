@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import sglang
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG
 
 E2E = Path(__file__).resolve().parents[1] / "e2e"
 SOURCE = E2E / "minimax_m31_verdict.py"
@@ -224,8 +225,8 @@ def _active(rank, name, summary):
 
 
 def _graphs(rank, name, sizes, captured):
-    form = _sglang_format("NVIDIA megakernel: %s runs the decode graphs")
-    return _line(rank, form % (name, sizes, len(sizes), captured))
+    form = _sglang_format("%s: %s runs the decode graphs")
+    return _line(rank, form % (FLAG, name, sizes, len(sizes), captured))
 
 
 def _candidate_log(ranks=range(RANKS), verify_sizes=None, draft_sizes=(1,)):
@@ -297,7 +298,7 @@ def test_a_candidate_whose_graphs_miss_a_width_is_named(
 def test_the_baselines_log_holds_every_rank_and_no_megakernel_line():
     assert verdict.baseline_reasons(_baseline_log(), RANKS) == []
     (reason,) = verdict.baseline_reasons(_candidate_log(), RANKS)
-    assert reason.startswith("16 megakernel lines, the first: ")
+    assert reason.startswith("8 megakernel lines, the first: ")
     # a log that was not captured proves nothing about the baseline
     assert verdict.baseline_reasons("", RANKS) == [
         "the log holds no line of ranks [0, 1, 2, 3]: nothing to judge"

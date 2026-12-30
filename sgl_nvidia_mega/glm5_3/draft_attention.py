@@ -103,16 +103,16 @@ SGLANG_MIRRORS = {
     # branch) and sgl-project/sglang#46990 (the KV through the pool's layer router:
     # on the DSA pool, the same set_mla_kv_buffer and get_key_buffer calls)
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_decode": (
-        "52e50cfcdda18bea",
-        "35f75d4c546f4c15",
         # sgl-project/sglang#48602 (the raw-FP8 layout check also admits Prims-TS),
         # #40328 (the KV store through KVWriteLoc.for_layer: the batch loc for self-
         # attention, as the step stores) and #48414 (FlashMLA Q padding, DCP partials)
-        "57de1662b8b623f2",
         # sgl-project/sglang#47309 (an asm_q8 flag for the ROCm aiter sparse MLA) and
         # #51672 (attention sinks on trtllm and a Triton sink decode on
         # flashmla_sparse); the draft serves trtllm without sinks
-        "2614dd8b891b70e8",
+        # sgl-project/sglang#61216 (flashmla_sparse small heads) and #60271 (an
+        # unused intel_xpu argument) leave the trtllm branch as is, and so does #54971
+        # (the intel_xpu branch only)
+        "c67d195f4072b103"
     ),
 }
 

@@ -4,7 +4,7 @@
 """SGLang functions with the speculative step fusions applied, as they read in
 SGLang's tree with them: ``eagle_utils._tree_accept`` (the packed verify broadcast,
 the lean and the chunked chain verify sampling) and
-``EagleDraftWorker._draft_extend_for_decode`` (the fused topk-1 draft-extend tail).
+``eagle_draft_extend.draft_extend_for_decode`` (the fused topk-1 draft-extend tail).
 
 ``hooks`` installs each with its SGLang module's globals (``rebind``), so their free
 names resolve there exactly as in the originals; the helpers defined here are added
@@ -22,30 +22,113 @@ from sgl_nvidia_mega.spec_step.ops import draft_extend_tail
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/layers/dp_attention.py": ("is_dp_attention_enabled",),
-    "srt/layers/logits_processor.py": ("gather_vocab_shard",),
     "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy", "need_min_p"),
-    "srt/runtime_context.py": ("get_parallel", "get_spec"),
+    "srt/runtime_context.py": ("get_parallel", "get_spec", "tp_rank"),
+    "srt/arg_groups/fields/spec.py": (
+        "speculative_use_rejection_sampling",
+        "speculative_use_block_verification",
+        "speculative_accept_threshold_single",
+        "speculative_accept_threshold_acc",
+    ),
+    "srt/speculative/eagle_worker_v2.py": (
+        "draft_runner",
+        "cuda_graph_runner_for_draft_extend",
+        "speculative_num_draft_tokens",
+        "topk",
+        "device",
+        "plan_stream",
+        "plan_stream_ctx",
+        "draft_runtime",
+        "seed_dsa_topk_from_draft_extend",
+        "_get_dsa_extend_topk_buf(self, num_tokens)",
+        "vocab_shard_draft",
+    ),
+    "srt/speculative/eagle_draft_extend.py": (
+        "logger",
+        "_is_cuda",
+        "EagleDraftExtendInput",
+        "DraftExtendLogitsOutput",
+        "get_spec",
+        "prepare_for_draft_extend",
+        "_draft_canary_ctx(draft_runner, forward_batch)",
+        "maybe_detect_nan",
+        "maybe_detect_inf",
+        "draft_top1_proposal",
+    ),
+    "srt/speculative/eagle_worker_common.py": (
+        "prepare_for_draft_extend(draft_extend_input, batch, predict, num_draft_tokens, draft_model_runner, cuda_graph_runner, *, return_hidden_states_before_norm, widened_out_cache_loc, widened_positions, iteration_ids)",
+    ),
+    "srt/speculative/eagle_megakernel.py": (
+        "note_draft_extend(self)",
+        "extend_tokens(self, *, runner, batch, stock, active)",
+    ),
+    "srt/speculative/eagle_draft_extend_cuda_graph_runner.py": (
+        "can_run_graph(self, forward_batch)",
+        "execute(self, forward_batch, select_index)",
+        "buffers",
+        "dsa_seed_topk_capture",
+        "topk_index",
+        "topk_p",
+        "dsa_seed_topk",
+    ),
+    "srt/model_executor/model_runner.py": (
+        "forward(self, forward_batch, skip_attn_backend_init, pp_proxy_tensors)",
+        "logits_output",
+    ),
+    "srt/managers/utils.py": (
+        "prepared_draft_extend_inputs",
+        "accept_lens",
+        "next_token_ids",
+        "logits_output",
+        "next_draft_input",
+    ),
+    "srt/speculative/eagle_info.py": (
+        "dsa_seed_topk_capture",
+        "dsa_topk_indices",
+        "cuda_graph_compatible",
+        "topk_p",
+        "topk_index",
+        "hidden_states",
+        "num_tokens_per_req",
+        "num_tokens_for_logprob_per_req",
+        "num_correct_drafts",
+        "num_accept_tokens",
+    ),
+    "srt/layers/logits_processor.py": (
+        "gather_vocab_shard",
+        "next_token_logits",
+        "hidden_states",
+    ),
     "srt/speculative/eagle_utils.py": (
         "_PACKED_VERIFY_BCAST",
         "_verify_outputs",
         "_verify_uses_greedy",
         "_can_use_sparse_uno_tree_target_sampling",
+        "_can_use_sparse_rejection_target_probs",
+        "_sparse_rejection_target_probs",
         "_sharded_tokens",
         "_chain_accept_applies",
         "_chain_accept",
-        "_apply_joint_top_k_top_p",
+        "_apply_top_p",
+        "_apply_top_k",
         "_verify_coins",
         "multi_cta_verify_sampling",
     ),
     "srt/speculative/spec_utils.py": (
+        "draft_top1_proposal(next_token_logits, *, in_cuda_graph)",
         "SIMULATE_ACC_LEN",
         "SIMULATE_ACC_TOKEN_MODE",
         "generate_simulated_accept_index",
         "generate_simulated_accept_index_device",
     ),
-    "srt/utils/async_probe.py": ("maybe_detect_nan",),
+    "srt/utils/async_probe.py": (
+        "maybe_detect_nan(tensor, msg)",
+        "maybe_detect_inf(tensor, msg)",
+    ),
     "srt/speculative/uno_utils.py": ("sample_uno_tree_target_tokens",),
-    "kernels/ops/speculative/eagle.py": ("prepare_draft_extend_inputs",),
+    "kernels/ops/speculative/eagle.py": (
+        "prepare_draft_extend_inputs(accept_lens, predict, num_draft_tokens)",
+    ),
     "kernels/ops/speculative/multi_cta_verify_sampling.py": (
         "applies",
         "tree_speculative_sampling_target_only",
@@ -55,8 +138,13 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
+    "srt/speculative/eagle_draft_extend.py:draft_extend_for_decode": "70eb7f8d6e7d8457",
+    "srt/speculative/eagle_worker_v2.py:EAGLEWorkerV2._draft_extend_for_decode": "8b4d19bd3fab1677",
     # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
-    "srt/speculative/eagle_utils.py:_tree_accept": "d7416b1bd450e6a4",
+    # sgl-project/sglang#48090: the sparse rejection-sampling target probs, ported;
+    # #51057: the top-p and top-k renorms as two calls, ported;
+    # #60285: a warning when a device without rejection sampling verifies greedily, ported
+    "srt/speculative/eagle_utils.py:_tree_accept": "bd189c68ae2c602f",
 }
 
 logger = logging.getLogger(__name__)
@@ -165,6 +253,12 @@ def _tree_accept(
     target_predict = None
     accept_lens = None
     if greedy:
+        if not sampling_info.facts.all_greedy:
+            print_warning_once(
+                "Speculative verify falls back to the target argmax on this device: "
+                "temperature, top_p, top_k and min_p are ignored while speculative "
+                "decoding is on."
+            )
         target_predict = (
             sampling_argmax(next_token_logits)
             if sharded_predict is None
@@ -306,26 +400,41 @@ def _tree_accept(
         if lean and _spec_switches.enabled("SGLANG_SPEC_CHUNKED_VERIFY_SAMPLING"):
             _log_chunked_verify_sampling_once()
             sampling_fn = partial(sampling_fn, chunked=True)
-        target_probs = sampling_softmax(
-            next_token_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_input.draft_token_num,
-        )  # (bs * num_draft_tokens, vocab_size)
-        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        target_probs = _apply_joint_top_k_top_p(
-            target_probs,
-            sampling_info,
-            verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
-        )
-        if sampling_info.facts.need_min_p:
-            target_probs = min_p_renorm_prob(
+        if use_rejection_sampling and _can_use_sparse_rejection_target_probs(
+            uno_target_max_top_k, sampling_info
+        ):
+            target_probs = _sparse_rejection_target_probs(
+                next_token_logits,
+                sampling_info,
+                verify_input.draft_token_num,
+            )  # (bs * num_draft_tokens, vocab_size)
+        else:
+            target_probs = sampling_softmax(
+                next_token_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_input.draft_token_num,
+            )  # (bs * num_draft_tokens, vocab_size)
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+            # two steps, so the softmax is freed before the top-k renorm allocates
+            target_probs = _apply_top_p(
                 target_probs,
-                torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ),
+                sampling_info,
+                verify_input.draft_token_num,
+                top_p_renorm_prob,
             )
+            target_probs = _apply_top_k(
+                target_probs,
+                sampling_info,
+                verify_input.draft_token_num,
+                top_k_renorm_prob,
+            )
+            if sampling_info.facts.need_min_p:
+                target_probs = min_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.min_ps, verify_input.draft_token_num, dim=0
+                    ),
+                )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
         if use_rejection_sampling:
             draft_probs = verify_input.draft_probs
@@ -476,32 +585,31 @@ def _tree_accept(
     return predict, accept_lens, accept_index
 
 
-# ------------------------------------------------------------ eagle_worker_v2
+# ------------------------------------------------------------ eagle_draft_extend
 
 _draft_tail_logged = set()
 
 
 def _log_draft_tail_once(message: str) -> None:
-    if message not in _draft_tail_logged:
-        _draft_tail_logged.add(message)
+    if message in _draft_tail_logged:
+        return
+    _draft_tail_logged.add(message)
+    from sglang.srt.runtime_context import get_parallel
+
+    if get_parallel().tp_rank == 0:
         logger.info(message)
 
 
 def _fused_draft_extend_tail_eligible(
-    self, logits: torch.Tensor, seed_capture: Optional[torch.Tensor]
+    logits: torch.Tensor, seed_capture: Optional[torch.Tensor]
 ) -> bool:
-    """SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL applies to this draft extend.
-    (Eager draft extends select their rows after this check; the selected
-    copy keeps the dtype and is row-major.)"""
+    """SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL applies to this draft extend."""
     if not _spec_switches.enabled("SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL"):
         return False
     reason = None
-    if self.topk != 1 or _is_hip or not logits.is_cuda:
-        reason = "not a CUDA topk-1 draft"
-    elif get_spec().speculative_use_rejection_sampling:
-        reason = "rejection sampling"
-    if reason is None and (
-        logits.ndim != 2
+    if (
+        not logits.is_cuda
+        or logits.ndim != 2
         or logits.dtype != torch.float32
         or logits.stride(1) != 1
         or logits.shape[1] < 131072
@@ -521,12 +629,25 @@ def _fused_draft_extend_tail_eligible(
 
 
 def _draft_extend_for_decode(
+    original,
     self,
     batch: ScheduleBatch,
     batch_result: GenerationBatchResult,
     *,
-    kv_loc_plan: Optional[KVLocPlan] = None,
+    iteration_ids: Optional[IterationIds] = None,
 ):
+    reason = None
+    if not _is_cuda or self.topk != 1:
+        reason = "not a CUDA topk-1 draft"
+    elif self.vocab_shard_draft:
+        reason = "vocab-sharded draft"
+    elif get_spec().speculative_use_rejection_sampling:
+        reason = "rejection sampling"
+    if reason is not None:
+        _log_draft_tail_once(f"SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL declined: {reason}")
+        return original(self, batch, batch_result, iteration_ids=iteration_ids)
+
+    self.draft_runtime.note_draft_extend()
     # Cast to int64 before entering plan stream to avoid cross-stream
     # synchronization issues with .to() inside the plan stream context.
     if batch_result.prepared_draft_extend_inputs is not None:
@@ -581,7 +702,7 @@ def _draft_extend_for_decode(
             self.draft_runner,
             self.cuda_graph_runner_for_draft_extend,
             return_hidden_states_before_norm=False,
-            kv_loc_plan=kv_loc_plan,
+            iteration_ids=iteration_ids,
         )
 
     if self.plan_stream:
@@ -602,18 +723,7 @@ def _draft_extend_for_decode(
             forward_batch.input_ids.shape[0]
         )
 
-    canary_ctx = (
-        context_tuple(
-            c.with_ops_outside_graph(
-                single_forward_indices=[0],
-                maybe_inaccurate_forward_batch=forward_batch,
-            ),
-            c.with_active_single_forward_manager(0),
-        )
-        if (c := self.draft_runner.canary_manager) is not None
-        else contextlib.nullcontext()
-    )
-    with canary_ctx:
+    with _draft_canary_ctx(self.draft_runner, forward_batch):
         if can_run_decode_cuda_graph:
             draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
                 forward_batch, select_index
@@ -630,73 +740,58 @@ def _draft_extend_for_decode(
         f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
     )
 
-    # Gather the per-request last-position indexer top-k as the next loop's
-    # seed (select_index already picks the last accepted position per req).
+    top1_from_graph = (
+        can_run_decode_cuda_graph
+        and isinstance(draft_logits_output, DraftExtendLogitsOutput)
+        and draft_logits_output.topk_index is not None
+    )
     dsa_seed_topk_indices = None
     dsa_extend_topk_capture = None
-    if self.seed_dsa_topk_from_draft_extend:
+    if self.seed_dsa_topk_from_draft_extend and top1_from_graph:
+        dsa_seed_topk_indices = draft_logits_output.dsa_seed_topk
+    elif self.seed_dsa_topk_from_draft_extend:
         if can_run_decode_cuda_graph:
             dsa_extend_topk_capture = (
                 self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
             )
         else:
             dsa_extend_topk_capture = forward_batch.spec_info.dsa_seed_topk_capture
-    fused_tail = _fused_draft_extend_tail_eligible(
-        self, draft_logits_output.next_token_logits, dsa_extend_topk_capture
-    )
-    if dsa_extend_topk_capture is not None and not fused_tail:
-        # Fancy indexing returns a fresh tensor (detached from the buffer).
-        dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
-    # Reorganize the spec info for the next batch
     if not can_run_decode_cuda_graph:
-        draft_logits_output.next_token_logits = draft_logits_output.next_token_logits[
-            select_index
-        ]
+        if draft_logits_output.next_token_logits is not None:
+            draft_logits_output.next_token_logits = (
+                draft_logits_output.next_token_logits[select_index]
+            )
         if draft_logits_output.hidden_states is not None:
             draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                 select_index
             ]
-    # Selected-row top-k remains worker-owned for both graph and eager
-    # paths; the graph runner only moves the row selection before lm_head.
-    if get_spec().speculative_use_rejection_sampling:
-        ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
-            draft_logits_output.next_token_logits,
-            batch.sampling_info.temperatures,
-            batch.sampling_info.top_ks,
-            sampling_seeds=batch.sampling_info.sampling_seeds,
-            positions=batch_result.new_seq_lens,
-        )
-    elif self.topk == 1 and _is_hip:
-        ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
-            draft_logits_output.next_token_logits
-        )
-        ret_draft_probs = None
-    elif fused_tail:
-        # SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL: argmax, unit probs and the
-        # seed-row gather below in two launches, same values.
-        ret_topk_p, ret_topk_index, dsa_seed_topk_indices = draft_extend_tail(
-            draft_logits_output.next_token_logits,
-            dsa_extend_topk_capture,
-            select_index if dsa_extend_topk_capture is not None else None,
-        )
-        ret_draft_probs = None
-    elif self.topk == 1 and not _is_hip:
-        # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
-        # MTP draft selection on FP8 logits.
-        ret_topk_index = torch.argmax(
-            draft_logits_output.next_token_logits, dim=-1, keepdim=True
-        )
-        ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
-        ret_draft_probs = None
+
+    def stock_extend_tokens():
+        nonlocal dsa_seed_topk_indices
+        logits = draft_logits_output.next_token_logits
+        if _fused_draft_extend_tail_eligible(logits, dsa_extend_topk_capture):
+            p, index, dsa_seed_topk_indices = draft_extend_tail(
+                logits,
+                dsa_extend_topk_capture,
+                select_index if dsa_extend_topk_capture is not None else None,
+            )
+        else:
+            p, index = draft_top1_proposal(logits)
+        return None, p, index
+
+    if top1_from_graph:
+        ret_topk_p = draft_logits_output.topk_p
+        ret_topk_index = draft_logits_output.topk_index
     else:
-        probs = renorm_draft_probs(
-            draft_logits_output.next_token_logits,
-            batch.sampling_info,
-            get_spec().speculative_use_rejection_sampling,
+        _, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
+            runner=self.cuda_graph_runner_for_draft_extend,
+            batch=batch,
+            stock=stock_extend_tokens,
+            active=can_run_decode_cuda_graph,
         )
-        ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
-        ret_draft_probs = None
+        if dsa_extend_topk_capture is not None and dsa_seed_topk_indices is None:
+            dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
     ret_hidden_states = draft_logits_output.hidden_states
 
     # Construct the return values
@@ -710,8 +805,6 @@ def _draft_extend_for_decode(
         ret_topk_index,
         ret_hidden_states,
     )
-    if get_spec().speculative_use_rejection_sampling:
-        next_draft_input.draft_probs = ret_draft_probs
     if self.seed_dsa_topk_from_draft_extend:
         next_draft_input.dsa_topk_indices = dsa_seed_topk_indices
     next_draft_input.cuda_graph_compatible = not (

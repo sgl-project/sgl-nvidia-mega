@@ -47,17 +47,13 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code (test/unit/test_contract.py
 # recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    # the boundary call this hook replaces and the operands it passes (SGLang cf6133a and 306ccf6)
-    "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
+    # the boundary call this hook replaces and the operands it passes; sgl-project/sglang#57362 adds stream_ready
+    "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "309f61b886ce54b3",
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.jit_kernel_kwargs": "f3ddcac4283845af",
     # the launcher whose kernel ops/unorm.py reproduces (csrc/unorm*.cuh; the kernel source is listed in NOTICE).
-    # SGLang cf6133a, then 306ccf6: cf6133a reads the cluster capability through current_arch().
     # sgl-project/sglang#52182 retunes the launch on SM90 only.
-    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": (
-        "975cd488a7dc2b2a",
-        "2c23bbac7ad02b49",
-        "9faaa0590d447a05",
-    ),
+    # sgl-project/sglang#57362: stream_ready, passed on to SGLang's kernel only
+    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": "1483fc633109f67f",
 }
 
 
@@ -67,7 +63,15 @@ NAME = "unorm_boundary"  # env MUSE_VR_UNORM_BOUNDARY
 FORMS_ENV = "MUSE_VR_UNORM_FORMS"
 T_FORWARD_JIT = "sglang.kernels.ops.muse_spark_v12.fused_norm_residual.FusedPostNormResidualPreNorm.forward_jit"
 
-_ARG_NAMES = ("stream", "branch", "branch_dtype", "router_dtype", "pre_norm_dtype")
+# stream_ready lets SGLang's kernel read the stream before its dependency wait; this kernel always reads it after.
+_ARG_NAMES = (
+    "stream",
+    "branch",
+    "branch_dtype",
+    "router_dtype",
+    "pre_norm_dtype",
+    "stream_ready",
+)
 _state: dict = {"forms": {}, "tp": None, "ones": {}, "logged": set()}
 
 

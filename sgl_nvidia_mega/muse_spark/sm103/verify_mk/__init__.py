@@ -69,10 +69,8 @@ SGLANG_MIRRORS = {
     # A digest marked "with the Hopper paths" is SGLang's code with its Hopper-only branches added
     # (SGLANG_MUSE_SPARK_HOPPER_KERNELS on sm_90); the code GB300 runs is the same in both.
     # the decoder layer: norms, the attention and MoE calls, the residual connections, the boundary to the next layer
-    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": (
-        "51e40503e316c464",
-        "5988d557633cfd02",  # with the Hopper paths
-    ),
+    # sgl-project/sglang#57362 tells SGLang's own boundary kernels when the stream may be read early
+    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": "a8d7cd773088ebfe",
     "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.self_attn_input_norm": "a9a5fc977cd2bbee",
     # attention: QKV, the q / k norms, RoPE on the sliding-window layers, the FP8 KV store, attention, o_proj
     "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "93decb74e77ceb62",
@@ -84,7 +82,8 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xMoE.forward": "72a174aadac5ceae",
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "a9cc153fab814237",
+    # sgl-project/sglang#60271 drops _fuse_ag_norm_quant's unused argument
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "fc9c3f03d90a243e",
     "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": (
         "84d2840940f3c49b",
         "8a39713dfb4fa56e",  # with the Hopper paths
@@ -107,8 +106,10 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xModel.forward": "f8ae4db85bfeb3c6",
     # the verify graph's page tables, KV lengths and SWA write locations, as the kernel reads them
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._build_cuda_graph_metadata": "b540ff4de3925ba4",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": "df57f46f79bb9e7d",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fill_page_table_device": "e6551636b235cb8c",
+    # sgl-project/sglang#32795 passes the DCP size and rank (defaults 1 and 0); SGLang
+    # refuses DCP with TRT-LLM MHA decode and speculative decoding, which this step runs.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": "39390c918dd9e25e",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fill_page_table_device": "e94defe985a9f878",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_page_table": "2a2d3e0c63990341",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_cache_loc": "9253a58925623e0c",
 }

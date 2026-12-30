@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adapted from SGLang (Apache-2.0, SGLang Team):
-# python/sglang/srt/speculative/eagle_worker_v2.py (EagleDraftWorker.draft_forward, the
+# python/sglang/srt/speculative/eagle_worker_v2.py (EAGLEWorkerV2.draft_forward, the
 # topk-1 chain with draft_topk1_postprocess).
 """Entry ``draft_loop``: a served draft graph's whole draft loop for one or two requests.
 

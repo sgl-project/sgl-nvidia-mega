@@ -105,7 +105,10 @@ SGLANG_READS = {
     "srt/speculative/dflash_worker_v2.py": ("SIMULATE_ACC_LEN",),
     "kernels/jit/utils/__init__.py": ("load_jit",),
     "srt/speculative/dflash_utils.py": ("_get_or_create_chain_verify_buffers",),
-    "srt/layers/logits_processor.py": ("LogitsProcessor",),
+    "srt/layers/logits_processor.py": (
+        "LogitsProcessor",
+        "finish_deferred_gather(self, logits, out)",
+    ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 
@@ -1082,7 +1085,8 @@ def _h_skip(original, worker, batch, sampling_info):
     return res
 
 
-def _h_gather(original, lp, logits):
+def _h_gather(original, lp, logits, out=None):
+    # The top-k path needs a soft cap, and SGLang's softcapped gather leaves ``out`` unused too.
     pending = getattr(_tls, "pending", None)
     pre = getattr(_tls, "preload", None)
     _tls.pending = None
@@ -1097,7 +1101,7 @@ def _h_gather(original, lp, logits):
             bed.count(NAME, "preload:on a top-k step")
         _preload(pre[0], lp, logits, pre[1])
     if pending is None:
-        return original(lp, logits)
+        return original(lp, logits, out)
     sinfo, bs, k = pending
     get_tp_group = _state["tp_group"]
     if get_tp_group is None:
@@ -1140,7 +1144,7 @@ def _h_gather(original, lp, logits):
             reason = "topk self-check"
     if reason is not None:
         bed.count(NAME, "stock:" + reason)
-        return original(lp, logits)
+        return original(lp, logits, out)
     if not _state.get("preload_done"):
         bed.count(NAME, "preload:missed")
     temps = sinfo.temperatures.reshape(-1)
@@ -1179,7 +1183,7 @@ def _h_gather(original, lp, logits):
         # and forces the acceptance. That scaffolding stays exactly stock: the full rows come from the stock gather
         # (the wrapped original) and are handed on as the step's logits; target_predict and the forcing are never
         # touched. The sampling itself runs the same top-k path as with real acceptance.
-        a["out"] = original(lp, logits)
+        a["out"] = original(lp, logits, out)
     _tls.active = a
     bed.count(
         NAME,

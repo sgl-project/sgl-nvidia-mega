@@ -51,7 +51,6 @@ SGLANG_READS = {
         "out_proj",
         "attn",
         "forward",
-        "_gdn_decode_fused_proj_conv",
         "_is_cpu",
         "_is_cuda",
         "_GDN_FUSED_QKVZBA_RATIOS",
@@ -62,6 +61,7 @@ SGLANG_READS = {
         "fused_qkvzba_split_reshape_cat_contiguous",
     ),
     "kernels/ops/attention/fla/layernorm_gated.py": (
+        "_layer_norm_fwd(return_stats)",
         "group_size",
         "norm_before_gate",
         "activation",
@@ -132,12 +132,9 @@ SGLANG_READS = {
 }
 
 # forward mirrors GatedDeltaNet.forward when BF16 pins are on
+# sgl-project/sglang#60278: the fused FP8 norm skips its unused statistics, ported
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
-        "ff40a6653f83b8b6",
-        "604e1c2afbed13db",
-        "a26759d5c3c50dc3",
-    ),
+    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "e1e65daa1206e149",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
@@ -235,7 +232,6 @@ def forward(gdn, hidden_states, forward_batch):
     from sglang.srt.models.qwen3_5 import (
         _GDN_FUSED_QKVZBA_RATIOS,
         _fp8_tuple_input,
-        _gdn_decode_fused_proj_conv,
         _is_cpu,
         _is_cuda,
         _layer_norm_fwd,
@@ -256,7 +252,7 @@ def forward(gdn, hidden_states, forward_batch):
         backend = getattr(backend, "linear_attn_backend", backend)
         packed_verify = getattr(backend, "supports_packed_verify", False)
     use_fused_proj_conv = (
-        _gdn_decode_fused_proj_conv
+        _is_cuda
         and (forward_batch.forward_mode.is_decode() or packed_verify)
         and isinstance(projected_states_qkvz, torch.Tensor)
         and isinstance(projected_states_ba, torch.Tensor)
@@ -329,7 +325,7 @@ def forward(gdn, hidden_states, forward_batch):
         core_attn_out = core_attn_out_pad
 
     nv = gdn.num_v_heads // gdn.attn_tp_size
-    if not use_strided_prefill_z and _fp8_tuple_input(gdn.out_proj, len(z) // nv):
+    if not use_strided_prefill_z and _fp8_tuple_input(gdn.out_proj, z.shape[0] // nv):
         fp8, _, _ = _layer_norm_fwd(
             core_attn_out,
             gdn.norm.weight,
@@ -339,6 +335,7 @@ def forward(gdn, hidden_states, forward_batch):
             is_rms_norm=True,
             activation=gdn.norm.activation,
             quant_heads=nv,
+            return_stats=False,
         )
         return gdn.out_proj(fp8)[0]
 

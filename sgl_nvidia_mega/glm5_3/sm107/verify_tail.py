@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import logging
+
 import torch
 
 from . import target as launch
@@ -9,12 +11,37 @@ SGLANG_READS = {
         "SIMULATE_ACC_LEN",
         "SIMULATE_ACC_METHOD",
         "SIMULATE_ACC_TOKEN_MODE",
-        "sample_simulated_acc_len",
+        "sample_simulated_acc_len(simulate_acc_len, simulate_acc_method, max_len, generator)",
     ),
-    "kernels/ops/speculative/eagle.py": ("fill_bonus_tokens_func",),
-    "srt/speculative/eagle_worker_common.py": ("eagle_sample", "run_eagle_verify"),
-    "srt/speculative/eagle_worker_v2.py": ("run_eagle_verify",),
+    "srt/speculative/eagle_worker_common.py": (
+        "eagle_sample",
+        "run_eagle_worker_verify",
+        "run_eagle_verify(batch, *, speculative_runtime_hooks, target_worker, req_to_token_pool, token_to_kv_pool_allocator, plan_stream, plan_stream_ctx, topk, num_draft_tokens, device, finalize_tree_path, pp_proxy_tensors, sampling_barrier, uno_target_max_top_k, post_verify_graphs, simulated_acc_len_rng, sparse_bonus_argmax)",
+    ),
+    "srt/speculative/eagle_utils.py": (
+        "eagle_sample(verify_input, batch, logits_output, logits, sampling_info, *, watermark, uno_target_max_top_k, simulated_acc_len, simulated_acc_len_rng, sparse_bonus_argmax, local_keys)",
+    ),
+    "srt/speculative/eagle_info.py": (
+        "draft_token",
+        "draft_token_num",
+        "tree_topk",
+        "max_tree_depth",
+    ),
+    "srt/managers/tp_worker.py": ("model_runner",),
+    "srt/model_executor/model_runner.py": ("model",),
+    "srt/layers/logits_processor.py": (
+        "_logits_gatherer",
+        "_copy_logits_to_buffer(self, logits, logits_metadata, use_buffer, softcap)",
+        "next_token_logits_buffer",
+    ),
     "srt/sampling/sampling_batch_info.py": (
+        "facts",
+        "all_greedy",
+        "need_top_k",
+        "need_min_p",
+        "need_top_p",
+        "temperatures",
+        "top_ps",
         "penalties",
         "logit_bias",
         "sampling_seeds",
@@ -80,13 +107,12 @@ class VerifyTail:
         return self.full_placeholder
 
     @staticmethod
-    def uncovered(verify_input, batch):
-        si = batch.sampling_info
+    def uncovered(verify_input, batch, si):
         reasons = []
         if (
             len(batch.seq_lens) != 1
             or verify_input.draft_token_num != 8
-            or getattr(verify_input, "tree_topk", 1) != 1
+            or verify_input.tree_topk != 1
         ):
             reasons.append("shape")
         if batch.has_grammar:
@@ -99,22 +125,18 @@ class VerifyTail:
             reasons.append("logit_bias")
         if si.sampling_seeds is not None:
             reasons.append("seed")
-        if not si.is_all_greedy and (
-            getattr(si, "need_top_k_sampling", False)
-            or getattr(si, "need_min_p_sampling", False)
-        ):
+        if not si.facts.all_greedy and (si.facts.need_top_k or si.facts.need_min_p):
             reasons.append("top_k/min_p")
         return reasons
 
     def sample(
-        self, orig, verify_input, batch, logits_output, grammar_mask=None, *args, **kw
+        self, orig, verify_input, batch, logits_output, logits, sampling_info, **kw
     ):
         if batch.forward_mode.is_idle():
-            return orig(verify_input, batch, logits_output, grammar_mask, *args, **kw)
+            return orig(verify_input, batch, logits_output, logits, sampling_info, **kw)
         self._pv = None
-        reasons = self.uncovered(verify_input, batch)
-        # SGLang after a4ff5634b: options the fused tail does not implement
-        if kw.get("watermark") is not None:
+        reasons = self.uncovered(verify_input, batch, sampling_info)
+        if kw["watermark"]:
             reasons.append("watermark")
         if not self.active and self.in_graph == 0:
             reasons.append("not-our-verify")
@@ -123,7 +145,7 @@ class VerifyTail:
                 f"glm5_3.sm107: verify mode {reasons or ['unbound']} not covered (bs=1 only, no fallback)"
             )
         d = self.d
-        si = batch.sampling_info
+        si = sampling_info
         if not getattr(verify_input, "_glm5mk_ours", False):
             d.p["draft_tokens"][:7].copy_(
                 verify_input.draft_token.view(-1)[1:8].to(torch.int32)
@@ -133,13 +155,13 @@ class VerifyTail:
             d.pending = False
         d.reset_ring()
         s = torch.cuda.current_stream().cuda_stream
-        if si.is_all_greedy:
+        if si.facts.all_greedy:
             self.call_t.launch(s)
         else:
             self.x_ts[9:10].copy_(si.temperatures.view(-1)[:1])
             self.x_ts[10:11].copy_(
                 si.top_ps.view(-1)[:1]
-                if getattr(si, "need_top_p_sampling", False)
+                if si.facts.need_top_p
                 else torch.ones_like(self.x_ts[10:11])
             )
             self.call_ts.launch(s)
@@ -230,59 +252,6 @@ def pv_stash():
     return getattr(vt, "_pv", None) if vt is not None else None
 
 
-def _pv_nsl(batch, accept_lens):
-    st = pv_stash()
-    if st is not None and st[0] is accept_lens:
-        return st[2]
-    return batch.seq_lens + accept_lens
-
-
-def _pv_tok(predict, accept_index, accept_lens, bs):
-    st = pv_stash()
-    if st is not None and st[0] is accept_lens and st[1] is predict:
-        return st[3], st[4]
-    from sglang.kernels.ops.speculative.eagle import fill_bonus_tokens_func
-
-    accept_tokens = predict[accept_index]
-    bonus_tokens = torch.empty_like(accept_lens, dtype=torch.int32)
-    fill_bonus_tokens_func(
-        accept_tokens, accept_lens, bonus_tokens, accept_index.shape[1], bs
-    )
-    return accept_tokens, bonus_tokens
-
-
-def _patch_run_eagle_verify(ewc):
-    import inspect
-    import re
-
-    src = inspect.getsource(ewc.run_eagle_verify)
-    if "prepare_verify_commit_outputs" in src:
-        # SGLang after a4ff5634b computes the new sequence lengths and bonus tokens
-        # itself from (predict, accept_index, accept_lens) in one fused kernel: the
-        # tail's stash would only duplicate it.
-        return
-    a = "    new_seq_lens = batch.seq_lens + accept_lens\n"
-    assert src.count(a) == 1, "run_eagle_verify: new_seq_lens line not found"
-    src = src.replace(a, "    new_seq_lens = _glm5mk_pv_nsl(batch, accept_lens)\n")
-    pat = re.compile(
-        r"        accept_tokens = predict\[accept_index\]\n.*?            bs,\n        \)\n",
-        re.S,
-    )
-    assert len(pat.findall(src)) == 1, (
-        "run_eagle_verify: accept_tokens / fill_bonus block not found"
-    )
-    src = pat.sub(
-        "        accept_tokens, bonus_tokens = _glm5mk_pv_tok(predict, accept_index, accept_lens, bs)\n",
-        src,
-    )
-    g = ewc.__dict__
-    g["_glm5mk_pv_nsl"], g["_glm5mk_pv_tok"] = _pv_nsl, _pv_tok
-    exec(compile("from __future__ import annotations\n" + src, ewc.__file__, "exec"), g)
-    import sglang.srt.speculative.eagle_worker_v2 as ew2
-
-    ew2.run_eagle_verify = g["run_eagle_verify"]
-
-
 def attach_draft(draft_runner):
     vt = _STATE.get("vt")
     if vt is not None:
@@ -331,11 +300,34 @@ def install(target_model_runner):
     lp._copy_logits_to_buffer = copy_w
     import sglang.srt.speculative.eagle_worker_common as ewc
 
-    _patch_run_eagle_verify(ewc)
+    orig_verify = ewc.run_eagle_verify
     orig_s = ewc.eagle_sample
+    warned = False
 
-    def eagle_sample(vi, b, lo, gm=None, *a, _o=orig_s, **k):
-        return vt.sample(_o, vi, b, lo, gm, *a, **k)
+    def run_eagle_verify(batch, *, target_worker, post_verify_graphs=None, **kwargs):
+        # The stock post-verify graph samples the placeholder instead of the
+        # rank-local shards held by VerifyTail.gather.
+        nonlocal warned
+        if (
+            post_verify_graphs is not None
+            and target_worker.model_runner is target_model_runner
+        ):
+            if not warned:
+                logging.getLogger(__name__).warning(
+                    "GLM SM107 uses the fused verify tail instead of the stock post-verify graph"
+                )
+                warned = True
+            post_verify_graphs = None
+        return orig_verify(
+            batch,
+            target_worker=target_worker,
+            post_verify_graphs=post_verify_graphs,
+            **kwargs,
+        )
 
+    def eagle_sample(*args, **kwargs):
+        return vt.sample(orig_s, *args, **kwargs)
+
+    ewc.run_eagle_verify = run_eagle_verify
     ewc.eagle_sample = eagle_sample
     return vt

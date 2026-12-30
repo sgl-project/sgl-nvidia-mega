@@ -45,6 +45,7 @@ SGLANG_READS = {
         "_mask_invalid_vocab_columns",
         "final_logit_softcapping",
         "finish_deferred_gather",
+        "finish_deferred_gather(self, logits, out)",
         "gathered_softcap_logits",
         "get_parallel",
         "is_deferred_shard",
@@ -64,8 +65,10 @@ SGLANG_READS = {
 }
 # The deferred gather this component replaces: the method and the NCCL gather + softcap body it runs
 SGLANG_MIRRORS = {
-    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "8fb158375ef3e690",
-    "srt/layers/logits_processor.py:LogitsProcessor._gather_softcap_fused": "c8612025360649dc",
+    # sgl-project/sglang#59342 adds ``out``, unused on the softcapped branch served here
+    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "8cd9b9d65afcb663",
+    # sgl-project/sglang#52765: ``softcap or None``, the same value under a soft cap
+    "srt/layers/logits_processor.py:LogitsProcessor._gather_softcap_fused": "30505022844a5d69",
 }
 
 
@@ -189,9 +192,12 @@ def _eligible(lp, logits: torch.Tensor) -> str | None:
     return None
 
 
-def finish_deferred_gather(original, lp, logits: torch.Tensor) -> torch.Tensor:
+def finish_deferred_gather(
+    original, lp, logits: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """``LogitsProcessor.finish_deferred_gather`` with the NCCL gather replaced (the mirrored body:
-    ``_gather_softcap_fused(logits, None, use_buffer=False)``)."""
+    ``_gather_softcap_fused(logits, None, use_buffer=False)``, which leaves ``out`` unused, as SGLang's softcapped
+    gather does)."""
     import sglang.srt.layers.logits_processor as lpmod
 
     reason = _eligible(lp, logits)
@@ -205,7 +211,7 @@ def finish_deferred_gather(original, lp, logits: torch.Tensor) -> torch.Tensor:
             reason = path
     if gathered is None:
         bed.count(NAME, "stock:" + reason)
-        return original(lp, logits)
+        return original(lp, logits, out)
     num_tokens, shard_width = logits.shape
     bed.count(NAME, f"{path}:rows={num_tokens}")
     width = min(lp.vocab_size, group.world_size * shard_width)
@@ -232,10 +238,8 @@ def register() -> bool:
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    def hook(original, *args, **kwargs):
-        if kwargs or len(args) != 2:
-            return original(*args, **kwargs)
-        return finish_deferred_gather(original, *args)
+    def hook(original, lp, logits, out=None):
+        return finish_deferred_gather(original, lp, logits, out)
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
     bed.report(NAME, True)

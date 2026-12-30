@@ -75,11 +75,9 @@ SGLANG_READS = {
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
     # sgl-project/sglang#55052 reads the a2a backend resolved for the model, the same one on the target.
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward": (
-        "80c4b54b62df6e29",
-        # The fused finalize gate requires hidden width 2560; this spec serves 4096.
-        "7d8177bbe0d4a226",
-    ),
+    # The fused finalize gate requires hidden width 2560; this spec serves 4096
+    # (sgl-project/sglang#60271 removed its default-on switch).
+    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward": "ee4ac9b4311216e1",
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": (
         "afae959064cc8cd7",
         # sgl-project/sglang#52989: no shared-input clone for non-inplace experts; this

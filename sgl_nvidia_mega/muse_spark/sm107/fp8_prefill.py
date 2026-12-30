@@ -128,6 +128,7 @@ SGLANG_READS = {
         "FusedPostNormResidualPreNorm",
         "_triton_supported",
         "forward_jit",
+        "forward_jit(stream_ready)",
         "jit_kernel_kwargs",
     ),
     "srt/model_executor/forward_batch_info.py": ("ForwardMode",),
@@ -146,14 +147,14 @@ SGLANG_MIRRORS = {
     "kernels/ops/communication/sp_collective_gemm.py:all_gather_matmul": "0b9264fbb864e38f",
     "kernels/ops/communication/sp_collective_gemm.py:_all_gather_matmul_cublas": "225a7f48ac42cf29",
     # The Qwen SM120 PDL GEMV branch is unreachable on this Muse Spark SM107 path.
-    "srt/layers/quantization/unquant.py:_bf16_gemm_dispatch_impl": "2b8c8347565bd2e3",
-    "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
+    # sgl-project/sglang#59577 guards the cuteDSL GEMM on contiguous operands; the
+    # wrapper quantizes a contiguous x itself and hands every other call to SGLang.
+    "srt/layers/quantization/unquant.py:_bf16_gemm_dispatch_impl": "b7b693ba66a0a971",
+    # sgl-project/sglang#57362: stream_ready, which the wrapper hands to the stock call
+    "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "309f61b886ce54b3",
     # sgl-project/sglang#52182 retunes the launch on SM90 only.
-    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": (
-        "975cd488a7dc2b2a",
-        "2c23bbac7ad02b49",
-        "9faaa0590d447a05",
-    ),
+    # sgl-project/sglang#57362: stream_ready, passed on to the kernel
+    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": "1483fc633109f67f",
 }
 
 
@@ -915,26 +916,32 @@ def _wrap_boundary(orig):
         branch_dtype=torch.bfloat16,
         router_dtype=None,
         pre_norm_dtype=None,
+        stream_ready=False,
     ):
-        if not _state["pass"]:  # not-engaged fast path: one flag read before any lookup
+        def stock():
             return orig(
-                self, stream, branch, branch_dtype, router_dtype, pre_norm_dtype
+                self,
+                stream,
+                branch,
+                branch_dtype,
+                router_dtype,
+                pre_norm_dtype,
+                stream_ready=stream_ready,
             )
+
+        if not _state["pass"]:  # not-engaged fast path: one flag read before any lookup
+            return stock()
         ctx = _state["ctx"]
         e = ctx.b3_map.get(id(self)) if ctx is not None else None
         if e is None:
-            return orig(
-                self, stream, branch, branch_dtype, router_dtype, pre_norm_dtype
-            )
+            return stock()
         pos, layer = e
         reason = _b3_reason(
             ctx, pos, self, stream, branch, branch_dtype, router_dtype, pre_norm_dtype
         )
         if reason is not None:
             bed.count(NAME, f"b3:{pos}:stock:{reason}")
-            return orig(
-                self, stream, branch, branch_dtype, router_dtype, pre_norm_dtype
-            )
+            return stock()
         return ctx.b3_boundary(
             self, pos, layer, stream, branch, branch_dtype, router_dtype, pre_norm_dtype
         )

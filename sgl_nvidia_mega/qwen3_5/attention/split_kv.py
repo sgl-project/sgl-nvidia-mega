@@ -84,7 +84,9 @@ SGLANG_MIRRORS = {
     # --kv-cache-dtype-skip-layers; pool_reasons refuses any non-FP8 pool buffer, so
     # every layer this slot serves has the FP8 KV dtype the copy assumes.
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "5c2c917ac23f6a1e",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "cfbeeccf43695928",
+    # sgl-project/sglang#32795 adds dcp_size == 1; SGLang refuses DCP with TRT-LLM MHA
+    # decode and speculative decoding, which the spec requires.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._should_use_fused_fp8_path": "8134c39c87f699cc",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fused_fp8_qkv_kv_cache": (
         "363661c3585e6a0f",
         "208190898701e7b0",

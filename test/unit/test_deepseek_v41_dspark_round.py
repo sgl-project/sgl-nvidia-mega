@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 import torch
 
@@ -211,20 +212,24 @@ def test_verify_step_commits_round_data(
     batch.reqs = [object(), object()]
     batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
     batch.hisparse_coordinator = None
-    batch.sampling_info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
+    info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
     if path == "region" or simulated_greedy:
-        batch.sampling_info.facts = SamplingFacts()
-        batch.sampling_info.temperatures.fill_(0.7)
+        info = msgspec.structs.replace(info, facts=SamplingFacts())
+        info.temperatures.fill_(0.7)
     if first_row_only:
-        batch.sampling_info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, custom_logit_processor=True
+        info = msgspec.structs.replace(
+            info,
+            facts=SamplingFacts(
+                all_greedy=True, any_greedy=True, custom_logit_processor=True
+            ),
+            custom_params=[{}, None],
+            custom_logit_processors=[
+                ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
+            ],
         )
-        batch.sampling_info.custom_params = [{}, None]
-        batch.sampling_info.custom_logit_processors = [
-            ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
-        ]
     if "facts" in asks:
-        batch.sampling_info.facts = asks["facts"]
+        info = msgspec.structs.replace(info, facts=asks["facts"])
+    batch.sampling_info = info
     batch.return_logprob = asks.get("return_logprob", False)
     logprobs = Mock()
     monkeypatch.setattr(BlockAccept, "compute_logprobs", logprobs)
@@ -419,6 +424,12 @@ def test_verify_step_commits_round_data(
             {"pp_size": 2},
             "pipeline parallelism owns multiple stages",
         ),
+        (
+            "cuda",
+            (3, 6),
+            {"lm_head_vp_size": 4},
+            "the LM head is vocab-parallel",
+        ),
     ],
 )
 @pytest.mark.parametrize("simulate", [False, True])
@@ -453,6 +464,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
     parallel = NS(
         attn_dp_enabled=setup.get("attn_dp_enabled", False),
         pp_size=setup.get("pp_size", 1),
+        lm_head_vp_size=setup.get("lm_head_vp_size", 1),
         tp_rank=0,
     )
     monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
@@ -524,7 +536,7 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
     monkeypatch.setattr(torch.cuda, "Stream", Mock())
     monkeypatch.setattr(torch.cuda, "Event", Mock())
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 3))
-    parallel = NS(attn_dp_enabled=False, pp_size=1, tp_rank=0)
+    parallel = NS(attn_dp_enabled=False, pp_size=1, lm_head_vp_size=1, tp_rank=0)
     monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
     monkeypatch.setattr(deferred_draft_kv, "get_parallel", lambda: parallel)
     monkeypatch.setattr(

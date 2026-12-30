@@ -169,35 +169,12 @@ SGLANG_MIRRORS = {
         # launch-context read inside the NPU-only branch; CUDA is unchanged
         "70970885594d0d0e",
     ),
-    # before and after sgl-project/sglang#43449, whose lines run only with
-    # --enable-return-aux-hidden-states, which turns speculative decoding off
-    "srt/layers/logits_processor.py:LogitsProcessor.forward": (
-        "825a8fa668abeec6",
-        "813b654dc0599824",
-        # sgl-project/sglang#47200: vocab-sharded target-verify logits (a target verify only; the draft
-        # steps take the gather as before)
-        "48c24aac22ca5303",
-        # sgl-project/sglang#44349 and #51899: the beam-search trie head and input
-        # candidate selectors (neither serves a draft step)
-        "f1604e7bcf4cd8fa",
-        # sgl-project/sglang#56465: LM-head scratch reserved for input logprobs only
-        "e1252fa344af3720",
-        # Sharded logits layouts apply to target verify, not to this full-vocab draft.
-        "0e5c746c153dc91b",
-    ),
-    "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
-        "0bfb8f2f72aa5755",
-        # sgl-project/sglang#48414: a deferred target-verify gather (a target verify
-        # only)
-        "835923a6dc3f1a84",
-        # sgl-project/sglang#53969 and #53970: a logit scale of 1.0 skips its multiply
-        # (bitwise the same) and a megakernel verify lm_head (a target verify only)
-        "4eaae8f154f3849c",
-        # sgl-project/sglang#54346: logits kept in the LM head dtype (beam search only)
-        "0c5265fb971185ee",
-        # The draft falls back to the full logits processor when it needs a padding mask.
-        "f2d00fa40e032f26",
-    ),
+    # This draft gathers full logits. Keeping a vocab shard requires pure
+    # attention DP (sgl-project/sglang#42739), which this step refuses.
+    "srt/layers/logits_processor.py:LogitsProcessor.forward": "8a30311df6791c0d",
+    # The same pure attention DP restriction rules out a sharded draft here.
+    # Padding masks go through the full logits processor.
+    "srt/layers/logits_processor.py:LogitsProcessor._get_logits": "92ab058cae5c35f3",
 }
 
 # draft decode: one row per request (1-4 requests); the draft extend: the covered

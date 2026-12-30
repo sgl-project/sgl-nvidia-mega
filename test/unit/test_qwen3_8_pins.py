@@ -1181,7 +1181,6 @@ class TestStockStepMirrors(_Gemm):
             "sglang.srt.models.qwen3_5",
             _GDN_FUSED_QKVZBA_RATIOS=(2,),
             _fp8_tuple_input=lambda linear, rows: False,
-            _gdn_decode_fused_proj_conv=False,
             _is_cpu=False,
             _is_cuda=True,
             _layer_norm_fwd=None,
@@ -1194,6 +1193,16 @@ class TestStockStepMirrors(_Gemm):
         ])  # fmt: skip
         bp.enable_routes()
         g = torch.Generator().manual_seed(11)
+        fused = []
+
+        def attn(fb, mixed_qkv, a, b):
+            if not isinstance(mixed_qkv, tuple):
+                return mixed_qkv[:, :4].reshape(-1, 2, 2)
+            # SGLang's CUDA decode: the backend takes both projections, returns z
+            qkvz, ba = mixed_qkv
+            fused.append(a is ba and b is ba)
+            return qkvz[:, :4].reshape(-1, 2, 2), qkvz[:, 6:10].reshape(-1, 2, 2)
+
         layer = SimpleNamespace(
             num_k_heads=1,
             num_v_heads=2,
@@ -1203,25 +1212,31 @@ class TestStockStepMirrors(_Gemm):
             _fused_in_proj_weight=torch.randn(14, 16, generator=g).to(BF16),
             _fused_in_proj_qkvz_width=10,
             _forward_input_proj=mock.Mock(),
-            attn=lambda fb, mixed_qkv, a, b: mixed_qkv[:, :4].reshape(-1, 2, 2),
+            attn=attn,
             norm=lambda core, z: core * z,
             out_proj=_Linear(n=16, k=4),
         )
-        mode = SimpleNamespace(is_target_verify=lambda: False, is_decode=lambda: True)
-        fb = SimpleNamespace(
-            forward_mode=mode,
-            logical_forward_mode=SimpleNamespace(
-                is_extend_without_speculative=lambda: False
-            ),
-        )
         x = _x(6, k=16)
-        out = gdn_step.forward(layer, x, fb)
         packed = _gemm(x, layer._fused_in_proj_weight)
         core = packed[:, :4] * packed[:, 6:10]
-        self.assertTrue(torch.equal(out, _gemm(core, layer.out_proj.weight)))
+        for decode, want_fused in ((True, [True]), (False, [])):
+            fused.clear()
+            mode = SimpleNamespace(
+                is_target_verify=lambda: False, is_decode=lambda: decode
+            )
+            fb = SimpleNamespace(
+                forward_mode=mode,
+                logical_forward_mode=SimpleNamespace(
+                    is_extend_without_speculative=lambda: False
+                ),
+            )
+            out = gdn_step.forward(layer, x, fb)
+            self.assertTrue(torch.equal(out, _gemm(core, layer.out_proj.weight)))
+            self.assertEqual(fused, want_fused)
         layer._forward_input_proj.assert_not_called()
         self.assertEqual(layer.out_proj.calls, 0)
-        self.assertEqual(self.runs, [("tgv", 6)] * 4)
+        # both projections of both forwards on their pins, plus each pin's first check
+        self.assertEqual(self.runs, [("tgv", 6)] * 6)
 
     def stock_qsa(self, round_trip=None, **layer):
         """SGLang's qwen4_exp names _self_attention imports, a 6-row pin for o_proj and

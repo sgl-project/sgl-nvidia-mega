@@ -142,7 +142,10 @@ SGLANG_READS = {
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
     # XPU's FP8 upcast branch does not change the CUDA BF16 absorb served here.
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "4c84bff43d4aecb9",
+    # sgl-project/sglang#61216's fused q_a/kv_a norm needs q_lora_rank 1024 (GLM-5.3
+    # has 2048) and its fused RoPE/KV/Q-pad needs flashmla_sparse with a BF16 KV
+    # cache; #57019 changes the DCP q-replicate absorb. The spec refuses both.
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "300cf8c8213f274c",
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
         "8a3f638957ef5cd7",
@@ -158,40 +161,40 @@ SGLANG_MIRRORS = {
         # Mistral KV-sharing attention disables it, not GLM's attention
         "f220f879bab1b38f",
     ),
-    # before and after sgl-project/sglang#46890 (a prefill-CP condition on the
-    # split-op prefill surface; verify unchanged)
+    # sgl-project/sglang#46890 (a prefill-CP condition on the split-op prefill
+    # surface; verify unchanged)
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer.forward_cuda": (
-        "805ab11bf040ed52",
-        "a2619a55994b4ec8",
         # sgl-project/sglang#48414 and #51000 (a merged K / head-gate GEMM that only
         # Kimi-K3 prepares; ROCm and FP4 index-K branches) and #48547 (the query
         # quantization behind _quantize_query, the same act_quant)
-        "c66ceb7c2d877a5f",
         # sgl-project/sglang#46822 (the eager idle skip moved into _skips_eager_idle
         # and extended to ROCm; CUDA unchanged)
-        "fd58b4f42917fff9",
         # sgl-project/sglang#34394 (the indexer fusion and its graph head-gate scale
         # gated on CUDA for ROCm; CUDA unchanged)
-        "4c7b80c1cccbcb50",
         # sgl-project/sglang#49161: K-only short prefill with prefill CP;
         # the served verify and draft steps have prefill CP off
-        "2aca10d9002ec2d2",
         # sgl-project/sglang#52590: x reaches the ragged top-k of an eager prefill
         # only; the served verify and draft steps take the paged top-k.
         # sgl-project/sglang#51672: the fused indexer path also needs 1-D positions
         # (multimodal RoPE); GLM's verify and draft positions are 1-D
-        "fa681438f1745d24",
+        # sgl-project/sglang#57953: mla_rows reaches only the ROCm NoPE prologue,
+        # which only dsa_indexer_hip.py installs
+        "9cd1a23bfc1ece57"
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
     # sgl-project/sglang#58069: wq_b through _project_q, which adds only the indexer
     # query input norm (refused in attention_step_reasons; GLM has none), and SSMax
     # folded into the query kernel only without RoPE (refused: skip_rope).
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "f9ef679b531b3bd1",
+    # sgl-project/sglang#62262 records q on the main stream in a capture, for a later
+    # side-stream fork that does not wait. Every fork after this step's query kernel
+    # waits on the main stream first, so the copy does not need it.
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "217151d92dbce23e",
     # The caller-owned output is used only for prefill; this step serves verify/draft.
     # sgl-project/sglang#58069 (the prebuilt-query branch, which needs no cos_sin_cache,
     # and the prefill-CP store) and #51672 (attention sinks) change branches this
     # step does not take: RoPE fused into the FP8 quantization, no CP, no sinks.
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "6a55471774068d4a",
+    # sgl-project/sglang#59285 shards only a non-speculative extend outside capture.
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "1bace65543e0be86",
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._get_fused_topk_page_table": "b4cc1d5b7eef0b8d",

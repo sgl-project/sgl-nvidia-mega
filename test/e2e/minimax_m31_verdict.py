@@ -33,7 +33,7 @@ its range over its mean, (max - min) / (2 * mean), so +-spread holds every pass.
 
 Engagement (``candidate_reasons``, ``baseline_reasons``): SGLang logs one
 ``NVIDIA megakernel: active (<spec>: ...`` line per rank and spec at startup and one
-``NVIDIA megakernel: <spec> runs the decode graphs of batch sizes [...]`` line after
+``--enable-megakernel: <spec> runs the decode graphs of batch sizes [...]`` line after
 graph capture; a rank's lines start ``[<time> TP<rank> PID<pid>]``. The candidate's log
 must hold both for every spec, the first on every rank; the baseline's no megakernel
 line at all, in a log that does hold every rank's lines."""
@@ -160,7 +160,7 @@ _ACTIVE = re.compile(
     r"^\[[^\]\n]*\bTP(\d+)\b[^\]\n]*\] NVIDIA megakernel: active \(([^:\n]+): ", re.M
 )
 _GRAPHS = re.compile(
-    r"NVIDIA megakernel: ([^\n]+?) runs the decode graphs of batch sizes \[([\d, ]*)\]"
+    r"--enable-megakernel: ([^\n]+?) runs the decode graphs of batch sizes \[([\d, ]*)\]"
 )
 
 

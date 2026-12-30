@@ -80,7 +80,8 @@ SGLANG_MIRRORS = {
     # the boundary operands moe_tail passes (the boundary's own kwargs, built the same way)
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.jit_kernel_kwargs": "f3ddcac4283845af",
     # the all-gather boundary whose arithmetic the second kernel reproduces (its kernel source is listed in NOTICE)
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "c0df708450513d02",
+    # sgl-project/sglang#58261 changes its launch shape on SM103 only
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "9d81966b22bb57b9",
 }
 
 

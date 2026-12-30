@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 
 _BACKEND = "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend.FullCudaGraphBackend"
 _WORKER = "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2"
-_DRAFT_WORKER = "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker"
 _FUTURE_MAP = "sglang.srt.managers.overlap_utils.FutureMap"
 _SPEC_UTILS = "sglang.srt.speculative.spec_utils"
 
@@ -33,35 +32,47 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend/utils.py": ("resolve_decode_backend",),
     "srt/speculative/eagle_worker_v2.py": (
         "EAGLEWorkerV2",
-        "init_cuda_graphs",
-        "forward_batch_generation",
-        "activate_step_by_batch",
-        "_hosts_draft",
-        "server_args",
-        "EagleDraftWorker",
-        "_draft_extend_for_decode",
-        "forward_batch_generation(pp_proxy_tensors)",
-        "target_worker",
+        "init_cuda_graphs(self)",
+        "draft_runner",
+        "activate_step_by_batch(self, batch_size)",
+        "forward_batch_generation(self, batch, on_publish, pp_proxy_tensors)",
+        "_draft_extend_for_decode(self, batch, batch_result, *, iteration_ids)",
     ),
-    "srt/managers/tp_worker.py": ("sampling_barrier",),
+    "srt/speculative/base_spec_worker.py": ("target_worker",),
+    "srt/managers/tp_worker.py": ("server_args", "sampling_barrier"),
+    "srt/managers/scheduler.py": ("spec_worker",),
     "srt/speculative/eagle_utils.py": ("_tree_accept",),
-    "srt/speculative/spec_utils.py": ("generate_simulated_accept_index",),
+    "srt/speculative/spec_utils.py": (
+        "generate_simulated_accept_index(accept_index, predict, num_correct_drafts, candidates, target_predict, bs, spec_steps, simulate_acc_len, simulate_acc_method, simulate_acc_token_mode, generator)",
+    ),
     "srt/sampling/grammar_mask.py": ("build_verify_grammar_mask",),
     "srt/sampling/host_verify_tree.py": (
         "HostVerifyTree",
-        "from_device",
+        "from_device(cls, retrieve_next_token, retrieve_next_sibling, draft_tokens)",
     ),
     "kernels/ops/speculative/sampling.py": ("tree_speculative_sampling_target_only",),
     "srt/managers/overlap_utils.py": (
         "FutureMap",
-        "_resolve_spec_extras",
-        "stash",
+        "_resolve_spec_extras(self, batch)",
+        "stash(self, future_indices, payload)",
+        "_deferred_relay",
+        "_relay",
+        "need_topk",
+        "need_hidden_states",
+        "output_tokens_buf",
+        "topk_p_buf",
+        "topk_index_buf",
+        "hidden_states_buf",
+        "draft_probs_buf",
+        "dsa_topk_indices_buf",
+        "spec_algo",
         "_maybe_init_forward_bufs",
         "_maybe_init_dsa_topk_indices_buf",
         "_DEBUG_ASSERT",
     ),
     "srt/managers/scheduler_components/internal_state.py": (
         "SchedulerInternalStateController",
+        "scheduler",
         "_add_speculative",
     ),
     "srt/plugins/hook_registry.py": (
@@ -143,9 +154,9 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
     )
 
     self.step_cuda_graph_runner = None
-    if not self._hosts_draft:
+    if self.draft_runner is None:
         return
-    reason = step_cuda_graph_unsupported_reason(self.server_args)
+    reason = step_cuda_graph_unsupported_reason(self.target_worker.server_args)
     if reason is not None:
         logger.warning(
             "%s disabled: %s. Falling back to the per-stage CUDA graphs.",
@@ -173,8 +184,7 @@ def around_forward_batch_generation(
 
 
 def after_add_speculative(result, self, state, *args, **kwargs):
-    worker = getattr(self.scheduler, "draft_worker", None)
-    runner = getattr(worker, "step_cuda_graph_runner", None)
+    runner = getattr(self.scheduler.spec_worker, "step_cuda_graph_runner", None)
     if runner is not None:
         state["spec_step_cuda_graph"] = runner.stats()
 
@@ -203,6 +213,7 @@ def _resolve_single_request_views(self, batch, indices) -> bool:
         or indices.shape[0] != 1
         or indices is not batch.req_pool_indices
         or len(batch.reqs) != 1
+        or self._deferred_relay is not None
         or overlap_utils._DEBUG_ASSERT
     ):
         return False
@@ -242,7 +253,13 @@ def around_resolve_spec_extras(original, self, batch, *args, **kwargs):
 
 def around_stash(original, self, future_indices, payload, *args, **kwargs):
     indices = future_indices
-    if indices.shape[0] == 0 or self.spec_algo.is_ngram() or not indices.is_cuda:
+    if (
+        indices.shape[0] == 0
+        or self.spec_algo.is_ngram()
+        or not indices.is_cuda
+        or self._deferred_relay is not None
+        or self._relay is not None
+    ):
         return original(self, future_indices, payload, *args, **kwargs)
     from sgl_nvidia_mega.spec_step.ops import scatter_spec_extras
 
@@ -306,13 +323,13 @@ def _tree_accept():
 
 
 def _draft_extend_for_decode():
-    import sglang.srt.speculative.eagle_worker_v2 as eagle_worker_v2
+    import sglang.srt.speculative.eagle_draft_extend as extend
 
     from sgl_nvidia_mega.spec_step.ops import draft_extend_tail
 
-    vars(eagle_worker_v2).setdefault("draft_extend_tail", draft_extend_tail)
+    vars(extend).setdefault("draft_extend_tail", draft_extend_tail)
     return _rebind(
-        eagle_worker_v2,
+        extend,
         (
             "_draft_tail_logged",
             "_log_draft_tail_once",
@@ -323,7 +340,7 @@ def _draft_extend_for_decode():
 
 
 def _lazy(factory):
-    """A REPLACE hook that builds its function at the first call, so that
+    """A hook that builds its function at the first call, so that
     registering it imports nothing."""
     built = []
 
@@ -420,8 +437,8 @@ def hooks():
     if switches.enabled(switches.FUSED_DRAFT_EXTEND_TAIL):
         out.append(
             (
-                f"{_DRAFT_WORKER}._draft_extend_for_decode",
-                "REPLACE",
+                f"{_WORKER}._draft_extend_for_decode",
+                "AROUND",
                 _lazy(_draft_extend_for_decode),
             )
         )

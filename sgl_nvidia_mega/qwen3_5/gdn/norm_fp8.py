@@ -27,8 +27,10 @@ SGLANG_READS = {
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
     # sgl-project/sglang#47973: int64 row offsets, ported above
-    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd_1pass_kernel": "cf491c30046f2e4b",
-    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd": "01a3c1896f273538",
+    # sgl-project/sglang#60278 makes SGLang's statistics stores optional (on by
+    # default); this kernel's FP8 store and its outputs are unchanged
+    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd_1pass_kernel": "1fa4b0382cfaa6aa",
+    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd": "88f2d9ae15e8c083",
 }
 
 

@@ -115,6 +115,8 @@ class DSparkRuntime:
             if parallel.attn_dp_enabled
             else "pipeline parallelism owns multiple stages"
             if parallel.pp_size != 1
+            else "the LM head is vocab-parallel"
+            if parallel.lm_head_vp_size > 1
             else "CUDA graphs are unavailable"
             if torch.device(self.device).type != "cuda" or not self._capture_bs
             else ""
@@ -712,6 +714,7 @@ class DSparkRuntime:
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "attn_dp_enabled",
+        "lm_head_vp_size",
         "pp_size",
         "speculative_use_block_verification",
     ),

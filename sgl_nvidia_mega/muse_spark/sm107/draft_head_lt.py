@@ -32,9 +32,9 @@ SGLANG_READS = {
 # The dense branch this component replaces, hidden @ w[:num_org].T (SGLang may run it through its bf16 dispatch, which the
 # component's fixed cuBLASLt entries bypass; the split-K head branch before it is gfx1250's)
 SGLANG_MIRRORS = {
-    # sgl-project/sglang#55936 moves it out of models/dflash.py unchanged
+    # sgl-project/sglang#60271 keys the split-K branch on _is_gfx1250 alone
     "srt/speculative/dflash_candidate_topk.py:_project_candidate_logits": (
-        "a3598d0b8280b904"
+        "f9681a8ff890a500"
     ),
 }
 

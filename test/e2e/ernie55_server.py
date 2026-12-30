@@ -83,7 +83,7 @@ _ACTIVE = re.compile(
     r"^\[[^\]\n]*\bTP(\d+)\b[^\]\n]*\] NVIDIA megakernel: active \(([^:\n]+): ", re.M
 )
 _GRAPHS = re.compile(
-    r"NVIDIA megakernel: ([^\n]+?) runs the decode graphs of batch sizes \[([\d, ]*)\]"
+    r"--enable-megakernel: ([^\n]+?) runs the decode graphs of batch sizes \[([\d, ]*)\]"
 )
 
 

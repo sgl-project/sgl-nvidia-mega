@@ -117,7 +117,7 @@ SGLANG_MIRRORS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._try_fused_kv_attention": "9e95a5891eb572d9",
     # sgl-project/sglang#55684's new branches read an FP4 KV pool (kv_scales), which
     # _fused_kv_pool_eligible rejects (decode declines) and config_reasons refuses
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_trtllm_sparse": "f4acc0f1b39dbe88",
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_trtllm_sparse": "2e108774965981d5",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.lookup_mtp_sparse_indices": "e84b903477a95ad8",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": "1fce533c92103213",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._capture_mtp_sparse_indices_from_extend_lens": "e55d974b4a86fbff",

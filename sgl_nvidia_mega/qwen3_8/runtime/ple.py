@@ -24,9 +24,9 @@ take the built ``Options`` as ``options`` (None: main's function). Engagement op
 * ``ple.gate``: ``gate_post`` (``qwen4_gate_post``: the gate after torch's reduction as
   one kernel, outside the decode fast path and the fused verify reduce, once its startup
   self-test passed) or stock (SGLang's chain or its fused verify / decode kernels).
-* ``ple.conv``: on a target verify with SGLang's PLE fusion, ``verify_conv`` (the state
-  window, the depthwise conv and the finish in one launch, below the 32-bit index limit);
-  on EXTEND / MIXED, ahead of SGLang's own varlen kernel, ``extend_conv``
+* ``ple.conv``: on a target verify, ``verify_conv`` (the state window, the depthwise
+  conv and the finish in one launch, below the 32-bit index limit); on EXTEND / MIXED,
+  ahead of SGLang's own varlen kernel, ``extend_conv``
   (``qwen4_ple_fused``: the conv over the token rows, passes stock runs natively, and with
   ``extend_conv_cudnn`` its cuDNN shapes up to 16 sequences of 32,768 tokens) or
   ``chunked`` (``ple_short_conv``: the stock padded conv in chunks of ``conv_chunk_size``
@@ -91,7 +91,6 @@ SGLANG_READS = {
         "ngram_embedding",
         "ngram_heads",
         "gather_dp_tokens",
-        "enable_ple_fusion",
         "compute_ngram_ids",
         "_prepare_embedding_lookup",
         "_finish_embedding_lookup",
@@ -171,10 +170,11 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:_prepare_ple_batch": "3dba351d882d47bc",
+    "srt/models/qwen4_exp.py:_prepare_ple_batch": "e104072933fb9ca4",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._add_ple_embedding": "5e9187867c87d802",
-    # Before and after sglang#43048, whose sequence-parallel branch config_reasons refuses
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "29188f42635321ee",
+    # sglang#43048's sequence-parallel branch, which config_reasons refuses;
+    # sgl-project/sglang#50926 passes runs_sp the token count, unread with SP off
+    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "9b09b3cf7e9f6145",
     # sgl-project/sglang#46421: the padded conv runs in pieces under the int32 element
     # limit (rows and output columns independent, the same values) and frees the padded
     # batch first; this module's chunked conv replaces only that padded path
@@ -634,7 +634,7 @@ def served(options, layer, batch, fb, *, in_break=False) -> str:
         # ``forward`` keeps SGLang's fused verify reduce where that applies
         pieces.append("gate")
     if mode.is_target_verify():
-        if options.verify_conv and ple.ple_embedding.enable_ple_fusion:
+        if options.verify_conv:
             pieces.append("verify_conv")
     elif mode.name in ("EXTEND", "MIXED") and not batch.use_decode_fast_path:
         if options.extend_conv or options.conv_chunk_size > 0:
@@ -689,10 +689,8 @@ def forward(options, ple, hidden_states, fb, batch, st):
     key_normed = ple._apply_ple_norm(ple.norm_key, key)
     query_normed = ple._apply_ple_norm(ple.norm_query, query)
 
-    fused_gate_reduce = (
-        ple.ple_embedding.enable_ple_fusion
-        and batch.mode.is_target_verify()
-        and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+    fused_gate_reduce = batch.mode.is_target_verify() and can_fuse_qwen4_gate_reduce(
+        key_normed, query_normed, value
     )
     fused_gate_post = False
     if fused_gate_reduce:
@@ -738,7 +736,7 @@ def forward(options, ple, hidden_states, fb, batch, st):
     gated_value_normed = ple._apply_ple_norm(ple.norm_conv, gated_value)
     gated_value = gated_value.flatten(-2)
     gated_value_normed = gated_value_normed.flatten(-2)
-    if ple.ple_embedding.enable_ple_fusion and batch.mode.is_target_verify():
+    if batch.mode.is_target_verify():
         from sglang.kernels.ops.mamba.qwen4_short_conv import (
             can_fuse_qwen4_verify_conv,
         )

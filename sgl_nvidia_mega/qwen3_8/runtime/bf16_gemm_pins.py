@@ -140,15 +140,10 @@ SGLANG_MIRRORS = {
     # The split gate/up branch requires ModelSlim mixed precision; the served
     # CUDA models retain the merged gate_up_proj.
     "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "e12cb50e47a673a9",
-    "srt/layers/logits_processor.py:LogitsProcessor._compute_lm_head": (
-        "b4fe8c96270053f7",
-        "d6485ed1c8a88abe",
-        "c29d4961b4727ff4",
-        # sgl-project/sglang#56465: the mm out-dtype test moved to a helper (same test)
-        "4c0f2bea04efcc36",
-    ),
+    # sgl-project/sglang#51706: the packed weight of a tied head, Intel AMX only
+    "srt/layers/logits_processor.py:LogitsProcessor._compute_lm_head": "d0f7f773b3049d06",
     # The fused boundary and mix additions require SM120; this executor serves SM10x.
-    "srt/layers/hyperconnection.py:GatedResidual.mix": "cf32fbe122b96548",
+    "srt/layers/hyperconnection.py:GatedResidual.mix": "45275b45c0b3af12",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "c7b8a9994049394f",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "72f0a0d8ae06d42a",
     "srt/models/qwen4_exp.py:_MixStreams.__call__": "ce8ab88fd77307b5",

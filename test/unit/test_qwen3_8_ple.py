@@ -418,12 +418,12 @@ class TestCommit(unittest.TestCase):
         self.assertEqual(st.ran_ops, [("ple.commit", "stock")])
 
 
-def _ple(fusion=True, offloaded=False, hidden=8, channels=32, k=4, dilation=3):
+def _ple(offloaded=False, hidden=8, channels=32, k=4, dilation=3):
     calls = []
     table = _HostTable() if offloaded else SimpleNamespace()
     table.weight_scale = torch.tensor(2.0)
     table.reduce = lambda x: calls.append("reduce") or x
-    embedding = _Embedding(enable_ple_fusion=fusion, ngram_embedding=table)
+    embedding = _Embedding(ngram_embedding=table)
     ple = SimpleNamespace(
         layer_id=11,
         hidden_size=hidden,
@@ -513,11 +513,7 @@ class TestServedAndAdd(unittest.TestCase):
             self.served(o, _batch(_Mode.TARGET_VERIFY)), "gate+verify_conv"
         )
         self.assertEqual(
-            self.served(
-                P.HIGH_CONCURRENCY_PLAIN_VERIFY,
-                _batch(_Mode.TARGET_VERIFY),
-                _ple(fusion=False),
-            ),
+            self.served(P.HIGH_CONCURRENCY_PLAIN_VERIFY, _batch(_Mode.TARGET_VERIFY)),
             "gate",
         )
         self.assertEqual(self.served(o, _batch(_Mode.DECODE, fast=True)), "")

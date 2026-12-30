@@ -1249,7 +1249,6 @@ def test_the_gdn_step_issues_what_sglang_issues(packed_verify, core_rows):
             patch.object(qwen3_5, "_is_xpu", False),
             patch.object(qwen3_5, "_is_cpu", False),
             patch.object(qwen3_5, "_is_cuda", True),
-            patch.object(qwen3_5, "_gdn_decode_fused_proj_conv", True),
             patch.object(qwen3_5, "fused_qkvzba_split_reshape_cat_contiguous", split),
             patch(
                 "sglang.kernels.ops.attention.triton_gdn_fused_proj."

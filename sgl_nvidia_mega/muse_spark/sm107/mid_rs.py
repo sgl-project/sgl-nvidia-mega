@@ -109,18 +109,17 @@ SGLANG_READS = {
 # recomputes them on the installed SGLang): an engaged layer reproduces the served decoder layer on owned rows.
 SGLANG_MIRRORS = {
     # sgl-project/sglang#52182 adds SM90-only row-subset and staged all-gather paths.
-    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": (
-        "51e40503e316c464",
-        "5988d557633cfd02",
-    ),
+    # sgl-project/sglang#57362: stream_ready; the owned-row boundary calls keep its default (read after the wait)
+    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": "a8d7cd773088ebfe",
     # the attention as served (qkv_proj, gated attention, o_proj), with the output projection's all-reduce skipped
     # sgl-project/sglang#52182 adds SM90-only fused attention (glue returns None elsewhere).
     "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "93decb74e77ceb62",
     # the two boundaries, on the owned rows with the launch configuration SGLang picks for M rows
-    "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
+    "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "309f61b886ce54b3",
     # pooler, router on the side stream, routed top-8 and the expert call with the prepared input
     # sgl-project/sglang#52182 adds SM90-only SP expert paths and projection slicing.
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "a9cc153fab814237",
+    # sgl-project/sglang#60271 drops _fuse_ag_norm_quant's unused argument
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "fc9c3f03d90a243e",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
     # unpooler
     # sgl-project/sglang#52182 adds SM90-only sliced projections (glue returns None elsewhere).

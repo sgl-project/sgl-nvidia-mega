@@ -11,6 +11,8 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -131,6 +133,179 @@ def test_the_runner_binds_before_its_graphs_once(mk, monkeypatch):
     draft_runner.is_draft_worker = True
     draft_runner.init_cuda_graphs()
     assert calls == ["target", "graphs", "draft", "graphs"]
+
+
+@pytest.fixture
+def eagle(monkeypatch):
+    for name in ("sglang", "sglang.srt", "sglang.srt.speculative"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    spec = sys.modules["sglang.srt.speculative"]
+    for name in ("eagle_worker_v2", "eagle_draft_extend", "eagle_worker_common"):
+        module = types.ModuleType(f"{spec.__name__}.{name}")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        setattr(spec, name, module)
+    return spec
+
+
+@pytest.mark.parametrize(
+    "cuda, topk, sharded, rejection, rank, reason",
+    [
+        (False, 1, False, False, 0, "not a CUDA topk-1 draft"),
+        (True, 4, False, False, 0, "not a CUDA topk-1 draft"),
+        (True, 1, True, False, 0, "vocab-sharded draft"),
+        (True, 1, False, True, 0, "rejection sampling"),
+        (True, 1, False, True, 1, None),
+    ],
+)
+def test_step_hooks_run_on_the_eagle_worker(
+    eagle, monkeypatch, cuda, topk, sharded, rejection, rank, reason
+):
+    from sgl_nvidia_mega.spec_step import hooks, switches
+
+    runner = Mock()
+    runner.step_cuda_graph_unsupported_reason.return_value = None
+    for name, stub in (
+        ("runner", runner),
+        ("child_graph_capture", Mock()),
+        ("ops", Mock()),
+    ):
+        monkeypatch.setitem(sys.modules, f"sgl_nvidia_mega.spec_step.{name}", stub)
+    monkeypatch.setenv(switches.STEP_GRAPH, "1")
+    monkeypatch.setenv(switches.FUSED_DRAFT_EXTEND_TAIL, "1")
+    registered = {target: hook for target, _, hook in hooks.hooks()}
+    cls = "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2"
+    init = registered[f"{cls}.init_cuda_graphs"]
+    worker = SimpleNamespace(draft_runner=None)
+    init(None, worker)
+    assert worker.step_cuda_graph_runner is None
+    worker.draft_runner = object()
+    worker.target_worker = SimpleNamespace(server_args=object())
+    init(None, worker)
+    runner.step_cuda_graph_unsupported_reason.assert_called_once_with(
+        worker.target_worker.server_args
+    )
+    runner.EagleStepCudaGraphRunner.assert_called_once_with(worker)
+
+    parallel = SimpleNamespace(tp_rank=rank)
+    context = SimpleNamespace(get_parallel=lambda: parallel)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context)
+    worker.topk = topk
+    worker.vocab_shard_draft = sharded
+    draft = eagle.eagle_draft_extend
+    draft._is_cuda = cuda
+    spec = SimpleNamespace(speculative_use_rejection_sampling=rejection)
+    draft.get_spec = lambda: spec
+    draft.logger = Mock()
+    original = Mock()
+    extend = registered[f"{cls}._draft_extend_for_decode"]
+    for _ in range(2):
+        extend(original, worker, "batch", "result", iteration_ids="plan")
+    expected = call(worker, "batch", "result", iteration_ids="plan")
+    assert original.call_args_list == [expected, expected]
+    if reason is None:
+        draft.logger.info.assert_not_called()
+    else:
+        draft.logger.info.assert_called_once_with(
+            f"SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL declined: {reason}"
+        )
+
+
+def test_step_graph_captures_on_copies_of_the_step_inputs(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+    from sgl_nvidia_mega.spec_step import runner
+
+    monkeypatch.setattr(runner, "_is_device_tensor", torch.is_tensor)
+    info = SamplingBatchInfo.greedy(2, vocab_size=100, device="cpu")
+    draft = SimpleNamespace(bonus_tokens=torch.ones(2), positions=torch.ones(2))
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor([5, 7]), spec_info=draft, sampling_info=info
+    )
+    tensors = runner._step_tensors(batch)
+    assert [(holder, name) for holder, name, _ in tensors] == [
+        ("batch", "seq_lens"),
+        ("spec_info", "bonus_tokens"),
+        *(("sampling_info", n) for n in ("min_ps", "temperatures", "top_ks", "top_ps")),
+    ]
+    capture, names, copies = runner.EagleStepCudaGraphRunner._capture_batch(
+        None, batch, tensors
+    )
+    live, held = runner._holders(batch), runner._holders(capture)
+    for (holder, name), static in zip(names, copies, strict=True):
+        assert getattr(held[holder], name) is static
+        assert getattr(live[holder], name) is not static
+        assert torch.equal(getattr(live[holder], name), static)
+    assert capture.spec_info.positions is None and draft.positions is not None
+    assert capture.sampling_info.facts is info.facts
+
+
+def test_eagle_worker_uses_the_lean_prepare_only_during_extend(eagle, monkeypatch):
+    import torch
+
+    from sgl_nvidia_mega.glm5_3.sm107 import draft
+
+    extend, common = eagle.eagle_draft_extend, eagle.eagle_worker_common
+    extend.prepare_for_draft_extend = prepare = object()
+    common.build_tree_kernel_efficient = tree = object()
+
+    class EAGLEWorkerV2:
+        draft = _draft_extend_for_prefill = None
+        draft_runner = SimpleNamespace(
+            model_config=SimpleNamespace(vocab_size=4),
+            forward=object(),
+            canary_manager=None,
+        )
+        cuda_graph_runner_for_draft_extend = object()
+        seed_dsa_topk_from_draft_extend = True
+
+        def _draft_extend_for_decode(self, batch, batch_result, *, iteration_ids):
+            assert (
+                extend.prepare_for_draft_extend is draft._lean_prepare_for_draft_extend
+            )
+            assert not self.seed_dsa_topk_from_draft_extend
+            return iteration_ids
+
+    eagle.eagle_worker_v2.EAGLEWorkerV2 = EAGLEWorkerV2
+    monkeypatch.setitem(draft._DRAFT, "runner", Mock(bound=True))
+    monkeypatch.setattr(draft, "_eligible_extend", lambda *args: True)
+    draft._wrap_worker(eagle.eagle_worker_v2)
+    assert common.build_tree_kernel_efficient is not tree
+    worker = EAGLEWorkerV2()
+    result = Mock()
+    result.logits_output.hidden_states = torch.zeros(1)
+    ids = object()
+    assert worker._draft_extend_for_decode(None, result, iteration_ids=ids) is ids
+    assert extend.prepare_for_draft_extend is prepare
+    assert worker.seed_dsa_topk_from_draft_extend
+
+
+def test_eagle_verify_uses_the_shard_sampler_in_worker_common(eagle, monkeypatch):
+    import torch
+
+    from sgl_nvidia_mega.glm5_3.sm107 import verify_tail
+
+    common = eagle.eagle_worker_common
+    common.eagle_sample = stock = Mock()
+
+    def verify(batch, *, post_verify_graphs, **kwargs):
+        assert post_verify_graphs is None
+        return common.eagle_sample(None, batch, None, None, None, watermark=False)
+
+    common.run_eagle_verify = verify
+    monkeypatch.setattr(verify_tail, "_STATE", {})
+    monkeypatch.setattr(verify_tail, "VerifyTail", Mock())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    worker = Mock()
+    tail = verify_tail.install(worker.model_runner)
+    batch = object()
+    out = common.run_eagle_verify(
+        batch, target_worker=worker, post_verify_graphs=object()
+    )
+    tail.sample.assert_called_once_with(
+        stock, None, batch, None, None, None, watermark=False
+    )
+    assert out is tail.sample.return_value
 
 
 def test_the_context_must_be_one_request_of_eight_tokens(mk):

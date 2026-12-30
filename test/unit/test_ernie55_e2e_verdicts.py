@@ -47,7 +47,7 @@ def test_log_engagement_checks():
             for _ in range(2)
         ]
         + [
-            f"[2026-12-02 00:00:01 TP0 PID1] NVIDIA megakernel: {srv.SPEC_NAME} runs the decode graphs of batch sizes [1] (1 of 1)"
+            f"[2026-12-02 00:00:01 TP0 PID1] --enable-megakernel: {srv.SPEC_NAME} runs the decode graphs of batch sizes [1] (1 of 1)"
         ]
     )
     assert srv.candidate_reasons(cand) == []

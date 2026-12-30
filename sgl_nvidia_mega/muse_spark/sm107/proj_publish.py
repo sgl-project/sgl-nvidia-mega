@@ -76,7 +76,8 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     "srt/layers/communication/muse_spark_gemm_ag.py:gemm_local": "5ddfc71a56e900f7",
     "srt/layers/quantization/unquant.py:bf16_gemm_dispatch": "a774516d6d09eec9",
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "c0df708450513d02",
+    # sgl-project/sglang#58261 changes its launch shape on SM103 only
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "9d81966b22bb57b9",
     "srt/layers/muse_spark/muse_spark_fp4_moe.py:MuseSpark1xFp4Experts.prepare_input": (
         "2c05166d10dbdde1",
         "18c9c22c720f18e0",

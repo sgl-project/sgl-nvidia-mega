@@ -147,10 +147,12 @@ SGLANG_READS = {
 # of _prepare_qkv_gate. sgl-project/sglang#55684: a Qwen4 checkpoint's K/V round trip
 # through FP4 (kv_fp4_quant; the QSA slots refuse it at build, runtime._kv_fp4_reason) and
 # the output gate in the backend (the same fused_sigmoid_mul the slots apply after it).
+# sgl-project/sglang#60812 adds NPU-only branches (_is_npu is False on CUDA).
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "b4b5c34d8dea4566",
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "de758a07504fd592",
     # The new fused prepare dispatch is AITER-only; the CUDA branch is unchanged.
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "827bf81a1921f3fb",
+    # sgl-project/sglang#55497 reuses QKV prepared by NPU-only MTP prefill.
+    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "97de6dbfb19aa48d",
     # AITER now unwraps fused-AR tuples. CUDA still receives a tensor whose
     # row count equals q_out.shape[0].
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "83a650ab04886f81",

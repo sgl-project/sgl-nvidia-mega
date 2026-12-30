@@ -7,18 +7,65 @@ from . import target as launch
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("get_tp_group",),
     "srt/distributed/communication_op.py": ("tensor_model_parallel_all_gather",),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "ForwardMode",
-        "DRAFT_EXTEND_V2",
+    "srt/model_executor/forward_mode.py": ("ForwardMode", "DRAFT_EXTEND_V2"),
+    "srt/model_executor/model_runner.py": (
+        "model",
+        "model_config",
+        "runner_ids",
+        "canary_manager",
+        "req_to_token_pool",
+        "token_to_kv_pool",
+        "forward(self, forward_batch, skip_attn_backend_init, pp_proxy_tensors)",
     ),
-    "srt/speculative/eagle_utils.py": ("TreeMaskMode",),
-    "srt/speculative/eagle_worker_common.py": ("build_tree_kernel_efficient",),
+    "srt/managers/tp_worker.py": ("model_runner",),
+    "srt/speculative/base_spec_worker.py": ("target_worker",),
+    "srt/speculative/eagle_utils.py": (
+        "TreeMaskMode",
+        "build_tree_kernel_efficient(bonus_tokens, parent_list, top_scores_index, draft_tokens, seq_lens, seq_lens_sum, topk, spec_steps, num_verify_tokens, tree_mask_mode, tree_mask_buf, fill_prefix_mask)",
+    ),
+    "srt/speculative/eagle_worker_common.py": (
+        "build_tree_kernel_efficient",
+        "prepare_for_draft(draft_input, req_to_token_pool, batch, cuda_graph_runner, draft_model_runner, topk, num_steps, *, target_translator, num_draft_tokens)",
+        "prepare_for_draft_extend(draft_extend_input, batch, predict, num_draft_tokens, draft_model_runner, cuda_graph_runner, *, return_hidden_states_before_norm, widened_out_cache_loc, widened_positions, iteration_ids)",
+        "build_eagle_verify_input(batch, draft_input, parent_list, top_scores_index, draft_tokens, draft_probs, *, target_worker, topk, num_steps, num_draft_tokens, tree_mask_mode, device, skip_cache_loc)",
+    ),
+    "srt/speculative/eagle_draft_extend.py": ("prepare_for_draft_extend",),
+    "srt/speculative/eagle_draft_extend_cuda_graph_runner.py": (
+        "can_run_graph(self, forward_batch)",
+        "execute(self, forward_batch, select_index)",
+    ),
+    "srt/speculative/eagle_megakernel.py": (
+        "begin_draft_round(self, *, runner, batch, draft_input, active)",
+    ),
+    "srt/speculative/eagle_info.py": (
+        "num_front_tokens",
+        "iteration_ids",
+        "prepared_out_cache_loc",
+        "hidden_states",
+        "topk_index",
+        "dsa_topk_indices",
+    ),
+    "srt/mem_cache/kv/alloc/iteration_ids.py": ("write_virtual",),
     "srt/speculative/eagle_worker_v2.py": (
-        "EagleDraftWorker",
-        "_draft_extend_for_decode",
-        "_draft_extend_for_prefill",
-        "draft",
-        "prepare_for_draft_extend",
+        "EAGLEWorkerV2",
+        "_draft_extend_for_decode(self, batch, batch_result, *, iteration_ids)",
+        "_draft_extend_for_prefill(self, batch, target_hidden_states, next_token_ids, mm_input_embeds, iteration_ids)",
+        "draft(self, batch, *, with_topology)",
+        "prepare_for_draft",
+        "build_eagle_verify_input",
+        "req_to_token_pool",
+        "draft_runner",
+        "draft_runtime",
+        "cuda_graph_runner",
+        "cuda_graph_runner_for_draft_extend",
+        "seed_dsa_topk_from_draft_extend",
+        "topk",
+        "speculative_num_steps",
+        "speculative_num_draft_tokens",
+        "_topk1_parents_prealloc",
+        "_topk1_score_indices_prealloc",
+        "tree_mask_mode",
+        "device",
     ),
 }
 
@@ -521,14 +568,9 @@ def _lean_prepare_for_draft_extend(
     widened_positions=None,
     iteration_ids=None,
 ):
-    try:
-        from sglang.srt.model_executor.forward_mode import ForwardMode
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#47731
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
-    assert (
-        getattr(draft_extend_input, "num_front_tokens", 0) == 0
-        and widened_out_cache_loc is None
-    )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    assert draft_extend_input.num_front_tokens == 0 and widened_out_cache_loc is None
     bs = len(batch.seq_lens)
     batch.spec_info = draft_extend_input
     batch.input_ids = predict
@@ -661,16 +703,14 @@ def _eligible_extend(worker, batch, batch_result):
     return ok and _host_len(batch) is not None
 
 
-_ORIG_PFDE = {}
-
-
 def _wrap_worker(module):
+    import sglang.srt.speculative.eagle_draft_extend as extend
+
     _install_chain_tree()
-    cls = module.EagleDraftWorker
+    cls = module.EAGLEWorkerV2
     if getattr(cls, "_glm5mk", False):
         return
     orig_extend, orig_draft = cls._draft_extend_for_decode, cls.draft
-    _ORIG_PFDE[id(module)] = module.prepare_for_draft_extend
     orig_prefill = cls._draft_extend_for_prefill
 
     def prefill_w(self, *a, **k):
@@ -681,9 +721,8 @@ def _wrap_worker(module):
         return orig_prefill(self, *a, **k)
 
     def extend_w(self, batch, batch_result, **kw):
-        # kw: iteration_ids (SGLang after a4ff5634b): the plan of this iteration's
-        # write window; the fused draft writes the same slots through req_to_token
-        # (config_reasons refuses a pool whose ids need translating)
+        # The fused draft writes the same iteration window via req_to_token.
+        # config_reasons refuses pools that require ID translation.
         d = _DRAFT.get("runner")
         if d is None or not _eligible_extend(self, batch, batch_result):
             if d is not None:
@@ -719,11 +758,9 @@ def _wrap_worker(module):
             def __init__(s):
                 s.logits_output = _FakeLogits(zl[8], d.p["normalized"])
 
-        lean = (
-            fr is not None
-            and getattr(self.draft_runner, "canary_manager", None) is None
-        )
+        lean = fr is not None and self.draft_runner.canary_manager is None
         if lean:
+            orig_prepare = extend.prepare_for_draft_extend
             if getattr(self, "_glm5mk_lean_logits", None) is None:
                 self._glm5mk_lean_logits = torch.zeros(
                     (1, 1), dtype=torch.float32, device=hidden.device
@@ -737,27 +774,25 @@ def _wrap_worker(module):
                 def execute(s, fb, select_index):
                     return _FakeLogits(ll, sel_hidden)
 
-        seed = getattr(self, "seed_dsa_topk_from_draft_extend", None)
+        seed = self.seed_dsa_topk_from_draft_extend
         try:
             self.cuda_graph_runner_for_draft_extend = (
                 (_LeanRunner() if lean else _Runner()) if fr is not None else None
             )
             self.draft_runner.forward = lambda fb, *a, **k: _Out()
             if lean:
-                module.prepare_for_draft_extend = _lean_prepare_for_draft_extend
-                if seed is not None:
-                    self.seed_dsa_topk_from_draft_extend = False
+                extend.prepare_for_draft_extend = _lean_prepare_for_draft_extend
+                self.seed_dsa_topk_from_draft_extend = False
             out = orig_extend(self, batch, batch_result, **kw)
         finally:
             self.cuda_graph_runner_for_draft_extend = fr
             self.draft_runner.forward = fe
             if lean:
-                module.prepare_for_draft_extend = _ORIG_PFDE[id(module)]
-                if seed is not None:
-                    self.seed_dsa_topk_from_draft_extend = seed
+                extend.prepare_for_draft_extend = orig_prepare
+                self.seed_dsa_topk_from_draft_extend = seed
         nd = batch_result.next_draft_input
         nd._glm5mk_s0 = True
-        if getattr(self, "seed_dsa_topk_from_draft_extend", False):
+        if seed:
             nd.dsa_topk_indices = None
         return out
 
@@ -787,8 +822,7 @@ def _wrap_worker(module):
                 d.dirty = d.dirty or d.pending
                 d.pending = False
             return orig_draft(self, batch, **kw)
-        m = module
-        args = (
+        _, _, iteration_ids = module.prepare_for_draft(
             di,
             self.req_to_token_pool,
             batch,
@@ -796,28 +830,15 @@ def _wrap_worker(module):
             self.draft_runner,
             self.topk,
             self.speculative_num_steps,
+            target_translator=self.target_worker.model_runner.runner_ids,
+            num_draft_tokens=self.speculative_num_draft_tokens,
         )
-        iteration_ids = None
-        if _PREPARE_PLANS_WINDOW.setdefault(id(m), _plans_window(m.prepare_for_draft)):
-            # SGLang after a4ff5634b: plan the iteration's write window as its draft does
-            _, _, iteration_ids = m.prepare_for_draft(
-                *args,
-                target_translator=self.target_worker.model_runner.runner_ids,
-                num_draft_tokens=self.speculative_num_draft_tokens,
-            )
-            runtime = getattr(self, "draft_runtime", None)
-            if runtime is not None:
-                runtime.begin_draft_round(
-                    runner=self.cuda_graph_runner,
-                    batch=batch,
-                    draft_input=di,
-                    active=False,
-                )
-        else:
-            m.prepare_for_draft(*args)
+        self.draft_runtime.begin_draft_round(
+            runner=self.cuda_graph_runner, batch=batch, draft_input=di, active=False
+        )
         draft_tokens = d.run_sk(batch.req_pool_indices, batch.seq_lens)
         di.topk_index = draft_tokens[:, :1]
-        vi = m.build_eagle_verify_input(
+        vi = module.build_eagle_verify_input(
             batch,
             di,
             self._topk1_parents_prealloc[:1],
@@ -846,16 +867,6 @@ def _wrap_worker(module):
     ) = extend_w, draft_w, prefill_w, True
 
 
-_PREPARE_PLANS_WINDOW = {}
-
-
-def _plans_window(prepare_for_draft):
-    """Whether this SGLang's prepare_for_draft plans the write window (IterationIds)."""
-    import inspect
-
-    return "target_translator" in inspect.signature(prepare_for_draft).parameters
-
-
 def _fallback_topk(worker, d, di):
     from sglang.srt.distributed import tensor_model_parallel_all_gather
 
@@ -870,7 +881,7 @@ def _fallback_topk(worker, d, di):
 
 def engage(draft_model, model_path):
     """At the draft's build: pack the NextN weights (the target is engaged already)
-    and wrap SGLang's EAGLE v2 draft worker, which runs the fused draft at one request."""
+    and wrap EAGLEWorkerV2 to run the fused draft for a single request."""
     import sglang.srt.speculative.eagle_worker_v2 as worker
 
     assert type(draft_model).__name__ == "GlmMoeDsaForCausalLMNextN", type(

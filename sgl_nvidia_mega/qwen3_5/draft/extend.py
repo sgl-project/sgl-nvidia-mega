@@ -3,8 +3,8 @@
 # Adapted from SGLang (Apache-2.0, SGLang Team):
 # python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py (the captured
 # draft extend with the row selection before the LM head) and
-# python/sglang/srt/speculative/eagle_worker_v2.py (EagleDraftWorker
-# ._draft_extend_for_decode: the selected rows' top-1).
+# python/sglang/srt/speculative/eagle_draft_extend.py
+# (draft_extend_for_decode: the selected rows' top-1).
 """Entry ``draft_extend``: a served draft-extend graph's model step and top-1 for one
 request.
 
