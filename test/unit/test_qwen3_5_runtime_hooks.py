@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec
+from sglang.kernels.plugin_kernels.megakernel import spec
 
 from sgl_nvidia_mega.qwen3_5.runtime import hooks
 

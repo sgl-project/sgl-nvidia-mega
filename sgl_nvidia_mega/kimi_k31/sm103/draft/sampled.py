@@ -35,7 +35,17 @@ is a Gumbel at the log of that group's mass with its argmax distributed as p_n o
 accepted, the bonus row's Gumbel-max over all v (a sample of p_7). Rank 0's (accept_len, bonus) then
 reaches every rank in one multicast hop, so ranks cannot diverge. The round
 ctr[0] advances once per call, in SampledDecide after the stats grid has completed; the stats grid copies
-the round it used to ctr[2], which SampledDecide's CTAs read (ctr[0] changes under them)."""
+the round it used to ctr[2], which SampledDecide's CTAs read (ctr[0] changes under them).
+
+The DFlash corrector's draft (``PoolStats`` / ``PoolDecide``, hosted by ``PoolAccept``) proposes every row of a
+request from one block-shared pool of K = 2048 distinct ids, with q dense over the vocabulary and 0 outside the pool
+(SGLang scatters it, it does not add). The law is the same with S = the pool, but S is too wide for a record: each
+pool id's owner publishes its z into a [rows, K] z box as soon as a slice CTA meets it, the record carries z only at
+the row's draft token, and the decide reads z only on the row of the first rejection, where the residual's pool part
+takes explicit keys and the out-of-pool part is the out-of-S group as above. One multicast exchange (records and z)
+and the decision hop, as here. The z writer of a pool position changes with the pool, so the boxes form a ring of
+POOL_DEPTH slots chosen by the device round (no host parity: a captured graph replays correctly). Unary rows (a
+point mass on a pick outside the pool) are not served: the build declines them."""
 
 import ctypes
 from functools import cache
@@ -57,6 +67,7 @@ from ..k3.common.primitives import (
     bf16,
     bits_float,
     div_rn,
+    fail_stop,
     float_bits,
     launch,
     load_words,
@@ -127,6 +138,12 @@ def multicast_element(address, datum, epoch):
     """One box element (datum | epoch << 32) on every rank: a single relaxed b64 multimem store."""
     code = "{ .reg .b64 e; mov.b64 e, {$1, $2}; multimem.st.relaxed.sys.global.b64 [$0], e; }"
     return code, "l,r,r,~{memory}", (Int64(address), Uint32(datum), Uint32(epoch))
+
+
+@asm()
+def fence_release_sys():
+    """Orders this thread's earlier stores (the multimem z elements) before its later ones at system scope."""
+    return "fence.release.sys;", "~{memory}", ()
 
 
 @asm()
@@ -1443,3 +1460,1009 @@ class Rank0Bcast:
             stream(accept_len.device),
         )
         self.calls += 1
+
+
+# ---- The corrector's block-shared pool: PoolStats + PoolDecide (PoolAccept hosts them)
+
+POOL_TOPKS = (
+    2048,
+)  # the DFlash corrector's block-shared candidate pool (speculative_domino_candidate_pool_size)
+# m, sum, gumbel key, gumbel id, max, argmax id, round lo16, round hi15, z at the row's draft token (in its owner's
+# record; 0.0 in the others and on the bonus row), pad (an even count: the decide polls two elements per load)
+POOL_REC = 10
+# Boxes per kind, selected inside the kernels by round & (POOL_DEPTH - 1). A z element's writer is the rank that
+# owns pool[req, k], which changes with the pool: a write that lands late meets a box whose next use is
+# POOL_DEPTH - 1 rounds away, and it carries its own round, so it is never taken for a later round's.
+POOL_DEPTH = 4
+POOL_STATS_SIZES = (8,) * 11 + (4,) * 5
+POOL_DECIDE_SIZES = (8,) * 12 + (4,) * 4
+
+
+def check_pool_shape(block, topk):
+    """(block, gamma, topk) of a pool build: block 5 or 8 rows per request, a pool of POOL_TOPKS ids."""
+    if block not in BLOCKS or topk not in POOL_TOPKS:
+        raise ValueError(
+            f"the pool sampled accept serves block {BLOCKS} x pool {POOL_TOPKS}, got block {block} pool {topk}"
+        )
+    return block, block - 1, topk
+
+
+def pool_boxes(tp, rows, block, topk):
+    """The symm-mem box shapes of a pool build, in u64 (datum | epoch << 32) elements: records [POOL_DEPTH, TP,
+    rows, POOL_REC], z [POOL_DEPTH, rows / block, block - 1, K] (request-major inside a slot: the first requests
+    of a slot share its first pages), decisions [POOL_DEPTH, rows / block, 2]."""
+    requests = rows // block
+    return (
+        (POOL_DEPTH, tp, rows, POOL_REC),
+        (POOL_DEPTH, requests, block - 1, topk),
+        (POOL_DEPTH, requests, 2),
+    )
+
+
+def pool_decide_shared(tp, block, topk):
+    """PoolDecide's dynamic shared memory, bounded from above in bytes: the pool as int32 ids, the TP records of
+    every row, and the per-row and per-warp scalars (each allocation 16-byte aligned)."""
+    return 4 * topk + 4 * block * tp * POOL_REC + 1024
+
+
+@asm((Uint32, Uint32))
+def load_element(address):
+    """One box element as (datum, epoch): one volatile b64 load (single-copy atomic, naturally aligned)."""
+    code = "{ .reg .b64 e; ld.volatile.global.b64 e, [$2]; mov.b64 {$0, $1}, e; }"
+    return code, "=r,=r,l,~{memory}", (Int64(address),)
+
+
+class PoolStats:
+    """Grid (R, W / 1024), 128 threads, R = block B rows: SampledStats for the corrector's block-shared pool.
+    Arguments (addresses, then int32 scalars): logits [R, W] FP32 or BF16 (this rank's raw shard), temperatures [B]
+    FP32, pool [B, K] int64 (unit id stride, request stride ``pool_stride`` elements: the corrector's candidate
+    row), candidates [B, block] int64 (the root, then the drafts), ctr [3] int64 (round, seed, the round in flight:
+    set here), scratch [rows, W / 1024, 8] FP32, count [rows] int32 (zero; each row's last CTA re-zeroes it), the
+    record ring [POOL_DEPTH, TP, rows, POOL_REC] and its multicast address, the z ring [POOL_DEPTH, rows / block,
+    block - 1, K] and its multicast address; pool_stride, rank, col_offset (this shard's first vocab id), valid (its
+    real columns), R.
+
+    The round is ctr[0] and the box of every kind is ring slot round & (POOL_DEPTH - 1), both read here on the
+    device, so a captured graph replays with a fresh round and slot. On a draft row each slice CTA scans the whole
+    pool: an id inside its slice leaves the out-of-pool Gumbel-max (the bitmap) and its z = logit * (1/T) is
+    published at once to z[slot, req, pos, k] with the round as epoch. Only the rank that owns pool[req, k] writes
+    that element (an id outside [0, V) has no writer). The row's last slice CTA publishes the record, carrying z at
+    the row's draft token candidates[req, pos + 1] when this rank owns it. The bonus row has no pool and no z. The
+    pool ids must be distinct (a top-K) and equal on every rank."""
+
+    def __init__(
+        self,
+        tp,
+        width,
+        softcap,
+        rows,
+        *,
+        dtype="f32",
+        local=False,
+        block=BLOCK,
+        topk=POOL_TOPKS[0],
+    ):
+        self.block, self.gamma, self.topk = check_pool_shape(block, topk)
+        if (
+            width % SLICE
+            or dtype not in SHARD_DTYPES
+            or rows % block
+            or self.topk % STATS_THREADS
+        ):
+            raise ValueError(
+                f"PoolStats needs a shard width divisible by {SLICE}, FP32 / BF16, whole requests and a pool of "
+                f"whole {STATS_THREADS}-id passes, got {width} {dtype} rows {rows} pool {self.topk}"
+            )
+        self.tp, self.width, self.split, self.local = tp, width, width // SLICE, local
+        self.rows, self.requests, self.bf16_shard = rows, rows // block, dtype == "bf16"
+        self.softcap = None if softcap is None else float(np.float32(softcap))
+        self.inverse_softcap = (
+            None if softcap is None else float(np.float32(1) / np.float32(softcap))
+        )
+
+    @cute.jit
+    def __call__(self, *args):
+        launch(self.kernel, args, (args[15], self.split, 1), STATS_THREADS)
+
+    @cute.jit
+    def logit(self, x):
+        if cutlass.const_expr(self.softcap is not None):
+            x = cute.math.tanh(
+                x * Float32(self.inverse_softcap), fastmath=False
+            ) * Float32(self.softcap)
+        return x
+
+    @cute.jit
+    def publish(self, local_base, mc_base, index, datum, epoch):
+        """Element ``index`` of a ring (an Int64 element offset) on every rank (this rank's only at TP 1)."""
+        if cutlass.const_expr(self.local):
+            store_element(local_base + index * Int64(8), datum, epoch)
+        else:
+            multicast_element(mc_base + index * Int64(8), datum, epoch)
+
+    @cute.kernel
+    def kernel(self, args):
+        (
+            logits_a,
+            temperatures_a,
+            pool_a,
+            candidates_a,
+            ctr_a,
+            scratch_a,
+            count_a,
+            rbox_a,
+            rmc,
+            zbox_a,
+            zmc,
+            pool_stride,
+            rank,
+            col_offset,
+            valid,
+            rows,
+        ) = args
+        block, gamma, topk = self.block, self.gamma, self.topk
+        requests = rows // block
+        element = cutlass.BFloat16 if self.bf16_shard else Float32
+        logits = gtensor(
+            element,
+            logits_a,
+            (rows, self.width),
+            (self.width, 1),
+            8 if self.bf16_shard else 16,
+        )
+        temperatures = gtensor(Float32, temperatures_a, requests, 1, 4)
+        pool = gtensor(Int64, pool_a, requests * pool_stride, 1, 8)
+        candidates = gtensor(Int64, candidates_a, (requests, block), (block, 1), 8)
+        ctr = gtensor(Int64, ctr_a, 3, 1, 8)
+        scratch = gtensor(
+            Float32, scratch_a, (self.rows, self.split, 8), (self.split * 8, 8, 1), 16
+        )
+        count = gtensor(Int32, count_a, self.rows, 1, 4)
+        row, piece, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        lane, warp = tid % 32, tid // 32
+        req, pos = row // block, row % block
+        smem = cutlass.utils.SmemAllocator()
+        bitmap = alloc(smem, Uint32, SLICE // 32)
+        part_v = alloc(smem, Float32, (STATS_WARPS, 4))
+        part_i = alloc(smem, Int32, (STATS_WARPS, 2))
+        rec = alloc(smem, Uint32, POOL_REC)
+        last = alloc(smem, Int32, 1)
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        base = piece * SLICE
+        if tid < SLICE // 32:
+            bitmap[tid] = Uint32(0)
+        cute.arch.sync_threads()
+        rd, seed = ctr[0], ctr[1]
+        round_word = Uint32(rd & Int64(ROUND_MASK))
+        slot = rd & Int64(POOL_DEPTH - 1)
+        if (row == 0) & (piece == 0) & (tid == 0):
+            ctr[2] = rd  # for PoolDecide, which reads it after this grid completes
+        k0, k1 = (
+            Uint32(seed & Int64(0xFFFFFFFF)),
+            Uint32((seed >> Int64(32)) & Int64(0xFFFFFFFF)),
+        )
+        inv_t = div_rn(Float32(1.0), Float32(temperatures[req]))
+        if pos < gamma:  # the pool ids in this slice: marked, and their z published
+            z_row = (
+                (slot * Int64(self.requests) + Int64(req)) * Int64(gamma) + Int64(pos)
+            ) * Int64(topk)
+            for i in cutlass.range_constexpr(topk // STATS_THREADS):
+                position = tid + STATS_THREADS * i
+                local_id = pool[req * pool_stride + position] - Int64(col_offset + base)
+                if (
+                    (local_id >= Int64(0))
+                    & (local_id < Int64(SLICE))
+                    & (local_id + Int64(base) < Int64(valid))
+                ):
+                    lid = Int32(local_id)
+                    shared_or(
+                        bitmap.iterator + (lid >> 5),
+                        Uint32(1) << Uint32(lid & 31),
+                    )
+                    z_owned = self.logit(Float32(logits[row, base + lid])) * inv_t
+                    self.publish(
+                        zbox_a,
+                        zmc,
+                        z_row + Int64(position),
+                        Uint32(float_bits(z_owned)),
+                        round_word,
+                    )
+        # A pool position's owner can change from round to round (another rank's shard holds the id), and
+        # relaxed multimem stores from different ranks carry no order of their own: release this CTA's z
+        # elements at system scope before anything later it stores (its record, which the decide polls), so a
+        # z element of this round cannot land after the decide of a later round that reuses the ring slot
+        # has read the slot's new writer (the ring's 4 slots are the second line of defense).
+        fence_release_sys()
+        cute.arch.sync_threads()
+        m, total = Float32(NEG_INF), Float32(0.0)
+        best_l, best_li = Float32(NEG_INF), Int32(NO_ID)
+        best_g, best_gi = Float32(NEG_INF), Int32(NO_ID)
+        for i in cutlass.range_constexpr(SLICE // (4 * STATS_THREADS)):
+            j = base + 4 * (tid + STATS_THREADS * i)
+            xs = load_four(logits, row, j, self.bf16_shard)
+            noise = philox(
+                Uint32((col_offset + j) >> 2),
+                Uint32(row),
+                round_word,
+                Uint32(GUMBEL_STREAM),
+                k0,
+                k1,
+            )
+            bits = bitmap[(j - base) >> 5] >> Uint32((j - base) & 31)
+            for k in cutlass.range_constexpr(4):
+                if j + k < valid:
+                    l = self.logit(xs[k])
+                    z = l * inv_t
+                    m_new = cute.arch.fmax(m, z)
+                    total = total * cute.math.exp(
+                        m - m_new, fastmath=True
+                    ) + cute.math.exp(z - m_new, fastmath=True)
+                    m = m_new
+                    if l > best_l:
+                        best_l = l
+                        best_li = col_offset + j + k
+                    key = z + gumbel(noise[k])
+                    if ((bits >> Uint32(k)) & Uint32(1)) == Uint32(0):
+                        if key > best_g:
+                            best_g = key
+                            best_gi = col_offset + j + k
+        for d in cutlass.range_constexpr(5):
+            om = cute.arch.shuffle_sync_bfly(m, 1 << d)
+            ot = cute.arch.shuffle_sync_bfly(total, 1 << d)
+            m, total = lse_merge(m, total, om, ot)
+            ol = cute.arch.shuffle_sync_bfly(best_l, 1 << d)
+            oli = cute.arch.shuffle_sync_bfly(best_li, 1 << d)
+            if takes(ol, oli, best_l, best_li):
+                best_l = ol
+                best_li = oli
+            og = cute.arch.shuffle_sync_bfly(best_g, 1 << d)
+            ogi = cute.arch.shuffle_sync_bfly(best_gi, 1 << d)
+            if takes(og, ogi, best_g, best_gi):
+                best_g = og
+                best_gi = ogi
+        if lane == 0:
+            part_v[warp, 0] = m
+            part_v[warp, 1] = total
+            part_v[warp, 2] = best_l
+            part_v[warp, 3] = best_g
+            part_i[warp, 0] = best_li
+            part_i[warp, 1] = best_gi
+        cute.arch.sync_threads()
+        if tid == 0:  # this slice's partial; the row's last slice CTA merges them all
+            for w in cutlass.range_constexpr(1, STATS_WARPS):
+                merged = lse_merge(m, total, part_v[w, 0], part_v[w, 1])
+                m = merged[0]
+                total = merged[1]
+                if takes(part_v[w, 2], part_i[w, 0], best_l, best_li):
+                    best_l = part_v[w, 2]
+                    best_li = part_i[w, 0]
+                if takes(part_v[w, 3], part_i[w, 1], best_g, best_gi):
+                    best_g = part_v[w, 3]
+                    best_gi = part_i[w, 1]
+            store_words(
+                at(scratch, row, piece, 0),
+                tuple(Uint32(float_bits(x)) for x in (m, total, best_l, best_g)),
+            )
+            store_words(at(scratch, row, piece, 4), (Uint32(best_li), Uint32(best_gi)))
+            cute.arch.fence_acq_rel_gpu()
+            is_last = Int32(0)
+            if atomic_add(count.iterator + row, 1) == Uint32(self.split - 1):
+                is_last = Int32(1)
+            last[0] = is_last
+        cute.arch.sync_threads()
+        if last[0] != 0:
+            if tid == 0:
+                cute.arch.fence_acq_rel_gpu()
+                m = Float32(NEG_INF)
+                total = Float32(0.0)
+                best_l = Float32(NEG_INF)
+                best_li = Int32(NO_ID)
+                best_g = Float32(NEG_INF)
+                best_gi = Int32(NO_ID)
+                for p in cutlass.range_constexpr(self.split):
+                    v = load_words(at(scratch, row, p, 0), count=4, mutable=True)
+                    ids = load_words(at(scratch, row, p, 4), count=2, mutable=True)
+                    merged = lse_merge(m, total, bits_float(v[0]), bits_float(v[1]))
+                    m = merged[0]
+                    total = merged[1]
+                    if takes(bits_float(v[2]), Int32(ids[0]), best_l, best_li):
+                        best_l = bits_float(v[2])
+                        best_li = Int32(ids[0])
+                    if takes(bits_float(v[3]), Int32(ids[1]), best_g, best_gi):
+                        best_g = bits_float(v[3])
+                        best_gi = Int32(ids[1])
+                count[row] = Int32(0)
+                rec[0] = _canon(m)
+                rec[1] = _canon(total)
+                rec[2] = _canon(best_g)
+                rec[3] = _canon(Float32(best_gi))
+                rec[4] = _canon(best_l)
+                rec[5] = _canon(Float32(best_li))
+                rec[6] = _canon(Float32(Int32(round_word & Uint32(0xFFFF))))
+                rec[7] = _canon(Float32(Int32(round_word >> Uint32(16))))
+                value = Float32(0.0)  # z at the draft token where this shard owns it
+                if pos < gamma:
+                    owned = candidates[req, pos + 1] - Int64(col_offset)
+                    if (owned >= Int64(0)) & (owned < Int64(valid)):
+                        value = self.logit(Float32(logits[row, Int32(owned)])) * inv_t
+                rec[8] = Uint32(float_bits(value))
+                rec[9] = Uint32(0)
+            cute.arch.sync_threads()
+            if tid < POOL_REC:  # one (datum, epoch) element per thread
+                index = (
+                    (slot * Int64(self.tp) + Int64(rank)) * Int64(self.rows)
+                    + Int64(row)
+                ) * Int64(POOL_REC) + Int64(tid)
+                self.publish(rbox_a, rmc, index, rec[tid], round_word)
+
+
+class PoolDecide:
+    """Grid (B,), 32 x block threads (warp w: row w of request b). Arguments (addresses, then int32 scalars): the
+    record ring [POOL_DEPTH, TP, rows, POOL_REC], the z ring [POOL_DEPTH, rows / block, block - 1, K], the decision
+    ring [POOL_DEPTH, rows / block, 2] and its multicast address (u64 elements, this GPU's views), ctr [3] int64,
+    candidates [B, block] int64, pool [B, K] int64 (request stride ``pool_stride``), q_rows [B, block - 1, K] FP32
+    (q of row i at pool[b, k]), then outputs accept_len [B] int32, bonus [B] int64, target [B, block] int64 (each
+    row's first argmax), err [1] int32 (set when a record's round words differ from the round's); pool_stride,
+    rank, vocab (V), B; with ``debug`` also dbg [B, block, 8] FP32 (per row: lse, p and q at the draft, coin,
+    accepted, the draft's pool position or NO_ID, round, slot).
+
+    The round is ctr[2] (PoolStats wrote it) and the slot round & (POOL_DEPTH - 1). After the TP records of the
+    request's rows: LSE, target and the out-of-pool group's key per row (as SampledDecide); p(x_i) = exp(z - LSE)
+    with z from the record of x_i's owner, q(x_i) = q_rows at the first pool position holding x_i (0 when none);
+    x_i is accepted iff q in (0, 1] and u_i q < p. At the first rejection n < block - 1 each thread takes
+    K / (32 block) positions of row n (rounded up): it waits for z[slot, b, n, k] of this round (never for an id outside [0, V), which no
+    rank writes), and keys r = exp(z - LSE_n) - q_n[k] > 0 as log r + G, G from the Philox word PoolStats used for
+    that id (the pool ids are exactly the ids it left out of its group). The block's arg-max (larger key, then
+    smaller id), merged with the out-of-pool key max(z + G) - LSE_n, samples max(p_n - q_n, 0) over the whole
+    vocabulary; q outside [0, 1] counts as 0 there, and an all-zero residual takes V - 1, as SGLang's chain
+    kernel. With every draft accepted the token is the bonus row's Gumbel-max over every v. Rank 0's
+    (accept_len, token) then reaches every rank in one multicast hop."""
+
+    def __init__(
+        self,
+        tp,
+        width,
+        rows,
+        *,
+        local=False,
+        deadline_ns=0,
+        debug=False,
+        block=BLOCK,
+        topk=POOL_TOPKS[0],
+    ):
+        self.block, self.gamma, self.topk = check_pool_shape(block, topk)
+        self.threads = 32 * block
+        self.per = -(
+            -self.topk // self.threads
+        )  # pool positions per thread on the residual row
+        if tp > 32 - 1:
+            raise ValueError(
+                f"PoolDecide merges at most 31 ranks in a warp, got tp={tp}"
+            )
+        if self.per > 32 or self.topk % 32 or rows % block:
+            raise ValueError(
+                f"PoolDecide takes at most 32 pool positions a thread over a whole-warp pool and whole "
+                f"requests, got pool {self.topk} at {self.threads} threads, rows {rows}"
+            )
+        self.tp, self.width, self.local, self.deadline_ns = (
+            tp,
+            width,
+            local,
+            deadline_ns,
+        )
+        self.debug, self.rows, self.requests = debug, rows, rows // block
+
+    @cute.jit
+    def __call__(self, *args):
+        launch(self.kernel, args, (args[15], 1, 1), self.threads)
+
+    @cute.kernel
+    def kernel(self, args):
+        rbox_a, zbox_a, bbox_a, bmc, ctr_a, candidates_a, pool_a, q_a = args[0:8]
+        accept_a, bonus_a, target_a, err_a = args[8:12]
+        pool_stride, rank, vocab, requests = args[12:16]
+        block, gamma, topk, threads = self.block, self.gamma, self.topk, self.threads
+        ctr = gtensor(Int64, ctr_a, 3, 1, 8)
+        candidates = gtensor(Int64, candidates_a, (requests, block), (block, 1), 8)
+        pool = gtensor(Int64, pool_a, requests * pool_stride, 1, 8)
+        q_rows = gtensor(
+            Float32, q_a, (requests, gamma, topk), (gamma * topk, topk, 1), 4
+        )
+        accept_len = gtensor(Int32, accept_a, requests, 1, 4)
+        bonus = gtensor(Int64, bonus_a, requests, 1, 8)
+        target = gtensor(Int64, target_a, (requests, block), (block, 1), 8)
+        err = gtensor(Int32, err_a, 1, 1, 4)
+        dbg = (
+            gtensor(Float32, args[16], (requests, block, 8), (block * 8, 8, 1), 4)
+            if self.debug
+            else None
+        )
+        req, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        lane, w = tid % 32, tid // 32
+        smem = cutlass.utils.SmemAllocator()
+        pool_s = alloc(smem, Int32, topk)
+        recs = alloc(smem, Float32, (block, self.tp, POOL_REC))
+        accepted = alloc(smem, Int32, block)
+        row_lse = alloc(smem, Float32, block)
+        row_g = alloc(smem, Float32, block)
+        row_gi = alloc(smem, Int32, block)
+        part_k = alloc(smem, Float32, block)
+        part_c = alloc(smem, Int32, block)
+        decision = alloc(smem, Int32, 2)
+        cute.arch.griddepcontrol_wait()  # the stats grid has completed: every read of the round is done
+        cute.arch.griddepcontrol_launch_dependents()
+        rd = ctr[2]
+        round_word = Uint32(
+            rd & Int64(ROUND_MASK)
+        )  # the epoch every element must carry
+        slot = rd & Int64(POOL_DEPTH - 1)
+        if (req == 0) & (tid == 0):
+            ctr[0] = ctr[0] + Int64(1)
+        rbox = gtensor(
+            Int64,
+            rbox_a + slot * Int64(self.tp * self.rows * POOL_REC * 8),
+            (self.tp, self.rows, POOL_REC),
+            (self.rows * POOL_REC, POOL_REC, 1),
+            16,
+        )
+        bbox = gtensor(
+            Int64,
+            bbox_a + slot * Int64(self.requests * 16),
+            (self.requests, 2),
+            (2, 1),
+            16,
+        )
+        for i in cutlass.range_constexpr(
+            self.per
+        ):  # the pool as ids, -1 outside [0, V)
+            position = tid + threads * i
+            if position < topk:
+                raw_id = pool[req * pool_stride + position]
+                value = Int32(-1)
+                if (raw_id >= Int64(0)) & (raw_id < Int64(vocab)):
+                    value = Int32(raw_id)
+                pool_s[position] = value
+        if tid < block * self.tp:  # rank s's record of row r for this round
+            r, s = tid // self.tp, tid % self.tp
+            record = poll_round(
+                at(rbox, s, req * block + r, 0),
+                POOL_REC // 2,
+                round_word,
+                self.deadline_ns,
+            )
+            for i in cutlass.range_constexpr(POOL_REC // 2):
+                for h in cutlass.range_constexpr(2):
+                    recs[r, s, 2 * i + h] = bits_float(record[i, h])
+        cute.arch.sync_threads()
+        seed = ctr[1]
+        k0, k1 = (
+            Uint32(seed & Int64(0xFFFFFFFF)),
+            Uint32((seed >> Int64(32)) & Int64(0xFFFFFFFF)),
+        )
+        m, total = Float32(NEG_INF), Float32(0.0)
+        best_l, best_li = Float32(NEG_INF), Int32(NO_ID)
+        best_g, best_gi = Float32(NEG_INF), Int32(NO_ID)
+        if lane < self.tp:
+            m = recs[w, lane, 0]
+            total = recs[w, lane, 1]
+            best_g = recs[w, lane, 2]
+            best_gi = Int32(recs[w, lane, 3])
+            best_l = recs[w, lane, 4]
+            best_li = Int32(recs[w, lane, 5])
+            lo = Float32(Int32(round_word & Uint32(0xFFFF)))
+            hi = Float32(Int32(round_word >> Uint32(16)))
+            if (
+                (recs[w, lane, 6] != lo) | (recs[w, lane, 7] != hi)
+            ):  # a cross-check: the epochs already matched, so a mismatch is a corrupted record
+                err[0] = Int32(1)
+                fail_stop()  # in serving too: never decide from a corrupted record
+        for d in cutlass.range_constexpr(5):
+            om = cute.arch.shuffle_sync_bfly(m, 1 << d)
+            ot = cute.arch.shuffle_sync_bfly(total, 1 << d)
+            m, total = lse_merge(m, total, om, ot)
+            ol = cute.arch.shuffle_sync_bfly(best_l, 1 << d)
+            oli = cute.arch.shuffle_sync_bfly(best_li, 1 << d)
+            if takes(ol, oli, best_l, best_li):
+                best_l = ol
+                best_li = oli
+            og = cute.arch.shuffle_sync_bfly(best_g, 1 << d)
+            ogi = cute.arch.shuffle_sync_bfly(best_gi, 1 << d)
+            if takes(og, ogi, best_g, best_gi):
+                best_g = og
+                best_gi = ogi
+        lse = m + cute.math.log(total, fastmath=False)
+        if lane == 0:
+            target[req, w] = Int64(best_li)
+            row_lse[w] = lse
+            row_g[w] = best_g
+            row_gi[w] = best_gi
+        accept = Int32(0)
+        if w < gamma:
+            x = candidates[req, w + 1]
+            x_id = Int32(-2)  # matches no pool entry (an id outside [0, V) is -1 there)
+            p_draft = Float32(0.0)
+            if (x >= Int64(0)) & (x < Int64(vocab)):
+                x_id = Int32(x)
+                p_draft = cute.math.exp(
+                    recs[w, x_id // self.width, 8] - lse, fastmath=False
+                )
+            hit = Int32(NO_ID)  # the first pool position holding the draft
+            for i in cutlass.range_constexpr(topk // 32):
+                position = lane + 32 * i
+                if (hit == Int32(NO_ID)) & (pool_s[position] == x_id):
+                    hit = position
+            for d in cutlass.range_constexpr(5):
+                other = cute.arch.shuffle_sync_bfly(hit, 1 << d)
+                if other < hit:
+                    hit = other
+            q_draft = Float32(0.0)
+            if hit != Int32(NO_ID):
+                q_draft = Float32(q_rows[req, w, hit])
+            coin = uniform(
+                philox(Uint32(w), Uint32(req), round_word, Uint32(COIN_STREAM), k0, k1)[
+                    0
+                ]
+            )
+            if (
+                (q_draft > Float32(0.0))
+                & (q_draft <= Float32(1.0))
+                & (coin * q_draft < p_draft)
+            ):
+                accept = Int32(1)
+            if cutlass.const_expr(self.debug):
+                if lane == 0:
+                    dbg[req, w, 1] = p_draft
+                    dbg[req, w, 2] = q_draft
+                    dbg[req, w, 3] = coin
+                    dbg[req, w, 5] = Float32(hit)
+        if lane == 0:
+            accepted[w] = accept
+            if cutlass.const_expr(self.debug):
+                dbg[req, w, 0] = lse
+                dbg[req, w, 4] = Float32(accept)
+                dbg[req, w, 6] = Float32(Int32(round_word))
+                dbg[req, w, 7] = Float32(Int32(slot))
+        cute.arch.sync_threads()
+        if tid == 0:
+            run = Int32(0)  # accepted drafts before the first rejection
+            live = Int32(1)
+            for i in cutlass.range_constexpr(gamma):
+                live = live & accepted[i]
+                run = run + live
+            decision[0] = run
+            decision[1] = row_gi[
+                gamma
+            ]  # every draft accepted: the bonus row's Gumbel-max over every v
+        cute.arch.sync_threads()
+        n = decision[0]
+        if n < Int32(
+            gamma
+        ):  # block-uniform: the residual max(p_n - q_n, 0) over the whole vocabulary
+            lse_n = row_lse[n]
+            z_base = (
+                (slot * Int64(self.requests) + Int64(req)) * Int64(gamma) + Int64(n)
+            ) * Int64(topk)
+            zs = cute.make_rmem_tensor((self.per,), Uint32)
+            pending = Uint32(0)
+            for i in cutlass.range_constexpr(
+                self.per
+            ):  # every load issues before any wait
+                zs[i] = Uint32(0)
+                position = tid + threads * i
+                if position < topk:
+                    if pool_s[position] >= Int32(0):
+                        element = load_element(
+                            zbox_a + (z_base + Int64(position)) * Int64(8)
+                        )
+                        zs[i] = element[0]
+                        if element[1] != round_word:
+                            pending = pending | Uint32(1 << i)
+            started, polls = Int64(0), Int32(0)
+            if pending != 0:
+                started = wait_deadline_start(self.deadline_ns)
+            while (
+                pending != 0
+            ):  # only stale elements re-poll; a missed deadline fail-stops
+                polls = wait_deadline_check(started, polls, self.deadline_ns)
+                again = Uint32(0)
+                for i in cutlass.range_constexpr(self.per):
+                    if (pending >> i) & 1:
+                        element = load_element(
+                            zbox_a + (z_base + Int64(tid + threads * i)) * Int64(8)
+                        )
+                        zs[i] = element[0]
+                        if element[1] != round_word:
+                            again = again | Uint32(1 << i)
+                pending = again
+            key = Float32(NEG_INF)
+            choice = Int32(NO_ID)
+            for i in cutlass.range_constexpr(self.per):
+                position = tid + threads * i
+                if position < topk:
+                    gid = pool_s[position]
+                    if gid >= Int32(0):
+                        q = Float32(q_rows[req, n, position])
+                        if (q < Float32(0.0)) | (q > Float32(1.0)) | (q != q):
+                            q = Float32(0.0)
+                        residual = (
+                            cute.math.exp(bits_float(zs[i]) - lse_n, fastmath=False) - q
+                        )
+                        if residual > Float32(0.0):
+                            noise = philox(
+                                Uint32(gid >> 2),
+                                Uint32(req * block + n),
+                                round_word,
+                                Uint32(GUMBEL_STREAM),
+                                k0,
+                                k1,
+                            )
+                            candidate = cute.math.log(
+                                residual, fastmath=False
+                            ) + gumbel(pick(noise, gid))
+                            if takes(candidate, gid, key, choice):
+                                key = candidate
+                                choice = gid
+            for d in cutlass.range_constexpr(5):
+                ok = cute.arch.shuffle_sync_bfly(key, 1 << d)
+                oc = cute.arch.shuffle_sync_bfly(choice, 1 << d)
+                if takes(ok, oc, key, choice):
+                    key = ok
+                    choice = oc
+            if lane == 0:
+                part_k[w] = key
+                part_c[w] = choice
+            cute.arch.sync_threads()
+            if tid == 0:
+                for v in cutlass.range_constexpr(1, block):
+                    if takes(part_k[v], part_c[v], key, choice):
+                        key = part_k[v]
+                        choice = part_c[v]
+                # The out-of-pool group: max over v outside the pool of z_v + G_v, less LSE_n, is a Gumbel at the
+                # log of its mass (q = 0 there), with its argmax distributed as p_n on it.
+                if takes(row_g[n] - lse_n, row_gi[n], key, choice):
+                    key = row_g[n] - lse_n
+                    choice = row_gi[n]
+                if choice == Int32(NO_ID):
+                    choice = vocab - 1
+                decision[1] = choice
+        if tid == 0:
+            chosen = decision[1]  # thread 0 wrote it last
+            if cutlass.const_expr(self.local):
+                accept_len[req] = n
+                bonus[req] = Int64(chosen)
+            else:
+                # rank 0's decision on every rank: (n, e), (token, e)
+                if rank == Int32(0):
+                    address = bmc + (slot * Int64(self.requests) + Int64(req)) * Int64(
+                        16
+                    )
+                    multicast_element(address, Uint32(n), round_word)
+                    multicast_element(address + Int64(8), Uint32(chosen), round_word)
+                decided = poll_round(at(bbox, req, 0), 1, round_word, self.deadline_ns)
+                accept_len[req] = Int32(decided[0, 0])
+                bonus[req] = Int64(decided[0, 1])  # a token id: below 2^31
+
+
+@cache
+def compile_pool_stats(
+    tp, width, softcap, rows, local, dtype="f32", block=BLOCK, topk=POOL_TOPKS[0]
+):
+    address, value = cutlass.Int64(0), cutlass.Int32(0)
+    args = (address,) * 11 + (value,) * 5
+    return cute.compile(
+        PoolStats(
+            tp, width, softcap, rows, dtype=dtype, local=local, block=block, topk=topk
+        ),
+        *args,
+        make_fake_stream(),
+    )
+
+
+@cache
+def compile_pool_decide(
+    tp, width, rows, local, deadline_ns, debug=False, block=BLOCK, topk=POOL_TOPKS[0]
+):
+    address, value = cutlass.Int64(0), cutlass.Int32(0)
+    args = (address,) * 12 + (value,) * 4 + ((address,) if debug else ())
+    return cute.compile(
+        PoolDecide(
+            tp,
+            width,
+            rows,
+            local=local,
+            deadline_ns=deadline_ns,
+            debug=debug,
+            block=block,
+            topk=topk,
+        ),
+        *args,
+        make_fake_stream(),
+    )
+
+
+class PoolAccept(SampledAccept):
+    """Host of PoolStats + PoolDecide with its own symm-mem rings on ``group`` (``pool_boxes``: records, z and
+    decisions, POOL_DEPTH slots each, u64 (datum | epoch) elements); construction and calls are collective (every
+    rank, same order). The kernels pick the slot from the device round, so ``run`` holds no per-call state but the
+    output ring (``ring_outputs``) and stays valid under CUDA graph capture and replay. ``seed`` must be the same on
+    every rank. ``local``: one GPU, TP 1, no multicast. ``debug`` (tests only): ``run`` also returns PoolDecide's
+    dbg tensor. ``fits``, ``ring_outputs`` and ``driver_stream`` are SampledAccept's."""
+
+    def __init__(
+        self,
+        group,
+        device,
+        rank,
+        tp,
+        *,
+        width,
+        vocab,
+        softcap,
+        seed,
+        rows=None,
+        deadline_ns=0,
+        local=False,
+        debug=False,
+        block=BLOCK,
+        topk=POOL_TOPKS[0],
+    ):
+        self.block, self.gamma, self.topk = check_pool_shape(block, topk)
+        self.rec = POOL_REC
+        if rows is None:  # 64 requests of the block, as SampledAccept
+            rows = 64 * block
+        if (
+            width % SLICE
+            or tp * width >= 2**24
+            or not 0 < vocab <= tp * width
+            or rows % block
+        ):
+            raise ValueError(
+                f"pool sampled accept of vocab {vocab} over {tp} x {width} (rows {rows}, block {block})"
+            )
+        if local != (tp == 1):
+            raise ValueError("the pool sampled accept runs locally exactly at TP 1")
+        self.tp, self.rank, self.rows, self.width, self.device = (
+            tp,
+            rank,
+            rows,
+            width,
+            device,
+        )
+        self.vocab, self.requests = vocab, rows // block
+        self.col_offset = rank * width
+        self.valid = max(0, min(width, vocab - self.col_offset))
+        shapes = pool_boxes(tp, rows, block, self.topk)
+        if local:
+            boxes = [torch.empty(s, dtype=torch.int64, device=device) for s in shapes]
+            mcs = [0, 0, 0]
+        else:
+            import torch.distributed as dist
+            import torch.distributed._symmetric_memory as symm_mem
+
+            boxes, mcs = [], []
+            for shape in shapes:
+                box = symm_mem.empty(shape, dtype=torch.int64, device=device)
+                mcs.append(int(symm_mem.rendezvous(box, group).multicast_ptr or 0))
+                boxes.append(box)
+            if not all(mcs):
+                raise RuntimeError("the pool sampled accept needs multicast memory")
+        self.rbox, self.zbox, self.bbox = boxes
+        self.rmc, self.zmc, self.bmc = mcs
+        for box in boxes:
+            box.fill_(-1)  # every epoch all-ones: never a (31-bit) round
+        self.scratch = torch.empty(
+            (rows, width // SLICE, 8), dtype=torch.float32, device=device
+        )
+        self.count = torch.zeros(rows, dtype=torch.int32, device=device)
+        self.ctr = torch.tensor(
+            [0, seed & (2**63 - 1), 0], dtype=torch.int64, device=device
+        )
+        self.err = torch.zeros(1, dtype=torch.int32, device=device)
+        torch.cuda.synchronize(device)
+        if not local:
+            dist.barrier(
+                group=group
+            )  # every box initialized before any rank's first publish
+        self.stats = {
+            SHARD_DTYPES[d]: compile_pool_stats(
+                tp, width, softcap, rows, local, d, block, self.topk
+            )
+            for d in SHARD_DTYPES
+        }
+        self.decide = compile_pool_decide(
+            tp, width, rows, local, deadline_ns, debug, block, self.topk
+        )
+        self.debug = debug
+        self.calls = 0
+        # ctr, scratch, count, err, record ring + multicast, z ring + multicast, decision ring + multicast
+        self.raw = (
+            int(self.ctr.data_ptr()),
+            int(self.scratch.data_ptr()),
+            int(self.count.data_ptr()),
+            int(self.err.data_ptr()),
+            int(self.rbox.data_ptr()),
+            self.rmc,
+            int(self.zbox.data_ptr()),
+            self.zmc,
+            int(self.bbox.data_ptr()),
+            self.bmc,
+        )
+        self.driver, self.launch_mode, self.rings = None, "cute", {}
+        if not debug:
+            try:
+                stats = {
+                    dt: _DriverLaunch(
+                        code, device, POOL_STATS_SIZES, STATS_THREADS, 1024
+                    )
+                    for dt, code in self.stats.items()
+                }
+                decide = _DriverLaunch(
+                    self.decide,
+                    device,
+                    POOL_DECIDE_SIZES,
+                    32 * block,
+                    pool_decide_shared(tp, block, self.topk),
+                )
+                self.driver = (stats, decide)
+                self.launch_mode = "driver/" + "/".join(
+                    sorted({k.mode for k in (*stats.values(), decide)})
+                )
+            except Exception as error:  # noqa: BLE001 (any mismatch keeps the CuTe call)
+                self.launch_mode = f"cute ({type(error).__name__}: {str(error)[:160]})"
+
+    def run(self, logits, temperatures, candidates, pool, q_rows):
+        """logits [block B, W] FP32 or BF16 (this rank's raw shard), temperatures [B] (or [B, 1]), candidates
+        [B, block] int64, pool [B, K] int64 (unit id stride; any request stride, e.g. row 0 of the corrector's
+        [B, block - 1, K] candidates), q_rows [B, block - 1, K] (q of row i at pool[b, k]): returns accept_len [B]
+        int32, bonus [B] int64 (rank 0's decision on every rank) and target [B, block] int64 (each row's first
+        argmax)."""
+        b = candidates.shape[0]
+        block, gamma, topk = self.block, self.gamma, self.topk
+        if (
+            not self.fits(b, logits)
+            or tuple(logits.shape) != (b * block, self.width)
+            or not logits.is_contiguous()
+            or tuple(candidates.shape) != (b, block)
+            or tuple(pool.shape) != (b, topk)
+            or tuple(q_rows.shape) != (b, gamma, topk)
+            or temperatures.numel() != b
+        ):
+            raise ValueError(
+                f"pool sampled accept of logits {tuple(logits.shape)} {logits.dtype}, candidates "
+                f"{tuple(candidates.shape)}, pool {tuple(pool.shape)}, q_rows {tuple(q_rows.shape)}, "
+                f"temperatures {tuple(temperatures.shape)} (width {self.width}, rows {self.rows}, pool {topk})"
+            )
+        # Conversions only when needed: each no-op call still costs host time on the eager path.
+        if temperatures.dtype != torch.float32 or not temperatures.is_contiguous():
+            temperatures = temperatures.reshape(b).to(torch.float32).contiguous()
+        if candidates.dtype != torch.int64 or not candidates.is_contiguous():
+            candidates = candidates.to(torch.int64).contiguous()
+        if (
+            pool.dtype != torch.int64
+            or pool.stride(1) != 1
+            or (b > 1 and pool.stride(0) < topk)
+        ):
+            pool = pool.to(torch.int64).contiguous()
+        if q_rows.dtype != torch.float32 or not q_rows.is_contiguous():
+            q_rows = q_rows.to(torch.float32).contiguous()
+        pool_stride = pool.stride(0) if b > 1 else topk
+        if (b - 1) * pool_stride + topk >= 2**31:
+            raise ValueError(
+                f"pool request stride {pool_stride} overflows int32 indexing"
+            )
+        logits_address = logits.data_ptr()
+        if logits_address % (16 if logits.dtype == torch.float32 else 8):
+            raise ValueError(
+                "pool sampled accept needs 16-byte (FP32) / 8-byte (BF16) aligned logits"
+            )
+        ctr, scratch, count, err, rbox, rmc, zbox, zmc, bbox, bmc = self.raw
+        if self.driver is not None:  # outputs from the per-bs ring (RING)
+            accept_len, bonus, target, accept_address, bonus_address, target_address = (
+                self.ring_outputs(b, logits.device)
+            )
+            stats, decide = self.driver
+            handle = self.driver_stream(logits.device)
+            stats[logits.dtype](
+                (b * block, self.width // SLICE),
+                handle,
+                (
+                    logits_address,
+                    temperatures.data_ptr(),
+                    pool.data_ptr(),
+                    candidates.data_ptr(),
+                    ctr,
+                    scratch,
+                    count,
+                    rbox,
+                    rmc,
+                    zbox,
+                    zmc,
+                    pool_stride,
+                    self.rank,
+                    self.col_offset,
+                    self.valid,
+                    b * block,
+                ),
+            )
+            decide(
+                (b, 1),
+                handle,
+                (
+                    rbox,
+                    zbox,
+                    bbox,
+                    bmc,
+                    ctr,
+                    candidates.data_ptr(),
+                    pool.data_ptr(),
+                    q_rows.data_ptr(),
+                    accept_address,
+                    bonus_address,
+                    target_address,
+                    err,
+                    pool_stride,
+                    self.rank,
+                    self.vocab,
+                    b,
+                ),
+            )
+            self.calls += 1
+            return accept_len, bonus, target
+        out = torch.empty(
+            b * (block + 2), dtype=torch.int64, device=logits.device
+        )  # one allocation for the three
+        bonus, target = out[:b], out[b : b * (block + 1)].view(b, block)
+        accept_len = out[b * (block + 1) :].view(torch.int32)[:b]
+        address = lambda t: cutlass.Int64(t.data_ptr())
+        int64 = cutlass.Int64
+        s = stream(logits.device)
+        extra = ()
+        if self.debug:
+            dbg = torch.zeros((b, block, 8), dtype=torch.float32, device=logits.device)
+            extra = (address(dbg),)
+        self.stats[logits.dtype](
+            address(logits),
+            address(temperatures),
+            address(pool),
+            address(candidates),
+            int64(ctr),
+            int64(scratch),
+            int64(count),
+            int64(rbox),
+            int64(rmc),
+            int64(zbox),
+            int64(zmc),
+            cutlass.Int32(pool_stride),
+            cutlass.Int32(self.rank),
+            cutlass.Int32(self.col_offset),
+            cutlass.Int32(self.valid),
+            cutlass.Int32(b * block),
+            s,
+        )
+        self.decide(
+            int64(rbox),
+            int64(zbox),
+            int64(bbox),
+            int64(bmc),
+            int64(ctr),
+            address(candidates),
+            address(pool),
+            address(q_rows),
+            address(accept_len),
+            address(bonus),
+            address(target),
+            int64(err),
+            cutlass.Int32(pool_stride),
+            cutlass.Int32(self.rank),
+            cutlass.Int32(self.vocab),
+            cutlass.Int32(b),
+            *extra,
+            s,
+        )
+        self.calls += 1
+        if self.debug:
+            return accept_len, bonus, target, dbg
+        return accept_len, bonus, target

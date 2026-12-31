@@ -11,34 +11,25 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    Numerics,
+    NumericsKind,
+)
 
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.deepseek_v41 import spec as target
 
 # The SGLang names this module reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
-        "Requirements",
     ),
 }
 
@@ -67,6 +58,9 @@ class DraftProposal:
     begin_draft_round = None
     graph_variants = None
     speculative_runtime_hooks = None
+    can_join_before_kv_write = False
+    dspark_kv_join = None
+    dspark_metadata_join = None
 
     def __init__(self, lm, *, deadline_s: float, slots: frozenset[str]):
         self.lm, self.deadline_s = lm, deadline_s
@@ -141,16 +135,18 @@ def _max_rows() -> int:
     return 48 if "draft" in SLOTS else 0
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="deepseek_v41_dspark_draft_nvidia",
     # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
+    requires=NvidiaRequirements(
+        device_targets=target.SPEC.requires.device_targets,
         tp_sizes=target.SPEC.requires.tp_sizes,
         dtypes=target.SPEC.requires.dtypes,
         decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+        server_args={
+            "speculative_algorithm": frozenset(),
+        },
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     # SGLang's draft forward unless slot "draft" covers it
     max_rows=_max_rows(),

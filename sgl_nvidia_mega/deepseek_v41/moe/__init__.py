@@ -28,7 +28,8 @@ def gemm2_options(slots) -> dict:
 
     pipe = "gemm2_pipe" in slots
     registers = GEMM2_POOL_REGISTERS if pipe and "gemm2_reg_pool" in slots else 0
-    return dict(gemm2_pipe=pipe, gemm2_registers=registers)
+    gemm2_k128 = pipe and "gemm2_k128_3cta" in slots
+    return dict(gemm2_pipe=pipe, gemm2_registers=registers, gemm2_k128=gemm2_k128)
 
 
 def gemm2_pool_summary(bound: routed.Bound) -> str:
@@ -67,7 +68,7 @@ def build(model, ctx, group) -> routed.Bound:
         "NVIDIA megakernel: DeepSeek-V4.1 MoE: routed experts on the GEMM pair in %d "
         "layers, fast gate in %d, shared expert on the low-latency GEMM in %d (%s; "
         "shared_ll: %s); early router (gate_route_early, top-k releases GEMM1 at "
-        "GATE_ROUTE_RELEASE %d) in %d (%s)",
+        "GATE_ROUTE_RELEASE %d) in %d (%s); 2-stage router (router_2stage_quant) in %d",
         len(bound.slots),
         sum(s.gate for s in bound.slots.values()),
         sum(s.shared is not None for s in bound.slots.values()),
@@ -76,6 +77,7 @@ def build(model, ctx, group) -> routed.Bound:
         gate_route_release(),
         sum(s.router is not None for s in bound.slots.values()),
         bound.router_reason or "built",
+        sum(s.gemm.router_2stage_spec is not None for s in bound.slots.values()),
     )
     if "gemm2_reg_pool" in SLOTS:
         logger.info(

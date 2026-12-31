@@ -249,6 +249,7 @@ _EARLY_QAG_LOGGED = []
 # MLA query relies on it (PreparedSparseVerifyMla.one_stream); add a version only after checking its kernel.
 LOGITS_RELEASE_AT_EXIT = ("0.2.9",)
 _ONE_STREAM_LOGGED = []
+_PREFETCH_LOGGED = []
 _DIRECT_QAG_LOGGED = []
 _QF_STOCK_CHAIN_LOGGED = []
 
@@ -341,9 +342,11 @@ class VerifySelection:
             candidates = local.run(query, gates, cache, table, step, scored=scored)
             return merge.run(
                 candidates,
+                local.scores,
                 step.causal_lengths,
                 self.row_table(table, step.query_width),
                 self.selected,
+                release_at_entry=release_at_entry,
             )
 
         contexts = step.score_contexts if step.dcp_size == 1 else step.local_contexts
@@ -469,8 +472,9 @@ class PreparedSparseVerifyMla:
         # (late_wait) -> core -> value, all on main, with no fork, join or event: the top-k releases its PDL
         # dependents at entry, so the MLA query still co-runs with the selection (not with the logits: the MLA query
         # launches behind the top-k, which launches behind the logits' exit). Needs the index query on main and QF
-        # (checked at run time: QF is set after the build), DCP1 (under DCP the query gathers across the ranks
-        # before its dependents may start) and the replicated indexer (a split step keeps the two-stream schedule).
+        # (checked at run time: QF is set after the build) and DCP1 (under DCP the query gathers across the ranks
+        # before its dependents may start). A context-split step runs it too: local logits -> local candidates
+        # -> the 16-rank merge, which is PDL-launched, waits before it reads anything and releases at entry.
         # Ported from vLLM's DCP1 "late_front" order (vllm-project/vllm f4c96184b890 and main 8c5ffad660f8,
         # vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py, Apache-2.0): select -> late MLA query
         # -> core on one stream. vLLM's select releases right after its wait; SGLang's paged top-k here releases at
@@ -584,14 +588,25 @@ class PreparedSparseVerifyMla:
             return self.mla.output[:, 0, : self.base.heads]
         return self.base.latent
 
-    def _log_one_stream(self, rows):
-        if not _ONE_STREAM_LOGGED:  # use-time line (capture or eager), once per process
-            _ONE_STREAM_LOGGED.append(True)
-            logger.info(
-                "NVIDIA megakernel: one-stream sparse verify engaged (rows=%d): index query -> paged logits -> "
-                "top-k (releases at entry) -> MLA query (late wait) -> core on main, no index-stream fork/join",
-                rows,
-            )
+    def _log_one_stream(self, rows, split=False):
+        key = "split" if split else "replicated"
+        if (
+            key not in _ONE_STREAM_LOGGED
+        ):  # use-time line (capture or eager), once per process and kind
+            _ONE_STREAM_LOGGED.append(key)
+            if split:
+                logger.info(
+                    "NVIDIA megakernel: one-stream split verify engaged (rows=%d): index query -> local paged logits "
+                    "-> local candidates -> 16-rank merge (releases at entry) -> MLA query (late wait) -> core on "
+                    "main, no index-stream fork/join",
+                    rows,
+                )
+            else:
+                logger.info(
+                    "NVIDIA megakernel: one-stream sparse verify engaged (rows=%d): index query -> paged logits -> "
+                    "top-k (releases at entry) -> MLA query (late wait) -> core on main, no index-stream fork/join",
+                    rows,
+                )
 
     def _one_stream_off(self):
         """Why the one-stream sparse schedule cannot apply to this build (None when it can)."""
@@ -706,11 +721,13 @@ class PreparedSparseVerifyMla:
         if self.step is not None and self.step.sparse and not self.fused_index:
             self.index_projection.prepare_gate(hidden)
 
-    def index_query(self, projected, slots):
+    def index_query(self, projected, slots, prefetch=None):
         """(FP8 index query [rows, 32, 128], FP32 head weights [rows, 32, 1]) of this step's rows. Under QF it also
         stores the rows' index-K (global write ``slots``, DCP-mapped like stock's store) from the in-projection's
         columns: inside the fused kernel at 1-8 rows (index_q.cuh kQF: the kernel's one-warp-per-row layout serves
-        up to 8 rows), otherwise LayerNorm + the stock store after the stock chain, on the same stream."""
+        up to 8 rows), otherwise LayerNorm + the stock store after the stock chain, on the same stream.
+        ``prefetch``: (page table, score contexts) of the replicated paged logits that follow; the fused kQF kernel
+        pulls those index-K pages into L2 after its PDL wait."""
         if self.qf is None:
             if self.fused_index:
                 return self.index_projection.run(self.hidden, projected)
@@ -725,6 +742,7 @@ class PreparedSparseVerifyMla:
                 self.index_cache,
                 norm,
                 (self.dcp_size, self.dcp_rank),
+                prefetch=prefetch,
             )
         # The stock chain reads the gate at projected[:, gate_col:] (_enable_qf sets it).
         if (
@@ -802,14 +820,33 @@ class PreparedSparseVerifyMla:
         )
         s = stream(b.device)
         main = torch.cuda.current_stream(b.device)
+        split_step = self.selection.split is not None and step.split
         if (
             self.index_q_on_main
         ):  # on main, right after the in-projection and ahead of the MLA query
-            iq, gates = self.index_query(projected, slots)
-        split_step = self.selection.split is not None and step.split
-        if self.one_stream_off is None and self.qf is not None and not split_step:
-            self._log_one_stream(rows)
+            # The replicated logits read every index-K page of the context from HBM; index_q pulls them into
+            # L2 first (not under DCP or a split step: those score only this rank's pages).
+            prefetch = None if dcp or split_step else (block_table, step.score_contexts)
+            if (
+                prefetch is not None
+                and self.qf is not None
+                and self.fused_index
+                and not _PREFETCH_LOGGED
+            ):
+                _PREFETCH_LOGGED.append(
+                    True
+                )  # use-time line (capture or eager), once per process
+                logger.info(
+                    "NVIDIA megakernel: sparse verify index-K L2 prefetch in index_q engaged (rows=%d)",
+                    rows,
+                )
+            iq, gates = self.index_query(projected, slots, prefetch)
+        if self.one_stream_off is None and self.qf is not None:
+            self._log_one_stream(rows, split_step)
+            if split_step:  # the forward's split prepare ran on the index stream: join it once per forward
+                self.selection.split[0].join(step, main)
             # One stream (see __init__): the index query stored this step's index-K rows above, in main's order.
+            # A split step: local logits -> local candidates -> 16-rank merge (releases at entry after its wait).
             selected = self.selection.run(
                 iq, gates, self.index_cache, block_table, step, release_at_entry=True
             )
@@ -1190,6 +1227,7 @@ class BuiltSparseVerify(BuiltK31Verify):
                     max_pages=max_pages,
                     world=group.world_size,
                     rank=group.rank_in_group,
+                    width=merge.cand_k,
                 ),
                 merge,
             )

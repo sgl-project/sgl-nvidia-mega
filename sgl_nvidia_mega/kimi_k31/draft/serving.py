@@ -38,38 +38,27 @@ import logging
 from typing import Optional
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    Numerics,
+    NumericsKind,
+    Step,
+)
 
 from sgl_nvidia_mega.common import cute_cache
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.kimi_k31 import spec as target
 from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "Feature",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
-        "Requirements",
         "Step",
     ),
     "srt/distributed/parallel_state.py": (
@@ -105,6 +94,14 @@ SGLANG_READS = {
         "write_loc_is_dcp_resolved",
     ),
     "srt/runtime_context.py": ("get_parallel", '"attn_dcp_size"'),
+    # The one-launch draft attention and the head-space path read the SWA core's window list and scales
+    "srt/layers/attention/trtllm_mla_backend.py": (
+        "_window_sparse_indices",
+        "_window_key_positions",
+        "_compute_decode_bmm1_scale",
+        "_draft_kv_ring",
+    ),
+    "srt/speculative/dflash_draft_ring.py": ("rows_per_req",),
     "srt/model_executor/forward_batch_info.py": ("out_cache_loc",),
     # the draft's modules and the MLA sublayer the M1a hook drives
     "srt/models/dflash.py": (
@@ -148,6 +145,10 @@ logger = logging.getLogger(__name__)
 # and stage 2a: the draft graph's proposal (candidate top-k over the target lm_head + the selector walk, greedy
 # or sampled per request); both run through the K3.1 DFlash runtime, so both build with it.
 ROWS = 8  # one DFlash block per request; stage 1 serves B1
+# The head-space rings take 1600 x 2 B x (window + 16) per request row of req_to_token and per draft layer (16.6 MB
+# per request for K3.1's drafter). Above this budget per rank (a few percent of the KV cache at large
+# max-running-requests) the one-launch absorbed attention runs instead.
+HEAD_CACHE_LIMIT = 2 << 30
 MLA_ROW = 576  # bytes per draft KV slot: 512 FP8 latent | 64 FP8 rotated k_pe
 
 NUMERICS = Numerics(
@@ -197,14 +198,17 @@ class DraftLayersOnChain:
         group = get_tp_group()
         self.model = model
         device = model.norm.weight.device
+        weights = [self._layer_weights(layer) for layer in model.layers]
         shapes = DraftShapes(
             tp=group.world_size,
             rank=group.rank_in_group,
+            # per-rank widths from the loaded shards, not TP16's defaults
+            inter=int(weights[0].down.shape[1]),
+            heads=int(weights[0].o_proj.shape[1]) // 128,
             eps=float(hf_config.rms_norm_eps),
             # the head box; a default of 16 against a K 32 selector raises in attach_draft_head (walk K check)
             topk=int(getattr(getattr(model, "candidate_selector", None), "top_k", 16)),
         )
-        weights = [self._layer_weights(layer) for layer in model.layers]
         comm = DraftComm(group.device_group, device, shapes, layers=len(weights))
         cos_sin = model.layers[0].self_attn.rotary_emb.cos_sin_cache
         if not INSTANCES:
@@ -243,10 +247,19 @@ class DraftLayersOnChain:
         self._pools: Optional[torch.Tensor] = None
         self._pool_ptrs: tuple[int, ...] = ()
         self._caches: Optional[list] = None
+        # Head-space window caches (DraftHeadCore): one ring of R head rows per request; [] = off.
+        self._hcaches: Optional[list] = None
+        self._req_to_token: Optional[torch.Tensor] = None
+        # Per draft batch size: did its last draft forward (the captured graph's, or the last eager one)
+        # run the head path? Rounds without it leave the rings stale (the runtime refills them).
+        self._head_used: dict = {}
+        self._fills_compiled = False
         self.draft_head_requests = (
             (1,) if RUNTIME and self._head_serves(model) else ()
         )  # the chain's head serves B1
         self.m1b = True  # False once the draft KV pool declines (``_kv``)
+        self._window_declined: set = set()  # reasons logged by ``_window``
+        self._window_engaged = False  # the one-launch draft attention, logged once
         # The target's DFlash runtime (dflash/runtime.py) serves only a draft chain built here.
         DRAFT_CHAINS.append(self)
         logger.info(
@@ -413,6 +426,49 @@ class DraftLayersOnChain:
 
         return core
 
+    def _window(self, forward_batch):
+        """The SWA core's per-round window list (cached across layers by the
+        backend) and its BMM scales, for the one-launch draft attention; None where that
+        kernel does not apply: DCP > 1 (its cyclic key layout is not position-contiguous)
+        or a KV ring shorter than window + block (a block row's slot could hold a key
+        still in another row's window, written in the same launch). The reason is logged
+        once."""
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+        from sglang.srt.runtime_context import get_parallel
+
+        backend = get_attn_backend()
+        reason = None
+        if get_parallel().attn_dcp_size != 1:
+            reason = f"DCP {get_parallel().attn_dcp_size}"
+        elif backend._draft_kv_ring is not None:
+            layer = self.model.layers[0].self_attn.attn_mqa
+            _, window_left = backend._window_key_positions(layer, forward_batch)
+            rows = backend._draft_kv_ring.rows_per_req
+            if rows < window_left + ROWS:
+                reason = f"KV ring {rows} rows < window {window_left} + block {ROWS}"
+        if reason is not None:
+            if reason not in self._window_declined:
+                self._window_declined.add(reason)
+                logger.info(
+                    "NVIDIA megakernel: draft attention runs query -> core -> value: %s",
+                    reason,
+                )
+            return None
+
+        if not self._window_engaged:
+            self._window_engaged = True
+            logger.info(
+                "NVIDIA megakernel: draft attention runs as one launch per layer (DraftMlaAttention)"
+            )
+
+        def window(i):
+            layer = self.model.layers[i].self_attn.attn_mqa
+            indices, counts = backend._window_sparse_indices(layer, forward_batch)
+            # bmm2: the core passes none to trtllm-gen (1.0: FP8 V raw).
+            return indices, counts, backend._compute_decode_bmm1_scale(layer), 1.0
+
+        return window
+
     def _kv(self, forward_batch):
         """M1b's KV: the draft layers' caches, the block's rows at its out_cache_loc (draft-pool physical)."""
         from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -428,6 +484,163 @@ class DraftLayersOnChain:
         return DraftKV(
             pool=self._caches, ctx_len=0, window_slots=slots, block_slots=slots
         )
+
+    def _head_caches(self):
+        """The per-layer head-space caches, allocated on the first draft forward (often a graph
+        capture: ``torch.empty`` records no kernel; the runtime's fill writes every row a window
+        reads before a request's first MK round): [req_to_token rows, R, head_row(heads)] BF16,
+        R = the draft's sliding window + 16 (>= window + block + 8)."""
+        if self._hcaches is None:
+            from sgl_nvidia_mega.kimi_k31.sm103.draft.hscore import head_row
+
+            window = int(self.model.layers[0].self_attn.attn_mqa.sliding_window_size)
+            if window < 0:
+                self._hcaches = []
+                logger.info(
+                    "NVIDIA megakernel: draft head-space cache off: no sliding window"
+                )
+                return False
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+
+            backend = get_attn_backend()
+            if getattr(backend, "_draft_kv_ring", None) is not None:
+                # A draft KV ring indexes window slots as 1 + req * rows_per_req + p % rows_per_req; the
+                # first-round fill reads req_to_token. Not served: S2 runs.
+                self._hcaches = []
+                logger.info(
+                    "NVIDIA megakernel: draft head-space cache off: the draft KV is a ring"
+                )
+                return False
+            # The draft attention backend's req_to_token (the runner's pool; ForwardBatch carries none).
+            # Padded graph rows carry req_pool_idx 0, a row ReqToTokenPool never hands out (free_slots
+            # start at 1), so their ring 0 belongs to no request.
+            self._backend = backend  # the first-round fill builds its key list with the backend's window builder
+            self._req_to_token = backend.req_to_token
+            rings, ring_rows = self._req_to_token.shape[0], window + 16
+            width = head_row(self.chain.shapes.heads)
+            total = len(self._caches) * rings * ring_rows * width * 2
+            if total > HEAD_CACHE_LIMIT:
+                self._hcaches = []
+                logger.info(
+                    "NVIDIA megakernel: draft head-space cache off: %d rings x %d layers need %.1f GiB per rank "
+                    "(limit %.1f)",
+                    rings,
+                    len(self._caches),
+                    total / 2**30,
+                    HEAD_CACHE_LIMIT / 2**30,
+                )
+                return False
+            self._window_size = window
+            self._hcaches = [
+                torch.empty(
+                    rings, ring_rows, width, dtype=torch.bfloat16, device=self.device
+                )
+                for _ in self._caches
+            ]
+            logger.info(
+                "NVIDIA megakernel: draft head-space window cache: %d layers x %d rings x %d rows x %d BF16 "
+                "(%.1f MiB per rank)",
+                len(self._hcaches),
+                rings,
+                ring_rows,
+                width,
+                len(self._hcaches) * rings * ring_rows * width * 2 / 2**20,
+            )
+        return bool(self._hcaches)
+
+    def _head_path_on(self, window, capturing) -> bool:
+        """Whether this draft forward runs the head path: a window list, rings allocated (now or before),
+        and not an eager forward that allocates them now (it would find them unfilled: S2 this time; a
+        capture allocates them before any replay, and the runtime fills them before a request's first
+        round)."""
+        first = self._hcaches is None
+        return window is not None and self._head_caches() and (capturing or not first)
+
+    def _compile_fills(self, top_k) -> None:
+        """The first-round fill's kernels (one per stale-request count up to the chain's requests: each request
+        takes ``top_k`` rows), compiled with the first draft forward that runs the head path (a capture at
+        load), not in a step."""
+        if self._fills_compiled:
+            return
+        from sgl_nvidia_mega.kimi_k31.sm103.draft.hscore import compile_head_fill
+
+        rings, ring_rows, _ = self._hcaches[0].shape
+        latent_slots = self._caches[0].view(torch.uint8).view(-1, 576).shape[0]
+        index = self.device.index if self.device.index is not None else 0
+        for count in range(1, self.chain.shapes.requests + 1):
+            compile_head_fill(
+                count * top_k,
+                self.chain.shapes.heads,
+                latent_slots,
+                rings * ring_rows,
+                index,
+            )
+        self._fills_compiled = True
+
+    def head_path_used(self, bs) -> bool:
+        """Whether the draft forward of batch size ``bs`` (its captured graph, or its last eager run) ran
+        the head path."""
+        return self._head_used.get(bs, False)
+
+    def draft_head_fill(self, req_pool_indices, positions, seq_lens):
+        """The runtime, before a round: the head rows of the keys a request's block row 0 sees (a request's
+        first MK round, after SGLang wrote its window), from their latent rows. ``req_pool_indices`` [n]
+        int64, ``positions`` [n] int64 (row 0's RoPE positions) and ``seq_lens`` [n] of the stale requests.
+        The key list is the production one (the backend's ``_window_sparse_indices`` for row 0: page
+        table, min_pos and the compact window as the core sees them); its first key sits at position
+        positions - (count - 1), as DraftHeadCoreR places it, the last entry (row 0 itself) is the
+        block's and is left to the core. Each request takes top_k rows (padding: src -1), so the fill
+        compiles once per request count. Returns False (fills nothing) before the rings exist or while a
+        layer's attention does not."""
+        if self._hcaches is None:  # not allocated yet: nothing filled
+            return False
+        if not self._hcaches:  # off: no ring to keep
+            return True
+        if any(layer.attention is None for layer in self.chain.layers):
+            return False
+        import types
+
+        import cutlass
+
+        from sgl_nvidia_mega.kimi_k31.sm103.draft.hscore import compile_head_fill
+        from sgl_nvidia_mega.kimi_k31.sm103.k3.common.host import stream, to_cute
+
+        rings, ring_rows, width = self._hcaches[0].shape
+        req = req_pool_indices.to(self.device, torch.int64)
+        p0 = positions.to(self.device, torch.int64)
+        batch = types.SimpleNamespace(
+            req_pool_indices=req, positions=p0, seq_lens=seq_lens.to(self.device)
+        )
+        layer0 = self.model.layers[0].self_attn.attn_mqa
+        indices, counts = self._backend._window_sparse_indices(layer0, batch)
+        self._backend._window_index_cache = None  # the next forward builds its own list
+        past = counts.to(torch.int64)[:, None] - 1
+        k = torch.arange(indices.shape[1], device=self.device)
+        live = k < past
+        src = torch.where(live, indices.to(torch.int64), -1).reshape(-1)
+        dst = torch.where(
+            live, req[:, None] * ring_rows + (p0[:, None] - past + k) % ring_rows, 0
+        ).reshape(-1)
+        index = self.device.index if self.device.index is not None else 0
+        for cache, hcache, layer in zip(self._caches, self._hcaches, self.chain.layers):
+            flat = cache.view(torch.uint8).view(-1, 576)
+            fill = compile_head_fill(
+                src.shape[0],
+                self.chain.shapes.heads,
+                flat.shape[0],
+                rings * ring_rows,
+                index,
+            )
+            fill(
+                to_cute(flat, 16),
+                to_cute(layer.attention.kv_b),
+                to_cute(src, 8),
+                to_cute(dst, 8),
+                to_cute(hcache.view(rings * ring_rows, width)),
+                cutlass.Float32(layer.attention.k_scale),
+                stream(self.device),
+            )
+        return True
 
     def _draft_caches(self, pool):
         from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
@@ -479,7 +692,11 @@ class DraftLayersOnChain:
                 raise RuntimeError(
                     "draft MK: a draft hop from a second stream (all-reduce program order)"
                 )
-        if input_embeds is None or input_embeds.shape != self.out.shape:
+        if input_embeds is None:
+            # The runner leaves the embedding to the draft model's forward_embed (the K3.1
+            # DFlash runtime's): it runs inside this graph.
+            input_embeds = self.model.forward_embed(input_ids)
+        if input_embeds.shape != self.out.shape:
             raise RuntimeError(
                 f"draft MK: input_embeds {None if input_embeds is None else tuple(input_embeds.shape)}"
             )
@@ -491,7 +708,16 @@ class DraftLayersOnChain:
             else {}
         )
         kv = self._kv(forward_batch) if self.m1b else None
+        head_used = False
         if kv is not None:
+            window = self._window(forward_batch)
+            if self._head_path_on(window, capturing):
+                head_used = True
+                kv.hpool = self._hcaches
+                # Device ops on the runner's input buffer: correct under replay.
+                kv.ring_ids = forward_batch.req_pool_indices.to(torch.int32)
+            # Keyed by request count (the runtime's bs), not by rows (8 per request).
+            self._head_used[int(forward_batch.req_pool_indices.shape[0])] = head_used
             self.chain.run(
                 x0,
                 positions,
@@ -499,8 +725,11 @@ class DraftLayersOnChain:
                 self.out,
                 0,
                 core=self._core(forward_batch),
+                window=window,
                 **head,
             )
+            if head_used:  # the first-round fill's kernels, keyed like its in-step call (the list width)
+                self._compile_fills(self.chain.layers[0].attention.head_top_k)
         else:
             self.chain.run(
                 x0,
@@ -545,12 +774,30 @@ class DraftLayersOnChain:
             temperatures=temperatures, greedy_mask=greedy_mask
         )
 
+    def attach_corrector(self, *, cross_kv, window, ring):
+        """A corrector's window written by the aux itself (DraftAux.attach_corrector); before
+        the aux graphs capture."""
+        self.aux.attach_corrector(cross_kv, window, ring)
+        logger.info(
+            "NVIDIA megakernel: draft MK aux writes the corrector window (%d columns, ring %d)",
+            int(cross_kv.shape[0]),
+            int(ring),
+        )
+
     def draft_aux(
-        self, *, target_hidden, positions, slots_2d, commit_lens, kv_caches, parity
+        self,
+        *,
+        target_hidden,
+        positions,
+        slots_2d,
+        commit_lens,
+        kv_caches,
+        parity,
+        req_pool_indices=None,
     ):
         """The runtime's aux append: the decode aux append on MK blocks (DraftAux); returns
         the rows' projected context (fc, gathered, hidden_norm), which a corrector's window
-        takes too."""
+        takes too (or the aux writes it itself: attach_corrector, ``req_pool_indices``)."""
         if target_hidden.shape[0] != self.aux.rows:
             raise RuntimeError(
                 f"draft MK aux: target_hidden {tuple(target_hidden.shape)}"
@@ -558,7 +805,13 @@ class DraftLayersOnChain:
         # parity is the gather's one-hop mailbox slot; SGLang alternates it over every call, eager or replayed.
         pools = self._pool_table(kv_caches, torch.cuda.is_current_stream_capturing())
         return self.aux.run(
-            target_hidden, positions, slots_2d, commit_lens, pools, parity=parity
+            target_hidden,
+            positions,
+            slots_2d,
+            commit_lens,
+            pools,
+            parity=parity,
+            req_pool_indices=req_pool_indices,
         )
 
     def _pool_table(self, caches, capturing):
@@ -597,15 +850,17 @@ def _build(model, hf_config, ctx) -> DraftLayersOnChain:
     return built
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="kimi_k31_dflash2_draft_chain_nvidia",
     # the target's devices: the draft shares its GPUs; stage 1 is built for TP16 full decode graphs
-    requires=Requirements(
-        isas=target.SPEC.requires.isas,
+    requires=NvidiaRequirements(
+        device_targets=target.SPEC.requires.device_targets,
         tp_sizes=frozenset({16}),
         decode_graph_backends=frozenset({"full"}),
+        server_args={
+            "speculative_algorithm": frozenset(),
+        },
     ),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     max_rows=ROWS,
     build=_build,

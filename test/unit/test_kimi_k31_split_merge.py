@@ -28,63 +28,76 @@ class SplitMergeCompatibility(unittest.TestCase):
             for n in ast.parse((ROOT / "split.py").read_text()).body
             if isinstance(n, ast.ClassDef) and n.name == "SplitMerge"
         )
-        scope = {"TOPK": 2048, "PAGE": 64, "__package__": "split_test.dsa"}
+        scope = {
+            "TOPK": 2048,
+            "PAGE": 64,
+            "SPLIT_CAND_K": 384,
+            "__package__": "split_test.dsa",
+        }
         exec(
             compile(ast.Module(body=[node], type_ignores=[]), "split.py", "exec"), scope
         )
         return scope["SplitMerge"]
 
     def test_factory_storage_and_replicated_kernel(self):
-        for cand_k in (256, 384):
-            factory_calls, launch_calls = [], []
-            storage = types.SimpleNamespace(
-                buffer=torch.zeros(2 * 8 * (16 * cand_k + 2048), dtype=torch.int64),
-                multicast_ptr=123,
-                peer_ptrs=torch.arange(16),
-                counters=torch.zeros(8),
-                union_scratch=torch.empty(8, 16 * 2048),
-                fallback=torch.zeros(8),
-                dcp_rank=5,
-                usable=lambda rows: rows <= 8,
+        # the split merge sizes its own buffer (SPLIT_CAND_K entries + their slots); SGLang's shared
+        # default stays for day-0 DCP
+        cand_k = 384
+        factory_calls, launch_calls = [], []
+        storage = types.SimpleNamespace(
+            buffer=torch.zeros(2 * 8 * (16 * 2 * cand_k + 2048), dtype=torch.int64),
+            multicast_ptr=123,
+            peer_ptrs=torch.arange(16),
+            counters=torch.zeros(8),
+            union_scratch=torch.empty(8, 16 * 2048),
+            fallback=torch.zeros(8),
+            dcp_rank=5,
+            usable=lambda rows: rows <= 8,
+        )
+
+        def create(*args, **kwargs):
+            factory_calls.append((args, kwargs))
+            return storage
+
+        host = types.ModuleType("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
+        host.DcpTopKMerge = types.SimpleNamespace(create=create)
+        kernel = types.ModuleType(KERNEL)
+        kernel.dcp_topk_merge = lambda *a, **k: launch_calls.append((a, k))
+        with patch.dict(sys.modules, {host.__name__: host, kernel.__name__: kernel}):
+            group = types.SimpleNamespace(rank_in_group=5, world_size=16)
+            merge = self.load_split()(group, 8)
+            self.assertEqual(
+                factory_calls, [((group, 8, 2048, 5), {"cand_k": 2 * 384})]
             )
-
-            def create(*args):
-                factory_calls.append(args)
-                return storage
-
-            host = types.ModuleType("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
-            host.DcpTopKMerge = types.SimpleNamespace(create=create)
-            kernel = types.ModuleType(KERNEL)
-            kernel.dcp_topk_merge = lambda *a, **k: launch_calls.append((a, k))
-            with patch.dict(
-                sys.modules, {host.__name__: host, kernel.__name__: kernel}
-            ):
-                group = types.SimpleNamespace(rank_in_group=5, world_size=16)
-                merge = self.load_split()(group, 8)
-                self.assertEqual(factory_calls, [(group, 8, 2048, 5)])
-                self.assertTrue(merge.usable(8))
-                self.assertFalse(merge.usable(9))
-                out = torch.empty(4, 2048, dtype=torch.int32)
-                self.assertIs(merge.run("candidates", "lengths", "pages", out), out)
-                args, kwargs = launch_calls[0]
-                self.assertEqual(args, ("candidates", "lengths", "pages"))
-                self.assertTrue(kwargs["split"])
-                self.assertEqual(
-                    (kwargs["rank"], kwargs["span"], kwargs["cand_k"]), (5, 64, cand_k)
-                )
-                self.assertIs(kwargs["buffer"], storage.buffer)
-                self.assertEqual(kwargs["out_fallback"].shape, (4,))
+            self.assertTrue(merge.usable(8))
+            self.assertFalse(merge.usable(9))
+            out = torch.empty(4, 2048, dtype=torch.int32)
+            self.assertIs(
+                merge.run("candidates", "scores", "lengths", "pages", out), out
+            )
+            args, kwargs = launch_calls[0]
+            # the rescue rereads the local scores
+            self.assertEqual(args, ("candidates", "scores", "lengths", "pages"))
+            self.assertTrue(kwargs["split"])
+            self.assertFalse(
+                kwargs["release_at_entry"]
+            )  # two-stream default; one-stream passes True
+            self.assertEqual(
+                (kwargs["rank"], kwargs["span"], kwargs["cand_k"]), (5, 64, cand_k)
+            )
+            self.assertIs(kwargs["buffer"], storage.buffer)
+            self.assertEqual(kwargs["out_fallback"].shape, (4,))
 
     def test_declined_factory_remains_unusable(self):
         host = types.ModuleType("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
-        host.DcpTopKMerge = types.SimpleNamespace(create=lambda *a: None)
+        host.DcpTopKMerge = types.SimpleNamespace(create=lambda *a, **k: None)
         kernel = types.ModuleType(KERNEL)
         kernel.dcp_topk_merge = lambda *a, **k: self.fail("declined merge launched")
         with patch.dict(sys.modules, {host.__name__: host, kernel.__name__: kernel}):
             merge = self.load_split()(types.SimpleNamespace(rank_in_group=0), 8)
             self.assertFalse(merge.usable(1))
             with self.assertRaisesRegex(RuntimeError, "unavailable"):
-                merge.run(None, None, None, None)
+                merge.run(None, None, None, None, None)
 
 
 class SplitArming(unittest.TestCase):
@@ -102,9 +115,10 @@ class SplitArming(unittest.TestCase):
 
         built = []
         split = types.ModuleType("split_test.dsa.split")
-        split.SPLIT_MIN, split.TOPK = real.SPLIT_MIN, real.TOPK
+        split.SPLIT_MIN = real.SPLIT_MIN
+        split.TOPK = real.TOPK
         split.LocalIndexer = lambda device, **kw: built.append(kw) or "local"
-        merge = types.SimpleNamespace(usable=lambda rows: usable)
+        merge = types.SimpleNamespace(usable=lambda rows: usable, cand_k=384)
         split.SplitMerge = lambda group, rows: built.append(rows) or merge
         group = types.SimpleNamespace(world_size=16, rank_in_group=3)
         host = types.ModuleType("sglang.srt.distributed.parallel_state")
@@ -118,9 +132,7 @@ class SplitArming(unittest.TestCase):
             compile(ast.Module(body=[method], type_ignores=[]), "verify.py", "exec"),
             scope,
         )
-        owner = types.SimpleNamespace(
-            widths=(8, 16), query_width=8, index_topk=real.TOPK
-        )
+        owner = types.SimpleNamespace(widths=(8, 16), query_width=8, index_topk=2048)
         modules = {
             "split_test": types.ModuleType("split_test"),
             "split_test.dsa": types.ModuleType("split_test.dsa"),
@@ -133,21 +145,24 @@ class SplitArming(unittest.TestCase):
     def test_the_threshold_is_the_measured_crossover(self):
         from sgl_nvidia_mega.kimi_k31.dsa.split import SPLIT_MIN
 
-        self.assertEqual(SPLIT_MIN, 320000)
+        self.assertEqual(SPLIT_MIN, 250000)
 
     def test_it_arms_from_the_crossover_and_declines_where_it_cannot_run(self):
-        armed, built = self.build_split(320000)
+        armed, built = self.build_split(250000)
         self.assertEqual(sorted(armed), [8, 16])
         self.assertEqual(armed[8][0], "local")
         self.assertEqual(built[0], 16)  # the merge is sized for the widest step
         self.assertEqual(
-            [(kw["requests"], kw["world"], kw["rank"]) for kw in built[1:]],
-            [(1, 16, 3), (2, 16, 3)],
+            [
+                (kw["requests"], kw["world"], kw["rank"], kw["width"])
+                for kw in built[1:]
+            ],
+            [(1, 16, 3, 384), (2, 16, 3, 384)],  # candidates only: the merge's cand_k
         )
         for name, args in {
-            "below the crossover": (319999,),
-            "DCP": (320000, 8),
-            "no usable merge": (320000, 1, False),
+            "below the crossover": (249999,),
+            "DCP": (250000, 8),
+            "no usable merge": (250000, 1, False),
         }.items():
             with self.subTest(name):
                 self.assertEqual(self.build_split(*args)[0], {})
@@ -173,12 +188,13 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             )
         except ImportError:
             self.skipTest("this SGLang has no DFlash runtime binding")
+        from sglang.srt.kernel_plugins.nvidia import kimi_k31_dflash_binding
         from sglang.srt.sampling.verify_accept import BlockAccept
 
         from sgl_nvidia_mega.kimi_k31.dflash import protocol
         from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt
 
-        self.rt, self.calls = rt, []
+        self.rt, self.kb, self.calls = rt, kimi_k31_dflash_binding, []
         bound = rt.DFLASH_BINDINGS | (rt.DFLASH_STOCK_BINDINGS if self.STOCK else set())
         bindings = patch.object(rt.K31DFlashRuntime, "bindings", bound)
         bindings.start()
@@ -222,7 +238,10 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         )
         runner = types.SimpleNamespace(
             model=types.SimpleNamespace(
-                lm_head=types.SimpleNamespace(num_embeddings_per_partition=128),
+                lm_head=types.SimpleNamespace(
+                    num_embeddings_per_partition=128,
+                    shard_indices=types.SimpleNamespace(org_vocab_start_index=0),
+                ),
                 get_input_embeddings=lambda: (
                     lambda ids: log("embed") or torch.zeros(*ids.shape, 4)
                 ),
@@ -269,7 +288,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     log("draft_forward") or types.SimpleNamespace(can_run_graph=True)
                 ),
             ),
-            "draft_parallel_layout": None,
+            "draft_parallel_layout": types.SimpleNamespace(tp_group=None),
             "draft_block_spec_info": None,
             "target_worker": types.SimpleNamespace(
                 model_runner=runner,
@@ -314,6 +333,8 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             # no corrector draft (K31DFlashRuntimeCorrector binds one)
             "corrector": None,
             "corrector_context": None,
+            # the corrector's sampler, which the runtime may give the MK pool head
+            "corrector_sampler": None,
         }
         self.graphs = graphs = types.SimpleNamespace(
             graph=types.SimpleNamespace(
@@ -354,14 +375,20 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "ForwardBatch": lambda **kw: log("forward_batch") or kw,
             "DFlashVerifyInput": lambda **kw: verify_input,
             "draft_tp_context": lambda layout: contextlib.nullcontext(),
-            "apply_dflash_simulated_acceptance": lambda **kw: (
-                log("simulate") or torch.tensor([11])
-            ),
-            "SIMULATE_ACC_LEN": 3.69,
             "enable_num_token_non_padded": lambda: False,
             "GenerationBatchResult": lambda **kw: kw,
         }.items():
             mocked = patch.object(rt, name, value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        # The binding's commit simulates the acceptance (SGLANG_SIMULATE_ACC_LEN).
+        for name, value in {
+            "apply_dflash_simulated_acceptance": lambda **kw: (
+                log("simulate") or torch.tensor([11])
+            ),
+            "SIMULATE_ACC_LEN": 3.69,
+        }.items():
+            mocked = patch.object(kimi_k31_dflash_binding, name, value)
             mocked.start()
             self.addCleanup(mocked.stop)
 
@@ -389,16 +416,37 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         )
 
     def _binding(self, bindings=None):
+        """The fakes by name, and SGLang's round methods over a worker holding the
+        fakes they read."""
         bindings = bindings or self.bindings
-        return types.SimpleNamespace(pull=lambda name: bindings[name])
+        self.binding_worker = types.SimpleNamespace(
+            target_worker=bindings["target_worker"],
+            _accept_block=lambda **kw: bindings["accept_block"](**kw),
+            _simulated_acc_len_rng=None,
+        )
+        real = self.kb.DFlashBinding(self.binding_worker, frozenset())
+        return types.SimpleNamespace(
+            pull=lambda name: bindings[name],
+            round_sampling=real.round_sampling,
+            sampling_params=real.sampling_params,
+            bind_verify=real.bind_verify,
+            greedy_accept=real.greedy_accept,
+            commit_block=real.commit_block,
+        )
 
     def _runtime(self):
         runtime = self.rt.K31DFlashRuntime(self._binding(), self.target)
         log = self.calls.append
         runtime.draft_sampler(lm_head="lm_head")
         runtime._kda._megakernel_kda_commit = lambda **kw: log("kda_commit") or True
+        # With a corrector the aux graph derives the window's ring slots itself, from the
+        # requests (CorrectorContext.verify_locs inside the graph).
         runtime._aux._append_target_hidden_megakernel = lambda **kw: log(
-            ("draft_aux", kw.get("corrector_locs") is not None)
+            (
+                "draft_aux",
+                kw.get("req_pool_indices") is not None
+                and kw.get("corrector_context") is not None,
+            )
             if self.mk_aux_window
             else "draft_aux"
         )
@@ -425,6 +473,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             need_top_k=info["need_top_k_sampling"],
             need_top_p=info["need_top_p_sampling"],
             need_min_p=info["need_min_p_sampling"],
+            truncates=bool(
+                info["need_top_k_sampling"]
+                or info["need_top_p_sampling"]
+                or info["need_min_p_sampling"]
+            ),
             edits_logits=bool(
                 info["penalties"] is not None
                 or info["logit_bias"] is not None
@@ -466,6 +519,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 ("agree", "DFlash draft chain offers"),
                 "prepare_sampled",
                 "prepare_bcast",
+                "embed",  # the draft block's constant mask rows
                 "attach_head",
             ],
         )
@@ -473,6 +527,67 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self.assertEqual(runtime._round_bs, {1})
         self.assertEqual(runtime._aux._draft_kv_pool, "draft pool")
         self.assertEqual(runtime._kda._target_attn_backend, "target attention")
+
+    def test_the_draft_graph_embeds_the_block(self):
+        # The draft model's forward_embed: the bonus row looked up (one row per request),
+        # the mask rows one constant computed at build.
+        model = self.bindings["target_worker"].model_runner.model
+        looked_up = []
+
+        def embed(ids):
+            looked_up.append(ids.tolist())
+            return ids[:, None].float().expand(-1, 4) * 10
+
+        model.get_input_embeddings = lambda: embed
+        runtime = self._runtime()
+        self.assertEqual(looked_up, [[3] * (self.BLOCK - 1)])
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1), [9] + [3] * (self.BLOCK - 1)])
+        rows = runtime.draft_model.forward_embed(ids.flatten())
+        self.assertEqual(looked_up[1:], [[5, 9]])
+        self.assertTrue(
+            torch.equal(rows, ids.flatten()[:, None].float().expand(-1, 4) * 10)
+        )
+
+    def test_the_draft_graph_embedding_refuses_an_independent_draft_tp_group(self):
+        # Its all-reduce would span the draft's group, not the embedding's vocab shards.
+        self.bindings["draft_parallel_layout"] = types.SimpleNamespace(
+            tp_group="attn tp"
+        )
+        with self.assertRaisesRegex(RuntimeError, "in-graph draft embedding"):
+            self._runtime()
+
+    def test_the_draft_graph_embeds_whole_blocks_only(self):
+        runtime = self._runtime()
+        with self.assertRaisesRegex(RuntimeError, "whole draft blocks"):
+            runtime.draft_model.forward_embed(
+                torch.zeros(self.BLOCK + 1, dtype=torch.long)
+            )
+
+    def test_the_draft_graph_writes_the_verify_block_in_place(self):
+        # The draft graph's tail hook writes [bonus, the draft's tokens] into the verify
+        # graph's input_ids buffer; the round's draft_tokens is that buffer, no eager copy.
+        if "draft_sampler" not in self.bindings:
+            self.skipTest(
+                "this SGLang binds no draft sampler (the worker installs no tail hook)"
+            )
+        verify_ids = torch.full((32,), -1, dtype=torch.int64)
+        self.bindings[
+            "target_worker"
+        ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
+            buffers=types.SimpleNamespace(input_ids=verify_ids)
+        )
+        runtime = self._runtime()
+        ids = torch.tensor([[5] + [3] * (self.BLOCK - 1)])
+        runtime.draft_graph_tail_hook(
+            None, None, types.SimpleNamespace(input_ids=ids.flatten()), self.BLOCK
+        )
+        out = self.bindings["draft_sampler"].out
+        want = [5] + out[: self.BLOCK - 1].tolist()
+        self.assertEqual(verify_ids[: self.BLOCK].tolist(), want)
+        self.assertEqual(runtime._draft_tokens_in_graph, {1})
+        draft_tokens = runtime._block_buffers(1)[3]
+        self.assertEqual(draft_tokens.data_ptr(), verify_ids.data_ptr())
+        self.assertEqual(tuple(draft_tokens.shape), (1, self.BLOCK))
 
     def test_a_sampled_round_runs_the_measured_order(self):
         runtime = self._runtime()
@@ -482,7 +597,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -524,23 +638,28 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         it waits on is recorded once the block is prepared."""
         log = self.calls.append
         staged = []
+
+        def run_stage(inputs, *, after):
+            log("stage")
+            staged.append(
+                dict(
+                    inputs=inputs,
+                    after=after,
+                    mamba_track_indices=(
+                        inputs.mamba_track_build()
+                        if inputs.mamba_track_build is not None
+                        else None
+                    ),
+                )
+            )
+
         self.bindings[
             "target_worker"
         ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
-            stages_verify_metadata_early=True,
-            # The stage runs the track build on its side stream (here: at once).
-            discard_verify_metadata_early=lambda: log("discard"),
-            stage_verify_metadata_early=lambda **kw: (
-                log("stage")
-                or staged.append(
-                    dict(
-                        kw,
-                        mamba_track_indices=kw["mamba_track_build"]()
-                        if kw.get("mamba_track_build")
-                        else None,
-                    )
-                )
-                or True
+            verify_metadata_runner=types.SimpleNamespace(
+                can_run=lambda inputs: True,
+                run=run_stage,
+                discard=lambda: log("discard"),
             ),
         )
 
@@ -570,10 +689,10 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self.assertLess(names.index("inputs_ready"), names.index("draft_forward"))
         self.assertLess(names.index("draft_forward"), names.index("stage"))
         self.assertLess(names.index("stage"), names.index("verify"))
-        (kw,) = staged
-        self.assertIs(kw["seq_lens"], batch.seq_lens)
-        self.assertIs(kw["req_pool_indices"], batch.req_pool_indices)
-        self.assertEqual(kw["max_seq_len"], int(batch.seq_lens_cpu.max()))
+        (rec,) = staged
+        self.assertIs(rec["inputs"].seq_lens, batch.seq_lens)
+        self.assertIs(rec["inputs"].req_pool_indices, batch.req_pool_indices)
+        self.assertEqual(rec["inputs"].max_seq_len, int(batch.seq_lens_cpu.max()))
         # Without host lengths the verify (and so the stage) reads the reserved ones.
         with (
             mock.patch.object(torch.cuda, "Event", _Event),
@@ -584,7 +703,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             batch.spec_info.nxt_kv_lens_cpu = torch.tensor([21])
             batch.spec_info.nxt_kv_lens_sum = 21
             self._round(runtime, batch)
-        self.assertEqual(staged[-1]["max_seq_len"], 21 - self.BLOCK)
+        self.assertEqual(staged[-1]["inputs"].max_seq_len, 21 - self.BLOCK)
         # An idle batch rebuilds no track indices early (as prepare_for_verify): the
         # stage carries none and the verify input rebuilds as usual.
         inputs, verify_input_of = [], self.rt.DFlashVerifyInput
@@ -842,6 +961,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         from sglang.srt.sampling.logit_bias import LogitBiasRows
         from sglang.srt.sampling.sampling_batch_info import SamplingFacts
         from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+        from sglang.srt.sampling.verify_rows import VerifyRows
         from sglang.srt.speculative import dflash_worker_v2
 
         def watermark_copy(logits, **kwargs):
@@ -856,7 +976,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             _use_triton_accept_bonus=False,
             _tp_sync=types.SimpleNamespace(sync=lambda *args: None),
         )
-        runtime._accept_block = types.MethodType(
+        self.binding_worker._accept_block = types.MethodType(
             dflash_worker_v2.DFlashWorkerV2._accept_block, worker
         )
         block = types.SimpleNamespace(
@@ -895,11 +1015,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         else None
                     ),
                 )
-                step = pipeline.bind_verify(
-                    batch,
-                    self.rt.VerifyRows.block(
-                        block.draft_tokens, positions=block.positions
-                    ),
+                step = self.kb.RoundVerify(
+                    pipeline.bind_verify(
+                        batch,
+                        VerifyRows.block(block.draft_tokens, positions=block.positions),
+                    )
                 )
                 logits = torch.zeros(self.BLOCK, 32)
                 logits[:, 5] = 1.0
@@ -912,6 +1032,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         None,
                         bs=1,
                         verify=step,
+                        truncates=False,
                     )
                 self.assertEqual(correct.tolist(), [2])
                 self.assertEqual(committed.tolist(), [3])
@@ -944,11 +1065,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         ):
             with (
                 self.subTest(simulate_len=simulate_len, mode=mode),
-                patch.object(self.rt, "SIMULATE_ACC_LEN", simulate_len),
-                patch.object(self.rt, "SIMULATE_ACC_METHOD", "match-expected"),
-                patch.object(self.rt, "SIMULATE_ACC_TOKEN_MODE", mode),
+                patch.object(self.kb, "SIMULATE_ACC_LEN", simulate_len),
+                patch.object(self.kb, "SIMULATE_ACC_METHOD", "match-expected"),
+                patch.object(self.kb, "SIMULATE_ACC_TOKEN_MODE", mode),
                 patch.object(
-                    self.rt,
+                    self.kb,
                     "apply_dflash_simulated_acceptance",
                     apply_dflash_simulated_acceptance,
                 ),
@@ -963,12 +1084,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     (torch.zeros(1, 7, 16), torch.zeros(1, 7, 16)),
                     bs=1,
                     verify=None,
+                    truncates=False,
                 )
                 self.assertEqual(correct.tolist(), [expected[0]])
                 self.assertEqual(committed.tolist(), [expected[1]])
                 self.assertEqual(bonus.tolist(), [expected[2]])
                 self.assertEqual(tokens[:, : expected[1]].tolist(), [expected[3]])
-                self.assertIsNone(lengths)
+                # the committed lengths: the prefix and the committed tokens
+                self.assertEqual(lengths.tolist(), [5 + expected[1]])
 
     def test_no_recurrent_commit_and_a_domino_draft_follow_sglangs_round(self):
         if not self.STOCK:
@@ -1095,7 +1218,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1180,9 +1302,10 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
     """A Domino transformer-corrector draft (no selector) on the draft chain: the draft
     layers on the megakernel inside SGLang's draft graph with the corrector's own
     rollout; SGLang's aux, which also appends the committed rows to the corrector's
-    window; SGLang's sampled accept with the rollout's candidates and q (the megakernel
-    accept serves only 16 or 32 candidates), then the megakernel's rank-0 broadcast;
-    the megakernel KDA commit."""
+    window; the megakernel's pool sampled accept on the rollout's block-shared pool and
+    q (built with pool=True and the draft's unary rows; where the build declines,
+    SGLang's sampled accept, then the megakernel's rank-0 broadcast); the megakernel KDA
+    commit."""
 
     def setUp(self):
         super().setUp()
@@ -1193,10 +1316,17 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
         self.spec.speculative_domino_candidate_pool_size = 2048
         self.bindings["draft_model"] = types.SimpleNamespace(
             candidate_selector=None,
-            draft_config=types.SimpleNamespace(is_domino=True),
+            draft_config=types.SimpleNamespace(is_domino=True, pure_draft_prefix_len=0),
         )
-        self.bindings["corrector"] = object()
+        cross_kv = types.SimpleNamespace(weight=torch.zeros(4, 7168))
+        self.bindings["corrector"] = types.SimpleNamespace(
+            blocks=[types.SimpleNamespace(cross_kv=cross_kv)] * 2
+        )
+        self.attached = []
+        self.chain.attach_corrector = lambda **kw: self.attached.append(kw)
         self.bindings["corrector_context"] = types.SimpleNamespace(
+            ring=types.SimpleNamespace(paged=False, dcp_size=1, rows_per_req=16),
+            kv=torch.zeros(1 + 4 * 16, 2, 4, dtype=torch.bfloat16),
             verify_locs=lambda req_pool_indices, positions, commit_lens: (
                 log(("corrector_locs", tuple(positions.shape)))
                 or torch.zeros(positions.numel(), dtype=torch.int64)
@@ -1211,27 +1341,81 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
         self.bindings["draft_sampler"].candidate_out = torch.zeros(8, 7, 2048)
         self.bindings["draft_sampler"].q_out = torch.zeros(8, 7, 2048)
 
-    def test_init_builds_no_megakernel_accept_for_the_pool(self):
-        """The pool's 2048 candidates are not a width the megakernel accept serves:
-        it declines; the broadcast is built for SGLang's accept; no head attaches."""
+    def test_the_megakernel_aux_writes_the_corrector_window(self):
+        # A plain ring (DCP 1, BF16 window): the aux writes it itself, with the blocks'
+        # cross_kv rows stacked in block order; a paged ring keeps the graph's verify_locs.
+        runtime = self._runtime()
+        (kw,) = self.attached
+        self.assertEqual(tuple(kw["cross_kv"].shape), (8, 7168))
+        self.assertIs(kw["window"], self.bindings["corrector_context"].kv)
+        self.assertEqual(kw["ring"], 16)
+        self.assertTrue(runtime._aux.corrector_in_aux)
+        del self.attached[:]
+        self.bindings["corrector_context"].ring.paged = True
+        runtime = self._runtime()
+        self.assertEqual(self.attached, [])
+        self.assertFalse(runtime._aux.corrector_in_aux)
+
+    def test_init_builds_the_megakernel_pool_accept(self):
+        """The pool's 2048 candidates build the megakernel's pool accept (pool=True,
+        the draft's unary rows); the broadcast is built for SGLang's accept, which
+        serves what the build declines; no head attaches."""
         self.target.prepare_sampled_accept = lambda **kw: (
-            self.calls.append(("prepare_sampled", kw["topk"])) or False
+            self.calls.append(("prepare_sampled", kw["topk"], kw["pool"], kw["unary"]))
+            or True
         )
         runtime = self._runtime()
         self.assertEqual(
             self.calls,
             [
                 ("agree", "DFlash draft chain offers"),
-                ("prepare_sampled", 2048),
+                ("prepare_sampled", 2048, True, 0),
                 "prepare_bcast",
+                "embed",  # the draft block's constant mask rows
             ],
         )
+        self.assertIs(runtime._megakernel_sampled, self.target)
+        # Unary rows reach the build, which declines them (verify_spec.prepare_sampled_accept).
+        self.bindings["draft_model"].draft_config.pure_draft_prefix_len = 2
+        del self.calls[:]
+        self.target.prepare_sampled_accept = lambda **kw: (
+            self.calls.append(("prepare_sampled", kw["topk"], kw["pool"], kw["unary"]))
+            and False
+        )
+        runtime = self._runtime()
+        self.assertIn(("prepare_sampled", 2048, True, 2), self.calls)
         self.assertIsNone(runtime._megakernel_sampled)
         # The megakernel aux serves the rows and appends the corrector's window too.
         self.assertEqual(runtime._aux_rows, frozenset({self.BLOCK}))
         self.assertIsNotNone(runtime._broadcast)
 
-    def test_a_sampled_corrector_round(self):
+    def test_a_sampled_corrector_round_on_the_megakernel_pool_accept(self):
+        """No gather, no adjust, no SGLang accept or broadcast: the megakernel's pool
+        accept reads the shard, the rollout's q rows and row 0 of its candidates (the
+        block-shared pool)."""
+        sampler = self.bindings["draft_sampler"]
+        seen = []
+        self.target.sampled_accept = lambda **kw: (
+            self.calls.append("sampled_accept")
+            or seen.append(kw)
+            or (torch.tensor([2], dtype=torch.int32), torch.tensor([9]), None)
+        )
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch())
+        accept = self.calls[self.calls.index("verify") + 1 :]
+        self.assertEqual(
+            accept[:3], ["is_deferred_shard", "sampled_accept", "simulate"]
+        )
+        for absent in ("gather", "adjust", "sglang_sampled_accept", "rank0_broadcast"):
+            self.assertNotIn(absent, self.calls)
+        (kw,) = seen
+        self.assertEqual(tuple(kw["pool"].shape), (1, 2048))
+        self.assertEqual(kw["pool"].data_ptr(), sampler.candidate_out.data_ptr())
+        self.assertEqual(kw["pool"].stride(), (7 * 2048, 1))
+        self.assertEqual(tuple(kw["q_rows"].shape), (1, 7, 2048))
+
+    def test_a_sampled_corrector_round_the_pool_build_declined(self):
         self.target.prepare_sampled_accept = lambda **kw: False
         runtime = self._runtime()
         del self.calls[:]
@@ -1240,7 +1424,6 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
             self.calls,
             [
                 "prepare_block",
-                "embed",
                 "compact_lens",
                 "compact_bound",
                 "compact_rebuild",
@@ -1259,7 +1442,6 @@ class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
                 "simulate",
                 "kda_commit",
                 "publish",
-                ("corrector_locs", (1, self.BLOCK)),
                 ("draft_aux", True),
             ],
         )
@@ -1333,7 +1515,12 @@ class K31DFlashRuntimeRoundOnOlderSGLang(K31DFlashRuntimeRound):
         self._runtime()
         self.assertEqual(
             self.calls,
-            [("agree", "DFlash draft chain offers"), "prepare_sampled", "attach_head"],
+            [
+                ("agree", "DFlash draft chain offers"),
+                "prepare_sampled",
+                "embed",
+                "attach_head",
+            ],
         )
 
     def test_sampled_rounds_the_megakernel_accept_does_not_serve_take_sglangs(self):
@@ -1519,6 +1706,11 @@ def _rank0_broadcast_rank(rank, world, init, results):
     dist.init_process_group("nccl", init_method=init, rank=rank, world_size=world)
     device = torch.device("cuda", rank)
     bcast = Rank0Bcast(dist.group.WORLD, device, rank, deadline_ns=10**10)
+    # The kernel's contract: every rank has read a round before rank 0 publishes the next (in
+    # serving the verify's collectives lie between). Without the barriers rank 0 can run all three
+    # rounds before rank 1 reads the first, which then waits for a round the box no longer holds
+    # and fail-stops at its deadline.
+    dist.barrier()
     got = []
     for round_ in range(3):
         b = 3 + round_
@@ -1528,6 +1720,7 @@ def _rank0_broadcast_rank(rank, world, init, results):
         bonus = torch.arange(b, dtype=torch.int64, device=device) + 1000 * rank + 7
         bcast.run(accept_len, bonus)
         got.append((accept_len.tolist(), bonus.tolist()))
+        dist.barrier()
     torch.cuda.synchronize(device)
     results[rank] = got
     dist.destroy_process_group()
@@ -1572,7 +1765,9 @@ class K31DFlashRuntimeGuard(unittest.TestCase):
             from sglang.srt.kernel_plugins.nvidia import kimi_k31_dflash_binding
         except ImportError:
             self.skipTest("this SGLang has no DFlash runtime binding")
-        from sglang.srt.kernel_plugins.nvidia import binding
+        from sgl_nvidia_mega.common.host import host_module
+
+        binding = host_module()
         from sglang.srt.runtime_context import get_parallel, reset_context
 
         from sgl_nvidia_mega.kimi_k31.dflash.runtime import K31DFlashRuntime
@@ -1631,7 +1826,7 @@ class K31DFlashRuntimeGuard(unittest.TestCase):
                 speculative_num_draft_tokens=8,
                 speculative_draft_kv_cache_dtype="fp8_e4m3",
                 speculative_draft_window_size=1024,
-                enable_nvidia_megakernel=True,
+                enable_megakernel=True,
                 cuda_graph_config=with_phase(
                     default_cuda_graph_config(), "decode", bs=list(graph_bs)
                 ),
@@ -1784,7 +1979,12 @@ class K31VerifyQ5(unittest.TestCase):
     def test_q5_breq3_runs_four_ctas_per_kda_head(self):
         scope = _load(
             "sm103/k3/kda/verify.py",
-            {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
+            {
+                "SM103_TP8_HEADS",
+                "SM103_TP8_VERIFY",
+                "early_schedule",
+                "verify_schedule",
+            },
             torch=torch,
         )
         schedule = scope["verify_schedule"]
@@ -1882,3 +2082,51 @@ class K31DcpQueryGather(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state.comm_buff.item(), 0)  # the padding heads start zero
         self.assertEqual(made[-1], (_CP_MAX_ROWS, 128 * 576 // 2))
+
+
+class K31CorrectorPoolReference(unittest.TestCase):
+    """The per-shard pool (kimi_k31/draft/pool_reference.py) against SGLang's
+    full-gather pool: the same id set and the same slot scores at every id."""
+
+    def _sglang(self, full, k):
+        ids = torch.topk(full.amax(dim=1), k=k, dim=-1, sorted=False).indices
+        scores = torch.gather(full, 2, ids[:, None, :].expand(-1, full.shape[1], -1))
+        return ids, scores
+
+    def _check(self, full, widths, k):
+        from sgl_nvidia_mega.kimi_k31.draft.pool_reference import pool_from_shards
+
+        shards = list(torch.split(full, widths, dim=-1))
+        ids, scores = pool_from_shards(shards, k)
+        ref_ids, ref_scores = self._sglang(full.float(), k)
+        for b in range(full.shape[0]):
+            order = torch.argsort(ref_ids[b])
+            self.assertTrue(torch.equal(ids[b], ref_ids[b][order]))
+            self.assertTrue(torch.equal(scores[b], ref_scores[b][:, order]))
+        self.assertTrue(torch.all(ids[:, 1:] > ids[:, :-1]))
+
+    def test_tp16_shards_bf16(self):
+        torch.manual_seed(0)
+        full = torch.randn(2, 7, 16 * 640).to(torch.bfloat16)  # bf16: many exact ties
+        # without boundary ties the set is unique; force a clean boundary per batch
+        self._check_unique_boundary(full, [640] * 16, 256)
+
+    def _check_unique_boundary(self, full, widths, k):
+        score = full.float().amax(dim=1)
+        top = score.topk(k + 1).values
+        if torch.any(top[:, k - 1] == top[:, k]):
+            full = full.float() + torch.arange(full.shape[-1]) * 1e-6  # break ties
+        self._check(full, widths, k)
+
+    def test_uneven_shards_and_small_k(self):
+        torch.manual_seed(1)
+        full = torch.randn(1, 3, 1000)
+        self._check(full, [300, 300, 250, 150], 7)
+
+    def test_boundary_ties_go_to_the_smallest_ids(self):
+        from sgl_nvidia_mega.kimi_k31.draft.pool_reference import pool_from_shards
+
+        full = torch.zeros(1, 2, 12)
+        full[0, 0, 3] = 5.0  # the clear winner; then 11 tied zeros for 3 places
+        ids, _ = pool_from_shards(list(torch.split(full, [4, 4, 4], dim=-1)), 4)
+        self.assertEqual(ids[0].tolist(), [0, 1, 2, 3])

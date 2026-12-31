@@ -23,6 +23,10 @@
 #define ROUTER_EARLY_RELEASE 1
 #endif
 
+#ifndef ROUTER_WEIGHT_EVICT_FIRST
+#define ROUTER_WEIGHT_EVICT_FIRST 0
+#endif
+
 namespace {
 
 constexpr unsigned int kN = ROUTER_N;
@@ -61,6 +65,17 @@ __device__ __forceinline__ void LoadWords(Words& r, const unsigned short* p) {
   r.w[0] = a.x, r.w[1] = a.y, r.w[2] = a.z, r.w[3] = a.w;
   r.w[4] = b.x, r.w[5] = b.y, r.w[6] = b.z, r.w[7] = b.w;
 }
+
+#if ROUTER_WEIGHT_EVICT_FIRST
+__device__ __forceinline__ void LoadWeight256(Words& r, unsigned short const* const p) {
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(r.w[0]), "=r"(r.w[1]), "=r"(r.w[2]), "=r"(r.w[3]),
+        "=r"(r.w[4]), "=r"(r.w[5]), "=r"(r.w[6]), "=r"(r.w[7])
+      : "l"(p));
+}
+#endif
 
 __device__ __forceinline__ void Mma(float (&d)[4], const unsigned int (&a)[4], const unsigned int (&b)[2]) {
   asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
@@ -123,7 +138,13 @@ extern "C" __global__ __launch_bounds__(kBlockSize, kCTAsPerSM) void dsv41_route
   for (unsigned int c = 0; c < kMaxChunks; ++c) {
     if (kEvenSplit || c < num_chunks) {
 #pragma unroll
-      for (unsigned int h = 0; h < 2; ++h) LoadWords(w_reg[c][h], w_row + h * 8 * kK + c * 64);
+      for (unsigned int h = 0; h < 2; ++h) {
+#if ROUTER_WEIGHT_EVICT_FIRST
+        LoadWeight256(w_reg[c][h], w_row + h * 8 * kK + c * 64);
+#else
+        LoadWords(w_reg[c][h], w_row + h * 8 * kK + c * 64);
+#endif
+      }
     }
   }
 #if ROUTER_EARLY_RELEASE

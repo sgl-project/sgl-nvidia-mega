@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 # SGLang's CUDA image
 dependencies = []
 
-# SGLang loads the package as a general plugin; --enable-nvidia-megakernel turns the
+# SGLang loads the package as a general plugin; --enable-megakernel turns the
 # megakernel on
 [project.entry-points."sglang.srt.plugins"]
 nvidia_megakernel = "sgl_nvidia_mega.plugin:register"
@@ -23,6 +23,8 @@ include = ["sgl_nvidia_mega*"]
 
 # the kernels' CUDA sources and launch tables ship with the package
 [tool.setuptools.package-data]
-"*" = ["*.cu", "*.cuh", "*.hpp", "*.json"]
+"*" = ["*.cu", "*.cuh", "*.cc", "*.cpp", "*.h", "*.hpp", "*.json"]
 "sgl_nvidia_mega.spec_step" = ["csrc/*.cuh", "csrc/include/sgl_nvidia_mega/*.cuh"]
+"sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78" = ["LICENSE.tensorrt_llm"]
+"sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel" = ["stages/*.cuh"]
 "sgl_nvidia_mega.glm5_3.ll" = ["csrc/**/*.cuh"]

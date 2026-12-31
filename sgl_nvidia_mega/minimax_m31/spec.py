@@ -6,7 +6,7 @@ One spec serves DSpark verify steps of 1-16 requests (8 rows a request, 8-128 ro
 one server: slot mega at one request, SGLang's step code with the bitwise MoE slots
 moe_nofill and moe_swap at 2-16 (``plan``, ``runtime``). SGLang checks the
 requirements at argument resolution and the model at load
-(``sglang.kernels.plugin_kernels.nvidia``); an unsupported setup stops the server on
+(``sglang.kernels.plugin_kernels.megakernel.spec``); an unsupported setup stops the server on
 every rank, listing every reason. The checks of slot mega's kernels (their toolchain,
 the config fields they are built for, the context their page tables hold, the
 persistent grid's residency) apply while it is requested; so do those of the DSpark
@@ -21,14 +21,16 @@ import importlib.util
 import os
 from pathlib import Path
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    Requirements,
 )
 
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.minimax_m31 import (
     HF_CONFIG,
     MAX_CONTEXT,
@@ -49,14 +51,12 @@ from sgl_nvidia_mega.minimax_m31.runtime import (
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "Feature",
-        "SPECULATIVE_DECODING",
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "config_disable_reasons",
         "model_disable_reasons",
     ),
@@ -86,8 +86,6 @@ SGLANG_READS = {
     ),
 }
 
-# the SGLang megakernel contract this spec is written against
-API_VERSION = 4
 # MXFP8 GEMM backends that keep each linear's checkpoint-layout weight (flashinfer_trtllm
 # shuffles it in place)
 MXFP8_GEMM_BACKENDS = frozenset(
@@ -113,10 +111,13 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or parity()
 
 
-REQUIREMENTS = Requirements(
-    isas=frozenset({"sm_103"}),
+REQUIREMENTS = NvidiaRequirements(
+    # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
+    device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset({TP}),
-    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144)
+    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144);
+    # slot mega16's sixteen-row grids take every SM, which its build checks
+    # (runtime.mega.sixteen_row_reason), leaving the slot off where they do not fit
     resident_blocks=148 if "mega" in SLOTS else 0,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=frozenset({"full", "disabled"} if parity() else {"full"}),
@@ -194,18 +195,19 @@ def _has_module(name: str) -> bool:
 
 def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
     """The requested slots' toolchains, by import spec only: slot mega's kernels build
-    with the CUDA Python bindings and nvcc 13.4 or newer; slot markov's chain with the
-    bindings and any nvcc, its noise kernel with Triton; slot moe_nofill launches
-    FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL)."""
+    with the CUDA Python bindings and nvcc 13.4 or newer (13.5 on SM107); slot markov's
+    chain with the bindings and any nvcc, its noise kernel with Triton; slot moe_nofill
+    launches FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL)."""
     reasons = []
     if slots & {"mega", "markov"}:
         if not _has_module("cuda.bindings"):
             reasons.append("needs the CUDA Python bindings")
         else:
-            from sgl_nvidia_mega.minimax_m31.sm103 import nvcc
+            from sgl_nvidia_mega.minimax_m31 import kernels
+            from sgl_nvidia_mega.minimax_m31.kernels import nvcc
 
-            # the QMUL4 floor is slot mega's
-            reason = nvcc.why_not(nvcc.QMUL4_VERSION if "mega" in slots else None)
+            # the toolkit floor is slot mega's: QMUL4 (13.4) on SM103, sm_107a (13.5) on SM107
+            reason = nvcc.why_not(kernels.toolkit_floor() if "mega" in slots else None)
             reasons += [reason] if reason else []
     if "markov" in slots and not _has_module("triton"):
         reasons.append("slot markov needs Triton")
@@ -222,7 +224,7 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
 
 
 # Slot moe_nofill launches FlashInfer's per-token NVFP4 kernel through these names of
-# flashinfer/quantization/kernels/nvfp4_quantize.py (FlashInfer 0.7.4), read here from
+# flashinfer/quantization/kernels/nvfp4_quantize.py (FlashInfer 0.7.8), read here from
 # the installed source without importing it; moe_nofill.config_reasons checks them again
 # at build, on the imported module, with the kernel getter's parameters
 FLASHINFER_NAMES = (
@@ -230,9 +232,9 @@ FLASHINFER_NAMES = (
     "SF_LAYOUT_LINEAR",
     "_env_flag_enabled",
     "resolve_nvfp4_4over6",
-    "_per_token_cta_threads",
+    "_per_token_cta_config",
+    "_per_token_target_threads_per_sm",
     "get_device_sm_count",
-    "_MAX_THREADS_PER_BLOCK",
 )
 FLASHINFER_QUANTIZE = "quantization/kernels/nvfp4_quantize.py"
 
@@ -403,10 +405,9 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, hf_config, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="MiniMax-M3.1",
     requires=REQUIREMENTS,
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,

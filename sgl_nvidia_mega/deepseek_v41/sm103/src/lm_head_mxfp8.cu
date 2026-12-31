@@ -25,6 +25,17 @@
 
 #include <cuda_bf16.h>
 
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+typedef signed int int32_t;
+#if defined(__CUDACC_RTC__)
+typedef unsigned long long uint64_t;
+typedef signed long long int64_t;
+#else
+typedef unsigned long uint64_t;
+typedef signed long int64_t;
+#endif
+
 #ifndef LH_K
 #define LH_K 5120
 #endif
@@ -104,44 +115,51 @@ __device__ __forceinline__ long long scale_offset(int row, int block) {
          ((row >> 5) & 3) * 4 + (block & 3);
 }
 
-// chunk columns [chunk, chunk + 128): this lane's segments start at chunk + 16t, + 64
-__device__ __forceinline__ void load_stage(Stage& s, const unsigned char* w, const unsigned char* sf,
-                                           int row0, int row1, int chunk, int t) {
-  const int rows[2] = {row0, row1};
+// chunk columns [chunk, chunk + 128): caller passes per-row base pointers advanced to chunk
+__device__ __forceinline__ void load_stage(Stage& s, uint8_t const* w0, uint8_t const* w1,
+                                           uint8_t const* sf0, uint8_t const* sf1) {
+  uint8_t const* const wp[2] = {w0, w1};
+  uint8_t const* const sfp[2] = {sf0, sf1};
 #pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    const unsigned char* p = w + ((long long)rows[h] * kK + chunk) * (kFp8 ? 1 : 2) + kSegmentBytes * t;
+  for (int32_t h = 0; h < 2; ++h) {
 #pragma unroll
-    for (int v = 0; v < kWords / 4; ++v) {
+    for (int32_t v = 0; v < kWords / 4; ++v) {
       // segment v / (kWords / 8): 64 columns on
-      const int seg = v / (kWords / 8), part = v % (kWords / 8);
-      uint4 q = load_stream(p + seg * 64 * (kFp8 ? 1 : 2) + 16 * part);
+      int32_t const seg = v / (kWords / 8);
+      int32_t const part = v % (kWords / 8);
+      uint4 const q = load_stream(wp[h] + seg * 64 * (kFp8 ? 1 : 2) + 16 * part);
       s.w[h][4 * v] = q.x;
       s.w[h][4 * v + 1] = q.y;
       s.w[h][4 * v + 2] = q.z;
       s.w[h][4 * v + 3] = q.w;
     }
-    if (kFp8) s.scales[h] = load_word(sf + scale_offset(rows[h], chunk >> 5));
+    if constexpr (kFp8) s.scales[h] = load_word(sfp[h]);
   }
 }
 
 // 2^(scale - 7) as BF16 in both halves for scale byte i of the word: undoes the code's
 // 2^-120 and applies the scale
-__device__ __forceinline__ unsigned scale_pair(unsigned scales, int i) {
-  unsigned bits = (((scales >> (8 * i)) & 0xFFu) + 120u) << 7;
+__device__ __forceinline__ uint32_t scale_pair(uint32_t scales, int32_t i) {
+  uint32_t const bits = (((scales >> (8 * i)) & 0xFFU) + 120U) << 7;
   return bits | (bits << 16);
 }
 
-__device__ __forceinline__ unsigned bf16_mul(unsigned a, unsigned b) {
-  __nv_bfloat162 r = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&a), *reinterpret_cast<__nv_bfloat162*>(&b));
-  return *reinterpret_cast<unsigned*>(&r);
+__device__ __forceinline__ uint32_t bf16_mul(uint32_t a, uint32_t b) {
+  __nv_bfloat162 const r = __hmul2(*reinterpret_cast<__nv_bfloat162 const*>(&a),
+                                   *reinterpret_cast<__nv_bfloat162 const*>(&b));
+  return *reinterpret_cast<uint32_t const*>(&r);
 }
 
 // codes (c0, c1, c2, c3) of a word -> BF16 pairs (c0, c2) and (c1, c3), dequantized
-__device__ __forceinline__ void dequant(unsigned w, unsigned scale, unsigned& even, unsigned& odd) {
-  const unsigned sign = 0x80008000u;
-  unsigned e = ((w << 8) & sign) | ((w & 0x007F007Fu) << 4);
-  unsigned o = (w & sign) | ((w & 0x7F007F00u) >> 4);
+__device__ __forceinline__ void dequant(uint32_t w, uint32_t scale, uint32_t& even, uint32_t& odd) {
+  uint32_t constexpr sign = 0x80008000U;
+  uint32_t const mag_e = (w & 0x007F007FU) << 4;
+  uint32_t const sgn_e = w << 8;
+  uint32_t e;
+  asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(e) : "r"(mag_e), "r"(sgn_e), "r"(sign));
+  uint32_t const mag_o = (w & 0x7F007F00U) >> 4;
+  uint32_t o;
+  asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(o) : "r"(mag_o), "r"(w), "r"(sign));
   even = bf16_mul(e, scale);
   odd = bf16_mul(o, scale);
 }
@@ -209,39 +227,61 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 1)
     r0 = min(tl * 16 + g, n - 1);
     r1 = min(tl * 16 + g + 8, n - 1);
   };
+  int32_t constexpr kElemBytes = kFp8 ? 1 : 2;
+  int32_t constexpr kChunkBytes = kChunk * kElemBytes;
+  uint8_t const* w0 = nullptr;
+  uint8_t const* w1 = nullptr;
+  uint8_t const* sf0 = nullptr;
+  uint8_t const* sf1 = nullptr;
+  auto set_tile_ptrs = [&](int32_t tl) {
+    int32_t r0, r1;
+    rows_of(tl, r0, r1);
+    w0 = weight + (static_cast<int64_t>(r0) * kK + col_base) * kElemBytes + kSegmentBytes * t;
+    w1 = weight + (static_cast<int64_t>(r1) * kK + col_base) * kElemBytes + kSegmentBytes * t;
+    if constexpr (kFp8) {
+      sf0 = scales + scale_offset(r0, col_base >> 5);
+      sf1 = scales + scale_offset(r1, col_base >> 5);
+    }
+  };
   if (tile < tiles) {
-    int r0, r1;
-    rows_of(tile, r0, r1);
+    set_tile_ptrs(tile);
 #pragma unroll
-    for (int d = 0; d < kDepth; ++d) load_stage(stage[d], weight, scales, r0, r1, col_base + d * kChunk, t);
+    for (int32_t d = 0; d < kDepth; ++d) {
+      load_stage(stage[d], w0 + d * kChunkBytes, w1 + d * kChunkBytes, sf0 + d * 512, sf1 + d * 512);
+    }
   }
 
   pdl_wait();
   // x into shared memory, each 4-column group as (0, 2, 1, 3); rows past `rows` zero
 #if LH_XLOAD
-  constexpr int kX16 = kMaxRows * (kK / 8);  // 16-byte units of x
+  int32_t constexpr kX16 = kMaxRows * (kK / 8);  // 16-byte units of x
   static_assert(kX16 % (kWarps * 32) == 0, "whole 16-byte units a thread");
-  constexpr int kXPer = kX16 / (kWarps * 32);
-  if ((reinterpret_cast<unsigned long long>(x) & 15) == 0 && (x_stride & 7) == 0) {
-    uint4 v[kXPer];
+  int32_t constexpr kXPer = kX16 / (kWarps * 32);
+  if ((reinterpret_cast<uint64_t>(x) & 15ULL) == 0ULL && (x_stride & 7) == 0) {
 #pragma unroll
-    for (int j = 0; j < kXPer; ++j) {
-      const int i = threadIdx.x + j * kWarps * 32;
-      const int r = i / (kK / 8), q = i % (kK / 8);
-      v[j] = make_uint4(0, 0, 0, 0);
-      if (r < rows) v[j] = *reinterpret_cast<const uint4*>(x + (long long)r * x_stride + 8 * q);
-    }
-#pragma unroll
-    for (int j = 0; j < kXPer; ++j) {
-      const int i = threadIdx.x + j * kWarps * 32;
-      const int r = i / (kK / 8), q = i % (kK / 8);
-      // two 4-column groups, each as (0, 2, 1, 3)
-      uint4 s;
-      s.x = prmt(v[j].x, v[j].y, 0x5410);
-      s.y = prmt(v[j].x, v[j].y, 0x7632);
-      s.z = prmt(v[j].z, v[j].w, 0x5410);
-      s.w = prmt(v[j].z, v[j].w, 0x7632);
-      *reinterpret_cast<uint4*>(xs + r * (kXStride / 2) + 4 * q) = s;
+    for (int32_t j0 = 0; j0 < kXPer; j0 += 2) {
+      uint4 v0 = make_uint4(0U, 0U, 0U, 0U);
+      int32_t const i0 = static_cast<int32_t>(threadIdx.x) + j0 * kWarps * 32;
+      int32_t const r0 = i0 / (kK / 8);
+      int32_t const q0 = i0 % (kK / 8);
+      if (r0 < rows) {
+        v0 = *reinterpret_cast<uint4 const*>(x + static_cast<int64_t>(r0) * x_stride + 8 * q0);
+      }
+      uint4 v1 = make_uint4(0U, 0U, 0U, 0U);
+      int32_t const i1 = static_cast<int32_t>(threadIdx.x) + (j0 + 1) * kWarps * 32;
+      int32_t const r1 = i1 / (kK / 8);
+      int32_t const q1 = i1 % (kK / 8);
+      if (j0 + 1 < kXPer && r1 < rows) {
+        v1 = *reinterpret_cast<uint4 const*>(x + static_cast<int64_t>(r1) * x_stride + 8 * q1);
+      }
+      *reinterpret_cast<uint4*>(xs + r0 * (kXStride / 2) + 4 * q0) = make_uint4(
+          prmt(v0.x, v0.y, 0x5410U), prmt(v0.x, v0.y, 0x7632U), prmt(v0.z, v0.w, 0x5410U),
+          prmt(v0.z, v0.w, 0x7632U));
+      if (j0 + 1 < kXPer) {
+        *reinterpret_cast<uint4*>(xs + r1 * (kXStride / 2) + 4 * q1) = make_uint4(
+            prmt(v1.x, v1.y, 0x5410U), prmt(v1.x, v1.y, 0x7632U), prmt(v1.z, v1.w, 0x5410U),
+            prmt(v1.z, v1.w, 0x7632U));
+      }
     }
   } else
 #endif
@@ -260,25 +300,27 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 1)
 
   const unsigned* xrow = xs + g * (kXStride / 2) + (col_base + 16 * t) / 2;
   for (; tile < tiles; tile += gridDim.x * kSlots) {
-    int r0, r1;
-    rows_of(tile, r0, r1);
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int c0 = 0; c0 < kChunks; c0 += kDepth) {
+    for (int32_t c0 = 0; c0 < kChunks; c0 += kDepth) {
 #pragma unroll
-      for (int d = 0; d < kDepth; ++d) {
-        const int c = c0 + d;
+      for (int32_t d = 0; d < kDepth; ++d) {
+        int32_t const c = c0 + d;
         consume(acc, stage[d], xrow + c * (kChunk / 2), t);
         if (c + kDepth < kChunks) {
-          load_stage(stage[d], weight, scales, r0, r1, col_base + (c + kDepth) * kChunk, t);
+          int32_t const nxt = c + kDepth;
+          load_stage(stage[d], w0 + nxt * kChunkBytes, w1 + nxt * kChunkBytes, sf0 + nxt * 512,
+                     sf1 + nxt * 512);
         }
       }
     }
-    const int next = tile + gridDim.x * kSlots;
+    int32_t const next = tile + static_cast<int32_t>(gridDim.x) * kSlots;
     if (next < tiles) {
-      int n0, n1;
-      rows_of(next, n0, n1);
+      set_tile_ptrs(next);
 #pragma unroll
-      for (int d = 0; d < kDepth; ++d) load_stage(stage[d], weight, scales, n0, n1, col_base + d * kChunk, t);
+      for (int32_t d = 0; d < kDepth; ++d) {
+        load_stage(stage[d], w0 + d * kChunkBytes, w1 + d * kChunkBytes, sf0 + d * 512,
+                   sf1 + d * 512);
+      }
     }
     if (kSplit > 1) {
       float* mine = partial + (slot * (kSplit - 1) * 32 + lane) * 4;

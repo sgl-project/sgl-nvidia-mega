@@ -111,7 +111,7 @@ SGLANG_READS = {
     ),
     "srt/layers/layer_boundary/residual/add_norm.py": ("is_plain_add",),
     "srt/layers/layernorm.py": ('"gemma_weight"',),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
         "megakernel_agree",
     ),
     "srt/runtime_context.py": ("get_parallel", '"tp_group"', "get_exec"),
@@ -121,7 +121,12 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/layers/layer_boundary/stage.py:StageBoundary._prepare": "3ade6a2952490616",
+    "srt/layers/layer_boundary/stage.py:StageBoundary._prepare": (
+        "3ade6a2952490616",
+        # sgl-project/sglang#46813 selects the row transport per batch variant;
+        # path_refusals refuses any row transport
+        "9ec5ec66f552fd66",
+    ),
     "srt/layers/layer_boundary/stage.py:StageBoundary._prepare_attention": "ab2768d2e68434a5",
     "srt/layers/layer_boundary/stage.py:StageBoundary._prepare_input": "53b7f2a5bd394d76",
     # sglang#50691 publishes an Ascend-only MoE input flag (read by ascend_ops)
@@ -150,12 +155,9 @@ class Bound(msgspec.Struct, frozen=True):
 def build(model, ctx) -> Bound:
     """The hop when slot ``hop`` is requested and every layer's boundary is the path
     mirrored here. A collective: every rank builds it or none does."""
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.runtime import megakernel_agree
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.qwen3_5 import plan, runtime
     from sgl_nvidia_mega.qwen3_5.sm103.hop import Hop
 

@@ -16,55 +16,22 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 
-try:
-    import sglang.kernels.plugin_kernels.nvidia.spec as registry
-except ModuleNotFoundError as error:
-    if error.name not in (
-        "sglang.kernels",
-        "sglang.kernels.plugin_kernels",
-        "sglang.kernels.plugin_kernels.nvidia",
-        "sglang.kernels.plugin_kernels.nvidia.spec",
-    ):
-        raise
-    import sglang.srt.megakernels.spec as registry
+from sgl_nvidia_mega.common.host import host_module
 
-try:
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        HybridPoolView,
-        HybridStepView,
-        KdaPoolView,
-        KdaStateView,
-        KdaStepView,
-        MlaPoolView,
-        MlaStepView,
-        PreparationView,
-    )
-except ModuleNotFoundError as error:
-    if error.name not in (
-        "sglang.srt.kernel_plugins",
-        "sglang.srt.kernel_plugins.nvidia",
-        "sglang.srt.kernel_plugins.nvidia.binding",
-    ):
-        raise
-    from sglang.srt.megakernels.binding import (
-        HybridPoolView,
-        HybridStepView,
-        KdaPoolView,
-        KdaStateView,
-        KdaStepView,
-        MlaPoolView,
-        MlaStepView,
-        PreparationView,
-    )
-
+_VIEW_DTYPES = host_module("views")._VIEW_DTYPES
+HybridPoolView = host_module("views").HybridPoolView
+HybridStepView = host_module("views").HybridStepView
+KdaPoolView = host_module("views").KdaPoolView
+KdaStateView = host_module("views").KdaStateView
+KdaStepView = host_module("views").KdaStepView
+MlaPoolView = host_module("views").MlaPoolView
+MlaStepView = host_module("views").MlaStepView
+PreparationView = host_module("views").PreparationView
 # MlaPoolView carries its dtypes as codes into this table
-from sglang.srt.kernel_plugins.nvidia.binding import _VIEW_DTYPES  # noqa: E402
-
 DTYPE_CODE = {dtype: code for code, dtype in _VIEW_DTYPES.items()}
-
 BuildContext = registry.BuildContext
-Feature = registry.Feature
 NumericsKind = registry.NumericsKind
 MEGAKERNEL_API_VERSION = registry.MEGAKERNEL_API_VERSION
 
@@ -100,23 +67,14 @@ class TestKimiK3Contract(unittest.TestCase):
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
 
-    def test_spec_is_exact_api3_tp8_sm100_sm103_surface(self):
-        from sgl_nvidia_mega.kimi_k3.spec import (
-            REQUIRED_MEGAKERNEL_API_VERSION,
-            SPEC,
-        )
+    def test_spec_is_exact_tp8_sm100_sm103_surface(self):
+        from sgl_nvidia_mega.kimi_k3.spec import SPEC
 
-        self.assertEqual(REQUIRED_MEGAKERNEL_API_VERSION, 4)
-        self.assertEqual(SPEC.api_version, 4)
-        self.assertEqual(MEGAKERNEL_API_VERSION, 4)
-        self.assertEqual(SPEC.requires.isas, frozenset({"sm_100", "sm_103"}))
+        self.assertEqual(SPEC.api_version, MEGAKERNEL_API_VERSION)
+        self.assertEqual(SPEC.requires.device_targets, frozenset({"sm_100", "sm_103"}))
         self.assertEqual(SPEC.requires.tp_sizes, frozenset({8}))
         self.assertEqual(SPEC.requires.dtypes, frozenset({"bfloat16"}))
         self.assertEqual(SPEC.requires.decode_graph_backends, frozenset({"full"}))
-        self.assertEqual(
-            SPEC.features,
-            frozenset({Feature.MULTI_NODE_TP, Feature.SPECULATIVE_DECODING}),
-        )
         self.assertEqual(SPEC.max_rows, 64)
         self.assertIsNotNone(SPEC.prepare)
         self.assertEqual(
@@ -131,6 +89,8 @@ class TestKimiK3Contract(unittest.TestCase):
                 "dp_size": frozenset({1}),
                 "enable_unified_memory": frozenset({False}),
                 "enable_page_major_kv_layout": frozenset({False}),
+                "nnodes": frozenset(),
+                "speculative_algorithm": frozenset(),
             },
         )
         self.assertEqual(
@@ -181,9 +141,8 @@ class TestKimiK3Contract(unittest.TestCase):
                     del sys.modules[name]
             plugin = importlib.import_module("sgl_nvidia_mega.plugin")
             plugin.register()
-            self.assertEqual(
-                registry._REGISTRY["KimiK3ForConditionalGeneration"],
-                "sgl_nvidia_mega.kimi_k3.spec:SPEC",
+            self.assertTrue(
+                registry.spec_registered(["KimiK3ForConditionalGeneration"])
             )
             self.assertFalse(
                 any(name.startswith("sgl_nvidia_mega.kimi_k3") for name in sys.modules)
@@ -199,7 +158,7 @@ class TestKimiK3Contract(unittest.TestCase):
                     for name in sys.modules
                 )
             )
-            for version in (3, 5):
+            for version in (3, 4, 7):
                 with (
                     self.subTest(version=version),
                     patch.object(registry, "MEGAKERNEL_API_VERSION", version),
@@ -208,7 +167,9 @@ class TestKimiK3Contract(unittest.TestCase):
                         architectures=["KimiK3ForConditionalGeneration"], isa="sm_103"
                     )
                     self.assertIsNone(incompatible)
-                    self.assertIn("uses megakernel API version 4", reason)
+                    self.assertIn(
+                        f"uses megakernel API version {spec.api_version}", reason
+                    )
                     self.assertIn(f"requires version {version}", reason)
 
         self.assertIs(parent.kimi_k3, child)
@@ -216,7 +177,9 @@ class TestKimiK3Contract(unittest.TestCase):
         self.assertIs(importlib.import_module(prefetch.__name__), prefetch)
 
     def test_api2_optional_entries_keep_stock_draft_and_graph_paths(self):
-        from sglang.srt.kernel_plugins.nvidia import binding
+        from sgl_nvidia_mega.common.host import host_module
+
+        binding = host_module()
 
         from sgl_nvidia_mega.kimi_k3.spec import _Built
 
@@ -311,16 +274,22 @@ class TestKimiK3Contract(unittest.TestCase):
                 )
 
     def test_native_admission_enforces_declared_graph_backends(self):
-        from sglang.srt.kernel_plugins.nvidia import binding
+        from sgl_nvidia_mega.common.host import host_module
+
+        binding = host_module()
+        from sglang.srt.server_args import ServerArgs
 
         from sgl_nvidia_mega.kimi_k3.spec import SPEC
 
-        cfg = SimpleNamespace(
+        cfg = ServerArgs(
+            model_path="dummy",
             **{
                 key: next(iter(values))
                 for key, values in SPEC.requires.server_args.items()
+                if values
             },
             tp_size=8,
+            nnodes=1,
             watchdog_timeout=300,
             context_length=8192,
             speculative_algorithm=None,
@@ -330,19 +299,24 @@ class TestKimiK3Contract(unittest.TestCase):
             architectures=["KimiK3ForConditionalGeneration"],
             max_position_embeddings=1048576,
         )
-        with (
-            patch.object(binding, "find_spec", return_value=(SPEC, "")),
-            patch.object(binding, "features_in_use", return_value=set()),
-        ):
+        with patch.object(binding, "find_spec", return_value=(SPEC, "")):
             for backend in ("full", "disabled", "breakable"):
                 with self.subTest(backend=backend):
                     cfg.cuda_graph_config = SimpleNamespace(
                         decode=SimpleNamespace(backend=backend)
                     )
-                    _, reasons = binding.megakernel_disable_reasons(
+                    if hasattr(binding, "ForwardBinding"):
+                        from sgl_nvidia_mega.binding import BINDING
+
+                        admission = BINDING
+                    else:
+                        admission = binding
+                    _, reasons = admission.megakernel_disable_reasons(
                         cfg=cfg, hf_config=hf_config, isa="sm_103"
                     )
-                    self.assertEqual(len(reasons), 0 if backend == "full" else 1)
+                    self.assertEqual(
+                        len(reasons), 0 if backend == "full" else 1, reasons
+                    )
                     if reasons:
                         self.assertIn("decode CUDA graphs", reasons[0])
 

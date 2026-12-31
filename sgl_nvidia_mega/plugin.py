@@ -1,18 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The SGLang plugin entry point: it registers the megakernel specs with SGLang's
-``sglang.kernels.plugin_kernels.nvidia``, which runs them on a server started with
-``--enable-nvidia-megakernel``."""
+"""Register NVIDIA providers with SGLang's shared megakernel registry."""
 
 from __future__ import annotations
 
-import logging
 import os
 
-logger = logging.getLogger(__name__)
-
 # SGLang's server flag that turns the megakernel on
-FLAG_CLI = "--enable-nvidia-megakernel"
+FLAG_CLI = "--enable-megakernel"
 
 # HF architecture -> its spec, by "module:attribute" (imported only with the flag)
 SPECS = (
@@ -34,6 +29,9 @@ SPECS = (
         "sgl_nvidia_mega.minimax_m31.spec:SPEC",
     ),
     ("DSparkMiniMaxDraftModel", "sgl_nvidia_mega.minimax_m31.draft:SPEC"),
+    # Qwen3.8: the executor owns the target's and the MTP draft's forward.
+    ("Qwen4ExpForConditionalGeneration", "sgl_nvidia_mega.qwen3_8.spec:SPEC"),
+    ("Qwen4ExpForCausalLMMTP", "sgl_nvidia_mega.qwen3_8.spec:DRAFT_SPEC"),
     # Kimi K3.1: the DFlash target verify step and the sparse decode step
     ("KimiK31ForConditionalGeneration", "sgl_nvidia_mega.kimi_k31.spec:SPEC"),
     # the Kimi K3.1 DFlash drafts: their decoder layers on the megakernel chain. Both
@@ -41,6 +39,9 @@ SPECS = (
     # only in the proposal head (selector, or the Domino transformer corrector).
     ("DFlash2DraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
     ("DFlash2DominoDraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
+    ("Ernie5_5_MoeForCausalLM", "sgl_nvidia_mega.ernie55.spec:SPEC"),
+    ("Ernie5_5_MoeForCausalLMDSpark", "sgl_nvidia_mega.ernie55.spec:SPEC"),
+    ("Ernie5_5_MoeForCausalLMNextN", "sgl_nvidia_mega.ernie55.spec:SPEC"),
 )
 
 # Test only: with SGLANG_NVIDIA_MEGAKERNEL_PARITY_SORT_TOPK=1, the composition check
@@ -57,8 +58,8 @@ TEST_HOOKS = (
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # the entry point name pyproject.toml declares (test/unit/test_plugin.py)
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        '"nvidia_megakernel"',
+    "srt/kernel_plugins/nvidia/settings.py": ('"nvidia_megakernel"',),
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "register",
         "register(architecture)",
         "register(path)",
@@ -69,24 +70,25 @@ SGLANG_READS = {
 
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
-    try:
-        import sglang.kernels.plugin_kernels.nvidia.spec as megakernels
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        try:
-            import sglang.srt.megakernels.spec as megakernels
-        except ImportError:
-            logger.warning("sgl-nvidia-mega: this SGLang has no megakernel interface")
-            return
+    import sglang.kernels.plugin_kernels.megakernel.spec as registry
+
+    from sgl_nvidia_mega.muse_spark import ARCHITECTURE as muse_arch
+    from sgl_nvidia_mega.muse_spark.components import bed
+
     for architecture, path in SPECS:
-        megakernels.register(architecture=architecture, path=path)
+        # Distinct paths let SGLang detect a launcher/worker selection mismatch.
+        if architecture == muse_arch and bed.enabled("verify_mk"):
+            path = "sgl_nvidia_mega.muse_spark.spec:VERIFY_SPEC"
+        registry.register(architecture=architecture, path=path)
     # DeepSeek-V4.1: the KV layout it takes for one-request serving, chosen at
     # argument resolution when the user leaves it unset
     from sgl_nvidia_mega.deepseek_v41 import serving
 
     serving.register()
-    # Muse Spark's kernels hook SGLang's own forward rather than replacing a
-    # whole step; each is opt-in and default off, so this is a no-op unless a
-    # MUSE_VR_* switch is set.
+    from sgl_nvidia_mega.ernie55 import serving as ernie55_serving
+
+    ernie55_serving.register()
+    # Independent Muse Spark components still register their own hooks.
     try:
         from sgl_nvidia_mega.muse_spark.components import register_all
     except ImportError:

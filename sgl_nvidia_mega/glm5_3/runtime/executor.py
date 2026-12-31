@@ -31,11 +31,7 @@ import logging
 from typing import Dict, Optional
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import Step
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega.glm5_3 import logits
 from sgl_nvidia_mega.glm5_3.attention.step import (
@@ -56,7 +52,7 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, and the BuiltMegakernel members SGLang reads
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",
@@ -67,7 +63,7 @@ SGLANG_READS = {
         "plan",
         "forward",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "forward_view",
     ),
     "srt/runtime_context.py": ("get_parallel", '"tp_rank"'),
@@ -108,7 +104,15 @@ SGLANG_READS = {
 # The SGLang function bodies this module's stock steps copy, by the digest of their
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
-    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": "25335aebe84fee87",
+    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": (
+        "25335aebe84fee87",
+        # sgl-project/sglang#47271: optional final-layer auxiliary capture;
+        # _covered refuses capture_aux_hidden_states, so the tail is unchanged
+        "a445cf01d19e5313",
+        # sgl-project/sglang#55873: _dsa_forward_uses_topk takes the batch; it gates
+        # only the PP handoff, which the spec refuses
+        "502dde53d5a5a530",
+    ),
     "srt/models/deepseek_v2.py:DeepseekV2ForCausalLM.forward": "bbdd93599bb4ff3d",
 }
 

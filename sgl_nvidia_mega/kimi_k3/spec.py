@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-"""Kimi K3 packed-MXFP4 megakernel spec for SM100/SM103, TP8 and API v2.
+"""Kimi K3 packed-MXFP4 megakernel spec for SM100/SM103, TP8 and API v5/v6.
 
 The bounded serving evidence below is for 152-SM GB300. B200/GB200 (SM100)
 and 148-SM B300 (SM103) are admitted with sm148, not TP8 serving-qualified.
@@ -19,37 +19,20 @@ import math
 import os
 from typing import TYPE_CHECKING, Any, cast
 
+from sglang.kernels.plugin_kernels.megakernel.spec import (
+    BuildContext,
+    BuiltMegakernel,
+    Numerics,
+    NumericsKind,
+    Step,
+)
 from sglang.srt.runtime_context import get_model
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        BuildContext,
-        BuiltMegakernel,
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-except ModuleNotFoundError as error:  # SGLang before sgl-project/sglang#45389
-    if error.name not in (
-        "sglang.kernels",
-        "sglang.kernels.plugin_kernels",
-        "sglang.kernels.plugin_kernels.nvidia",
-        "sglang.kernels.plugin_kernels.nvidia.spec",
-    ):
-        raise
-    from sglang.srt.megakernels.spec import (
-        BuildContext,
-        BuiltMegakernel,
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 
 from .shape_policy import (
     DECODE_WIDTHS,
@@ -63,32 +46,27 @@ from .shape_policy import (
 
 if TYPE_CHECKING:
     try:
-        from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
+        from sglang.srt.kernel_plugins.megakernel.views import PreparationView
     except ModuleNotFoundError as error:
         if error.name not in (
             "sglang.srt.kernel_plugins",
-            "sglang.srt.kernel_plugins.nvidia",
-            "sglang.srt.kernel_plugins.nvidia.binding",
+            "sglang.srt.kernel_plugins.megakernel",
+            "sglang.srt.kernel_plugins.megakernel.views",
         ):
             raise
-        from sglang.srt.megakernels.binding import PreparationView
+        from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
 WIDTHS = DECODE_WIDTHS
-# Keep this independent of the host constant so find_spec rejects incompatibility.
-REQUIRED_MEGAKERNEL_API_VERSION = 4
 
 # Names read from SGLang internals. A contract test checks these before GPU use.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "BuildContext",
         "BuiltMegakernel",
-        "Feature",
-        "MULTI_NODE_TP",
-        "SPECULATIVE_DECODING",
-        "MegakernelSpec",
         "Numerics",
         "NumericsKind",
-        "Requirements",
         "Step",
         "TOLERANCE",
         "binding",
@@ -100,7 +78,7 @@ SGLANG_READS = {
         "view",
         "widths",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "PreparationView",
         "aux_hidden_states",
         "megakernel_agree",
@@ -402,15 +380,15 @@ def build_with_capture_widths(
     dormant API neither fixes them nor expands registered width admission.
     """
     try:
-        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
+        from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
     except ModuleNotFoundError as error:
         if error.name not in (
             "sglang.srt.kernel_plugins",
-            "sglang.srt.kernel_plugins.nvidia",
-            "sglang.srt.kernel_plugins.nvidia.binding",
+            "sglang.srt.kernel_plugins.megakernel",
+            "sglang.srt.kernel_plugins.megakernel.binding",
         ):
             raise
-        from sglang.srt.megakernels.binding import megakernel_agree
+        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
 
     enabled = capture_token_rows is not None
     widths = (
@@ -433,16 +411,18 @@ def build_with_capture_widths(
     return _build(model, hf_config, selected, configured_widths=True)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Kimi K3 packed-MXFP4",
-    requires=Requirements(
+    requires=NvidiaRequirements(
         # sm_100: GB200/B200; the kernels JIT for the live arch (sm_100a), no kernel change
-        isas=frozenset({"sm_100", "sm_103"}),
+        device_targets=frozenset({"sm_100", "sm_103"}),
         tp_sizes=frozenset({8}),
         resident_blocks=resident_blocks(),  # 152, or 148 with "sm148" in SGLANG_NVIDIA_MEGAKERNEL_SLOTS
         dtypes=frozenset({"bfloat16"}),
         decode_graph_backends=frozenset({"full"}),
         server_args={
+            "nnodes": frozenset(),
+            "speculative_algorithm": frozenset(),
             "kv_cache_dtype": frozenset({"fp8_e4m3"}),
             "moe_runner_backend": frozenset({"flashinfer_mxfp4"}),
             "flashinfer_mxfp4_moe_precision": frozenset({"default"}),
@@ -455,7 +435,6 @@ SPEC = MegakernelSpec(
         },
         hf_config={"language_only": True, "encoder_only": False},
     ),
-    features=frozenset({Feature.MULTI_NODE_TP, Feature.SPECULATIVE_DECODING}),
     numerics=Numerics(
         kind=NumericsKind.TOLERANCE,
         tolerances={"forward.selected_logprobs.max_abs": 0.5},
@@ -463,7 +442,7 @@ SPEC = MegakernelSpec(
     max_rows=max(WIDTHS),
     build=_build,
     prepare=_prepare,
-    api_version=REQUIRED_MEGAKERNEL_API_VERSION,
+    api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,
 )

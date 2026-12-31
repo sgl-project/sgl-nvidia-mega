@@ -78,6 +78,16 @@ class _Event:
         self.log.add(f"record {self.name}")
 
 
+class _SplitLocal:
+    """dsa.split.LocalIndexer's join: the one-stream split step orders main after the forward's prepare."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def join(self, step, stream):
+        self.log.events.append(f"{stream.name}:wait split prepare")
+
+
 class _Rows:
     """Stands in for a tensor: slicing and view return itself, shape[0] is the row count."""
 
@@ -102,6 +112,7 @@ def _schedule(
     calls=None,
     one_stream=False,
     split_step=False,
+    prefetch_log=None,
 ):
     """``padded``: the trtllm-gen build (PreparedSparseVerifyMla(padded_core=True)); else DCP1 runs the split core.
     ``calls``: a dict that receives the split core's and the fold's arguments. ``one_stream``: the build admits the
@@ -128,6 +139,7 @@ def _schedule(
         "to_cute": lambda t, *a: ("cute", t, *a),
         "stream": lambda device: "s",
         "_QF_STOCK_CHAIN_LOGGED": [True],
+        "_PREFETCH_LOGGED": [True],
         "store_index_k": lambda key, cache, slots, norm: log.add("index_k_store"),
     }
     _compile(
@@ -139,10 +151,13 @@ def _schedule(
         scope,
     )
     run, index_query, attend = scope["run"], scope["index_query"], scope["attend"]
-    qf_calls = []
+    qf_calls, prefetches = [], []
 
-    def run_qf(projected, key_col, gate_col, slots, cache, norm, dcp_layout):
+    def run_qf(
+        projected, key_col, gate_col, slots, cache, norm, dcp_layout, prefetch=None
+    ):
         qf_calls.append((key_col, gate_col, slots, norm, dcp_layout))
+        prefetches.append(prefetch)
         log.add("index_query")
         log.add("index_k_store")  # inside the kernel, before it completes
         return None, None
@@ -182,6 +197,7 @@ def _schedule(
         local_slots=None,
         causal_lengths="causal",
         split=split_step,
+        score_contexts="contexts",
     )
     split_core = (
         not padded and not dcp
@@ -216,11 +232,11 @@ def _schedule(
         # the rows-8 packed writer sets it; under QF nothing does (no writer GEMM)
         packed_index_gate=fused and not qf,
         selection=types.SimpleNamespace(
-            run=selection_run, split="split" if split_step else None
+            run=selection_run, split=(_SplitLocal(log), "merge") if split_step else None
         ),
         one_stream_off=None if one_stream else "a cause",
         late_queries={(rows, 1): lambda *a: log.add("mla_query late")},
-        _log_one_stream=lambda rows: None,
+        _log_one_stream=lambda rows, split=False: None,
         index_cache=None,
         _q_gathered=_Event(log, "gathered"),
         _scored=_Event(log, "scored"),
@@ -253,9 +269,11 @@ def _schedule(
         "out",
         cache=_Rows(rows),
         slots="slots",
-        block_table=None,
+        block_table="table",
         lengths="lengths",
     )
+    if prefetch_log is not None:
+        prefetch_log.extend(prefetches)
     if qf:
         return log.events, qf_calls
     return log.events
@@ -749,6 +767,8 @@ def _split_build(*, topk, context=1 << 20, dcp=1, usable=True):
     split.LocalIndexer = lambda device, **kw: ("local", kw["requests"])
 
     class Merge:
+        cand_k = 384  # the local candidates' width
+
         def __init__(self, group, rows):
             pass
 
@@ -966,7 +986,8 @@ if __name__ == "__main__":
 
 class K31OneStreamSchedule(unittest.TestCase):
     """At <= 8 rows under QF on DCP1 the whole sparse step runs on main, the top-k releasing at entry and
-    the MLA query waiting late; anything else keeps the two-stream schedule."""
+    the MLA query waiting late; a context-split step too (main joins the forward's split prepare, then the
+    local logits, candidates and the merge releasing at entry); anything else keeps the two-stream schedule."""
 
     def test_one_stream_order_and_no_side_stream(self):
         calls = {}
@@ -994,11 +1015,29 @@ class K31OneStreamSchedule(unittest.TestCase):
         )
         self.assertFalse([e for e in ev if not e.startswith("main:")])
 
-    def test_two_streams_without_qf_on_a_split_step_or_with_a_cause(self):
+    def test_split_step_on_one_stream_joins_the_prepare_first(self):
+        ev, _ = _schedule(
+            fused=True, dcp=False, qf=True, one_stream=True, split_step=True
+        )
+        self.assertEqual(
+            ev,
+            [
+                "main:index_query",
+                "main:index_k_store",
+                "main:wait split prepare",
+                "main:logits",
+                "main:topk releasing at entry",
+                "main:mla_query late",
+                "main:core",
+                "main:fold",
+            ],
+        )
+
+    def test_two_streams_without_qf_or_with_a_cause(self):
         for kwargs in (
             dict(qf=False, one_stream=True),
-            dict(qf=True, one_stream=True, split_step=True),
             dict(qf=True, one_stream=False),
+            dict(qf=True, one_stream=False, split_step=True),
         ):
             ev = _schedule(fused=True, dcp=False, **kwargs)
             ev = ev[0] if kwargs["qf"] else ev
@@ -1007,6 +1046,28 @@ class K31OneStreamSchedule(unittest.TestCase):
             self.assertIn("main:mla_query", ev, kwargs)
             self.assertNotIn("main:mla_query late", ev, kwargs)
             self.assertNotIn("index:topk releasing at entry", ev, kwargs)
+
+
+class K31IndexKPrefetch(unittest.TestCase):
+    """The fused kQF index query gets the replicated logits' (page table, score contexts) to prefetch, on the
+    replicated step only (DCP and the context-split step score only this rank's pages)."""
+
+    def test_replicated_step_prefetches_the_logits_pages(self):
+        for one_stream in (False, True):
+            got = []
+            _schedule(
+                fused=True, dcp=False, qf=True, one_stream=one_stream, prefetch_log=got
+            )
+            self.assertEqual(got, [("table", "contexts")], one_stream)
+
+    def test_no_prefetch_under_dcp_or_on_a_split_step(self):
+        for kwargs in (
+            dict(dcp=True),
+            dict(dcp=False, one_stream=True, split_step=True),
+        ):
+            got = []
+            _schedule(fused=True, qf=True, prefetch_log=got, **kwargs)
+            self.assertEqual(got, [None], kwargs)
 
 
 class K31OneStreamBuild(unittest.TestCase):

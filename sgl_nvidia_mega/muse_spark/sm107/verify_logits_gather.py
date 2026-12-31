@@ -42,6 +42,7 @@ from sgl_nvidia_mega.muse_spark.components import bed, pull_bounded
 SGLANG_READS = {
     "srt/layers/logits_processor.py": (
         "LogitsProcessor",
+        "_mask_invalid_vocab_columns",
         "final_logit_softcapping",
         "finish_deferred_gather",
         "gathered_softcap_logits",
@@ -63,8 +64,8 @@ SGLANG_READS = {
 }
 # The deferred gather this component replaces: the method and the NCCL gather + softcap body it runs
 SGLANG_MIRRORS = {
-    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "e87ef0b749b82fa4",
-    "srt/layers/logits_processor.py:LogitsProcessor._gather_softcap_fused": "d4c2d76b2a1dacbd",
+    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "8fb158375ef3e690",
+    "srt/layers/logits_processor.py:LogitsProcessor._gather_softcap_fused": "c8612025360649dc",
 }
 
 
@@ -194,12 +195,7 @@ def finish_deferred_gather(original, lp, logits: torch.Tensor) -> torch.Tensor:
     import sglang.srt.layers.logits_processor as lpmod
 
     reason = _eligible(lp, logits)
-    # the tensor-parallel group as the stock body names it on each layout
-    group = (
-        lpmod.get_tp_group()
-        if hasattr(lpmod, "get_tp_group")
-        else lpmod.get_parallel().tp_group
-    )
+    group = lpmod.get_parallel().tp_group
     if reason is None and group.world_size < 2:
         reason = "single rank"
     gathered = None
@@ -214,7 +210,9 @@ def finish_deferred_gather(original, lp, logits: torch.Tensor) -> torch.Tensor:
     bed.count(NAME, f"{path}:rows={num_tokens}")
     width = min(lp.vocab_size, group.world_size * shard_width)
     output = torch.empty((num_tokens, width), dtype=torch.float32, device=logits.device)
-    return lpmod.gathered_softcap_logits(gathered, lp.final_logit_softcapping, output)
+    return lp._mask_invalid_vocab_columns(
+        lpmod.gathered_softcap_logits(gathered, lp.final_logit_softcapping, output)
+    )
 
 
 def refused() -> str | None:

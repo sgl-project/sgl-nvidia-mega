@@ -45,6 +45,7 @@ class FusedIndexQuery:
         device = weights.query.device
         self.query = torch.empty((rows, 32, 128), dtype=torch.uint8, device=device)
         self.gates = torch.empty((rows, 32, 1), dtype=torch.float32, device=device)
+        self._no_prefetch = torch.zeros((1, 1), dtype=torch.int32, device=device)
         self.module = _load()
 
     def run(self, hidden, projected, mla_query=None, padded_query=None):
@@ -72,12 +73,25 @@ class FusedIndexQuery:
             )
         return self.query.view(torch.float8_e4m3fn), self.gates
 
-    def run_qf(self, projected, key_col, gate_col, slots, cache, key_norm, dcp=(1, 0)):
+    def run_qf(
+        self,
+        projected,
+        key_col,
+        gate_col,
+        slots,
+        cache,
+        key_norm,
+        dcp=(1, 0),
+        prefetch=None,
+    ):
         """Query-front form (index_q.cuh kQF, sparse verify): ``projected`` [rows, pitch] also holds the index-K rows
         at [key_col, key_col + 128) and the head-gate logits at [gate_col, gate_col + 32), both BF16 outputs of the
         input projection. Also stores the rows' index-K into ``cache`` [pages, 64 * 132] at ``slots`` (int64; a
         negative slot skips; under ``dcp`` = (size, rank) only the slots this rank owns, at slot // size), with
-        ``key_norm`` = (FP32 weight [128], FP32 bias [128], eps), as LayerNorm + fused_store_index_k_cache do."""
+        ``key_norm`` = (FP32 weight [128], FP32 bias [128], eps), as LayerNorm + fused_store_index_k_cache do.
+        ``prefetch`` = (page table int32 [requests, pages], contexts int32 [requests, q]): after its PDL wait the kernel
+        also pulls each request's index-K pages up to its last row's context into L2, for the paged logits that run
+        next; None: no prefetch."""
         w = self.weights
         gamma, beta, eps = key_norm
         self.module.run_qf(
@@ -96,5 +110,10 @@ class FusedIndexQuery:
             float(eps),
             int(dcp[0]),
             int(dcp[1]),
+            *(
+                (prefetch[0], prefetch[1], prefetch[1].shape[0])
+                if prefetch is not None
+                else (self._no_prefetch, self._no_prefetch, 0)
+            ),
         )
         return self.query.view(torch.float8_e4m3fn), self.gates

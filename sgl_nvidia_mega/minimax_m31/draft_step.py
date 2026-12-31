@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega.minimax_m31 import (
     DRAFT_HF_CONFIG,
@@ -34,16 +34,15 @@ from sgl_nvidia_mega.minimax_m31 import (
     TP,
     weights,
 )
+from sgl_nvidia_mega.minimax_m31.kernels import backbone, host
 from sgl_nvidia_mega.minimax_m31.runtime import SLOTS, draft_slots
-from sgl_nvidia_mega.minimax_m31.sm103 import host
-from sgl_nvidia_mega.minimax_m31.sm103.draft import backbone
 from sgl_nvidia_mega.minimax_m31.spec import parity, scaled_rope, serves_this_step
 
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "view",
         "deadline_s",
@@ -51,7 +50,7 @@ SGLANG_READS = {
         # the entry SGLang's folded DSpark proposal asks a built draft spec for
         "draft_sampler",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
         "metadata",
         "kv_pool",
         "pool",

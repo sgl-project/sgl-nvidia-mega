@@ -19,6 +19,9 @@ Gates, fixed before any run (never loosened):
   quantizer; the writer vs that reference is printed as the control. Error bounds printed: max |dequant - FP64 key|
   relative to the row's amax, for QF and for the writer.
 - test_qf_dcp_owner: dcp (4, r): a slot is stored only by rank r = slot % 4, at row slot // 4; nothing else changes.
+- test_qf_prefetch: with the index-K page prefetch on (a 2,100-page pool, random page tables, contexts up to
+  131,072 and past a page boundary, 1 or 2 requests), the FP8 query, the head weights and every byte of the pool are
+  BITWISE equal to the same call without it (the prefetch only moves lines into L2), eager and in a CUDA graph.
 """
 
 import math
@@ -61,13 +64,15 @@ def key_norm(seed):
     return gamma.float().contiguous(), beta.float().contiguous(), 1e-6
 
 
-def run_qf(w, projected, slots, cache, norm, dcp=(1, 0)):
+def run_qf(w, projected, slots, cache, norm, dcp=(1, 0), prefetch=None):
     from sgl_nvidia_mega.kimi_k31.sm103.dsa.index_q import FusedIndexQuery
 
     fused = FusedIndexQuery(w, projected.shape[0])
     fused.query.fill_(0xFF)
     fused.gates.fill_(float("nan"))
-    q8, gates = fused.run_qf(projected, K_COL, G_COL, slots, cache, norm, dcp=dcp)
+    q8, gates = fused.run_qf(
+        projected, K_COL, G_COL, slots, cache, norm, dcp=dcp, prefetch=prefetch
+    )
     torch.cuda.synchronize()
     return q8.view(torch.uint8).reshape(-1, 32, 128).clone(), gates.reshape(
         -1, 32
@@ -273,3 +278,61 @@ def test_qf_dcp_owner(rank):
         wc, ws = rows_of(writer, owned)
         steps, differ, rel = compare(f"qf_vs_writer dcp rank {rank}", qc, qs, wc, ws)
         assert steps <= 1 and differ <= 0.01 and rel <= 2.0**-7
+
+
+@needs_gpu
+@pytest.mark.parametrize("requests,q", ((1, 8), (2, 4)))
+def test_qf_prefetch(requests, q):
+    from sgl_nvidia_mega.kimi_k31.sm103.dsa.index_q import FusedIndexQuery
+
+    rows, pages = requests * q, 2100
+    w = index_weights(1300 + requests)
+    g = gen(1400 + requests)
+    projected = torch.randn((rows, PITCH), generator=g, device="cuda").to(
+        torch.bfloat16
+    )
+    norm = key_norm(9)
+    table = torch.stack(
+        [
+            torch.randperm(pages, generator=g, device="cuda")[:2049]
+            for _ in range(requests)
+        ]
+    ).to(torch.int32)
+    last = torch.tensor([131072, 70001][:requests], dtype=torch.int32, device="cuda")
+    contexts = (
+        last[:, None] - q + 1 + torch.arange(q, device="cuda", dtype=torch.int32)[None]
+    ).contiguous()
+    slots = (contexts.reshape(-1) - 1).to(
+        torch.int64
+    )  # the new tokens' own positions, inside the table
+    slots = (
+        table[torch.arange(rows, device="cuda") // q, slots // 64].to(torch.int64) * 64
+        + slots % 64
+    )
+    poison = torch.randint(
+        0, 256, (pages, 64 * 132), generator=g, device="cuda", dtype=torch.int32
+    ).to(torch.uint8)
+    base_pool, pf_pool = poison.clone(), poison.clone()
+    base = run_qf(w, projected, slots, base_pool, norm)
+    got = run_qf(w, projected, slots, pf_pool, norm, prefetch=(table, contexts))
+    assert torch.equal(got[0], base[0]) and torch.equal(
+        got[1].view(torch.int32), base[1].view(torch.int32)
+    ), "prefetch changed the query or the head weights"
+    assert torch.equal(pf_pool, base_pool), "prefetch changed the page pool"
+    fused = FusedIndexQuery(w, rows)
+    graph_pool = poison.clone()
+    torch.cuda.synchronize()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        fused.run_qf(
+            projected, K_COL, G_COL, slots, graph_pool, norm, prefetch=(table, contexts)
+        )
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(fused.query.view(torch.uint8).reshape(-1, 32, 128), base[0]), (
+        "graph: query differs"
+    )
+    assert torch.equal(graph_pool, base_pool), "graph: page pool differs"

@@ -33,9 +33,9 @@ slots moe_nofill and moe_swap (SGLang's MoE, FusedMoE deferred-finalize and Flas
 TRT-LLM MoE runner code); moe_nofill's launch of FlashInfer's per-token NVFP4 quantize
 follows FlashInfer's host code (Apache License 2.0, Copyright (c) 2025 by FlashInfer
 team). Its DSpark Markov chain kernel (sgl_nvidia_mega/minimax_m31/sm103/draft/markov.cu,
-as deepseek_v41/sm103/markov.cu) is modified from the vLLM project's (Apache License
-2.0, Copyright contributors to the vLLM project). Each adapted file names its origin in
-its header.
+as deepseek_v41/sm103/markov.cu, and its Rubin copy minimax_m31/sm107/draft/markov.cu) is
+modified from the vLLM project's (Apache License 2.0, Copyright contributors to the vLLM
+project). Each adapted file names its origin in its header.
 
 Portions are adapted from DeepGEMM (https://github.com/deepseek-ai/DeepGEMM): the
 K-split body of sgl_nvidia_mega/deepseek_v41/sm103/src/hc_coeff.cu follows its
@@ -115,6 +115,14 @@ sm107/moe_x_kernels/custom_pipeline.py carries the same BSD-3-Clause notice. The
 and NOTICE are kept in components/include/LICENSE.flashinfer and NOTICE.flashinfer; the
 license texts that FlashInfer's NOTICE refers to (CUTLASS, FlashAttention-3, fmt, spdlog) are kept
 unchanged in components/include/licenses/, copied from FlashInfer v0.7.1.
+
+Portions are copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM): the Rubin
+(sm_107) decode megakernel of Muse Spark Open and its host code at commit
+ab93b785a476f01d2f1e1907c930780fc6d7832e (Apache License 2.0, Copyright (c) 2011-2026 NVIDIA
+CORPORATION & AFFILIATES), ported to GB300 (sm_103) in
+sgl_nvidia_mega/muse_spark/sm103/trtllm_ab93b78/ with a "Modified by NVIDIA" header on each
+changed file; muse_spark/sm103/README.md says what changed. TensorRT-LLM's license, with the
+third-party notices it carries, is kept in muse_spark/sm103/trtllm_ab93b78/LICENSE.tensorrt_llm.
 
 Portions are adapted from SGLang (https://github.com/sgl-project/sglang): the
 exact DCP top-k merge in sgl_nvidia_mega/kimi_k31/sm103/dsa/split_merge.cuh follows

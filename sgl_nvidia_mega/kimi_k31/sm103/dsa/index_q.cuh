@@ -115,7 +115,39 @@ struct Params {
   const float* kbeta;   // [128] FP32
   float keps;
   int64_t dcp_size, dcp_rank;
+  // kQF only, optional (pf_requests 0: off): this layer's index-K pages that the paged logits read next, pulled into
+  // L2 after the PDL wait: request b's pages pf_table[b * pf_stride + j] for j < ceil(its last row's
+  // context / 64), the context read from pf_ctx[b * pf_q + pf_q - 1].
+  const int32_t* pf_table;
+  const int32_t* pf_ctx;
+  int64_t pf_stride;
+  int pf_requests, pf_q, pf_width;
 };
+
+// One warp per index-K page, its lane 0 issues one bulk L2 prefetch of the page (lane-serialized instruction,
+// REFERENCE.md: issue from one lane). Called after the PDL wait: the step-invariant pages then arrive while this
+// kernel's own post-wait work runs, instead of the paged logits reading them from HBM, and away from the
+// in-projection's HBM stream (which ends before the wait releases).
+__device__ __forceinline__ void prefetch_index_k(const Params& p, int warp, int lane) {
+  constexpr uint32_t kPageBytes = 64 * 132;
+  if (lane != 0) return;
+  const int stride = static_cast<int>(gridDim.x) * (kThreads / 32);
+  const int j0 = static_cast<int>(blockIdx.x) * (kThreads / 32) + warp;
+  const auto prefetch = [&](int page_id) {
+    const uint8_t* page = p.kcache + static_cast<int64_t>(page_id) * kPageBytes;
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(page), "r"(kPageBytes) : "memory");
+  };
+  for (int b = 0; b < p.pf_requests; ++b) {
+    const int64_t row = b * p.pf_stride;
+    // The context and this warp's first page id load together (independent loads: one round trip, not two). The
+    // dependent pair was on the CTA's path to its staging barrier: ~0.5 us of index_q in the model at 128K.
+    const int ctx = p.pf_ctx[static_cast<int64_t>(b) * p.pf_q + p.pf_q - 1];
+    const int first = j0 < p.pf_width ? p.pf_table[row + j0] : 0;
+    const int pages = (ctx + 63) >> 6;
+    if (j0 < pages) prefetch(first);
+    for (int j = j0 + stride; j < pages; j += stride) prefetch(p.pf_table[row + j]);
+  }
+}
 
 // The page row of `slot` on this rank, or -1 (no store): stock's DCP mapping (fused_store_index_cache.cuh).
 __device__ __forceinline__ int64_t owned_slot(const Params& p, int64_t slot) {
@@ -275,6 +307,10 @@ __global__ void __launch_bounds__(kThreads, 1) index_q_kernel(const __grid_const
       }
     }
   }
+  // kQF: the next kernel's index-K pages into L2, after this step's activation loads are in flight.
+  if constexpr (kQF) {
+    if (p.pf_requests > 0) prefetch_index_k(p, warp, lane);
+  }
   cp_async_wait_all();
   __syncthreads();  // w_qa, wq_b and wp staged
   // RMSNorm of q_a (rows >= p.rows are zero): warp w normalizes row w.
@@ -294,10 +330,14 @@ __global__ void __launch_bounds__(kThreads, 1) index_q_kernel(const __grid_const
     for (int i = 0; i < kQaChunks; ++i) {
       const int k0 = (i * 32 + lane) * 8;
       const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&xa[i]);
+      // The 8 norm weights in one 16-byte shared load: as 8 scalar bf16 loads this stage took ~1.5 us after q_a
+      // landed, 0.7 with one (1 GPU, 8 rows, stamped copy). Same values.
+      const uint4 w4 = *reinterpret_cast<const uint4*>(&s.wqa[k0]);
+      const __nv_bfloat16* wv = reinterpret_cast<const __nv_bfloat16*>(&w4);
       __align__(16) __nv_bfloat16 o[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        o[j] = r < p.rows ? __float2bfloat16_rn(__bfloat162float(e[j]) * rr * __bfloat162float(s.wqa[k0 + j]))
+        o[j] = r < p.rows ? __float2bfloat16_rn(__bfloat162float(e[j]) * rr * __bfloat162float(wv[j]))
                           : __float2bfloat16_rn(0.f);
       *reinterpret_cast<uint4*>(&s.x[r][k0 * 2]) = *reinterpret_cast<const uint4*>(o);
     }
@@ -313,9 +353,11 @@ __global__ void __launch_bounds__(kThreads, 1) index_q_kernel(const __grid_const
       const int c = tid + i * kThreads, b = c / kGateChunks, cc = c % kGateChunks;
       if (b < kRows) {
         const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&hv[i]);
+        const uint4 p4 = *reinterpret_cast<const uint4*>(&s.wp[cc * 8]);  // one 16-byte load, as the norm weights
+        const __nv_bfloat16* pv = reinterpret_cast<const __nv_bfloat16*>(&p4);
         float t = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) t = fmaf(__bfloat162float(e[j]), __bfloat162float(s.wp[cc * 8 + j]), t);
+        for (int j = 0; j < 8; ++j) t = fmaf(__bfloat162float(e[j]), __bfloat162float(pv[j]), t);
 #pragma unroll
         for (int bb = 0; bb < kRows; ++bb)
           if (bb == b) acc[bb] += t;
@@ -470,7 +512,8 @@ struct Binding {
                      const double eps, const int64_t k_col, const int64_t g_col, const tvm::ffi::TensorView slots,
                      const tvm::ffi::TensorView kcache, const tvm::ffi::TensorView kgamma,
                      const tvm::ffi::TensorView kbeta, const double keps, const int64_t dcp_size,
-                     const int64_t dcp_rank) {
+                     const int64_t dcp_rank, const tvm::ffi::TensorView pf_table,
+                     const tvm::ffi::TensorView pf_ctx, const int64_t pf_requests) {
     using namespace sglang::host;
     const int64_t rows = projected.size(0);
     RuntimeCheck(rows >= 1 && rows <= kRows, "index-Q kernel serves 1-8 rows");
@@ -506,6 +549,20 @@ struct Binding {
     p.keps = static_cast<float>(keps);
     p.dcp_size = dcp_size;
     p.dcp_rank = dcp_rank;
+    if (pf_requests > 0) {
+      RuntimeCheck(pf_table.dim() == 2 && pf_table.size(0) >= pf_requests && pf_table.stride(1) == 1 &&
+                       pf_table.dtype().bits == 32,
+                   "int32 prefetch page table [requests, pages]");
+      RuntimeCheck(pf_ctx.dim() == 2 && pf_ctx.size(0) >= pf_requests && pf_ctx.stride(1) == 1 &&
+                       pf_ctx.stride(0) == pf_ctx.size(1) && pf_ctx.dtype().bits == 32,
+                   "int32 prefetch contexts [requests, q]");
+      p.pf_table = static_cast<const int32_t*>(pf_table.data_ptr());
+      p.pf_ctx = static_cast<const int32_t*>(pf_ctx.data_ptr());
+      p.pf_stride = pf_table.stride(0);
+      p.pf_width = static_cast<int>(pf_table.size(1));
+      p.pf_requests = static_cast<int>(pf_requests);
+      p.pf_q = static_cast<int>(pf_ctx.size(1));
+    }
     constexpr int kSplit = 8;
     auto kernel = &index_q_kernel<kSplit, 12, true>;  // no padded-query copy: the head count is unused
     const size_t bytes = sizeof(Smem<kSplit>);

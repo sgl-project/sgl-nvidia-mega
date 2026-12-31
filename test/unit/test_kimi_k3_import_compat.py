@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-"""Exercise the actual import guards without importing CUDA/runtime packages."""
+"""Exercise the SGLang import fallback without loading CUDA/runtime packages."""
 
 from __future__ import annotations
 
@@ -11,21 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 KIMI = Path(__file__).resolve().parents[2] / "sgl_nvidia_mega/kimi_k3"
-SPEC = "sglang.kernels.plugin_kernels.nvidia.spec"
-BINDING = "sglang.srt.kernel_plugins.nvidia.binding"
-ABSENT_NAMESPACES = {
-    SPEC: (
-        "sglang.kernels",
-        "sglang.kernels.plugin_kernels",
-        "sglang.kernels.plugin_kernels.nvidia",
-        SPEC,
-    ),
-    BINDING: (
-        "sglang.srt.kernel_plugins",
-        "sglang.srt.kernel_plugins.nvidia",
-        BINDING,
-    ),
-}
+BINDING = "sglang.srt.kernel_plugins.megakernel.binding"
+ABSENT_NAMESPACES = (
+    "sglang.srt.kernel_plugins",
+    "sglang.srt.kernel_plugins.megakernel",
+    BINDING,
+)
 
 
 def _guards():
@@ -36,7 +27,8 @@ def _guards():
             if (
                 isinstance(node, ast.Try)
                 and isinstance(node.body[0], ast.ImportFrom)
-                and node.body[0].module in ABSENT_NAMESPACES
+                and node.body[0].module
+                in (BINDING, "sglang.srt.kernel_plugins.megakernel.views")
             ):
                 guards.append((filename, node))
     return guards
@@ -57,7 +49,7 @@ def _execute(guard, *, new_error=None, old_error=None, missing_symbol=False):
             if new_error is not None:
                 raise new_error
             return new
-        if name in ("sglang.srt.megakernels.spec", "sglang.srt.megakernels.binding"):
+        if name == "sglang.srt.kernel_plugins.nvidia.binding":
             if old_error is not None:
                 raise old_error
             return old
@@ -70,10 +62,10 @@ def _execute(guard, *, new_error=None, old_error=None, missing_symbol=False):
 
 
 class TestKimiK3ImportCompatibility(unittest.TestCase):
-    def test_all_five_guards_prefer_new_types_when_both_paths_exist(self):
+    def test_binding_guards_prefer_new_types_when_both_paths_exist(self):
         guards = _guards()
-        # Spec, its annotation, capture-width agreement, pool and step.
-        self.assertEqual(len(guards), 5)
+        # Spec annotation, capture-width agreement, pool and step.
+        self.assertEqual(len(guards), 4)
         for filename, guard in guards:
             with self.subTest(file=filename, module=guard.body[0].module):
                 run, namespace, new, _, calls = _execute(guard)
@@ -84,7 +76,7 @@ class TestKimiK3ImportCompatibility(unittest.TestCase):
 
     def test_each_absent_new_namespace_uses_old_types(self):
         for filename, guard in _guards():
-            for absent in ABSENT_NAMESPACES[guard.body[0].module]:
+            for absent in (*ABSENT_NAMESPACES[:-1], guard.body[0].module):
                 with self.subTest(file=filename, absent=absent):
                     run, namespace, _, old, calls = _execute(
                         guard, new_error=ModuleNotFoundError(name=absent)
@@ -109,7 +101,7 @@ class TestKimiK3ImportCompatibility(unittest.TestCase):
                 "torch",
                 "sglang",
                 "sglang.srt.runtime_context",
-                SPEC + ".missing",
+                BINDING + ".missing",
             ):
                 with self.subTest(file=filename, absent=absent):
                     error = ModuleNotFoundError(name=absent)

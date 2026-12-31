@@ -151,13 +151,38 @@ def load_kernels(device_index: int) -> dict[str, _Kernel]:
                     f"{name}: unexpected launch.json parameters {fact['parameters']}"
                 )
             source = (SOURCE_DIR / f"{name}.cu").read_text()
-            kernels[name] = _load(
+            smem = int(fact["shared_memory_bytes"])
+            kernel = _load(
                 compile_source(source, name, arch),
                 fact["symbol"],
                 fact["block"],
-                int(fact["shared_memory_bytes"]),
+                smem,
             )
+            if smem > 100 * 1024:
+                cu = _driver()
+                _check(
+                    cu.cuFuncSetAttribute(
+                        kernel.function,
+                        cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                        100,
+                    ),
+                    f"{name} carveout",
+                )
+            kernels[name] = kernel
         return kernels
+
+
+GEMM2_K128_MIN_CTAS = 15
+GEMM2_K128_MAX_CTAS = 64
+GEMM2_K128_SMEM_BYTES = 111616
+
+ROUTER_2STAGE_EAGER_SLOTS = 16
+ROUTER_2STAGE_CAPTURE_SLOTS = 64
+
+
+def gemm2_k128_applies(ctas: int) -> bool:
+    """Whether ``ctas`` token tiles fall inside the K=128 3-CTA/SM dispatch range."""
+    return GEMM2_K128_MIN_CTAS <= ctas <= GEMM2_K128_MAX_CTAS
 
 
 def register_pool(source: str, registers: int) -> str:
@@ -167,6 +192,41 @@ def register_pool(source: str, registers: int) -> str:
     if source.count(bound) != 1:
         raise ValueError("expected one __launch_bounds__(512, 1) kernel")
     return source.replace(bound, f"__global__ __maxnreg__({registers}) void")
+
+
+@cache
+def load_gemm2_k128(device_index: int) -> tuple[_Kernel, int]:
+    """Slot gemm2_k128_3cta: 224-thread 2-CTA/SM K=128 6-stage stateless GEMM2 (bitwise)."""
+    device = torch.device("cuda", device_index)
+    cu = _driver()
+    with torch.cuda.device(device):
+        torch.zeros(1, device=device)
+        major, minor = torch.cuda.get_device_capability(device)
+        sms = int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+        source = (SOURCE_DIR / "gemm2_k128.cu").read_text()
+        k = _load(
+            compile_source(source, "gemm2_k128_s6_b2", f"sm_{major}{minor}a"),
+            "dsv41_routed_expert_gemm2_k128",
+            (224, 1, 1),
+            GEMM2_K128_SMEM_BYTES,
+        )
+        _check(
+            cu.cuFuncSetAttribute(
+                k.function,
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            ),
+            "gemm2_k128 carveout",
+        )
+        _check(
+            cu.cuFuncSetAttribute(
+                k.function,
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                227 * 1024,
+            ),
+            "gemm2_k128 maxsmem",
+        )
+        return k, sms * 2
 
 
 @cache
@@ -411,7 +471,13 @@ def load_gate_route(
             options,
             headers=headers,
         )
-        return _load(cubin, symbol, (experts, 1, 1), 0)
+        block_threads = (
+            256
+            if quant
+            and (experts, top_k) == (DRAFT_GATE_TOPK_EXPERTS, DRAFT_GATE_TOPK_TOP_K)
+            else experts
+        )
+        return _load(cubin, symbol, (block_threads, 1, 1), 0)
 
 
 def _weight_map(weights: torch.Tensor, m: int, k: int, chunks: int):
@@ -548,6 +614,7 @@ class RoutedExpertGemm:
         expert_offset: int = 0,
         gemm2_pipe: bool = False,
         gemm2_registers: int = 0,
+        gemm2_k128: bool = False,
         gate_route: bool = False,
         gate_route_quant: bool = False,
         deal_group: int = -1,
@@ -631,6 +698,8 @@ class RoutedExpertGemm:
         # slot gate_route_early: the builds above with GEMM1's release moved
         # (bind_early_release), keyed by quant; empty without the slot
         self.gate_route_early_kernels: dict = {}
+        # slot router_2stage_quant: fused 2-stage PDL router MMA + quant + 1-CTA route
+        self.router_2stage_spec: Optional[tuple] = None
         # route.cu flips bit 31 of this word on every launch.
         self.barrier = torch.zeros(1, dtype=torch.int32, device=w13.device)
         self._tensors = (
@@ -641,9 +710,12 @@ class RoutedExpertGemm:
             clamp,
         )  # the maps hold their addresses
         self.clamp = clamp
+        self._sms = int(
+            torch.cuda.get_device_properties(w13.device.index).multi_processor_count
+        )
         self.gemm1_maps = (
             _weight_map(w13, 2 * PADDED, HIDDEN, 2),
-            _scale_map(w13_scale, 4),
+            _scale_map(w13_scale, 2),
         )
         self.gemm2_maps = (_weight_map(w2, HIDDEN, PADDED, 2), _scale_map(w2_scale, 1))
         if gemm2_registers and not gemm2_pipe:
@@ -655,6 +727,10 @@ class RoutedExpertGemm:
             if gemm2_pipe
             else None
         )
+        self.gemm2_k128 = load_gemm2_k128(w13.device.index) if gemm2_k128 else None
+        self._gemm2_k128_map = (
+            _weight_map(w2, HIDDEN, PADDED, 1) if self.gemm2_k128 is not None else None
+        )
 
     def _gemm_launches(self, ctas: int):
         """(GEMM1 kernel, grid), (GEMM2 kernel, grid) for ``ctas`` token tiles; fixed
@@ -664,11 +740,55 @@ class RoutedExpertGemm:
             (self.gemm2_pipe or self.kernels["gemm2"], (GEMM2_UNITS, ctas, 1)),
         )
 
+    def _launch_gemm1(
+        self, gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
+    ):
+        max_active_ctas = (grid1[1] + 1) // 2 if self.deal_group >= 0 else grid1[1]
+        launch_grid = (min(self._sms, grid1[0] * max_active_ctas), 1, 1)
+        _launch(
+            gemm1,
+            launch_grid,
+            [
+                *self.gemm1_maps,
+                _pointer(x_quant),
+                _pointer(x_scale),
+                _pointer(record),
+                _pointer(self.clamp),
+                _pointer(h_values),
+                _pointer(h_scales),
+                words,
+            ],
+            stream,
+        )
+
     def _launch_gemm2(
         self, gemm2, grid2, h_values, h_scales, record, gemm2_rows, words, stream
     ):
         """GEMM2; the pipeline build reads the intermediate through a tensor map, encoded
         here (under capture: once, on the graph pool's fixed address)."""
+        if (
+            self.gemm2_k128 is not None
+            and gemm2 is self.gemm2_pipe
+            and gemm2_k128_applies(grid2[1])
+        ):
+            k128, g128 = self.gemm2_k128
+            max_active_ctas = (grid2[1] + 1) // 2 if self.deal_group >= 0 else grid2[1]
+            grid_x = min(g128, max_active_ctas * GEMM2_UNITS)
+            _launch(
+                k128,
+                (grid_x, 1, 1),
+                [
+                    self._gemm2_k128_map,
+                    self.gemm2_maps[1],
+                    _activation_map(h_values),
+                    _pointer(h_scales),
+                    _pointer(record),
+                    _pointer(gemm2_rows),
+                    words,
+                ],
+                stream,
+            )
+            return
         h = _activation_map(h_values) if self.gemm2_pipe else _pointer(h_values)
         _launch(
             gemm2,
@@ -753,20 +873,8 @@ class RoutedExpertGemm:
         )
         words = ctypes.c_int32(cta_words(ctas))
         (gemm1, grid1), (gemm2, grid2) = self._gemm_launches(ctas)
-        _launch(
-            gemm1,
-            grid1,
-            [
-                *self.gemm1_maps,
-                _pointer(x_quant),
-                _pointer(x_scale),
-                _pointer(record),
-                _pointer(self.clamp),
-                _pointer(h_values),
-                _pointer(h_scales),
-                words,
-            ],
-            stream,
+        self._launch_gemm1(
+            gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
         )
         self._launch_gemm2(
             gemm2, grid2, h_values, h_scales, record, gemm2_rows, words, stream
@@ -887,6 +995,287 @@ class RoutedExpertGemm:
             )
         self.gate_route_early_kernels = kernels
 
+    def bind_router_2stage(self, router, release: int = 3) -> None:
+        """Slot router_2stage_quant: compile and bind 2-stage PDL router+quant+route.
+
+        Pre-allocates dedicated per-layer record pools (2-slot ping-pong per eager
+        stream, exclusive per-capture slots for CUDA graphs) so Stage 2 can safely
+        zero `record` before `griddepcontrol.wait` without ever aliasing a live
+        tensor from an earlier kernel or PyTorch's caching allocator. Falls back to
+        zero-after-wait (`stage2_safe`) if a pool is ever exhausted.
+        """
+        from sgl_nvidia_mega.deepseek_v41.sm103.moe import router_mma
+
+        if self.gate_route_quant_kernel is None:
+            raise ValueError("slot router_2stage_quant needs gate_route_quant")
+        if router.weight.data_ptr() % 32 != 0:
+            raise ValueError(
+                "slot router_2stage_quant needs 32-byte aligned router weight"
+            )
+        device = self.clamp.device.index
+        stage1_kernel, stage2_zbw_kernel = router_mma.load_router_2stage_quant(
+            device,
+            router.n,
+            router.k,
+            self.top_k,
+            router.warps,
+            router.cluster,
+            stage2_release=release,
+            zero_before_wait=True,
+        )
+        _, stage2_safe_kernel = router_mma.load_router_2stage_quant(
+            device,
+            router.n,
+            router.k,
+            self.top_k,
+            router.warps,
+            router.cluster,
+            stage2_release=release,
+            zero_before_wait=False,
+        )
+        ws_cand = router_mma.router_2stage_workspace(device)
+        max_rec_words = route_words(max_ctas(MAX_ROWS, self.top_k, self.experts))
+        eager_pool = torch.zeros(
+            (ROUTER_2STAGE_EAGER_SLOTS, 2, max_rec_words),
+            dtype=torch.int32,
+            device=self.clamp.device,
+        )
+        capture_pool = torch.zeros(
+            (ROUTER_2STAGE_CAPTURE_SLOTS, max_rec_words),
+            dtype=torch.int32,
+            device=self.clamp.device,
+        )
+        self._router_2stage_rec_eager_pool = eager_pool
+        self._router_2stage_rec_eager_streams: dict[int, tuple[int, int]] = {}
+        self._router_2stage_rec_capture_pool = capture_pool
+        self._router_2stage_rec_capture_idx = 0
+        self.router_2stage_spec = (
+            stage1_kernel,
+            stage2_zbw_kernel,
+            stage2_safe_kernel,
+            router.ctas,
+            router.cluster,
+            ws_cand,
+        )
+        self._check_router_2stage(router)
+
+    def _check_router_2stage(self, router) -> None:
+        """Verify 2-stage router+quant+route bit for bit against router(x) +
+        gate_route_quant_kernel across every served width."""
+        (
+            stage1_kernel,
+            stage2_zbw_kernel,
+            _,
+            grid_ctas,
+            launch_cluster,
+            ws_cand,
+        ) = self.router_2stage_spec
+        device = router.weight.device
+        stream = torch.cuda.current_stream(device).cuda_stream
+        gen = torch.Generator(device=device).manual_seed(47)
+        bias = torch.randn(router.n, dtype=torch.float32, device=device, generator=gen)
+        scale = 2.5
+        for rows in range(router.min_rows, router.max_rows + 1):
+            x = (
+                torch.randn(rows, HIDDEN, device=device, generator=gen) * 0.5
+            ).bfloat16()
+            ctas = max_ctas(rows, self.top_k, self.experts)
+            rec_words = route_words(ctas)
+            logits = router(x)
+
+            ref_w = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+            ref_ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+            ref_perm = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+            ref_rec = torch.empty(rec_words, dtype=torch.int32, device=device)
+            ref_q = torch.empty((rows, HIDDEN), dtype=torch.uint8, device=device)
+            ref_s = torch.empty((rows, HIDDEN // 32), dtype=torch.uint8, device=device)
+            _launch(
+                self.gate_route_quant_kernel,
+                (rows, 1, 1),
+                [
+                    _pointer(logits),
+                    _pointer(bias),
+                    _null_or_pointer(None),
+                    _null_or_pointer(None),
+                    ctypes.c_int32(0),
+                    ctypes.c_int64(-1),
+                    _null_or_pointer(None),
+                    _pointer(ref_w),
+                    _pointer(ref_ids),
+                    ctypes.c_float(scale),
+                    ctypes.c_float(0.0),
+                    _pointer(ref_perm),
+                    _pointer(ref_rec),
+                    ctypes.c_int32(self.experts),
+                    ctypes.c_int32(self.route_offset),
+                    _pointer(x),
+                    _pointer(ref_q),
+                    _pointer(ref_s),
+                ],
+                stream,
+                cluster=(rows, 1, 1),
+            )
+
+            got_w = torch.empty_like(ref_w)
+            got_ids = torch.empty_like(ref_ids)
+            got_perm = torch.empty_like(ref_perm)
+            got_rec = torch.empty_like(ref_rec)
+            got_q = torch.empty_like(ref_q)
+            got_s = torch.empty_like(ref_s)
+            _launch(
+                stage1_kernel,
+                (grid_ctas, 1, 1),
+                [
+                    _pointer(x),
+                    _pointer(router.weight),
+                    ctypes.c_int64(x.stride(0)),
+                    ctypes.c_uint32(rows),
+                    _pointer(bias),
+                    _null_or_pointer(None),
+                    _null_or_pointer(None),
+                    ctypes.c_int32(0),
+                    ctypes.c_int64(-1),
+                    _pointer(got_q),
+                    _pointer(got_s),
+                    _pointer(ws_cand),
+                ],
+                stream,
+                cluster=(launch_cluster, 1, 1) if launch_cluster > 1 else None,
+            )
+            _launch(
+                stage2_zbw_kernel,
+                (1, 1, 1),
+                [
+                    _pointer(ws_cand),
+                    ctypes.c_uint32(rows),
+                    _null_or_pointer(None),
+                    _pointer(got_w),
+                    _pointer(got_ids),
+                    ctypes.c_float(scale),
+                    ctypes.c_float(0.0),
+                    _pointer(got_perm),
+                    _pointer(got_rec),
+                    ctypes.c_int32(self.experts),
+                    ctypes.c_int32(self.route_offset),
+                ],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            if not (
+                torch.equal(got_ids, ref_ids)
+                and torch.equal(got_w.view(torch.int32), ref_w.view(torch.int32))
+                and torch.equal(got_perm, ref_perm)
+                and torch.equal(got_q, ref_q)
+                and torch.equal(got_s, ref_s)
+            ):
+                raise RuntimeError(
+                    f"slot router_2stage_quant differs from gate_route_quant at {rows} rows"
+                )
+
+    def _router_2stage_record(self, stream: int, words: int) -> Optional[torch.Tensor]:
+        device = self._router_2stage_rec_capture_pool.device
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                idx = self._router_2stage_rec_capture_idx
+                if idx < self._router_2stage_rec_capture_pool.size(0):
+                    self._router_2stage_rec_capture_idx = idx + 1
+                    return self._router_2stage_rec_capture_pool[idx, :words]
+                return None
+        entry = self._router_2stage_rec_eager_streams.get(stream)
+        if entry is None:
+            slot = len(self._router_2stage_rec_eager_streams)
+            if slot >= self._router_2stage_rec_eager_pool.size(0):
+                return None
+            phase = 0
+        else:
+            slot, phase = entry
+        self._router_2stage_rec_eager_streams[stream] = (slot, phase ^ 1)
+        return self._router_2stage_rec_eager_pool[slot, phase, :words]
+
+    def router_2stage_quant_and_gemms(
+        self,
+        x: torch.Tensor,
+        router,
+        bias: torch.Tensor,
+        routed_scaling_factor: float,
+        num_valid: Optional[torch.Tensor],
+        alt: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
+        renormalize_epsilon: float = 0.0,
+        ids_out: Optional[torch.Tensor] = None,
+    ):
+        """Slot router_2stage_quant: 2-stage PDL router MMA + MXFP8 quant -> 1-CTA
+        clusterless top-k + route, then GEMM1 + GEMM2."""
+        rows = x.size(0)
+        device = x.device
+        stream = torch.cuda.current_stream(device).cuda_stream
+        (
+            stage1_kernel,
+            stage2_zbw_kernel,
+            stage2_safe_kernel,
+            grid_ctas,
+            launch_cluster,
+            ws_cand,
+        ) = self.router_2stage_spec
+        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+        if ids_out is not None:
+            ids = ids_out[:rows]
+        else:
+            ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        ctas = max_ctas(rows, self.top_k, self.experts)
+        permuted = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        rec_words = route_words(ctas)
+        dedicated_record = self._router_2stage_record(stream, rec_words)
+        if dedicated_record is not None:
+            record = dedicated_record
+            stage2_kernel = stage2_zbw_kernel
+        else:
+            record = torch.empty(rec_words, dtype=torch.int32, device=device)
+            stage2_kernel = stage2_safe_kernel
+        x_quant = torch.empty((rows, HIDDEN), dtype=torch.uint8, device=device)
+        x_scale = torch.empty((rows, HIDDEN // 32), dtype=torch.uint8, device=device)
+        bias_alt, input_ids, alt_token_id = alt if alt is not None else (None, None, -1)
+        _launch(
+            stage1_kernel,
+            (grid_ctas, 1, 1),
+            [
+                _pointer(x),
+                _pointer(router.weight),
+                ctypes.c_int64(x.stride(0)),
+                ctypes.c_uint32(rows),
+                _pointer(bias),
+                _null_or_pointer(bias_alt),
+                _null_or_pointer(input_ids),
+                ctypes.c_int32(
+                    input_ids is not None and input_ids.dtype == torch.int64
+                ),
+                ctypes.c_int64(alt_token_id),
+                _pointer(x_quant),
+                _pointer(x_scale),
+                _pointer(ws_cand),
+            ],
+            stream,
+            cluster=(launch_cluster, 1, 1) if launch_cluster > 1 else None,
+        )
+        _launch(
+            stage2_kernel,
+            (1, 1, 1),
+            [
+                _pointer(ws_cand),
+                ctypes.c_uint32(rows),
+                _null_or_pointer(num_valid),
+                _pointer(weights),
+                _pointer(ids),
+                ctypes.c_float(routed_scaling_factor),
+                ctypes.c_float(renormalize_epsilon),
+                _pointer(permuted),
+                _pointer(record),
+                ctypes.c_int32(self.experts),
+                ctypes.c_int32(self.route_offset),
+            ],
+            stream,
+        )
+        return self._gemms(x_quant, x_scale, record, ctas), weights, permuted, ids
+
     def serves_gate_route(self, rows: int, input_ids=None) -> bool:
         """Slot gate_route takes this call: 1-8 rows, and every launched row has a token
         id when the router reads them (the fused kernel loads them unconditionally)."""
@@ -979,20 +1368,8 @@ class RoutedExpertGemm:
             )
         words = ctypes.c_int32(cta_words(ctas))
         (gemm1, grid1), (gemm2, grid2) = self._gemm_launches(ctas)
-        _launch(
-            gemm1,
-            grid1,
-            [
-                *self.gemm1_maps,
-                _pointer(x_quant),
-                _pointer(x_scale),
-                _pointer(record),
-                _pointer(self.clamp),
-                _pointer(h_values),
-                _pointer(h_scales),
-                words,
-            ],
-            stream,
+        self._launch_gemm1(
+            gemm1, grid1, x_quant, x_scale, record, h_values, h_scales, words, stream
         )
         self._launch_gemm2(
             gemm2, grid2, h_values, h_scales, record, gemm2_rows, words, stream

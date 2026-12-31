@@ -12,12 +12,12 @@ from sgl_nvidia_mega.glm5_3.runtime import ALLOW_NO_AR_FUSION_ENV, ar_fusion_ok
 
 @pytest.mark.parametrize("which", [spec, draft])
 def test_the_specs_admit_sm103_and_sm107(which):
-    assert which.SPEC.requires.isas == frozenset({"sm_103", "sm_107"})
+    assert which.SPEC.requires.device_targets == frozenset({"sm_103", "sm_107"})
 
 
 @pytest.mark.parametrize("which", [spec, draft])
 def test_the_specs_serve_tp8_across_two_trays(which):
-    assert spec.Feature.MULTI_NODE_TP in which.SPEC.features
+    assert "nnodes" in which.SPEC.requires.server_args
 
 
 def test_the_ar_fusion_is_required_by_default(monkeypatch):

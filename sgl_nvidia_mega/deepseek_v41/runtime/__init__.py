@@ -31,17 +31,22 @@ DEFAULT_ON_SLOTS = (
     "shared_fold",
     "shared_fold_quant",
     "shared_fold_early_release",
+    "shared_down_ll",
     "prologue_fork",
     "hc_coeff_fused",
     "markov_lowlat",
     "attn_q_norm_gemm",
     "attn_compressor_priority",
     "gate_route_early",
+    "router_2stage_quant",
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
+    "engram_wkv_ll",
     "attn_indexer_logits_q6",
+    "gemm2_k128_3cta",
     "gemm2_reg_pool",
+    "hop_b_quad_trigger",
     "markov_shard_logits",
     "target_lm_head_xload",
     # measured in the full batch-1 stack at attention TP8 (TP8_DEFAULT_SLOTS)
@@ -62,6 +67,11 @@ DEFAULT_ON_SLOTS = (
     "wo_b_publish_split",
     "moe_balanced",
     "attn_core_lean",
+    "attn_core_lean_window_split",
+    "hop_final_collapse",
+    "attn_compressor_fast",
+    "engram_gate_fuse",
+    "draft_lm_head_bf16",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -92,13 +102,17 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "wo_a_g1",
         "target_lm_head",
         "target_lm_head_mxfp8",
+        "draft_lm_head_bf16",
         "draft_lm_head_mxfp8",
         "attn_q_cluster",
         "draft_shared_ll",
         "wo_b_publish_split",
         "attn_core_lean",
+        "attn_core_lean_window_split",
         "hop_final_collapse",
         "moe_balanced",
+        "attn_compressor_fast",
+        "engram_gate_fuse",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -172,6 +186,7 @@ DRAFT_SLOTS = frozenset(
     {
         "markov",
         "draft_lm_head",
+        "draft_lm_head_bf16",
         "draft",
         "draft_moe",
         "draft_gate",
@@ -296,6 +311,10 @@ DRAFT_SLOTS = frozenset(
 # rows' all-reduce at the first Engram layer; a later Engram layer's columns start at
 # the layer 4 before it (muLLM's late-layer schedule), off layer 1's path (engram/exchange.py;
 # bitwise: SGLang's whole WKV GEMM bit for bit);
+# engram_wkv_ll: with the Engram prefetch, each Engram layer's WKV quarter runs on
+# FlashInfer's low-latency MXFP8 GEMM (pinned split_k=1, cta_k=256 tactic) fed by the
+# 8-CTA PDL row-tile quantizer into a persistent per-layer buffer (engram/prefetch.py;
+# bitwise: SGLang's whole WKV GEMM bit for bit);
 # moe_balanced: when every rank holds its MoE-TP slice of all routed experts (SGLang's
 # --ep-num-redundant-experts 384, which the user passes, or SGLang's balanced expert
 # storage), the route record deals
@@ -314,9 +333,7 @@ DRAFT_SLOTS = frozenset(
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
 OPT_IN_SLOTS = (
     "hop_b_cap16",
-    "hop_b_quad_trigger",
     "lm_head_pinned_tactic",
-    "hop_final_collapse",
     "draft_lm_head_mxfp8",
 )
 # Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
@@ -396,10 +413,13 @@ def slot_reasons() -> list[str]:
         ("shared_fold", "shared_ll"),
         ("shared_fold_quant", "shared_fold"),
         ("shared_fold_early_release", "shared_fold_quant"),
+        ("shared_down_ll", "shared_fold_quant"),
         ("gate_wide", "gate"),
         ("gate_route", "gate"),
         ("gate_route_quant", "gate_route"),
         ("gate_route_early", "gate_route"),
+        ("router_2stage_quant", "gate_route_early"),
+        ("router_2stage_quant", "gate_route_quant"),
         ("hop_a_batch2", "hop_a"),
         ("attn_qkv_a", "attn"),
         ("attn_indexer", "attn"),
@@ -418,6 +438,7 @@ def slot_reasons() -> list[str]:
         ("hop_final_collapse", "hop_b"),
         ("draft_lm_head", "markov"),
         ("target_lm_head_mxfp8", "target_lm_head"),
+        ("draft_lm_head_bf16", "draft_lm_head"),
         ("draft_lm_head_mxfp8", "draft_lm_head"),
         ("markov_lowlat", "markov"),
         ("markov_tail", "markov"),
@@ -454,13 +475,18 @@ def slot_reasons() -> list[str]:
         ("attn_q_cluster", "attn"),
         ("attn_wo_a_fp8", "attn"),
         ("attn_compressor_priority", "attn"),
+        ("attn_compressor_fast", "attn"),
         ("attn_core_lean", "attn"),
         ("attn_core_lean", "swapab_h8"),
         ("attn_core_lean", "wo_a_g1"),
+        ("attn_core_lean_window_split", "attn_core_lean"),
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
+        ("engram_wkv_ll", "engram"),
+        ("engram_gate_fuse", "engram_publish"),
         ("moe_balanced", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
+        ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
     ):
@@ -486,7 +512,7 @@ SGLANG_READS = {
     ),
     # kv_layout: the layout slot attn_core_lean reads
     "srt/environ.py": ("envs", "SGLANG_DSV4_KV_LAYOUT"),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "widths",
         "tokens_per_request",
         "deadline_s",
@@ -559,10 +585,20 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             slot.shared is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
+        "shared_down_ll": any(
+            slot.shared is not None and slot.shared.down_ll_weight is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
         "engram": bound["engram"].prefetch is not None,
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
         is not None,
+        # slot engram_wkv_ll: the prefetch's WKV quarters on the low-latency MXFP8 GEMM
+        "engram_wkv_ll": bool(getattr(bound["engram"].prefetch, "wkv_ll", False)),
+        # slot engram_gate_fuse: fused mailbox collect + Engram gate + mHC combine-norm-MXFP8
+        "engram_gate_fuse": bool(
+            getattr(bound["engram"].prefetch, "fused_gate", False)
+        ),
         # slot moe_balanced: a layer's pair built to deal the step's experts
         "moe_balanced": any(
             getattr(slot.gemm, "deal_group", -1) >= 0
@@ -581,6 +617,16 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot gate_route_early: a layer's router GEMM built to release the top-k early
         "gate_route_early": any(
             getattr(slot, "router", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot router_2stage_quant: 2-stage PDL router+quant + 1-CTA clusterless route
+        "router_2stage_quant": any(
+            getattr(slot.gemm, "router_2stage_spec", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic routed GEMM2
+        "gemm2_k128_3cta": any(
+            getattr(slot.gemm, "gemm2_k128", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build
@@ -750,6 +796,10 @@ def build(model, ctx):
             a.chain is not None and a.chain[1].q_cluster
             for a in bound["attention"].values()
         ),
+        "attn_core_lean_window_split": (
+            "attn_core_lean_window_split" in SLOTS
+            and any(a.core_lean for a in bound["attention"].values())
+        ),
         "attn_index_q_first": any(
             a.chain is not None
             and a.chain[0].indexer is not None
@@ -759,6 +809,11 @@ def build(model, ctx):
         # a compressor layer's chain runs its compressor on the high-priority stream
         "attn_compressor_priority": any(
             a.chain is not None and a.chain[0].compressor_stream is not None
+            for a in bound["attention"].values()
+        ),
+        # a compressor layer's chain runs the low-latency compressor + fused index-K path
+        "attn_compressor_fast": any(
+            a.chain is not None and a.chain[0].compressor is not None
             for a in bound["attention"].values()
         ),
         # the plugin indexer runs the full paged logits on one Q block per request
