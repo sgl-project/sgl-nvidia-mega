@@ -22,7 +22,16 @@ Ranks 0..5 publish their q_nope rows in shared memory; after a cluster barrier e
 rank gathers the head's 192 nope values over distributed shared memory. Cluster 8: CTA 0
 writes the MLA rows, CTA 1 the index-K rows, CTAs 2..7 the top-k fill.
 
-Option fields (compile time): ``max_rows`` (8 or 16), ``numerics``
+Option fields (compile time): ``max_rows`` (8 or 16), ``overlapped`` (strided sums
+only; per row the same operations in the same order, so the same outputs): the head CTA
+issues every load of a phase before that phase's stores, so the rows' latencies overlap
+instead of adding up; the q_a normalize runs without branches on packed f32x2
+multiplies; ranks 0..5 push their q_nope rows into every rank's shared memory
+(``st.async`` completing on its QN mbarrier, armed by a CTA-scope arrive before the
+weight copies are issued) in place of the release barrier and the remote gather. At 16
+rows also: warp w sums and normalizes q rows w and w + 8 from its registers, and the kv
+cluster writes rows 8..15 on its CTAs 2 (MLA rows) and 3 (index-K rows) beside rows 0..7
+on CTAs 0 and 1, the top-k fill moving to CTAs 4..7. ``numerics``
 (``PrologueNumerics``: the sum orders, rounding points and scale rule, each named by
 the arithmetic it selects), ``rope_cache_fp32`` and ``index_rope_cache_fp32`` (cos /
 sin caches FP32, else BF16; layout [positions, 64] = cos | sin),
@@ -45,9 +54,55 @@ from dataclasses import dataclass
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Boolean, Float32, Int32, Int64, Uint32
 
 from ..primitives import ptx_core as ptx
+
+
+@ptx.ptx_op()
+def _sts_v4_if(addr, words, valid):
+    """``st.shared.v4.u32`` where ``valid`` holds (predicated, no branch)."""
+    code = "{ .reg .pred p; setp.ne.b32 p, $5, 0; @p st.shared.v4.u32 [$0], {$1, $2, $3, $4}; }"
+    return code, "r,r,r,r,r,r", (addr, *words, Int32(Boolean(valid)))
+
+
+@ptx.ptx_op()
+def _stg_v4_if(addr, words, valid):
+    """``st.global.v4.u32`` where ``valid`` holds (predicated, no branch)."""
+    code = "{ .reg .pred p; setp.ne.b32 p, $5, 0; @p st.global.v4.u32 [$0], {$1, $2, $3, $4}; }"
+    return code, "l,r,r,r,r,r", (addr, *words, Int32(Boolean(valid)))
+
+
+@ptx.ptx_arith((Float32, Float32))
+def _mul_f32x2(a0, a1, b0, b1):
+    """``mul.rn.f32x2``: (a0 b0, a1 b1), each rounded to nearest as ``mul.rn.f32``."""
+    code = (
+        "{ .reg .b64 a, b, d; mov.b64 a, {$2, $3}; mov.b64 b, {$4, $5}; "
+        "mul.rn.f32x2 d, a, b; mov.b64 {$0, $1}, d; }"
+    )
+    return code, "=f,=f,f,f,f,f", (a0, a1, b0, b1)
+
+
+@ptx.ptx_op(Float32)
+def _lds_f32_if(addr, valid):
+    """``ld.shared.f32`` where ``valid`` holds, else 0 (predicated, no branch)."""
+    code = (
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.f32 $0, 0f00000000; "
+        "@p ld.shared.f32 $0, [$1]; }"
+    )
+    return code, "=f,r,r", (addr, Int32(Boolean(valid)))
+
+
+@ptx.ptx_op((Uint32, Uint32, Uint32, Uint32))
+def _lds_v4_if(addr, valid):
+    """``ld.shared.v4.u32`` where ``valid`` holds, else zeros (predicated, no branch)."""
+    code = (
+        "{ .reg .pred p; setp.ne.b32 p, $5, 0; "
+        "mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; "
+        "@p ld.shared.v4.u32 {$0, $1, $2, $3}, [$4]; }"
+    )
+    return code, "=r,=r,=r,=r,r,r", (addr, Int32(Boolean(valid)))
+
 
 HEADS = 8
 Q_LORA = 2048
@@ -122,14 +177,38 @@ XS_STRIDE = Q_LORA * 2 + 64
 QN_STRIDE = NOPE * 2 + 64
 
 
-def layout(max_rows):
+# overlapped 8-row partials, one FP32 row per (warp or absorb half, token): q_b 32 output rows + 4
+# pad, absorb 64 columns + 4 pad, so a reader warp's 32 lanes read consecutive words and
+# a writer warp's lanes (8 t + g) hit distinct banks (the C-fragment layout of head_cta
+# costs 8 wavefronts per reduction load)
+P8_RED_QB_ROW = 32 + 4
+P8_RED_UK_ROW = 64 + 4
+P8_RED_BYTES = 8 * 8 * P8_RED_QB_ROW * 4  # 9,216 (the absorb partials: 4,352)
+
+
+# overlapped 16-row partials, one FP32 row per (warp or half, token tile, token): q_b 32 output
+# rows + 4 pad, absorb 64 columns + 4 pad, so a reader warp's 32 lanes read consecutive
+# words and a writer warp's lanes (8 t + g) hit distinct banks
+RED_QB_ROW = 32 + 4
+RED_UK_ROW = 64 + 4
+
+
+def layout(max_rows, overlapped=False):
     off = {"wqb": 0, "wuk": WQB_BYTES}
     off["xs"] = off["wuk"] + WUK_BYTES
     if max_rows == 8:
         off["pub"] = off["xs"] + max_rows * XS_STRIDE
         off["qn"] = off["pub"] + max_rows * 32 * 2
         off["red"] = off["qn"] + max_rows * QN_STRIDE
-        off["ssq"] = off["red"] + 8 * 2 * 32 * 16
+        off["ssq"] = off["red"] + (P8_RED_BYTES if overlapped else 8 * 2 * 32 * 16)
+    elif overlapped:
+        # 16 rows, pushed hand-off: peers write the q_nope rows (QN) as soon as their
+        # own partials are summed, so QN cannot alias this CTA's token rows; the
+        # partials still do (no published rows: no PUB region)
+        off["red"] = off["xs"]
+        off["qn"] = off["xs"] + max_rows * XS_STRIDE
+        off["pub"] = off["qn"]
+        off["ssq"] = off["qn"] + max_rows * QN_STRIDE
     else:
         # 16 rows: the partials and the gathered q_nope rows alias the token rows,
         # which are dead once the q_b products are done (a CTA barrier separates them)
@@ -163,10 +242,19 @@ class MlaPrologue:
         index_rope_cache_fp32: bool = True,
         index_scale_ue8m0x4: bool = False,
         trigger_at_end: bool = False,
+        overlapped: bool = False,
+        heads: int = HEADS,
     ):
         if max_rows not in (8, 16):
             raise ValueError(f"max_rows must be 8 or 16, got {max_rows}")
+        if heads not in (8, 16):
+            raise ValueError(f"heads must be 8 or 16, got {heads}")
+        self.heads = heads
+        self.grid = (heads + 1) * CLUSTER
+        if overlapped and numerics.norm_order != "strided_8x256":
+            raise ValueError("overlapped applies to the strided q_a sums only")
         self.max_rows = max_rows
+        self.overlapped = overlapped
         self.num = numerics
         self.rope_cache_fp32 = rope_cache_fp32
         self.index_rope_cache_fp32 = index_rope_cache_fp32
@@ -176,7 +264,7 @@ class MlaPrologue:
             )
         self.index_scale_ue8m0x4 = index_scale_ue8m0x4
         self.trigger_at_end = trigger_at_end
-        self.off = layout(max_rows)
+        self.off = layout(max_rows, overlapped)
 
     @cute.jit
     def __call__(
@@ -269,7 +357,7 @@ class MlaPrologue:
             qc_out,
             qc_out_stride,
         ).launch(
-            grid=[GRID, 1, 1],
+            grid=[self.grid, 1, 1],
             block=[THREADS, 1, 1],
             cluster=[CLUSTER, 1, 1],
             stream=stream,
@@ -338,9 +426,53 @@ class MlaPrologue:
             ptx.pdl_launch_dependents()
         cluster_id = cta // CLUSTER
         r = cta % CLUSTER
-        if cluster_id < HEADS:
-            if cutlass.const_expr(self.max_rows == 16):
+        if cluster_id < self.heads:
+            if cutlass.const_expr(self.overlapped and self.max_rows == 16):
+                self.head_cta16o(
+                    base,
+                    cluster_id,
+                    r,
+                    tid,
+                    q_c,
+                    q_c_stride,
+                    positions,
+                    rows,
+                    w_qb,
+                    w_uk,
+                    q_norm_w,
+                    q_eps,
+                    rope_cache,
+                    rope_stride,
+                    q_scale,
+                    mqa_q,
+                    mqa_stride,
+                    qc_out,
+                    qc_out_stride,
+                )
+            elif cutlass.const_expr(self.max_rows == 16):
                 self.head_cta16(
+                    base,
+                    cluster_id,
+                    r,
+                    tid,
+                    q_c,
+                    q_c_stride,
+                    positions,
+                    rows,
+                    w_qb,
+                    w_uk,
+                    q_norm_w,
+                    q_eps,
+                    rope_cache,
+                    rope_stride,
+                    q_scale,
+                    mqa_q,
+                    mqa_stride,
+                    qc_out,
+                    qc_out_stride,
+                )
+            elif cutlass.const_expr(self.overlapped):
+                self.head_cta8o(
                     base,
                     cluster_id,
                     r,
@@ -663,6 +795,305 @@ class MlaPrologue:
         self.exit_wait()
 
     @cute.jit
+    def head_cta8o(
+        self,
+        base: Int32,
+        h: Int32,
+        r: Int32,
+        tid: Int32,
+        q_c: Int64,
+        q_c_stride: Int64,
+        positions: Int64,
+        rows: Int32,
+        w_qb: Int64,
+        w_uk: Int64,
+        q_norm_w: Int64,
+        q_eps: Float32,
+        rope_cache: Int64,
+        rope_stride: Int64,
+        q_scale: Int64,
+        mqa_q: Int64,
+        mqa_stride: Int64,
+        qc_out: Int64,
+        qc_out_stride: Int64,
+    ):
+        """``head_cta`` (same operations per row, same order, same rounding) in an issue
+        order where a phase's loads precede its stores (memory operations keep their
+        program order, and a load after a store to the same space waits for it): the
+        RoPE position before the q rows, its cos / sin after them; every row's sum of
+        squares before any normalized row is stored; the q_b reduction's 8 partials
+        before its sum; both absorb slots' partials before their stores; token-tile
+        operands loaded predicated (no lane-divergent branch); the q_b and absorb
+        partials as one padded FP32 row per (warp or half, token) (``P8_RED_*``), free
+        of the fragment layout's 8-way bank conflicts; the RoPE ranks' FP8 q_pe bytes
+        kept in registers and stored with the absorbed columns at the end; the q_nope rows
+        pushed to their readers, not gathered by them."""
+        off = self.off
+        max_rows = self.max_rows
+        lane = tid % 32
+        warp = tid // 32
+        bar = base + off["mbar"]
+        s_xs = base + off["xs"]
+        s_red = base + off["red"]
+        s_ssq = base + off["ssq"]
+        s_qn = base + off["qn"]
+        # constant weights: q_b slice (two 64 KiB halves) + W_UK^T slice (24 KiB),
+        # before the PDL wait
+        qbar = bar + 8  # this CTA's QN barrier
+        if tid == 0:
+            ptx.mbarrier_init(bar, 1)
+            ptx.mbarrier_init(qbar, 1)
+            ptx.fence_mbarrier_init_release_cluster()
+            ptx.fence_proxy_async_shared_cta()
+            # every q_nope rank's rows of this CTA: 6 x rows x 64 bytes. A CTA-scope
+            # arrive before the copies: the waiters acquire the peers' pushes (their
+            # complete_tx), not this thread's prior writes, so no cluster-scope release
+            # (which waits for the copies in flight); the co-start barrier still
+            # orders the init before any push
+            ptx.mbarrier_arrive_expect_tx(qbar, (NOPE // 32) * 64 * rows)
+            ptx.mbarrier_arrive_expect_tx(bar, WQB_BYTES + WUK_BYTES)
+            src_qb = w_qb + Int64(h * 16 + 2 * r) * ((Q_LORA // 32) * 1024)
+            src_uk = w_uk + Int64(h * 32 + 4 * r) * ((NOPE // 32) * 1024)
+            for part in cutlass.range_constexpr(2):
+                ptx.bulk_copy_g2s(
+                    base + off["wqb"] + part * (WQB_BYTES // 2),
+                    src_qb + part * (WQB_BYTES // 2),
+                    WQB_BYTES // 2,
+                    bar,
+                )
+            ptx.bulk_copy_g2s(base + off["wuk"], src_uk, WUK_BYTES, bar)
+        qw = ptx.ld_global_nc_v4(q_norm_w + Int64(tid) * 16)
+        inv_qs = ptx.rcp_rn(ptx.ld_global_nc_f32(q_scale))
+        ptx.sync_threads()
+        # co-start: every peer's QN barrier exists before this CTA pushes
+        ptx.cluster_arrive_relaxed()
+
+        self.wait_q_inputs()
+
+        # RoPE CTAs: the position first, then the q rows, then the cos / sin loads that
+        # need the position
+        is_rope = r >= NOPE // 32
+        rope_ok = is_rope & (tid < 32 * rows)
+        pos = self.p8_ldg_s64_if(positions + Int64(tid // 32) * 8, rope_ok)
+        qv = []
+        for n in cutlass.range_constexpr(max_rows):
+            # rows predicated, not branched
+            qv.append(
+                ptx.ld_global_v4_if(
+                    q_c + (Int64(n) * q_c_stride + Int64(tid * 8)) * 2, n < rows
+                )
+            )
+        pr = ((r - NOPE // 32) * 32 + lane) // 2
+        rope_c, rope_s = self.p8_rope_at(rope_ok, pos, pr, rope_cache, rope_stride)
+        self.q_norm_sums_strided(s_xs, s_ssq, qv, warp, lane, tid, rows)
+        ptx.sync_threads()
+        wv = []
+        for e in cutlass.range_constexpr(4):
+            lo, hi = ptx.bf16x2_to_f32x2(qw[e])
+            if cutlass.const_expr(self.num.norm_weight_plus_zero):
+                lo = ptx.add_rn(lo, Float32(0.0))
+                hi = ptx.add_rn(hi, Float32(0.0))
+            wv.append(lo)
+            wv.append(hi)
+        # every row's sum of squares, then the normalized rows (raw rows in registers)
+        ss = []
+        for n in cutlass.range_constexpr(max_rows):
+            ss.append(_lds_f32_if(s_ssq + n * 4, n < rows))
+        qc_on = (qc_out != Int64(0)) & (h == 0) & (r == 0)
+        for n in cutlass.range_constexpr(max_rows):
+            # every row computed (an unused row is never stored), stores predicated: no
+            # per-row branch; the multiplies packed
+            rr = ptx.rsqrt_approx(ptx.fma_rn(ss[n], Float32(1.0 / Q_LORA), q_eps))
+            packed = self.norm_words(qv[n], rr, wv)
+            _sts_v4_if(s_xs + n * XS_STRIDE + tid * 16, packed, n < rows)
+            _stg_v4_if(
+                qc_out + (Int64(n) * qc_out_stride + Int64(tid * 8)) * 2,
+                packed,
+                qc_on & (n < rows),
+            )
+        ptx.sync_threads()
+
+        self.wait_weights(bar)
+
+        g = lane // 4
+        t = lane % 4
+        # q_b MMA (tokens on N = 8): warp w covers k-steps [8 w, 8 w + 8) for both
+        # 16-row tiles
+        zero = Float32(0.0)
+        c = [(zero, zero, zero, zero), (zero, zero, zero, zero)]
+        for i in cutlass.range_constexpr(8):
+            s_ = warp * 8 + i
+            bq = _lds_v4_if(s_xs + g * XS_STRIDE + (s_ * 32 + 8 * t) * 2, g < rows)
+            for j in cutlass.range_constexpr(2):
+                blk = base + off["wqb"] + (j * (Q_LORA // 32) + s_) * 1024
+                lo = ptx.ld_shared_v4(blk + lane * 16)
+                hi = ptx.ld_shared_v4(blk + 512 + lane * 16)
+                c1 = ptx.mma_m16n8k16_bf16(
+                    (lo[0], hi[0], lo[1], hi[1]), (bq[0], bq[1]), c[j]
+                )
+                c[j] = ptx.mma_m16n8k16_bf16(
+                    (lo[2], hi[2], lo[3], hi[3]), (bq[2], bq[3]), c1
+                )
+        # each accumulator to its (warp, token, q_b row) word: the C fragment holds
+        # rows g / g + 8 of tile j, tokens 2 t / 2 t + 1
+        for j in cutlass.range_constexpr(2):
+            for e in cutlass.range_constexpr(4):
+                ptx.st_shared_f32(
+                    s_red
+                    + (
+                        (warp * 8 + 2 * t + e % 2) * P8_RED_QB_ROW
+                        + j * 16
+                        + g
+                        + 8 * (e // 2)
+                    )
+                    * 4,
+                    c[j][e],
+                )
+        self.sync_partials()
+        # the 8 partials of this thread's (token, q_b row), then their sum in warp order
+        rho = tid % 32
+        n = tid // 32
+        red_ok = tid < 32 * rows
+        parts = []
+        for w in cutlass.range_constexpr(8):
+            parts.append(
+                _lds_f32_if(s_red + ((w * 8 + n) * P8_RED_QB_ROW + rho) * 4, red_ok)
+            )
+        v = Float32(0.0)
+        for w in cutlass.range_constexpr(8):
+            v = ptx.add_rn(v, parts[w])
+        qb = ptx.cvt_rn_bf16_f32(v)
+        ptx.cluster_wait_acquire()  # co-start
+        self.push_qnope(base, qbar, r, n, lane, qb, (r < NOPE // 32) & red_ok)
+        # the RoPE ranks keep their FP8 q_pe byte (stored at the end)
+        rope_b = self.p8_q_rope_byte(
+            is_rope, (r - NOPE // 32) * 32 + rho, qb, rope_c, rope_s, inv_qs
+        )
+        # q_nope hand-off: ranks 0..5 pushed 32 rows each
+        ptx.mbarrier_wait_parity(qbar, 0, ".acquire.cluster")
+        ptx.cluster_arrive_relaxed()  # exit: waited before this CTA leaves
+        # W_UK absorb: rows l in [64 r, 64 r + 64) (4 tiles), K = 192 (6 k-steps); warp
+        # -> (tile w % 4, half w // 4)
+        tile = warp % 4
+        half = warp // 4
+        cw = (zero, zero, zero, zero)
+        for i in cutlass.range_constexpr(3):
+            s_ = half * 3 + i
+            bq = _lds_v4_if(s_qn + g * QN_STRIDE + (s_ * 32 + 8 * t) * 2, g < rows)
+            blk = base + off["wuk"] + (tile * (NOPE // 32) + s_) * 1024
+            lo = ptx.ld_shared_v4(blk + lane * 16)
+            hi = ptx.ld_shared_v4(blk + 512 + lane * 16)
+            c1 = ptx.mma_m16n8k16_bf16((lo[0], hi[0], lo[1], hi[1]), (bq[0], bq[1]), cw)
+            cw = ptx.mma_m16n8k16_bf16((lo[2], hi[2], lo[3], hi[3]), (bq[2], bq[3]), c1)
+        # each accumulator to its (half, token, absorbed column) word
+        for e in cutlass.range_constexpr(4):
+            ptx.st_shared_f32(
+                s_red
+                + (
+                    (half * 8 + 2 * t + e % 2) * P8_RED_UK_ROW
+                    + tile * 16
+                    + g
+                    + 8 * (e // 2)
+                )
+                * 4,
+                cw[e],
+            )
+        self.sync_partials()
+        nk = (64 * max_rows + THREADS - 1) // THREADS
+        pa = []
+        pb = []
+        for k in cutlass.range_constexpr(nk):
+            idx = tid + k * THREADS
+            col = idx % 64
+            row = idx // 64
+            # half 0 (k-steps 0..2) + half 1 (k-steps 3..5), as head_cta
+            pa.append(
+                _lds_f32_if(
+                    s_red + ((0 * 8 + row) * P8_RED_UK_ROW + col) * 4, idx < 64 * rows
+                )
+            )
+            pb.append(
+                _lds_f32_if(
+                    s_red + ((1 * 8 + row) * P8_RED_UK_ROW + col) * 4, idx < 64 * rows
+                )
+            )
+        for k in cutlass.range_constexpr(nk):
+            idx = tid + k * THREADS
+            if idx < 64 * rows:
+                col = idx % 64
+                row = idx // 64
+                qf = ptx.bf16_to_f32(ptx.cvt_rn_bf16_f32(ptx.add_rn(pa[k], pb[k])))
+                dst = (
+                    mqa_q + Int64(row) * mqa_stride + Int64(h * MQA_DIM + r * 64 + col)
+                )
+                ptx.st_global_u8(
+                    dst,
+                    cutlass.Uint16(
+                        Uint32(
+                            ptx.cvt_rn_satfinite_e4m3x2_f32(
+                                ptx.mul_rn(qf, inv_qs), Float32(0.0)
+                            )
+                        )
+                        & Uint32(0xFF)
+                    ),
+                )
+        # the RoPE ranks' q_pe bytes (computed before the hand-off)
+        if is_rope:
+            if red_ok:
+                d = (r - NOPE // 32) * 32 + rho
+                ptx.st_global_u8(
+                    mqa_q + Int64(n) * mqa_stride + Int64(h * MQA_DIM + KV_LORA + d),
+                    rope_b,
+                )
+        self.release_outputs()
+        self.exit_wait()
+
+    @cute.jit
+    def p8_q_rope_byte(
+        self,
+        valid,
+        d: Int32,
+        qb,
+        c: Float32,
+        s: Float32,
+        inv_qs: Float32,
+    ):
+        """The FP8 q_pe byte of dim d (``head_cta``'s RoPE arithmetic on the BF16 q_b
+        output ``qb``; the pair partner is the neighbouring lane), 0 unless ``valid``
+        (CTA-uniform: the shuffle sees the whole warp)."""
+        byte = cutlass.Uint16(0)
+        if valid:
+            own = ptx.bf16_to_f32(qb)
+            other = cute.arch.shuffle_sync_bfly(own, 1)
+            o = Float32(0.0)
+            if d % 2 == 0:
+                o = self.q_rope_even(own, other, c, s)
+            else:
+                o = self.q_rope_odd(other, own, c, s)
+            o = ptx.mul_rn(o, inv_qs)
+            byte = cutlass.Uint16(
+                Uint32(ptx.cvt_rn_satfinite_e4m3x2_f32(o, Float32(0.0))) & Uint32(0xFF)
+            )
+        return byte
+
+    @cute.jit
+    def p8_ldg_s64_if(self, addr: Int64, valid):
+        v = Int64(0)
+        if valid:
+            v = ptx.ld_global_s64(addr)
+        return v
+
+    @cute.jit
+    def p8_rope_at(self, valid, pos: Int64, pair: Int32, cache: Int64, stride: Int64):
+        """The cos / sin of one q_pe RoPE pair with the position already loaded."""
+        c = Float32(0.0)
+        s = Float32(0.0)
+        if valid:
+            c = self.rope_value(cache, stride, pos, pair, self.rope_cache_fp32)
+            s = self.rope_value(cache, stride, pos, 32 + pair, self.rope_cache_fp32)
+        return c, s
+
+    @cute.jit
     def head_cta16(
         self,
         base: Int32,
@@ -953,6 +1384,449 @@ class MlaPrologue:
         self.release_outputs()
         self.exit_wait()
 
+    @cute.jit
+    def head_cta16o(
+        self,
+        base: Int32,
+        h: Int32,
+        r: Int32,
+        tid: Int32,
+        q_c: Int64,
+        q_c_stride: Int64,
+        positions: Int64,
+        rows: Int32,
+        w_qb: Int64,
+        w_uk: Int64,
+        q_norm_w: Int64,
+        q_eps: Float32,
+        rope_cache: Int64,
+        rope_stride: Int64,
+        q_scale: Int64,
+        mqa_q: Int64,
+        mqa_stride: Int64,
+        qc_out: Int64,
+        qc_out_stride: Int64,
+    ):
+        """``head_cta16`` (same operations per row, same order, same rounding) in an
+        issue order where a phase's loads all precede its stores: the memory operations
+        are ordered as written, and a load after a store to the same space waits for it,
+        so ``head_cta16`` paid the second row slot's latencies after the first's. Here:
+        the RoPE positions before the q rows (one L2 round trip for both cos / sin
+        slots); each warp's two rows summed and normalized from registers (``row_norm16``);
+        both reduction slots' partials and all four absorb slots' partials before their
+        stores; the q_nope rows pushed to their readers, not gathered by them;
+        token-tile operands loaded predicated (no lane-divergent branch); the q_b and
+        absorb partials stored as one padded FP32 row per (warp or half, token tile,
+        token) (``RED_QB_ROW`` / ``RED_UK_ROW``), so the reduction's reads are free of
+        the 8-way bank conflicts of head_cta16's fragment layout."""
+        off = self.off
+        max_rows = self.max_rows
+        lane = tid % 32
+        warp = tid // 32
+        bar = base + off["mbar"]
+        s_xs = base + off["xs"]
+        s_red = base + off["red"]
+        s_qn = base + off["qn"]
+        qbar = bar + 8  # this CTA's QN barrier
+        if tid == 0:
+            ptx.mbarrier_init(bar, 1)
+            ptx.mbarrier_init(qbar, 1)
+            ptx.fence_mbarrier_init_release_cluster()
+            ptx.fence_proxy_async_shared_cta()
+            # every q_nope rank's rows of this CTA: 6 x rows x 64 bytes. A CTA-scope
+            # arrive before the copies: the waiters acquire the peers' pushes, not this
+            # thread's prior writes, so no cluster-scope release (which would wait for
+            # the copies in flight); the co-start barrier still orders the init
+            ptx.mbarrier_arrive_expect_tx(qbar, (NOPE // 32) * 64 * rows)
+            ptx.mbarrier_arrive_expect_tx(bar, WQB_BYTES + WUK_BYTES)
+            src_qb = w_qb + Int64(h * 16 + 2 * r) * ((Q_LORA // 32) * 1024)
+            src_uk = w_uk + Int64(h * 32 + 4 * r) * ((NOPE // 32) * 1024)
+            for part in cutlass.range_constexpr(2):
+                ptx.bulk_copy_g2s(
+                    base + off["wqb"] + part * (WQB_BYTES // 2),
+                    src_qb + part * (WQB_BYTES // 2),
+                    WQB_BYTES // 2,
+                    bar,
+                )
+            ptx.bulk_copy_g2s(base + off["wuk"], src_uk, WUK_BYTES, bar)
+        nw = []
+        # the norm weights of this lane's chunks l + 32 b (b = 0..7) of a row, "+ 0"
+        # applied in FP32 and repacked (exact: BF16 values)
+        for b in cutlass.range_constexpr(8):
+            q_w = ptx.ld_global_nc_v4(q_norm_w + Int64(lane + 32 * b) * 16)
+            words = []
+            for e in cutlass.range_constexpr(4):
+                lo, hi = ptx.bf16x2_to_f32x2(q_w[e])
+                if cutlass.const_expr(self.num.norm_weight_plus_zero):
+                    lo = ptx.add_rn(lo, Float32(0.0))
+                    hi = ptx.add_rn(hi, Float32(0.0))
+                words.append(ptx.cvt_rn_bf16x2_f32(lo, hi))
+            nw.append(words)
+        inv_qs = ptx.rcp_rn(ptx.ld_global_nc_f32(q_scale))
+        ptx.sync_threads()
+        # co-start: every peer's QN barrier exists before this CTA pushes
+        ptx.cluster_arrive_relaxed()
+
+        self.wait_q_inputs()
+
+        # RoPE CTAs: the two (token, pair) slots' positions first, then the q rows, then
+        # the cos / sin loads that need the positions
+        is_rope = r >= NOPE // 32
+        pair = ((r - NOPE // 32) * 32 + lane) // 2
+        pv = []
+        for it in cutlass.range_constexpr(2):
+            pv.append(
+                self.ldg_s64_if(
+                    positions + Int64((tid + THREADS * it) // 32) * 8,
+                    is_rope & (tid + THREADS * it < 32 * rows),
+                )
+            )
+        # rows are predicated, not branched, so the scheduler can interleave them
+        qv = []
+        # warp w loads rows w and w + 8, lane l chunks l + 32 b (the lane layout of the
+        # strided sums) into qv[8 half + b], row w first (it lands first, so its sums and
+        # normalize overlap row w + 8's loads)
+        for hf in cutlass.range_constexpr(2):
+            for b in cutlass.range_constexpr(8):
+                qv.append(
+                    ptx.ld_global_v4_if(
+                        q_c
+                        + (
+                            Int64(warp + 8 * hf) * q_c_stride
+                            + Int64((lane + 32 * b) * 8)
+                        )
+                        * 2,
+                        warp + 8 * hf < rows,
+                    )
+                )
+        rope_c = [Float32(0.0), Float32(0.0)]
+        rope_s = [Float32(0.0), Float32(0.0)]
+        for it in cutlass.range_constexpr(2):
+            rope_c[it], rope_s[it] = self.rope_at(
+                is_rope & (tid + THREADS * it < 32 * rows),
+                pv[it],
+                pair,
+                rope_cache,
+                rope_stride,
+            )
+        self.row_norm16(s_xs, qv, nw, tid, warp, lane, rows, q_eps)
+        ptx.sync_threads()
+
+        self.wait_weights(bar)
+
+        g = lane // 4
+        t = lane % 4
+        zero = Float32(0.0)
+        z4 = (zero, zero, zero, zero)
+        c = [z4, z4, z4, z4]  # [j * 2 + token tile]
+        for i in cutlass.range_constexpr(8):
+            s_ = warp * 8 + i
+            b0 = _lds_v4_if(s_xs + g * XS_STRIDE + (s_ * 32 + 8 * t) * 2, g < rows)
+            b1 = _lds_v4_if(
+                s_xs + (g + 8) * XS_STRIDE + (s_ * 32 + 8 * t) * 2, g + 8 < rows
+            )
+            for j in cutlass.range_constexpr(2):
+                blk = base + off["wqb"] + (j * (Q_LORA // 32) + s_) * 1024
+                lo = ptx.ld_shared_v4(blk + lane * 16)
+                hi = ptx.ld_shared_v4(blk + 512 + lane * 16)
+                for tt in cutlass.range_constexpr(2):
+                    bq = b0 if tt == 0 else b1
+                    c1 = ptx.mma_m16n8k16_bf16(
+                        (lo[0], hi[0], lo[1], hi[1]), (bq[0], bq[1]), c[j * 2 + tt]
+                    )
+                    c[j * 2 + tt] = ptx.mma_m16n8k16_bf16(
+                        (lo[2], hi[2], lo[3], hi[3]), (bq[2], bq[3]), c1
+                    )
+        # the q_a output (indexer layers): every head CTA holds all normalized rows,
+        # so head CTA q = 8 h + r stores row q / 4, chunks 64 (q % 4) .. + 63 (1 KiB)
+        # from its XS slot before the partials reuse it
+        if qc_out != Int64(0):
+            n_q = (h * 8 + r) // 4
+            c_q = ((h * 8 + r) % 4) * 64 + tid
+            if (tid < 64) & (n_q < rows):
+                ptx.st_global_v4(
+                    qc_out + (Int64(n_q) * qc_out_stride + Int64(c_q * 8)) * 2,
+                    ptx.ld_shared_v4(s_xs + n_q * XS_STRIDE + c_q * 16),
+                )
+        # the partials reuse the token rows: every warp must be done reading them
+        self.rows_dead()
+        # each accumulator to its (warp, token tile, token, q_b row) word: the C fragment
+        # holds rows g / g + 8 of tile j, tokens 2 t / 2 t + 1 (no bank conflict)
+        for j in cutlass.range_constexpr(2):
+            for tt in cutlass.range_constexpr(2):
+                cc = c[j * 2 + tt]
+                for e in cutlass.range_constexpr(4):
+                    ptx.st_shared_f32(
+                        s_red
+                        + (
+                            ((warp * 2 + tt) * 8 + 2 * t + e % 2) * RED_QB_ROW
+                            + j * 16
+                            + g
+                            + 8 * (e // 2)
+                        )
+                        * 4,
+                        cc[e],
+                    )
+        self.sync_partials()
+        # both (row, column) slots' partials first (a warp reads 32 consecutive words),
+        # then the sums in warp order
+        parts = []
+        for it in cutlass.range_constexpr(2):
+            idx = tid + THREADS * it
+            rho = idx % 32
+            n = idx // 32
+            p = []
+            for w in cutlass.range_constexpr(8):
+                p.append(
+                    _lds_f32_if(
+                        s_red + (((w * 2 + n // 8) * 8 + n % 8) * RED_QB_ROW + rho) * 4,
+                        idx < 32 * rows,
+                    )
+                )
+            parts.append(p)
+        # q_nope ranks push their BF16 rows; the RoPE ranks keep their FP8 q_pe bytes in
+        # registers and store them with the absorbed columns at the end
+        ptx.cluster_wait_acquire()  # co-start
+        qbs = []
+        for it in cutlass.range_constexpr(2):
+            idx = tid + THREADS * it
+            rho = idx % 32
+            n = idx // 32
+            v = Float32(0.0)
+            for w in cutlass.range_constexpr(8):
+                v = ptx.add_rn(v, parts[it][w])
+            qb = ptx.cvt_rn_bf16_f32(v)
+            self.push_qnope(
+                base, qbar, r, n, lane, qb, (r < NOPE // 32) & (idx < 32 * rows)
+            )
+            qbs.append(qb)
+        rope_b = []
+        for it in cutlass.range_constexpr(2):
+            rope_b.append(
+                self.q_rope_byte(
+                    r >= NOPE // 32,
+                    (r - NOPE // 32) * 32 + (tid + THREADS * it) % 32,
+                    qbs[it],
+                    rope_c[it],
+                    rope_s[it],
+                    inv_qs,
+                )
+            )
+        ptx.mbarrier_wait_parity(qbar, 0, ".acquire.cluster")
+        ptx.cluster_arrive_relaxed()  # exit: waited before this CTA leaves
+        tile = warp % 4
+        half = warp // 4
+        cw = [z4, z4]
+        for i in cutlass.range_constexpr(3):
+            s_ = half * 3 + i
+            b0 = _lds_v4_if(s_qn + g * QN_STRIDE + (s_ * 32 + 8 * t) * 2, g < rows)
+            b1 = _lds_v4_if(
+                s_qn + (g + 8) * QN_STRIDE + (s_ * 32 + 8 * t) * 2, g + 8 < rows
+            )
+            blk = base + off["wuk"] + (tile * (NOPE // 32) + s_) * 1024
+            lo = ptx.ld_shared_v4(blk + lane * 16)
+            hi = ptx.ld_shared_v4(blk + 512 + lane * 16)
+            for tt in cutlass.range_constexpr(2):
+                bq = b0 if tt == 0 else b1
+                c1 = ptx.mma_m16n8k16_bf16(
+                    (lo[0], hi[0], lo[1], hi[1]), (bq[0], bq[1]), cw[tt]
+                )
+                cw[tt] = ptx.mma_m16n8k16_bf16(
+                    (lo[2], hi[2], lo[3], hi[3]), (bq[2], bq[3]), c1
+                )
+        # each accumulator to its (half, token tile, token, absorbed column) word
+        for tt in cutlass.range_constexpr(2):
+            for e in cutlass.range_constexpr(4):
+                ptx.st_shared_f32(
+                    s_red
+                    + (
+                        ((half * 2 + tt) * 8 + 2 * t + e % 2) * RED_UK_ROW
+                        + tile * 16
+                        + g
+                        + 8 * (e // 2)
+                    )
+                    * 4,
+                    cw[tt][e],
+                )
+        self.sync_partials()
+        nk = (64 * max_rows + THREADS - 1) // THREADS
+        pa = []
+        pb = []
+        for k in cutlass.range_constexpr(nk):
+            idx = tid + k * THREADS
+            col = idx % 64
+            n = idx // 64
+            # half 0 (K steps 0..2) + half 1 (K steps 3..5), as head_cta16
+            pa.append(
+                _lds_f32_if(
+                    s_red + ((((0 * 2 + n // 8) * 8 + n % 8) * RED_UK_ROW) + col) * 4,
+                    idx < 64 * rows,
+                )
+            )
+            pb.append(
+                _lds_f32_if(
+                    s_red + ((((1 * 2 + n // 8) * 8 + n % 8) * RED_UK_ROW) + col) * 4,
+                    idx < 64 * rows,
+                )
+            )
+        for k in cutlass.range_constexpr(nk):
+            idx = tid + k * THREADS
+            if idx < 64 * rows:
+                # (own names: values assigned under a branch must keep one type per name)
+                col = idx % 64
+                row = idx // 64
+                qf = ptx.bf16_to_f32(ptx.cvt_rn_bf16_f32(ptx.add_rn(pa[k], pb[k])))
+                dst = (
+                    mqa_q + Int64(row) * mqa_stride + Int64(h * MQA_DIM + r * 64 + col)
+                )
+                ptx.st_global_u8(
+                    dst,
+                    cutlass.Uint16(
+                        Uint32(
+                            ptx.cvt_rn_satfinite_e4m3x2_f32(
+                                ptx.mul_rn(qf, inv_qs), Float32(0.0)
+                            )
+                        )
+                        & Uint32(0xFF)
+                    ),
+                )
+        # the RoPE ranks' q_pe bytes (computed before the hand-off)
+        if r >= NOPE // 32:
+            for it in cutlass.range_constexpr(2):
+                idx = tid + THREADS * it
+                if idx < 32 * rows:
+                    d = (r - NOPE // 32) * 32 + idx % 32
+                    ptx.st_global_u8(
+                        mqa_q
+                        + Int64(idx // 32) * mqa_stride
+                        + Int64(h * MQA_DIM + KV_LORA + d),
+                        rope_b[it],
+                    )
+        self.release_outputs()
+        self.exit_wait()
+
+    @cute.jit
+    def row_norm16(
+        self,
+        s_xs: Int32,
+        qv,
+        nw,
+        tid: Int32,
+        warp: Int32,
+        lane: Int32,
+        rows: Int32,
+        q_eps: Float32,
+    ):
+        """Warp w's rows w / w + 8 (``qv[8 half + b]`` = chunk l + 32 b of
+        lane l), one after the other: the row summed in q_norm_sums_strided's order from
+        registers; after the butterfly every lane holds the row's sum (each step adds
+        the same two values in either order), so each lane normalizes its chunks with
+        head_cta16's arithmetic and stores them to the row's XS slot. No branch: an
+        unused row is computed and not stored."""
+        wf = []
+        for b in cutlass.range_constexpr(8):
+            wb = []
+            for e in cutlass.range_constexpr(4):
+                lo, hi = ptx.bf16x2_to_f32x2(nw[b][e])
+                wb.append(lo)
+                wb.append(hi)
+            wf.append(wb)
+        for hf in cutlass.range_constexpr(2):
+            sm = Float32(0.0)
+            for b in cutlass.range_constexpr(8):
+                for e in cutlass.range_constexpr(4):
+                    lo, hi = ptx.bf16x2_to_f32x2(qv[8 * hf + b][e])
+                    sm = ptx.add_rn(sm, ptx.mul_rn(lo, lo))
+                    sm = ptx.add_rn(sm, ptx.mul_rn(hi, hi))
+            for k in cutlass.range_constexpr(5):
+                sm = ptx.add_rn(sm, cute.arch.shuffle_sync_bfly(sm, 1 << k))
+            rr = ptx.rsqrt_approx(ptx.fma_rn(sm, Float32(1.0 / Q_LORA), q_eps))
+            for b in cutlass.range_constexpr(8):
+                _sts_v4_if(
+                    s_xs + (warp + 8 * hf) * XS_STRIDE + (lane + 32 * b) * 16,
+                    self.norm_words(qv[8 * hf + b], rr, wf[b]),
+                    warp + 8 * hf < rows,
+                )
+
+    @cute.jit
+    def q_rope_byte(
+        self,
+        valid,
+        d: Int32,
+        qb,
+        c: Float32,
+        s: Float32,
+        inv_qs: Float32,
+    ):
+        """The FP8 q_pe byte of dim d (``head_cta16``'s RoPE arithmetic on the BF16
+        q_b output ``qb``; the pair partner is the neighbouring lane), 0 unless
+        ``valid`` (CTA-uniform: the shuffle sees the whole warp)."""
+        byte = cutlass.Uint16(0)
+        if valid:
+            own = ptx.bf16_to_f32(qb)
+            other = cute.arch.shuffle_sync_bfly(own, 1)
+            o = Float32(0.0)
+            if d % 2 == 0:
+                o = self.q_rope_even(own, other, c, s)
+            else:
+                o = self.q_rope_odd(other, own, c, s)
+            o = ptx.mul_rn(o, inv_qs)
+            byte = cutlass.Uint16(
+                Uint32(ptx.cvt_rn_satfinite_e4m3x2_f32(o, Float32(0.0))) & Uint32(0xFF)
+            )
+        return byte
+
+    @cute.jit
+    def push_qnope(
+        self, base: Int32, qbar: Int32, r: Int32, n: Int32, lane: Int32, qb, valid
+    ):
+        """A warp's 32 q_nope values of row n (lane = column) to every rank's QN
+        row n, columns 32 r ..: lane pairs packed by a shuffle, 8-value chunks by four,
+        then lane l stores chunk l / 8 to rank l % 8 (one st.async.v4 each),
+        completing on that rank's QN barrier. ``valid`` is warp-uniform."""
+        q32 = Uint32(qb)
+        pk = q32 | (Uint32(cute.arch.shuffle_sync_bfly(q32, 1)) << Uint32(16))
+        c = lane // 8
+        w0 = Uint32(cute.arch.shuffle_sync(pk, 8 * c))
+        w1 = Uint32(cute.arch.shuffle_sync(pk, 8 * c + 2))
+        w2 = Uint32(cute.arch.shuffle_sync(pk, 8 * c + 4))
+        w3 = Uint32(cute.arch.shuffle_sync(pk, 8 * c + 6))
+        if valid:
+            d = lane % 8
+            raddr = ptx.mapa_shared_cluster(
+                base + self.off["qn"] + n * QN_STRIDE + r * 64 + c * 16, d
+            )
+            ptx.st_async_v4_b32(raddr, w0, w1, w2, w3, ptx.mapa_shared_cluster(qbar, d))
+
+    @cute.jit
+    def norm_words(self, raw, rr: Float32, wv):
+        """A row's 8 normalized q_a values (bf16(x rr w), the products rounded as
+        head_cta's), as 4 BF16x2 words; the multiplies packed."""
+        words = []
+        for e in cutlass.range_constexpr(4):
+            x0, x1 = ptx.bf16x2_to_f32x2(raw[e])
+            a0, a1 = _mul_f32x2(x0, x1, rr, rr)
+            y0, y1 = _mul_f32x2(a0, a1, wv[2 * e], wv[2 * e + 1])
+            words.append(ptx.cvt_rn_bf16x2_f32(y0, y1))
+        return words[0], words[1], words[2], words[3]
+
+    @cute.jit
+    def ldg_s64_if(self, addr: Int64, valid):
+        v = Int64(0)
+        if valid:
+            v = ptx.ld_global_s64(addr)
+        return v
+
+    @cute.jit
+    def rope_at(self, valid, pos: Int64, pair: Int32, cache: Int64, stride: Int64):
+        """``rope_pair`` with the position already loaded."""
+        c = Float32(0.0)
+        s = Float32(0.0)
+        if valid:
+            c = self.rope_value(cache, stride, pos, pair, self.rope_cache_fp32)
+            s = self.rope_value(cache, stride, pos, 32 + pair, self.rope_cache_fp32)
+        return c, s
+
     # ------------------------------------------------------------------ kv cluster
     @cute.jit
     def kv_cta(
@@ -993,7 +1867,24 @@ class MlaPrologue:
     ):
         lane = tid % 32
         warp = tid // 32
-        if r == 0:
+        # the overlapped 16-row form: CTAs 0 / 2 write the MLA rows 0..7 / 8..15 and CTAs
+        # 1 / 3 the index-K rows, instead of a second pass of the same warps
+        kv_split = self.overlapped and self.max_rows == 16
+        nsplit = 2 if kv_split else 0
+        mla_grp = Int32(-1)
+        idx_grp = Int32(-1)
+        is_mla = r == 0
+        is_idx = r == 1
+        if cutlass.const_expr(kv_split):
+            is_mla = (r == 0) | (r == 2)
+            is_idx = (r == 1) | (r == 3)
+            mla_grp = Int32(0)
+            idx_grp = Int32(0)
+            if r == 2:
+                mla_grp = Int32(1)
+            if r == 3:
+                idx_grp = Int32(1)
+        if is_mla:
             self.mla_rows(
                 lane,
                 warp,
@@ -1013,6 +1904,7 @@ class MlaPrologue:
                 mla_block_stride,
                 mla_entry_stride,
                 mla_block_size,
+                mla_grp,
             )
         else:
             if has_indexer == 0:
@@ -1020,7 +1912,7 @@ class MlaPrologue:
                 # wait
                 ptx.pdl_wait()
             else:
-                if r == 1:
+                if is_idx:
                     self.index_k_rows(
                         lane,
                         warp,
@@ -1038,21 +1930,27 @@ class MlaPrologue:
                         idx_cache,
                         idx_block_stride,
                         idx_block_size,
+                        idx_grp,
                     )
                 else:
-                    self.wait_inputs()
-                    per_row = topk_width // 4
-                    end = rows * per_row
-                    neg = Uint32(0xFFFFFFFF)
-                    for idx in cutlass.range(
-                        (r - 2) * THREADS + tid, end, (CLUSTER - 2) * THREADS, unroll=1
-                    ):
-                        n = idx // per_row
-                        cc = idx % per_row
-                        ptx.st_global_v4(
-                            topk + (Int64(n) * topk_stride + Int64(cc * 4)) * 4,
-                            (neg, neg, neg, neg),
-                        )
+                    if cutlass.const_expr(2 + nsplit < CLUSTER):
+                        self.wait_inputs()
+                        per_row = topk_width // 4
+                        end = rows * per_row
+                        neg = Uint32(0xFFFFFFFF)
+                        first = 2 + nsplit
+                        for idx in cutlass.range(
+                            (r - first) * THREADS + tid,
+                            end,
+                            (CLUSTER - first) * THREADS,
+                            unroll=1,
+                        ):
+                            n = idx // per_row
+                            cc = idx % per_row
+                            ptx.st_global_v4(
+                                topk + (Int64(n) * topk_stride + Int64(cc * 4)) * 4,
+                                (neg, neg, neg, neg),
+                            )
 
     @cute.jit
     def mla_rows(
@@ -1075,6 +1973,7 @@ class MlaPrologue:
         mla_block_stride: Int64,
         mla_entry_stride: Int64,
         mla_block_size: Int64,
+        only_grp: Int32,
     ):
         """The kv RMSNorm + BF16 + per-tensor FP8 of the latent and the k_pe RoPE: one
         MLA row per token (warp n = row n). Lane l owns elements 8 l + [0, 8) and
@@ -1089,29 +1988,30 @@ class MlaPrologue:
         ksc = ptx.ld_global_nc_f32(k_scale)
         self.wait_kv_inputs()
         for grp in cutlass.range_constexpr(self.max_rows // 8):
-            self.mla_rows_row(
-                warp + grp * 8,
-                lane,
-                kv_c,
-                kv_c_stride,
-                k_pe,
-                k_pe_stride,
-                positions,
-                slot_mapping,
-                rows,
-                kv_eps,
-                rope_cache,
-                rope_stride,
-                mla_cache,
-                mla_block_stride,
-                mla_entry_stride,
-                mla_block_size,
-                e0,
-                e1,
-                w0,
-                w1,
-                ksc,
-            )
+            if (only_grp < 0) | (only_grp == grp):
+                self.mla_rows_row(
+                    warp + grp * 8,
+                    lane,
+                    kv_c,
+                    kv_c_stride,
+                    k_pe,
+                    k_pe_stride,
+                    positions,
+                    slot_mapping,
+                    rows,
+                    kv_eps,
+                    rope_cache,
+                    rope_stride,
+                    mla_cache,
+                    mla_block_stride,
+                    mla_entry_stride,
+                    mla_block_size,
+                    e0,
+                    e1,
+                    w0,
+                    w1,
+                    ksc,
+                )
 
     @cute.jit
     def mla_rows_row(
@@ -1237,6 +2137,7 @@ class MlaPrologue:
         idx_cache: Int64,
         idx_block_stride: Int64,
         idx_block_size: Int64,
+        only_grp: Int32,
     ):
         """Index-K: LayerNorm(128) + interleaved RoPE (dims < 64) + BF16 + FP8 with an
         FP32 scale, one row per token
@@ -1246,24 +2147,25 @@ class MlaPrologue:
         lb = ptx.ld_global_nc_v4(ik_b + Int64(lane) * 16)
         self.wait_inputs()
         for grp in cutlass.range_constexpr(self.max_rows // 8):
-            self.index_k_rows_row(
-                warp + grp * 8,
-                lane,
-                idx_k,
-                idx_k_stride,
-                positions,
-                slot_mapping,
-                idx_slot_mapping,
-                rows,
-                ik_eps,
-                rope_cache,
-                rope_stride,
-                idx_cache,
-                idx_block_stride,
-                idx_block_size,
-                lw,
-                lb,
-            )
+            if (only_grp < 0) | (only_grp == grp):
+                self.index_k_rows_row(
+                    warp + grp * 8,
+                    lane,
+                    idx_k,
+                    idx_k_stride,
+                    positions,
+                    slot_mapping,
+                    idx_slot_mapping,
+                    rows,
+                    ik_eps,
+                    rope_cache,
+                    rope_stride,
+                    idx_cache,
+                    idx_block_stride,
+                    idx_block_size,
+                    lw,
+                    lb,
+                )
 
     @cute.jit
     def index_k_rows_row(

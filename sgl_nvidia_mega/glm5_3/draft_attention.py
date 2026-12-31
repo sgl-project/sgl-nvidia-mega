@@ -112,7 +112,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#47309 (an asm_q8 flag for the ROCm aiter sparse MLA) and
         # #51672 (attention sinks on trtllm and a Triton sink decode on
         # flashmla_sparse); the draft serves trtllm without sinks
-        "2614dd8b891b70e8",
+        # sgl-project/sglang#61216 and #61432 change flashmla_sparse only (Q padding, the
+        # sink decode), #60271 and #54971 the intel_xpu branch only
+        "c67d195f4072b103",
     ),
 }
 

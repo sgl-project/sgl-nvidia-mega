@@ -132,9 +132,9 @@ def kernel_rows(rows: int) -> Optional[int]:
 
 
 def sparse_warps(rows: int) -> int:
-    """Warps per CTA of the sparse MLA form: one CTA per SM up to 6 rows (one request
-    of up to 6 verify rows), two above."""
-    return 16 if rows <= 6 else 8
+    """Warps per CTA of the sparse MLA form: one CTA per SM up to 7 rows (7 * 16 = 112
+    CTAs on GB300's 152 SMs), two above."""
+    return 16 if rows <= 7 else 8
 
 
 def _f32(x: float) -> float:
@@ -554,7 +554,7 @@ class AttentionGlue:
         self.layers: Dict[int, LayerArgs] = {}
         # the compiled kernel forms by ``attn.api.compile_specs`` name:
         # "uv|prologue|index_q.{8,16}" (row capacity), "prologue_end.{8,16}" (target
-        # only), "sparse.{16,8}" (warps per CTA: 16 up to 6 rows, 8 above) and
+        # only), "sparse.{16,8}" (warps per CTA: 16 up to 7 rows, 8 above) and
         # "qkv_a[_shared[_dn]].8"
         self.fn: Dict[str, object] = {}
         rope_f32, index_rope_f32 = set(), set()
@@ -563,9 +563,9 @@ class AttentionGlue:
             qkv_a = attn.fused_qkv_a_proj_with_mqa
             return _bf16_weight(qkv_a, (QKV_A_ROWS, HIDDEN), "fused q_a / kv_a")
 
-        # the target's layers without their own indexer, on the small-M projection
-        # (slot qkv_a_small_m_shared): one packed copy of the fused q_a / kv_a weight
-        # per layer
+        # the small-M projection without the indexer key: the target's layers without
+        # their own indexer (slot qkv_a_small_m_shared) and the draft layer's decode
+        # passes; one packed copy of the fused q_a / kv_a weight per layer
         shared_qa: Dict[int, torch.Tensor] = {}
         if self.target and "qkv_a_small_m_shared" in SLOTS:
             for i, layer in enumerate(layers):
@@ -575,6 +575,10 @@ class AttentionGlue:
                 ):
                     packed = pack_qkv_a(fused_a(attn), self.grid)
                     shared_qa[i] = derived.add("attention.qkv_a_shared", packed)
+        elif not self.target:
+            for i, layer in enumerate(layers):
+                packed = pack_qkv_a(fused_a(layer.self_attn), self.grid)
+                shared_qa[i] = derived.add("attention.qkv_a_shared", packed)
         self.shared_qkv_a_layers = len(shared_qa)
         for i, layer in enumerate(layers):
             attn = layer.self_attn
@@ -665,7 +669,7 @@ class AttentionGlue:
             grid=self.grid,
             prologue_end=self.target,
             qkv_a_shared=shared,
-            qkv_a_shared_dn=bool(shared) and "dnorm" in SLOTS,
+            qkv_a_shared_dn=bool(shared) and self.target and "dnorm" in SLOTS,
         )
         for name, (kernel, key, args) in specs.items():
             fn = compile_cached(

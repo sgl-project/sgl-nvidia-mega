@@ -120,6 +120,16 @@ def atom_or_global(address, bits):
 
 
 @ptx_op()
+def red_global_add_f32(address, value):
+    """Relaxed global FP32 reduction add (no return value; L2-resident accumulate)."""
+    return (
+        "red.global.add.f32 [$0], $1;",
+        "l,f",
+        (Int64(address), Float32(value)),
+    )
+
+
+@ptx_op()
 def atom_or_shared(addr, bits):
     """Atomic ``or`` into a shared word through its generic address (the old value is
     discarded)."""
@@ -251,4 +261,15 @@ def st_async_v4_f32(remote, remote_bar, a, b, c, d):
             Float32(c),
             Float32(d),
         ),
+    )
+
+
+@ptx_arith(Int32)
+def fns(mask, base, offset):
+    """Bit position of the ``offset``-th (1-based) set bit of ``mask`` from bit ``base``
+    upward (0xffffffff if none)."""
+    return (
+        "fns.b32 $0, $1, $2, $3;",
+        "=r,r,r,r",
+        (Uint32(mask), Uint32(base), Int32(offset)),
     )

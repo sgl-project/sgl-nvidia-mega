@@ -2,17 +2,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """MLA value up-projection for decode / verify rows, with L2 staging of static tensors.
 
-For the 8 attention heads of one tensor-parallel rank:
+For the ``heads`` attention heads of one tensor-parallel rank (8, or 16 at TP 4):
 
     out[m, 256 h + v] = sum_l attn[m, h, l] * W_UV[h][v, l]        (m < rows)
 
 with BF16 inputs, FP32 accumulation and one BF16 rounding of each output. ``W_UV[h]``
 is rows ``[448 h + 192, 448 h + 448)`` of ``kv_b_proj.weight`` (see
-``packing.pack_uv_proj``). It replaces the batched GEMM ``bmm(attn[8, M, 512],
-W_UV[8, 512, 256])`` at up to ``max_rows`` rows (8 or 16).
+``packing.pack_uv_proj``). It replaces the batched GEMM ``bmm(attn[heads, M, 512],
+W_UV[heads, 512, 256])`` at up to ``max_rows`` rows (8 or 16).
 
-Work split: 128 CTAs of 256 threads. CTA ``(h, j)`` owns value dims ``[16 j, 16 j +
-16)`` of head ``h`` over the whole latent (K = 512); warp ``w`` owns latent columns
+Work split: ``heads * 256 / V`` CTAs of 256 threads, ``V = values_per_cta`` (16, 32 or
+64). CTA ``(h, j)`` owns value dims ``[V j, V j + V)`` of head ``h`` over the whole
+latent (K = 512); warp ``w`` owns latent columns
 ``[64 w, 64 w + 64)`` and sums them with ``mma.sync`` m16n8k16 (A = attention rows, B =
 weights). The 8 warp partials are added in warp order 0..7 from 0.0, then rounded to
 BF16 once, so the result of a row does not depend on the other rows or on ``max_rows``.
@@ -33,7 +34,7 @@ tensors (for example weights read later in the same step). Each slot stages eith
 its first ``bytes`` bytes (``stride == 0``) or, for every ``stride``-byte slab, the
 first ``prefix`` bytes of that slab, with eviction priority ``policy`` (0 last,
 1 normal, 2 first). The work items (4 KiB chunks) of slot 0 then slot 1 form one
-list; item ``i`` is issued by CTA ``i % 128``. Prefetches are hints: no output
+list; item ``i`` is issued by CTA ``i % grid``. Prefetches are hints: no output
 depends on them.
 """
 
@@ -48,21 +49,16 @@ HEADS = 8
 LATENT = 512
 VALUE_DIM = 256
 VALUES_PER_CTA = 16
-CTAS_PER_HEAD = VALUE_DIM // VALUES_PER_CTA
-GRID = HEADS * CTAS_PER_HEAD
 THREADS = 256
 WARPS = THREADS // 32
 STEPS_PER_WARP = LATENT // 32 // WARPS
-N_TILES = VALUES_PER_CTA // 8
-WEIGHT_TILE_BYTES = (LATENT // 32) * VALUES_PER_CTA * 64
 STAGE_CHUNK = 4096
 MAX_ROWS = (8, 16)
 POLICIES = ("evict_last", "evict_normal", "evict_first")
-assert max(MAX_ROWS) * VALUES_PER_CTA <= THREADS
 
 
 class MlaUvProj:
-    """``out[rows, 2048] = attn[rows, 8, 512] x W_UV`` for ``rows <= max_rows``.
+    """``out[rows, 256 heads] = attn[rows, heads, 512] x W_UV`` for ``rows <= max_rows``.
 
     Arguments of a call (all addresses are device addresses; strides in elements):
     ``weights`` (packed by ``packing.pack_uv_proj``), ``attn`` (BF16, unit stride
@@ -72,10 +68,19 @@ class MlaUvProj:
     stream.
     """
 
-    def __init__(self, max_rows: int):
+    def __init__(
+        self, max_rows: int, heads: int = HEADS, values_per_cta: int = VALUES_PER_CTA
+    ):
         if max_rows not in MAX_ROWS:
             raise ValueError(f"max_rows must be one of {MAX_ROWS}, got {max_rows}")
+        if values_per_cta not in (16, 32, 64):
+            raise ValueError(f"unsupported values_per_cta={values_per_cta}")
         self.max_rows = max_rows
+        self.values_per_cta = values_per_cta
+        self.ctas_per_head = VALUE_DIM // values_per_cta
+        self.grid = heads * self.ctas_per_head
+        self.n_tiles = values_per_cta // 8
+        self.weight_tile_bytes = (LATENT // 32) * values_per_cta * 64
 
     @cute.jit
     def __call__(
@@ -118,7 +123,7 @@ class MlaUvProj:
             stage1_prefix,
             stage1_policy,
         ).launch(
-            grid=[GRID, 1, 1],
+            grid=[self.grid, 1, 1],
             block=[THREADS, 1, 1],
             stream=stream,
             use_pdl=True,
@@ -148,15 +153,19 @@ class MlaUvProj:
         stage1_policy: Int32,
     ):
         max_rows = self.max_rows
+        values_per_cta = self.values_per_cta
+        ctas_per_head = self.ctas_per_head
+        n_tiles = self.n_tiles
+        weight_tile_bytes = self.weight_tile_bytes
         tid, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
         tile = smem.allocate_tensor(
-            Uint8, cute.make_layout(WEIGHT_TILE_BYTES), byte_alignment=1024
+            Uint8, cute.make_layout(weight_tile_bytes), byte_alignment=1024
         )
         partial = smem.allocate_tensor(
             Float32,
-            cute.make_layout(WARPS * max_rows * VALUES_PER_CTA),
+            cute.make_layout(WARPS * max_rows * values_per_cta),
             byte_alignment=16,
         )
         mbar = smem.allocate_array(Int64, 1)
@@ -171,16 +180,16 @@ class MlaUvProj:
         warp = tid // 32
         g = lane // 4
         t = lane % 4
-        head = cta // CTAS_PER_HEAD
-        part = cta % CTAS_PER_HEAD
+        head = cta // ctas_per_head
+        part = cta % ctas_per_head
 
         # Constant weight tile: one bulk copy, issued before the PDL wait.
         if tid == 0:
             ptx.mbarrier_init(bar, 1)
             ptx.fence_mbarrier_init_release_cluster()
-            ptx.mbarrier_arrive_expect_tx(bar, WEIGHT_TILE_BYTES)
-            src = weights + Int64(cta) * WEIGHT_TILE_BYTES
-            ptx.bulk_copy_g2s(tile_s, src, WEIGHT_TILE_BYTES, bar)
+            ptx.mbarrier_arrive_expect_tx(bar, weight_tile_bytes)
+            src = weights + Int64(cta) * weight_tile_bytes
+            ptx.bulk_copy_g2s(tile_s, src, weight_tile_bytes, bar)
         ptx.sync_threads()
 
         self.stage_l2(
@@ -229,11 +238,11 @@ class MlaUvProj:
 
         self.wait_weights(bar)
 
-        acc = cute.make_rmem_tensor((N_TILES, 4), Float32)
+        acc = cute.make_rmem_tensor((n_tiles, 4), Float32)
         acc.fill(0.0)
         for i in cutlass.range_constexpr(STEPS_PER_WARP):
-            block = tile_s + (warp * STEPS_PER_WARP + i) * (VALUES_PER_CTA * 64)
-            for n in cutlass.range_constexpr(N_TILES):
+            block = tile_s + (warp * STEPS_PER_WARP + i) * (values_per_cta * 64)
+            for n in cutlass.range_constexpr(n_tiles):
                 b = ptx.ld_shared_v4(block + (8 * n + g) * 64 + t * 16)
                 c = (acc[n, 0], acc[n, 1], acc[n, 2], acc[n, 3])
                 c = ptx.mma_m16n8k16_bf16(
@@ -247,35 +256,38 @@ class MlaUvProj:
 
         # Warp partials -> shared memory -> fixed-order sum -> BF16.
         if g < rows:
-            for n in cutlass.range_constexpr(N_TILES):
+            for n in cutlass.range_constexpr(n_tiles):
                 at = (
                     partial_s
-                    + ((warp * max_rows + g) * VALUES_PER_CTA + 8 * n + 2 * t) * 4
+                    + ((warp * max_rows + g) * values_per_cta + 8 * n + 2 * t) * 4
                 )
                 ptx.st_shared_v2_f32(at, acc[n, 0], acc[n, 1])
         if cutlass.const_expr(max_rows == 16):  # noqa: SIM102
             if g + 8 < rows:
-                for n in cutlass.range_constexpr(N_TILES):
+                for n in cutlass.range_constexpr(n_tiles):
                     at = (
                         partial_s
-                        + ((warp * max_rows + g + 8) * VALUES_PER_CTA + 8 * n + 2 * t)
+                        + ((warp * max_rows + g + 8) * values_per_cta + 8 * n + 2 * t)
                         * 4
                     )
                     ptx.st_shared_v2_f32(at, acc[n, 2], acc[n, 3])
         self.sync_partials()
 
-        # One output element per thread (rows * 16 <= 256 threads): thread tid owns row
-        # tid / 16, value tid % 16 of this CTA's slice.
-        if tid < rows * VALUES_PER_CTA:
-            r = tid // VALUES_PER_CTA
-            d = tid % VALUES_PER_CTA
+        # Thread tid writes output elements tid, tid + 256, ...: row elem / V, value
+        # elem % V of this CTA's slice.
+        total_out = rows * values_per_cta
+        elem = tid
+        while elem < total_out:
+            r = elem // values_per_cta
+            d = elem % values_per_cta
             s = Float32(0.0)
             for w in cutlass.range_constexpr(WARPS):
-                at = partial_s + ((w * max_rows + r) * VALUES_PER_CTA + d) * 4
+                at = partial_s + ((w * max_rows + r) * values_per_cta + d) * 4
                 s = ptx.add_rn(s, ptx.ld_shared_f32(at))
-            col = head * VALUE_DIM + part * VALUES_PER_CTA + d
+            col = head * VALUE_DIM + part * values_per_cta + d
             dst = out + (Int64(r) * out_row_stride + Int64(col)) * 2
             ptx.st_global_b16(dst, ptx.cvt_rn_bf16_f32(s))
+            elem = elem + THREADS
         self.release_outputs()
 
     # Synchronization points, one method each.
@@ -333,7 +345,7 @@ class MlaUvProj:
         if total > Int64(0):
             policy0 = self.policy(stage0_policy)
             policy1 = self.policy(stage1_policy)
-            item = Int64(tid) * GRID + Int64(cta)
+            item = Int64(tid) * self.grid + Int64(cta)
             while item < total:
                 base = stage0
                 size = stage0_bytes
@@ -363,7 +375,7 @@ class MlaUvProj:
                     nbytes32 = Int32(nbytes) & Int32(-16)
                     if nbytes32 != Int32(0):
                         self.issue_prefetch(base + offset, nbytes32, policy)
-                item += Int64(GRID * THREADS)
+                item += Int64(self.grid * THREADS)
 
     @cute.jit
     def slot_items(self, base: Int64, size: Int64, stride: Int64, prefix: Int64):

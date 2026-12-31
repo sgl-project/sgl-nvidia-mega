@@ -89,7 +89,6 @@ SGLANG_READS = {
         "complete_output",
         "final_norm",
     ),
-    "srt/utils/common.py": ("BumpAllocator",),
     "srt/model_executor/forward_batch_info.py": (
         "ForwardBatch",
         "spec_info",
@@ -184,6 +183,10 @@ SGLANG_MIRRORS = {
         "e1252fa344af3720",
         # Sharded logits layouts apply to target verify, not to this full-vocab draft.
         "0e5c746c153dc91b",
+        # sgl-project/sglang#42739: a greedy draft's logits kept on vocab shards under pure
+        # attention DP (this step serves plain TP), and the LM-head VP verify (DSpark).
+        # sgl-project/sglang#56754: the vocab-reduce slot (stock without a slot table)
+        "58741f9d61081b71",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",
@@ -197,6 +200,9 @@ SGLANG_MIRRORS = {
         "0c5265fb971185ee",
         # The draft falls back to the full logits processor when it needs a padding mask.
         "f2d00fa40e032f26",
+        # sgl-project/sglang#56754, which splits the body into _lm_head_shard_logits
+        # and _gather_vocab_logits (the same steps)
+        "02ae43139fc2bb5e",
     ),
 }
 
@@ -674,11 +680,11 @@ class FusedDraft:
         )
         from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-        from sglang.srt.utils import BumpAllocator
 
-        # the zero fill stays the plain launch right before the front kernel (its ids / rows are read after its
-        # grid-dependency wait, which orders it only after the immediately preceding grid)
-        zero_allocator = BumpAllocator(
+        # no eager zero fill (runtime.LazyZeroAllocator): the front kernel's ids / rows are read after its
+        # grid-dependency wait, and the launch before it (the graph's input copies or the previous step's
+        # _small_copy_kernel) is a plain launch, so the wait orders it after every earlier grid
+        zero_allocator = runtime.LazyZeroAllocator(
             buffer_size=2, dtype=torch.float32, device=input_ids.device
         )
         hidden_states = None

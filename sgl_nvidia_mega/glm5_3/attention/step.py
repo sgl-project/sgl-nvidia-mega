@@ -62,7 +62,7 @@ SGLANG_READS = {
     ),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/layers/attention/dsa/dsa_indexer.py": (
-        "_get_topk_paged",
+        "paged_topk",
         "_fused_k_prepare_and_store",
         "_fused_k_prepare_and_store(out_cache_loc)",
         "wk_weights_proj",
@@ -142,7 +142,13 @@ SGLANG_READS = {
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
     # XPU's FP8 upcast branch does not change the CUDA BF16 absorb served here.
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "4c84bff43d4aecb9",
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": (
+        # sgl-project/sglang#61216 fuses the q_a / kv_a norms at q_lora_rank 1024 (GLM:
+        # 2048), and RoPE with the KV store under flashmla_sparse on a BF16 pool (GLM:
+        # trtllm, FP8); #57019 changes the replicated-Q absorb (DCP, refused).
+        # sgl-project/sglang#56754: the megakernel slots (stock without a slot table)
+        "816b07af1dd00304",
+    ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
         "8a3f638957ef5cd7",
@@ -180,18 +186,30 @@ SGLANG_MIRRORS = {
         # only; the served verify and draft steps take the paged top-k.
         # sgl-project/sglang#51672: the fused indexer path also needs 1-D positions
         # (multimodal RoPE); GLM's verify and draft positions are 1-D
-        "fa681438f1745d24",
+        # sgl-project/sglang#57953: the MLA rows the ROCm NoPE prologue stores.
+        # sgl-project/sglang#56754: the paged top-k slot (stock without a slot
+        # table), _get_topk_paged renamed paged_topk
+        "5569868e03c51bf8",
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
     # sgl-project/sglang#58069: wq_b through _project_q, which adds only the indexer
     # query input norm (refused in attention_step_reasons; GLM has none), and SSMax
     # folded into the query kernel only without RoPE (refused: skip_rope).
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "f9ef679b531b3bd1",
+    # sgl-project/sglang#62262 records q on the main stream in a capture, for a later
+    # side-stream fork that does not wait. Every fork after this step's query kernel
+    # (here, in ll/attention.py and in ll/moe.py) waits on the main stream first, so the
+    # copy does not need it.
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "217151d92dbce23e",
     # The caller-owned output is used only for prefill; this step serves verify/draft.
     # sgl-project/sglang#58069 (the prebuilt-query branch, which needs no cos_sin_cache,
     # and the prefill-CP store) and #51672 (attention sinks) change branches this
     # step does not take: RoPE fused into the FP8 quantization, no CP, no sinks.
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "6a55471774068d4a",
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": (
+        # sgl-project/sglang#59285: Q sharded across the attention ranks, in prefill only.
+        # sgl-project/sglang#56754: the sparse MLA slot (stock without a slot table);
+        # the CP live-row narrowing moved before it
+        "fb3ff2adc8587ccd",
+    ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._get_fused_topk_page_table": "b4cc1d5b7eef0b8d",
@@ -379,15 +397,21 @@ class AttentionStep:
         try:
             with attn.maybe_use_decode_attn_tp(fb):
                 qkv_latent = self.qkv_a(attn, x, step)
-                pro = self.prologue(attn, qkv_latent, step)
-                index_q = None
-                if attn.should_run_indexer(prev_topk_indices):
-                    if self._stock_index_steps():
-                        index_q = self._index_k_and_q(attn, x, pro.q_lora, step)
-                    else:
-                        self.index_k(attn, x, step.positions, step)
-                        index_q = self.index_q(attn, x, pro.q_lora, step)
-                topk_indices = self.indexer(attn, index_q, prev_topk_indices, step)
+                run_indexer = attn.should_run_indexer(prev_topk_indices)
+                if run_indexer and self.splits_prologue(attn, step):
+                    pro, topk_indices = self._split_indexer_layer(
+                        attn, x, qkv_latent, prev_topk_indices, step
+                    )
+                else:
+                    pro = self.prologue(attn, qkv_latent, step)
+                    index_q = None
+                    if run_indexer:
+                        if self._stock_index_steps():
+                            index_q = self._index_k_and_q(attn, x, pro.q_lora, step)
+                        else:
+                            self.index_k(attn, x, step.positions, step)
+                            index_q = self.index_q(attn, x, pro.q_lora, step)
+                    topk_indices = self.indexer(attn, index_q, prev_topk_indices, step)
                 q_nope_out = self.q_absorb(attn, pro.q_nope, step)
                 q_fp8 = self.rope_cache(
                     attn, q_nope_out, pro.q_pe, pro.k_nope, pro.k_pe, step
@@ -398,6 +422,30 @@ class AttentionStep:
             ctx.clear_attn_inputs()
             step.index_kw = step.q_fp8 = None
         return out, (topk_indices if attn.next_skip_topk else None)
+
+    def splits_prologue(self, attn, step: StepContext) -> bool:
+        """Whether a layer that runs its own indexer forks the rest of its prologue onto
+        a side stream (``_split_indexer_layer``); the stock steps never do."""
+        return False
+
+    def _split_indexer_layer(
+        self, attn, x, qkv_latent, prev_topk_indices, step: StepContext
+    ):
+        """(prologue out, top-k indices) of a layer whose prologue splits: the
+        indexer's share (``prologue_front``: the q_a norm out and the index-K rows), the
+        indexer query and the indexer (logits + top-k) on the current stream; the rest
+        (``prologue_back``) on the side stream, forked after the q_a / kv_a projection
+        and joined before the sparse MLA. Every output is the unsplit steps' bit for
+        bit."""
+        main = torch.cuda.current_stream()
+        side = self.split_stream(attn)
+        side.wait_stream(main)
+        q_lora = self.prologue_front(attn, x, qkv_latent, step)
+        pro = self.prologue_back(attn, qkv_latent, step, side)
+        index_q = self.index_q(attn, x, q_lora, step)
+        topk_indices = self.indexer(attn, index_q, prev_topk_indices, step)
+        main.wait_stream(side)
+        return pro, topk_indices
 
     def check_mode(self, attn, mode) -> None:
         # The stock bodies copy the branches of target-verify forwards only.
@@ -449,12 +497,15 @@ class AttentionStep:
         key, _ = self._index_kw(attn.indexer, x, step)
         _store_index_k(attn, key, positions, step)
 
+    def _wq_b(self, indexer, q_lora: torch.Tensor) -> torch.Tensor:
+        return indexer.wq_b(q_lora)[0]
+
     def index_q(self, attn, x, q_lora: torch.Tensor, step: StepContext) -> IndexQ:
         """The indexer query (``wq_b``, RoPE, FP8) and its head gates."""
         # _fused_q_prepare_and_store (main af856717), single-stream query half.
         indexer = attn.indexer
         _, weights_raw = self._index_kw(indexer, x, step)
-        q = indexer.wq_b(q_lora)[0].view(-1, indexer.n_heads, indexer.head_dim)
+        q = self._wq_b(indexer, q_lora).view(-1, indexer.n_heads, indexer.head_dim)
         return IndexQ(*_index_q_quant(indexer, q, weights_raw, step.positions))
 
     def _stock_index_steps(self) -> bool:
@@ -481,7 +532,7 @@ class AttentionStep:
         indexer.alt_stream.wait_stream(current_stream)
         key, weights_raw = self._index_kw(indexer, x, step)
         with torch.cuda.stream(indexer.alt_stream):
-            q = indexer.wq_b(q_lora)[0].view(-1, indexer.n_heads, indexer.head_dim)
+            q = self._wq_b(indexer, q_lora).view(-1, indexer.n_heads, indexer.head_dim)
         current_stream.wait_stream(indexer.alt_stream)
         indexer.alt_stream.wait_stream(current_stream)
         q_fp8, weights = _index_q_quant(indexer, q, weights_raw, positions)
@@ -517,7 +568,7 @@ class AttentionStep:
             raise RuntimeError(
                 "fused verify step: the attention backend has no indexer metadata"
             )
-        topk_result = attn.indexer._get_topk_paged(
+        topk_result = attn.indexer.paged_topk(
             fb, attn.layer_id, index_q.q_fp8, index_q.weights, metadata
         )
         return maybe_capture_indexer_topk(attn.layer_id, topk_result)

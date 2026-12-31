@@ -13,6 +13,12 @@
 * ``HopKernels``: the compiled units with the mailboxes of one tensor-parallel group,
   called with torch tensors; it chooses the fold form for a row count from the
   cooperative occupancy.
+* ``oproj_async_specs()``: the o_proj producer forms that stage the activations with
+  ``cp.async`` up to 8 rows, awaited inside the epoch read (same outputs);
+  ``HopKernels`` serves them from ``async_min_rows`` rows.
+* ``oproj_remap_specs()``: the router-producer forms that dispatch their 16 router CTAs
+  at another position among the GEMV CTAs up to 8 rows (same outputs); ``HopKernels``
+  serves them at the rows ``remap`` names.
 """
 
 import tempfile
@@ -27,19 +33,20 @@ from cutlass import Float32, Int32, Int64
 
 from .. import launch as L
 from .allreduce_norm import AllreduceNormHop
-from .constants import CONSUMER_THREADS, ELEMS_PER_CTA, HIDDEN, WORLD
+from .constants import CONSUMER_THREADS, ELEMS_PER_CTA, HIDDEN, O_PROJ_IN, WORLD
 from .moe_fold import (
     MoeFoldArBsum,
     MoeFoldArNorm,
     MoeFoldArNormDn,
     RmsnormFromBlockSums,
 )
-from .o_proj import ROUTER_K, OProjArConsume, OProjArProduce, router_partial_bytes
+from .o_proj import OProjArConsume, OProjArProduce, router_partial_bytes
 from .transport import ErrorRecord, HopMailbox
 
 MIN_PTX_ISA = (9, 2)
-# The split fold serves 1..6 rows (the plain fold above): the rows it is tested at.
-SPLIT_MAX_ROWS = 6
+# The split fold serves 1..7 rows (dynamically checked via _split_rows() cooperative
+# occupancy: 2*7+1 = 15 clusters of 8 CTAs = 120 CTAs <= 152 SMs on GB300).
+SPLIT_MAX_ROWS = 7
 MIN_PTX_COMPILER = (13, 2)
 
 
@@ -155,40 +162,140 @@ def _args_apply():
     return (*[_z()] * 4, Float32(1e-5), Int32(1), cu.CUstream(0))
 
 
-def unit_specs(*, plain_allreduce: bool = False):
+def unit_specs(
+    *,
+    plain_allreduce: bool = False,
+    world: int = WORLD,
+    o_proj_in: int | None = None,
+    quarters: int | None = None,
+    include_instance_b: bool | None = None,
+):
     """The compile units of the forward hops (instance A: up to 8 rows; instance B:
-    9..16)."""
+    9..16). ``plain_allreduce``: also the plain all-reduce (the draft's eh gather)."""
+    if o_proj_in is None:
+        o_proj_in = O_PROJ_IN if world == WORLD else O_PROJ_IN * (WORLD // world)
+    if quarters is None:
+        quarters = 4 if world == WORLD else 4 * (WORLD // world)
+    if include_instance_b is None:
+        include_instance_b = world == WORLD
+    w_kw = {"world": world} if world != WORLD else {}
+    f_kw = {**w_kw, **({"quarters": quarters} if quarters != 4 else {})}
+    p_kw = {**w_kw, **({"o_proj_in": o_proj_in} if o_proj_in != O_PROJ_IN else {})}
     specs = [
         UnitSpec(
-            "allreduce_norm", AllreduceNormHop(residual=True, norm=True), _args_ar()
+            "allreduce_norm",
+            AllreduceNormHop(residual=True, norm=True, **w_kw),
+            _args_ar(),
         ),
-        UnitSpec("o_proj_produce", OProjArProduce(), _args_produce()),
-        UnitSpec("o_proj_consume", OProjArConsume(), _args_consume()),
-        UnitSpec("o_proj_produce_router", OProjArProduce(router=True), _args_produce()),
-        UnitSpec("o_proj_consume_router", OProjArConsume(router=True), _args_consume()),
-        UnitSpec("moe_fold_split", MoeFoldArNorm(split=True), _args_fold()),
-        UnitSpec("moe_fold_plain", MoeFoldArNorm(split=False), _args_fold()),
+        UnitSpec("o_proj_produce", OProjArProduce(**p_kw), _args_produce()),
+        UnitSpec("o_proj_consume", OProjArConsume(**w_kw), _args_consume()),
         UnitSpec(
-            "o_proj_produce_router16",
-            OProjArProduce(router=True, max_rows=16),
+            "o_proj_produce_router",
+            OProjArProduce(router=True, **p_kw),
             _args_produce(),
         ),
         UnitSpec(
-            "o_proj_consume_router16",
-            OProjArConsume(router=True, max_rows=16),
+            "o_proj_consume_router",
+            OProjArConsume(router=True, **w_kw),
             _args_consume(),
         ),
-        UnitSpec("moe_fold_block_sums16", MoeFoldArBsum(), _args_bsum()),
-        UnitSpec("moe_fold_split_dn", MoeFoldArNormDn(split=True), _args_fold_dn()),
-        UnitSpec("moe_fold_plain_dn", MoeFoldArNormDn(split=False), _args_fold_dn()),
-        UnitSpec("rmsnorm_from_block_sums16", RmsnormFromBlockSums(), _args_apply()),
+        UnitSpec("moe_fold_split", MoeFoldArNorm(split=True, **f_kw), _args_fold()),
+        UnitSpec("moe_fold_plain", MoeFoldArNorm(split=False, **f_kw), _args_fold()),
+        UnitSpec(
+            "moe_fold_split_dn", MoeFoldArNormDn(split=True, **f_kw), _args_fold_dn()
+        ),
+        UnitSpec(
+            "moe_fold_plain_dn", MoeFoldArNormDn(split=False, **f_kw), _args_fold_dn()
+        ),
     ]
+    if include_instance_b:
+        specs.extend(
+            [
+                UnitSpec(
+                    "o_proj_produce_router16",
+                    OProjArProduce(router=True, max_rows=16, **p_kw),
+                    _args_produce(),
+                ),
+                UnitSpec(
+                    "o_proj_consume_router16",
+                    OProjArConsume(router=True, max_rows=16, **w_kw),
+                    _args_consume(),
+                ),
+                UnitSpec("moe_fold_block_sums16", MoeFoldArBsum(), _args_bsum()),
+                UnitSpec(
+                    "rmsnorm_from_block_sums16", RmsnormFromBlockSums(), _args_apply()
+                ),
+            ]
+        )
     if plain_allreduce:
         specs.append(
             UnitSpec(
-                "allreduce", AllreduceNormHop(residual=False, norm=False), _args_ar()
+                "allreduce",
+                AllreduceNormHop(residual=False, norm=False, **w_kw),
+                _args_ar(),
             )
         )
+    return specs
+
+
+def oproj_async_specs(*, world: int = WORLD, o_proj_in: int | None = None):
+    """The producer forms (up to 8 rows) that stage the activations with
+    ``cp.async``, awaited inside the epoch read: ``o_proj_produce_as`` and
+    ``o_proj_produce_router_as``."""
+    if o_proj_in is None:
+        o_proj_in = O_PROJ_IN if world == WORLD else O_PROJ_IN * (WORLD // world)
+    p_kw = {}
+    if world != WORLD:
+        p_kw["world"] = world
+    if o_proj_in != O_PROJ_IN:
+        p_kw["o_proj_in"] = o_proj_in
+    return [
+        UnitSpec(
+            "o_proj_produce_as",
+            OProjArProduce(async_stage=True, epoch_overlap=True, **p_kw),
+            _args_produce(),
+        ),
+        UnitSpec(
+            "o_proj_produce_router_as",
+            OProjArProduce(router=True, async_stage=True, epoch_overlap=True, **p_kw),
+            _args_produce(),
+        ),
+    ]
+
+
+def oproj_remap_specs(
+    positions, async_stage=(), *, world: int = WORLD, o_proj_in: int | None = None
+):
+    """The router-producer forms (up to 8 rows) that dispatch the router CTAs
+    after the first ``pos`` GEMV CTAs, for each ``pos`` of ``positions``:
+    ``o_proj_produce_router_rp<pos>`` and, for each ``pos`` of ``async_stage``,
+    ``o_proj_produce_router_as_rp<pos>`` (the async-staging form of
+    ``oproj_async_specs``)."""
+    if o_proj_in is None:
+        o_proj_in = O_PROJ_IN if world == WORLD else O_PROJ_IN * (WORLD // world)
+    p_kw = {}
+    if world != WORLD:
+        p_kw["world"] = world
+    if o_proj_in != O_PROJ_IN:
+        p_kw["o_proj_in"] = o_proj_in
+    specs = [
+        UnitSpec(
+            f"o_proj_produce_router_rp{p}",
+            OProjArProduce(router=True, router_pos=p, **p_kw),
+            _args_produce(),
+        )
+        for p in sorted(set(positions))
+    ]
+    specs += [
+        UnitSpec(
+            f"o_proj_produce_router_as_rp{p}",
+            OProjArProduce(
+                router=True, async_stage=True, epoch_overlap=True, router_pos=p, **p_kw
+            ),
+            _args_produce(),
+        )
+        for p in sorted(set(async_stage))
+    ]
     return specs
 
 
@@ -236,19 +343,23 @@ def fenced_trigger_supported() -> bool:
 
 @torch.no_grad()
 def router_hoist_weights(
-    w_router: torch.Tensor, gamma: torch.Tensor, w_o: torch.Tensor, rank: int
+    w_router: torch.Tensor,
+    gamma: torch.Tensor,
+    w_o: torch.Tensor,
+    rank: int,
+    world: int = WORLD,
 ):
-    """``[Q_r | W'_slice]`` (256 x 2816) as fp32 split into bf16 hi + lo, with ``W' =
-    W_router * diag(gamma)`` (exact in fp64), ``Q_r = W' W_o^(r)`` (fp64 product rounded
-    to fp32) and ``W'_slice = W'[:, 768 r : 768 (r + 1)]``. ``w_o`` is this rank's
-    o_proj shard [6144, 2048]."""
-    slice_w = HIDDEN // WORLD
+    """``[Q_r | W'_slice]`` (256 x (o_proj_in + 6144/world)) as fp32 split into bf16
+    hi + lo, with ``W' = W_router * diag(gamma)`` (exact in fp64), ``Q_r = W' W_o^(r)``
+    (fp64 product rounded to fp32) and ``W'_slice = W'[:, slice_w * r : slice_w * (r + 1)]``.
+    ``w_o`` is this rank's o_proj shard [6144, o_proj_in]."""
+    slice_w = HIDDEN // world
     wp = w_router.double() * gamma.double()[None, :]
     q = wp @ w_o.double()
     full = torch.cat([q, wp[:, slice_w * rank : slice_w * (rank + 1)]], dim=1).float()
     hi = full.to(torch.bfloat16)
     lo = (full - hi.float()).to(torch.bfloat16)
-    assert hi.shape[1] == ROUTER_K
+    assert hi.shape[1] == w_o.shape[1] + slice_w
     return hi.contiguous(), lo.contiguous()
 
 
@@ -268,6 +379,10 @@ class HopKernels:
     eps: float
     rscale: float
     split_max_rows: int = 0
+    # the async-staging producer forms serve from this row count on (0: off)
+    async_min_rows: int = 0
+    # the router producer's launch order: {rows: router position} (empty: served order)
+    remap: dict = field(default_factory=dict)
     _peers: dict = field(default_factory=dict)
 
     @classmethod
@@ -284,6 +399,9 @@ class HopKernels:
         router=True,
         probe=None,
         barrier_group=None,
+        world: int = WORLD,
+        async_min_rows: int = 0,
+        remap: dict | None = None,
     ):
         """Collective (every rank of the group): mailbox instance A (up to 8 rows),
         instance B (9..16 rows) when ``instance_b``, their router-partial mailboxes when
@@ -292,14 +410,20 @@ class HopKernels:
         (for the occupancy query) when the one in ``compiled`` came from a cache that
         does not keep it. ``barrier_group``: the mailboxes' barrier group (see
         ``HopMailbox``)."""
-        rp_a = _router_mailbox(group_name, 8, device) if router else None
+        rp_a = _router_mailbox(group_name, 8, device, world=world) if router else None
         rp_b = (
-            _router_mailbox(group_name, 16, device) if router and instance_b else None
+            _router_mailbox(group_name, 16, device, world=world)
+            if router and instance_b
+            else None
         )
         # its init quiesces every rank
-        mbox_a = HopMailbox.create(group_name, 8, device, barrier_group=barrier_group)
+        mbox_a = HopMailbox.create(
+            group_name, 8, device, barrier_group=barrier_group, world=world
+        )
         mbox_b = (
-            HopMailbox.create(group_name, 16, device, barrier_group=barrier_group)
+            HopMailbox.create(
+                group_name, 16, device, barrier_group=barrier_group, world=world
+            )
             if instance_b
             else None
         )
@@ -310,7 +434,28 @@ class HopKernels:
             self.split_max_rows = self._split_rows(
                 device_index, probe or compiled["moe_fold_split"]
             )
+        self.async_min_rows = int(async_min_rows)
+        self.remap = dict(remap or {})
         return self
+
+    def dn_fold_unit(self, rows: int) -> str:
+        """The deferred-norm fold unit at ``rows`` (<= 8)."""
+        if rows <= self.split_max_rows:
+            return "moe_fold_split_dn"
+        return "moe_fold_plain_dn"
+
+    def _producer(self, name, rows):
+        """The producer unit ``name`` serves ``rows``: its async-staging form from
+        ``async_min_rows`` up to 8 rows, when compiled; of the router producer, that
+        unit's form with the router CTAs at ``remap[rows]``, when compiled."""
+        unit = name
+        if 1 <= self.async_min_rows <= rows <= 8 and f"{name}_as" in self.compiled:
+            unit = f"{name}_as"
+        if name == "o_proj_produce_router" and rows in self.remap:
+            rp = f"{unit}_rp{self.remap[rows]}"
+            if rp in self.compiled:
+                unit = rp
+        return self.compiled[unit]
 
     def reset(self):
         """Collective. Re-initialize the mailboxes and zero the router-partial words
@@ -340,7 +485,11 @@ class HopKernels:
         return best
 
     def _rot(self, peers, rank):
-        return [Int64(peers[(rank + i) % WORLD]) for i in range(WORLD)]
+        w = len(peers)
+        rot = [Int64(peers[(rank + i) % w]) for i in range(w)]
+        if w < WORLD:
+            rot.extend([Int64(0)] * (WORLD - w))
+        return rot
 
     def _tail(self, mb, site):
         return (
@@ -399,7 +548,7 @@ class HopKernels:
         rows = Int32(x.shape[0])
         pr = self._rot(mb.peers, mb.rank)
         z = Int64(0)
-        self.compiled["o_proj_produce"](
+        self._producer("o_proj_produce", x.shape[0])(
             _p(x), _p(w_o), z, z, z, rows, *pr, *[z] * WORLD, *self._tail(mb, site)
         )
         self.compiled["o_proj_consume"](
@@ -427,7 +576,7 @@ class HopKernels:
         assert mb is not None, "hop mailbox instance B (9..16 rows) was not built"
         sfx = "16" if big else ""
         pr = self._rot(mb.peers, mb.rank)
-        self.compiled["o_proj_produce_router" + sfx](
+        self._producer("o_proj_produce_router" + sfx, rows)(
             _p(x),
             _p(w_o),
             _p(qh),
@@ -524,10 +673,7 @@ class HopKernels:
         rows = int(out_res.shape[0])
         assert rows <= 8, "the deferred-norm fold serves up to 8 rows"
         mb = self.mbox_a
-        unit = (
-            "moe_fold_split_dn" if rows <= self.split_max_rows else "moe_fold_plain_dn"
-        )
-        self.compiled[unit](
+        self.compiled[self.dn_fold_unit(rows)](
             _p(pq),
             _p(shp),
             _p(ids),
@@ -565,10 +711,10 @@ class _RouterMailbox:
         self.view.zero_()
 
 
-def _router_mailbox(group_name, max_rows, device):
+def _router_mailbox(group_name, max_rows, device, world: int = WORLD):
     import torch.distributed._symmetric_memory as symm_mem
 
-    n = router_partial_bytes(max_rows)
+    n = router_partial_bytes(max_rows, world=world)
     st = symm_mem.empty(n + 4096, dtype=torch.uint8, device=device)
     h = symm_mem.rendezvous(st, group_name)
     peers = [int(p) + (-int(p)) % 4096 for p in h.buffer_ptrs]

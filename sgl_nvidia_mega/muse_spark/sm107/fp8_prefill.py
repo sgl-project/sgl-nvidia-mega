@@ -145,8 +145,13 @@ SGLANG_MIRRORS = {
     ),
     "kernels/ops/communication/sp_collective_gemm.py:all_gather_matmul": "0b9264fbb864e38f",
     "kernels/ops/communication/sp_collective_gemm.py:_all_gather_matmul_cublas": "225a7f48ac42cf29",
-    # The Qwen SM120 PDL GEMV branch is unreachable on this Muse Spark SM107 path.
-    "srt/layers/quantization/unquant.py:_bf16_gemm_dispatch_impl": "2b8c8347565bd2e3",
+    "srt/layers/quantization/unquant.py:_bf16_gemm_dispatch_impl": (
+        # The Qwen SM120 PDL GEMV branch is unreachable on this Muse Spark SM107 path.
+        "2b8c8347565bd2e3",
+        # sgl-project/sglang#56754 picks the same routes through _bf16_gemm_kind;
+        # the signature _wrap_dispatch keeps is unchanged
+        "161ef703d933f44c",
+    ),
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
     # sgl-project/sglang#52182 retunes the launch on SM90 only.
     "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": (
